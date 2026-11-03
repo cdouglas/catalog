@@ -61,6 +61,11 @@ public class DlogParser {
         try {
             final datalogParser.program_return pr = dp.program();
 
+            // ANTLR 3 recovers silently from syntax errors; promote them to exceptions here.
+            if (dp.getNumberOfSyntaxErrors() > 0 || dl.getNumberOfSyntaxErrors() > 0) {
+                throw new IllegalArgumentException("Syntax error in program: " + program);
+            }
+
             // ANTLR 3.5 generics loosened CommonTree.getChildren() to List<? extends Object>; the List<?> hop bridges the two to avoid an unchecked direct cast.
             @SuppressWarnings("unchecked")
             List<CommonTree> rules = (List<CommonTree>) (List<?>) ((CommonTree) pr.getTree()).getChildren();
@@ -100,7 +105,7 @@ public class DlogParser {
     private void processQuery(final CommonTree body) {
         final List<Literal> bodyLiterals = new ArrayList<Literal>(body.getChildCount());
         for (CommonTree literal : (List<CommonTree>) body.getChildren()) {
-            bodyLiterals.add(translateLiteral(literal));
+            bodyLiterals.add(translateBodyLiteral(literal));
         }
 
         this.queriesResult.add(Query.create(bodyLiterals));
@@ -165,10 +170,23 @@ public class DlogParser {
 
         final List<Literal> bodyLiterals = new ArrayList<Literal>(body.getChildCount());
         for (CommonTree literal : (List<CommonTree>) body.getChildren()) {
-            bodyLiterals.add(translateLiteral(literal));
+            bodyLiterals.add(translateBodyLiteral(literal));
         }
 
         this.rulesResult.add(Rule.create(headLiteral, bodyLiterals));
+    }
+
+    private Literal translateBodyLiteral(final CommonTree node) {
+        if (node.getType() == datalogLexer.NEG_LITERAL) {
+            final CommonTree inner = (CommonTree) node.getChild(0);
+            final Predicate pred = translatePredicate(inner);
+            final List<Parameter<?>> params = new ArrayList<Parameter<?>>(inner.getChildCount());
+            for (CommonTree parameter : (List<CommonTree>) inner.getChildren()) {
+                params.add(translateParameter(parameter));
+            }
+            return Literal.create(pred, true, params);
+        }
+        return translateLiteral(node);
     }
 
     private Literal translateLiteral(final CommonTree literal) {

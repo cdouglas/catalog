@@ -8,6 +8,7 @@ public class Literal {
 
     private Predicate predicate;
     private List<Parameter<?>> parameters;
+    private boolean negated;
 
     public Literal() {
         this.parameters = new ArrayList<Parameter<?>>();
@@ -30,12 +31,24 @@ public class Literal {
         return l;
     }
 
+    public static Literal create(final Predicate pred, final boolean negated, final List<Parameter<?>> params) {
+        final Literal l = new Literal();
+        l.predicate = pred;
+        l.parameters = params;
+        l.negated = negated;
+        return l;
+    }
+
     public final List<Parameter<?>> getParameters() {
         return this.parameters;
     }
 
     public final Predicate getPredicate() {
         return this.predicate;
+    }
+
+    public final boolean isNegated() {
+        return this.negated;
     }
 
     public final String toString() {
@@ -47,6 +60,9 @@ public class Literal {
             sb.append(" ");
             sb.append(this.parameters.get(1));
         } else {
+            if (this.negated) {
+                sb.append("not ");
+            }
             sb.append(this.predicate.getName());
             sb.append("(");
             final int size = this.parameters.size() - 1;

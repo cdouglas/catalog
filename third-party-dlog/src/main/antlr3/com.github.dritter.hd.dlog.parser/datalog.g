@@ -10,6 +10,7 @@ tokens{
   QUERY;
   BODY;
   RULE;
+  NEG_LITERAL;
 }
 
 @header{package com.github.dritter.hd.dlog.parser;}
@@ -73,6 +74,10 @@ DATE
 	:	('0'..'3')? ('0'..'9') '.' ('0'..'1')? ('0'..'9') '.' ('0'..'9') ('0'..'9') ('0'..'9') ('0'..'9')+
 	;
 
+NEGATION
+	:	'not'
+	;
+
 IDENTIFIER
 	:	('=c'|'<'|'='|'>'|'<='|'!='|'>='|'A'..'Z'|'a'..'z') ('-'|'0'..'9'|'A'..'Z'|'a'..'z')*
 	;
@@ -83,13 +88,19 @@ parameter
 	;
 
 fragment
-literal 
+literal
 	: IDENTIFIER ( '(' parameter ( ',' parameter ) * ')' ) -> ^(IDENTIFIER parameter *)
 	;
 
 fragment
+bodyLiteral
+	: NEGATION literal -> ^(NEG_LITERAL literal)
+	| literal
+	;
+
+fragment
 body
-	: literal ( ',' literal ) * -> ^(BODY literal *)
+	: bodyLiteral ( ',' bodyLiteral ) * -> ^(BODY bodyLiteral *)
 	;
 
 fragment
@@ -102,6 +113,6 @@ query
 	: '?-' body '.' -> ^(QUERY body)
 	;
 	
-program 
-	: rule * query ? -> ^(PROGRAM rule * query ?)
+program
+	: rule * query ? EOF -> ^(PROGRAM rule * query ?)
 	;
