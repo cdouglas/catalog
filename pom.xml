@@ -34,6 +34,7 @@
     <module>intentlog-core</module>
     <module>intentlog-testkit</module>
     <module>intentlog-memory</module>
+    <module>third-party-dlog</module>
     <module>intentlog-kvstore</module>
     <module>intentlog-fileio</module>
     <module>intentlog-azure</module>
