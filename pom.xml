@@ -36,6 +36,7 @@
     <module>intentlog-memory</module>
     <module>third-party-dlog</module>
     <module>intentlog-kvstore</module>
+    <module>intentlog-admissibility</module>
     <module>intentlog-fileio</module>
     <module>intentlog-azure</module>
     <module>intentlog-kafka</module>
