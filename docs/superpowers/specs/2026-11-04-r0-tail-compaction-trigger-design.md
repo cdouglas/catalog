@@ -141,13 +141,34 @@ Grounded in existing suites (`CheckpointRoundTrip`, `TestLogRuntime`, `TestProto
 
 ## Benchmark-side verification (`../catalog-bench`, no code change)
 
-The benchmark is already wired. After R0 lands and the fork/catalog are rebuilt:
+The benchmark is already sufficient to configure and observe R0 — audited 2026-11-05, no change
+needed:
 
-- Re-run `configs/abl-r0.json` (10 inline-ML tables, `+depth`, 3 reps). The `object` arm shows
-  whole-object CAS per commit at depth (the pathology); the `tail`+memoize arm shows appends
+- **Configure.** `FileIOSutProvider` defaults declare `max_append_size_basis` and
+  `checkpoint_memoize`; `FileIOSut.configure()` maps both to the catalog properties R0 adds
+  (`FileIOSut.java:103-104`), and setup clients force `tail`/`true` (`:144-145`).
+- **Observe.** `AtomicTieredFileIO` counts every conditional write as `APPEND_LANDED` /
+  `CAS_LANDED` / `APPEND_LOST` / `CAS_LOST` per path class, into `Requests` →
+  `ops.jsonl` `io.catalog.{cas_landed, appends_landed, ...}`.
+- **Surface.** `lab/views/10_ops.sql`'s `kind_io` already projects `cas_landed`, `cas_lost`,
+  `appends_landed`, `appends_lost` for the `catalog` class per commit.
+- **Ablate.** `configs/abl-r0.json` crosses `sut.max_append_size_basis` [`tail`, `object`] ×
+  `sut.checkpoint_memoize` [`true`, `false`] × `+depth` (10 inline-ML tables, 3 reps).
+
+After R0 lands and the fork/catalog are rebuilt:
+
+- Re-run `configs/abl-r0.json`. The `object` arm shows `cas_landed ≈ 1` per merge append at depth
+  (whole-object CAS every commit, the pathology); the `tail`+memoize arm shows `appends_landed`
   dominating until genuine compaction, with the merge-append latency drop DESIGN.md predicts.
 - Via the lab (`lab ingest`; `ingest` / `i2-compaction` pages, `run_flags`), confirm the `tail`
   arm is no longer `saturated` on single-thread throughput at depth.
+
+**Interpretation caveat (not a bench gap).** The `object` arm reproduces the pathology only on a
+store that supports conditional *append*; on an append-less profile (S3 Standard, GCS) every
+commit CAS-es regardless of basis, so the two arms coincide for a trivial reason. `abl-r0.json`
+uses `s3x-2026-11` (`LatencyFileIO` over `InMemoryAtomicFileIO`), which appends, so the ablation
+is meaningful. A future run of this ablation on an append-less profile must not be read as "R0 did
+nothing."
 
 ## Open questions
 
