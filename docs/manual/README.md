@@ -1,0 +1,119 @@
+# The catalog format manual
+
+A reference to the catalog's records, one page each: what a record carries, byte by byte; when
+replay applies it and what it changes; an example; and where the code is. The specs of record
+stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md](../SPEC.md),
+[SPEC_TM.md](../SPEC_TM.md) and [LOG.md](../LOG.md) for the design; this manual is organized for
+looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
+the build, so they say what the code does today.
+
+This is a sample: three records, the [conflict encodings](conflict/README.md) and one piece of
+shared state, [conflict_state](conflict/stamps.md).
+
+## Records
+
+| Action | Record | Judged by | Page |
+|---:|---|---|---|
+| 1 | `CreateNamespace` | its namespace's condition | [CreateNamespace](records/CreateNamespace.md) |
+| 2 | `DropNamespace` | the namespace's version | |
+| 3 | `SetNamespaceProperty` | the namespace's version | |
+| 4 | `RemoveNamespaceProperty` | the namespace's version | |
+| 5 | `CreateTable` | its namespace's condition | |
+| 6 | `DropTable` | the table's version | |
+| 7 | `UpdateTableLocation` | the conflict encoding (the version) | |
+| 8 | `ReadTable` | the conflict encoding | [ReadTable](records/ReadTable.md) |
+| 9 | `UpdateTableInline` | the conflict encoding | [UpdateTableInline](records/UpdateTableInline.md) |
+| 10 | `CreateTableInline` | its namespace's condition | |
+| 11 | `RenameTable` | the table's version and its new namespace's condition | |
+| 12 | `SetConflictEncoding` | an empty catalog | |
+| 13 | `SetSnapshotPaging` | an empty catalog | |
+| 14-17 | `CreateView`, `UpdateView`, `DropView`, `RenameView` | as their table counterparts | |
+
+To come: the messages inside them (`TableMetadataDelta` and its updates, `AddSnapshot`,
+`CommitFootprint`), the checkpoint's entities (`Namespace`, `Table`, `InlineTable`, `View`), and
+the log's envelope (`LogCheckpoint`, `LogRecord`, the committed set, `PageOut`).
+
+## How a page reads
+
+A record's page opens with one line: its action number, its message in catalog.proto, what
+judges it, and what it changes. Then a paragraph says what it is for, and the page has two parts.
+
+**At a glance** is the reference, meant to be read in a minute:
+
+| Section | What it holds |
+|---|---|
+| (card) | who writes the record, where it applies, what it changes, the reasons replay gives for rejecting it |
+| Fields | each field's number, name and type, and catalog.proto's comment on it (generated); then how the codec writes them |
+| Verify | replay's check of the record on the state where it lands, as pseudo-code |
+| Apply | what replay changes when the check passes, as pseudo-code |
+| Example | a record a writer staged, dumped field by field (generated), with a link that opens it in the [explorer](../format-explorer/index.html) |
+| Code | where each part is implemented and tested (checked) |
+
+**Full description** is the explanation: why the record has the form it has, what replay decides
+for it after other writers' changes (each verdict a real replay, generated), and its edge cases.
+
+A page of shared state (the stamps a conflict encoding keeps, a namespace's removals) has the
+same parts, with its layout in place of fields, and says which records read and write it.
+
+## Notation
+
+Pseudo-code reads `r` for the record, `S` for the catalog's state where the record lands, and
+`S.tables[id]`, `S.namespaces[id]` for its entries. `admit` and `reject "<reason>"` end the
+check; a reason is the string replay reports ([reasons](conflict/README.md#rejection-reasons)).
+
+A dump lists one field per line: its offset in the record (decimal), its bytes (hex, at most
+eight, then `…`), its name and number, indented by nesting, and its value. A nested message's
+line shows its tag and length; its fields follow.
+
+### Wire format
+
+Records are protobuf, written by hand ([`ProtoCodec`][ProtoCodec]). A field is a tag, then its
+value; the tag is a varint of `number << 3 | wire type`. For the fields numbered below 16 the tag
+is one byte:
+
+```
+ 7   6   5   4   3   2   1   0
++---+---------------+-----------+
+| 0 | field number  | wire type |      0x42 = 0 1000 010: field 8, length-delimited
++---+---------------+-----------+
+```
+
+| Wire type | Used for | Value |
+|---:|---|---|
+| 0 | `int32`, `int64`, `bool`, enums, `sint64` | a varint: 7 bits a byte, low first, the high bit set on every byte but the last |
+| 1 | `fixed64`: snapshot ids, timestamps of the committed set | 8 bytes, little-endian |
+| 2 | strings, bytes, messages, packed numbers | a varint length, then that many bytes |
+
+Two departures from what `protoc` writes, both of which `protoc`'s readers accept: a negative
+`int32` (a late-bound id, a version of -1) is the 5-byte varint of its 32-bit two's complement,
+not 10 bytes; and the fields of entities and actions are written even when 0 or empty. Only
+`AddSnapshot.timestamp_delta_ms` is zigzag (`sint64`). [SPEC.md](../SPEC.md) §"Wire Format
+Details" has the rest.
+
+## Generated blocks
+
+A page marks what the code computes, each marker at the start of its line:
+
+```
+  <!-- generated: fields ReadTable -->
+  …
+  <!-- end generated -->
+```
+
+The kinds are `fields <message>` (from catalog.proto), `dump <example>` (a record a writer
+stages, encoded by `ProtoCodec`), `judge <example>` (replay's verdicts after other writers'
+changes), and `layout`, `buckets` and `stamps <encoding>` (the conflict encodings' state).
+[`ManualFixtures`][ManualFixtures] computes them, and [`TestManual`][TestManual], in every
+`mvn test`, fails when a block is stale, a code reference names a class or member its file does
+not declare, or a link names a file that does not exist. After a change to the format:
+
+```bash
+# From fileio-catalog/
+mvn test -pl iceberg-fileio-catalog -Dtest=ManualFixtures -Dmanual.regenerate=true
+```
+
+[proto]: ../../iceberg-fileio-catalog/src/main/proto/catalog.proto
+[logproto]: ../../intentlog-core/src/main/proto/log.proto
+[ProtoCodec]: ../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java
+[ManualFixtures]: ../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/ManualFixtures.java
+[TestManual]: ../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestManual.java
