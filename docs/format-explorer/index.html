@@ -368,27 +368,145 @@
       margin-right: 4px;
       border: 1px solid rgba(0,0,0,0.1);
     }
+
+    /* ============================================================
+       Build mode: a form pane left of the hex pane
+       ============================================================ */
+    .files-only, .build-only { display: contents; }
+    body.building .files-only { display: none; }
+    body:not(.building) .build-only { display: none; }
+    #form-pane { display: none; }
+    body.building #form-pane { display: block; }
+    body.building main {
+      grid-template-columns: minmax(360px, 1.15fr) minmax(300px, 0.9fr) minmax(340px, 1fr) minmax(320px, 1fr);
+    }
+    #form { font-size: 13px; }
+    #form .bf-row {
+      display: grid;
+      grid-template-columns: minmax(120px, max-content) 1fr;
+      gap: 2px 8px;
+      align-items: center;
+      padding: 2px 0;
+    }
+    #form .bf-label { font-weight: 600; white-space: nowrap; cursor: default; }
+    #form label.bf-label { cursor: pointer; }
+    #form .bf-label input[type="checkbox"] { margin: 0 5px 0 0; vertical-align: -2px; }
+    #form .bf-num {
+      color: var(--c-muted);
+      font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-weight: normal;
+      margin-left: 4px;
+    }
+    #form .bf-type {
+      color: var(--c-muted);
+      font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      margin-left: 6px;
+      white-space: nowrap;
+    }
+    #form .bf-val { display: flex; align-items: center; min-width: 0; }
+    #form input[type="text"], #form textarea, #form select {
+      font: 12.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      padding: 2px 5px;
+      border: 1px solid var(--c-border);
+      border-radius: 3px;
+      background: #fff;
+      color: var(--c-fg);
+      min-width: 0;
+    }
+    #form .bf-val input[type="text"], #form .bf-val textarea, #form .bf-item input[type="text"],
+    #form .bf-item textarea { flex: 1; width: 100%; box-sizing: border-box; }
+    #form textarea { resize: vertical; }
+    #form .bf-absent > .bf-val, #form .bf-absent > .bf-head .bf-type { opacity: 0.45; }
+    #form .bf-absent > .bf-label, #form .bf-absent > .bf-head > .bf-label { color: var(--c-muted); font-weight: 500; }
+    #form .bf-invalid { border-color: var(--c-quirk) !important; background: #fff5f4 !important; }
+    #form .bf-msg, #form .bf-rep, #form .bf-oneof {
+      margin: 4px 0;
+      border: 1px solid var(--c-border);
+      border-radius: 3px;
+      background: #fff;
+    }
+    #form .bf-oneof { box-shadow: inset 3px 0 0 var(--c-oneof); }
+    #form .bf-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 6px;
+      background: var(--c-msg-1);
+      border-radius: 3px 3px 0 0;
+    }
+    #form .bf-oneof > .bf-head { background: #f8eef4; padding-left: 9px; }
+    #form .bf-head select { margin-left: auto; max-width: 60%; }
+    #form .bf-head .bf-btn { margin-left: auto; }
+    #form .bf-head .bf-type + .bf-btn, #form .bf-head .bf-idx + .bf-type { margin-left: 6px; }
+    #form .bf-body { padding: 3px 8px 4px 12px; }
+    #form .bf-oneof > .bf-body, #form .bf-oneof > .bf-row { padding-left: 12px; padding-right: 8px; }
+    #form .bf-rep > .bf-item, #form .bf-rep > .bf-none { margin: 3px 8px 3px 12px; }
+    #form .bf-scalar-item { display: flex; gap: 6px; align-items: center; }
+    #form .bf-idx {
+      color: var(--c-muted);
+      font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    #form .bf-none, #form .bf-empty { color: var(--c-muted); font-size: 12px; font-style: italic; }
+    #form .bf-empty { padding: 2px 0; }
+    #form .bf-btn {
+      font: inherit;
+      font-size: 12px;
+      line-height: 1.3;
+      padding: 0 7px;
+      border: 1px solid var(--c-border);
+      background: #fff;
+      border-radius: 3px;
+      cursor: pointer;
+    }
+    #form .bf-btn:hover { background: var(--c-hover); }
+    .build-desc code {
+      background: #e8edf5;
+      padding: 0 3px;
+      border-radius: 2px;
+      font-size: 12px;
+    }
+    .build-desc a { font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; word-break: break-all; }
+    .build-desc .bd-error { color: var(--c-quirk); margin: 4px 0 0; }
+    .build-desc .bd-notes {
+      margin: 6px 0 0;
+      padding: 4px 10px;
+      border-left: 3px solid var(--c-quirk);
+      background: #fff5f4;
+      color: #5d2222;
+    }
+    .build-desc .bd-notes ul { margin: 2px 0; padding-left: 18px; }
   </style>
 </head>
 <body>
   <header>
     <h1>Catalog File Explorer</h1>
     <div class="scenario-row">
-      <label for="scenario">Scenario:</label>
-      <select id="scenario"></select>
-      <label class="file-loader" id="file-loader" title="Load any catalog file (drag-and-drop or click)">
-        <input type="file" id="file-input" accept=".cat,.bin,application/octet-stream,*/*">
-        <span>📂 Load catalog file…</span>
-        <span id="file-loader-name" class="file-loader-name"></span>
-      </label>
+      <span class="files-only">
+        <label for="scenario">Scenario:</label>
+        <select id="scenario"></select>
+        <label class="file-loader" id="file-loader" title="Load any catalog file (drag-and-drop or click)">
+          <input type="file" id="file-input" accept=".cat,.bin,application/octet-stream,*/*">
+          <span>📂 Load catalog file…</span>
+          <span id="file-loader-name" class="file-loader-name"></span>
+        </label>
+      </span>
+      <span class="build-only">
+        <label for="build-type">Message:</label>
+        <select id="build-type"></select>
+      </span>
     </div>
     <div class="actions">
+      <button id="build-toggle" title="Fill in one message's fields and see its bytes">Build a message</button>
       <button id="reset" title="Reset the current scenario to its original bytes">Reset</button>
     </div>
   </header>
   <div id="scenario-desc" class="scenario-desc"></div>
 
   <main>
+    <section id="form-pane">
+      <h2>Fields</h2>
+      <div id="form"></div>
+    </section>
     <section id="hex-pane">
       <h2>Hex bytes</h2>
       <div id="hex"></div>
@@ -1468,7 +1586,19 @@
       // switches scenarios / loads a different file before it finishes.
       decodeToken: 0,
       // Set when the user has loaded a file from disk (not a bundled scenario).
-      loadedFileName: null
+      loadedFileName: null,
+      // Build mode: one message of `type`, from the form's `model` (see "Build mode").
+      build: {
+        active: false,
+        type: null,
+        model: null,
+        bindings: [],      // the form's controls, by their data-b index
+        linkNotes: [],     // what the form could not hold of the bytes it was opened with
+        linkDiffers: false, // whether the form encodes those bytes otherwise
+        linkError: null,   // a link the page could not read
+        error: null,       // a BuildError: the form's last edit did not encode
+        lastHash: null     // the hash the page wrote last
+      }
     };
 
     function loadFixtures() {
@@ -1866,6 +1996,7 @@
           node.children.push(valueNode);
           off = vInfo.end;
         } else if (wireType === WIRE_FIXED64) {
+          if (off + 8 > end) throw new Error('Truncated fixed64 at ' + off);
           var f64 = readFixed64(bytes, off);
           node.children.push(newNode({
             kind: 'fixed64', label: fieldName, byteStart: off, byteEnd: off + 8,
@@ -1877,6 +2008,7 @@
           }));
           off += 8;
         } else if (wireType === WIRE_FIXED32) {
+          if (off + 4 > end) throw new Error('Truncated fixed32 at ' + off);
           var f32 = readFixed32(bytes, off);
           node.children.push(newNode({
             kind: 'fixed32', label: fieldName, byteStart: off, byteEnd: off + 4,
@@ -1891,6 +2023,10 @@
           var lenInfo = readVarint(bytes, off);
           var payloadStart = lenInfo.end;
           var payloadEnd = payloadStart + Number(lenInfo.value);
+          if (payloadEnd > end) {
+            throw new Error('The length ' + lenInfo.value + ' at offset ' + off
+              + ' runs past the end of its message, at ' + end);
+          }
           // Length prefix node
           var lenNode = newNode({
             kind: 'len', label: fieldName + '.len', byteStart: off, byteEnd: lenInfo.end,
@@ -2748,7 +2884,10 @@
 
     function decodeAndRender() {
       try {
-        state.tree = decodeFile(state.bytes);
+        // Build mode decodes one message from offset 0; otherwise a whole catalog file.
+        state.tree = state.build.active
+          ? decodeOneMessage(state.bytes, state.build.type)
+          : decodeFile(state.bytes);
         attachNotes(state.tree, state.notes);
         buildOffsetMap();
         renderHex();
@@ -2759,9 +2898,27 @@
         // the user sees the recovered JSON without an interaction.
         computeDynamicStructuralViews(state.decodeToken);
       } catch (e) {
+        // The bytes still show, as one undecoded node.
+        nodeIdSeq = 0;
+        state.nodes = [];
+        state.selectedId = null;
+        state.tree = newNode({
+          kind: 'raw', label: 'undecodable bytes', byteStart: 0, byteEnd: state.bytes.length,
+          children: []
+        });
+        buildOffsetMap();
+        renderHex();
+        renderTree();
         document.getElementById('detail').innerHTML =
           '<div class="quirk-block">Decode error: ' + escapeHtml(String(e.message || e)) + '</div>';
       }
+    }
+
+    // One message of `type`, the whole of `bytes`: the tree's root.
+    function decodeOneMessage(bytes, type) {
+      nodeIdSeq = 0;
+      state.nodes = [];
+      return decodeMessageRegion(bytes, 0, bytes.length, type, type);
     }
 
     // ============================================================
@@ -3202,6 +3359,11 @@
     function setupActions() {
       document.getElementById('reset').addEventListener('click', function () {
         if (!state.origBytes) return;
+        if (state.build.active) {
+          // The bytes build mode opened with, and the form read from them.
+          enterBuildMode(state.build.type, new Uint8Array(state.origBytes), null);
+          return;
+        }
         state.bytes = new Uint8Array(state.origBytes);
         decodeAndRender();
       });
@@ -3254,6 +3416,7 @@
     function loadCatalogFile(file) {
       var reader = new FileReader();
       reader.onload = function () {
+        exitBuildState();
         var arr = new Uint8Array(reader.result);
         state.origBytes = new Uint8Array(arr);
         state.bytes = new Uint8Array(arr);
@@ -3291,6 +3454,971 @@
     }
 
     // ============================================================
+    // Build mode
+    //
+    // A form generated from the embedded schema for one message, encoded as
+    // ProtoCodec encodes: fields in the order the .proto declares them (a
+    // oneof's chosen member in its slot), each scalar written when present,
+    // zero included; a negative int32 or enum as the 5-byte varint of its
+    // 32-bit two's complement, an int64 as the 10-byte varint of its 64-bit
+    // one; sint32 and sint64 zigzag; repeated numbers packed, one
+    // length-delimited field, unless catalog.proto says [packed = false],
+    // and an empty packed list not written; a map's entries as messages of
+    // key = 1 and value = 2, both written. The bytes decode with
+    // decodeMessageRegion into the panes, and the page's hash links to them:
+    // #build=<MessageName>:<lowercase hex>.
+    // ============================================================
+    var BUILD_DEFAULT_TYPE = 'Action';
+    var MAP_TYPE = /^map<\s*(\w+)\s*,\s*(\w+)\s*>$/;
+    var mapEntryDefs = {};
+
+    // A message's definition; a map's entries are messages of key and value.
+    function msgDef(type) {
+      if (state.schema.messages[type]) return state.schema.messages[type];
+      var m = MAP_TYPE.exec(type);
+      if (!m) return null;
+      if (!mapEntryDefs[type]) {
+        mapEntryDefs[type] = { fields: [
+          { number: 1, name: 'key', type: m[1], repeated: false, packed: false, oneof: null,
+            comment: 'The map entry\'s key.' },
+          { number: 2, name: 'value', type: m[2], repeated: false, packed: false, oneof: null,
+            comment: 'The map entry\'s value.' }
+        ] };
+      }
+      return mapEntryDefs[type];
+    }
+
+    function fieldClass(f) {
+      if (MAP_TYPE.test(f.type) || state.schema.messages[f.type]) return 'message';
+      if (state.schema.enums[f.type]) return 'enum';
+      if (SCALAR_TYPES[f.type]) return 'scalar';
+      return 'unknown';
+    }
+
+    function isNumeric(f) {
+      var c = fieldClass(f);
+      return c === 'enum' || (c === 'scalar' && SCALAR_TYPES[f.type].indexOf('len-delim') !== 0);
+    }
+
+    // ProtoCodec packs a repeated number unless catalog.proto says [packed = false].
+    function packs(f) {
+      return !!(f.repeated && f.packed && isNumeric(f));
+    }
+
+    function numericWireType(f) {
+      var kind = fieldClass(f) === 'enum' ? 'varint' : SCALAR_TYPES[f.type];
+      if (kind === 'fixed64') return WIRE_FIXED64;
+      if (kind === 'fixed32') return WIRE_FIXED32;
+      return WIRE_VARINT;
+    }
+
+    function zeroValue(f) {
+      if (fieldClass(f) === 'enum') {
+        var values = state.schema.enums[f.type];
+        for (var i = 0; i < values.length; i++) if (values[i].number === 0) return '0';
+        return values.length ? String(values[0].number) : '0';
+      }
+      if (f.type === 'bool') return 'false';
+      if (f.type === 'string' || f.type === 'bytes') return '';
+      return '0';
+    }
+
+    // A new value of f: a message's defaults, or a scalar's zero.
+    function newValue(f, depth) {
+      return fieldClass(f) === 'message' ? defaultModel(f.type, (depth || 0) + 1) : zeroValue(f);
+    }
+
+    // The form's defaults: scalars outside a oneof present, each oneof's first
+    // member chosen, nested messages absent, repeated fields empty. A model's
+    // `fields` holds, by field name, {present, value} for a single field and
+    // {items} for a repeated one, and by oneof name {choice, value}. A scalar
+    // value is text: decimal for numbers, the enum value's number, "true" or
+    // "false", a string's characters, hex for bytes.
+    function defaultModel(type, depth) {
+      var def = msgDef(type);
+      var model = { fields: {} };
+      depth = depth || 0;
+      for (var i = 0; i < def.fields.length; i++) {
+        var f = def.fields[i];
+        if (f.oneof) {
+          if (!model.fields[f.oneof]) {
+            var choose = depth < 24;
+            model.fields[f.oneof] = {
+              choice: choose ? f.name : null, value: choose ? newValue(f, depth) : null
+            };
+          }
+        } else if (f.repeated) {
+          model.fields[f.name] = { items: [] };
+        } else if (fieldClass(f) === 'message') {
+          model.fields[f.name] = { present: false, value: null };
+        } else {
+          model.fields[f.name] = { present: true, value: zeroValue(f) };
+        }
+      }
+      return model;
+    }
+
+    // Nothing present: where a model read from bytes starts.
+    function emptyModel(type) {
+      var def = msgDef(type);
+      var model = { fields: {} };
+      for (var i = 0; i < def.fields.length; i++) {
+        var f = def.fields[i];
+        if (f.oneof) {
+          if (!model.fields[f.oneof]) model.fields[f.oneof] = { choice: null, value: null };
+        } else if (f.repeated) {
+          model.fields[f.name] = { items: [] };
+        } else {
+          model.fields[f.name] = {
+            present: false, value: fieldClass(f) === 'message' ? null : zeroValue(f)
+          };
+        }
+      }
+      return model;
+    }
+
+    // A value the form cannot encode, at the field path `path`.
+    function BuildError(path, message) {
+      this.path = path;
+      this.message = message;
+    }
+
+    var INT_RANGE = {
+      int32: [-(1n << 31n), (1n << 31n) - 1n],
+      sint32: [-(1n << 31n), (1n << 31n) - 1n],
+      sfixed32: [-(1n << 31n), (1n << 31n) - 1n],
+      uint32: [0n, (1n << 32n) - 1n],
+      fixed32: [-(1n << 31n), (1n << 32n) - 1n],   // signed or unsigned: a Java int's bits
+      int64: [-(1n << 63n), (1n << 63n) - 1n],
+      sint64: [-(1n << 63n), (1n << 63n) - 1n],
+      sfixed64: [-(1n << 63n), (1n << 63n) - 1n],
+      uint64: [0n, (1n << 64n) - 1n],
+      fixed64: [-(1n << 63n), (1n << 64n) - 1n]    // signed or unsigned: a Java long's bits
+    };
+
+    function parseInteger(text, type, path) {
+      var s = String(text).trim().replace(/_/g, '');
+      var m = /^([+-]?)(0x[0-9a-f]+|[0-9]+)$/i.exec(s);
+      if (!m) throw new BuildError(path, JSON.stringify(String(text)) + ' is not an integer');
+      var v = BigInt(m[2]);
+      if (m[1] === '-') v = -v;
+      var range = INT_RANGE[type];
+      if (v < range[0] || v > range[1]) {
+        throw new BuildError(path, s + ' is outside ' + type + ' (' + range[0] + ' to ' + range[1] + ')');
+      }
+      return v;
+    }
+
+    function parseBool(text, path) {
+      var s = String(text).trim().toLowerCase();
+      if (s === 'true' || s === '1') return true;
+      if (s === 'false' || s === '0') return false;
+      throw new BuildError(path, JSON.stringify(String(text)) + ' is not true or false');
+    }
+
+    function parseHex(text, path) {
+      var s = String(text).replace(/\s+/g, '').toLowerCase();
+      if (s.indexOf('0x') === 0) s = s.slice(2);
+      if (!/^([0-9a-f]{2})*$/.test(s)) {
+        throw new BuildError(path, 'not hex bytes (two hex digits a byte)');
+      }
+      return hexToBytes(s);
+    }
+
+    // UTF-8, as Java's String.getBytes(UTF_8): a lone surrogate becomes '?'.
+    function utf8Encode(s) {
+      var out = [];
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+          var d = s.charCodeAt(i + 1);
+          if (d >= 0xDC00 && d <= 0xDFFF) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00);
+            i++;
+          }
+        }
+        if (c >= 0xD800 && c <= 0xDFFF) c = 0x3F;
+        if (c < 0x80) {
+          out.push(c);
+        } else if (c < 0x800) {
+          out.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+          out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+        } else {
+          out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 0x3F), 0x80 | ((c >> 6) & 0x3F),
+            0x80 | (c & 0x3F));
+        }
+      }
+      return out;
+    }
+
+    function pushVarint(out, v) {
+      while (v > 0x7Fn) {
+        out.push(Number(v & 0x7Fn) | 0x80);
+        v >>= 7n;
+      }
+      out.push(Number(v));
+    }
+
+    function pushTag(out, number, wireType) {
+      pushVarint(out, (BigInt(number) << 3n) | BigInt(wireType));
+    }
+
+    function pushLittle(out, v, n) {
+      for (var i = 0; i < n; i++) {
+        out.push(Number(v & 0xFFn));
+        v >>= 8n;
+      }
+    }
+
+    function pushLengthDelimited(out, payload) {
+      pushVarint(out, BigInt(payload.length));
+      for (var i = 0; i < payload.length; i++) out.push(payload[i]);
+    }
+
+    // A scalar's value bytes (no tag), as ProtoCodec writes them.
+    function encodeScalar(out, f, value, path) {
+      var t = fieldClass(f) === 'enum' ? 'enum' : f.type;
+      switch (t) {
+        case 'enum':
+        case 'int32':
+          pushVarint(out, BigInt.asUintN(32, parseInteger(value, 'int32', path)));
+          return;
+        case 'uint32':
+        case 'uint64':
+          pushVarint(out, parseInteger(value, t, path));
+          return;
+        case 'int64':
+          pushVarint(out, BigInt.asUintN(64, parseInteger(value, t, path)));
+          return;
+        case 'sint32':
+          var a = parseInteger(value, t, path);
+          pushVarint(out, BigInt.asUintN(32, (a << 1n) ^ (a >> 31n)));
+          return;
+        case 'sint64':
+          var b = parseInteger(value, t, path);
+          pushVarint(out, BigInt.asUintN(64, (b << 1n) ^ (b >> 63n)));
+          return;
+        case 'bool':
+          pushVarint(out, parseBool(value, path) ? 1n : 0n);
+          return;
+        case 'fixed64':
+        case 'sfixed64':
+          pushLittle(out, BigInt.asUintN(64, parseInteger(value, t, path)), 8);
+          return;
+        case 'fixed32':
+        case 'sfixed32':
+          pushLittle(out, BigInt.asUintN(32, parseInteger(value, t, path)), 4);
+          return;
+        case 'string':
+          pushLengthDelimited(out, utf8Encode(String(value)));
+          return;
+        case 'bytes':
+          pushLengthDelimited(out, parseHex(value, path));
+          return;
+        default:
+          throw new BuildError(path, 'the form cannot encode type ' + f.type);
+      }
+    }
+
+    function encodeField(out, f, value, path) {
+      if (fieldClass(f) === 'message') {
+        pushTag(out, f.number, WIRE_LEN_DELIM);
+        pushLengthDelimited(out, encodeModel(f.type, value || defaultModel(f.type, 0), path));
+      } else {
+        pushTag(out, f.number, expectedWireType(f));
+        encodeScalar(out, f, value, path);
+      }
+    }
+
+    // A model's bytes, as an array of numbers.
+    function encodeModel(type, model, path) {
+      var def = msgDef(type);
+      var out = [];
+      for (var i = 0; i < def.fields.length; i++) {
+        var f = def.fields[i];
+        var fpath = path + '.' + f.name;
+        if (f.oneof) {
+          var choice = model.fields[f.oneof];
+          if (choice && choice.choice === f.name) encodeField(out, f, choice.value, fpath);
+        } else if (f.repeated) {
+          var items = model.fields[f.name].items;
+          if (packs(f)) {
+            if (items.length > 0) {
+              var packed = [];
+              for (var j = 0; j < items.length; j++) {
+                encodeScalar(packed, f, items[j], fpath + '[' + j + ']');
+              }
+              pushTag(out, f.number, WIRE_LEN_DELIM);
+              pushLengthDelimited(out, packed);
+            }
+          } else {
+            for (var k = 0; k < items.length; k++) {
+              encodeField(out, f, items[k], fpath + '[' + k + ']');
+            }
+          }
+        } else {
+          var slot = model.fields[f.name];
+          if (slot.present) encodeField(out, f, slot.value, fpath);
+        }
+      }
+      return out;
+    }
+
+    // Where the value of a field of wire type `wire` at `off` ends.
+    function wireEnd(bytes, off, wire, end) {
+      var e;
+      if (wire === WIRE_VARINT) {
+        e = readVarint(bytes, off).end;
+      } else if (wire === WIRE_FIXED64) {
+        e = off + 8;
+      } else if (wire === WIRE_FIXED32) {
+        e = off + 4;
+      } else if (wire === WIRE_LEN_DELIM) {
+        var len = readVarint(bytes, off);
+        e = len.end + Number(len.value);
+      } else {
+        throw new Error('wire type ' + wire + ' is not one this format uses');
+      }
+      if (e > end) throw new Error('the field runs past the end of its message');
+      return e;
+    }
+
+    function enumName(type, number) {
+      var values = state.schema.enums[type] || [];
+      for (var i = 0; i < values.length; i++) if (values[i].number === number) return values[i].name;
+      return null;
+    }
+
+    // One scalar at `off`, written with wire type `wire`: {value, end}.
+    function readScalar(f, bytes, off, wire, end, note) {
+      var t = fieldClass(f) === 'enum' ? 'enum' : f.type;
+      var text;
+      if (wire === WIRE_VARINT) {
+        var v = readVarint(bytes, off);
+        if (v.end > end) throw new Error('a varint runs past the end of its message');
+        var raw = v.value;
+        switch (t) {
+          case 'enum':
+          case 'int32':
+            var n = asInt32(raw);
+            if (raw !== BigInt.asUintN(32, BigInt(n)) && raw !== BigInt.asUintN(64, BigInt(n))) {
+              note('wide' + f.number, f.name + ' holds ' + raw + ', past 32 bits; the form keeps '
+                + 'its low 32 bits, ' + n);
+            }
+            text = String(n);
+            if (t === 'enum' && enumName(f.type, n) === null) {
+              note('enum' + f.number, f.name + ' is ' + n + ', not a value of ' + f.type
+                + ' in catalog.proto');
+            }
+            break;
+          case 'uint32':
+            if (raw > 0xFFFFFFFFn) {
+              note('wide' + f.number, f.name + ' holds ' + raw + ', past 32 bits; the form keeps '
+                + 'its low 32 bits');
+            }
+            text = String(raw & 0xFFFFFFFFn);
+            break;
+          case 'int64':
+            text = BigInt.asIntN(64, raw).toString();
+            break;
+          case 'uint64':
+            text = BigInt.asUintN(64, raw).toString();
+            break;
+          case 'sint32':
+          case 'sint64':
+            text = ((raw >> 1n) ^ (-(raw & 1n))).toString();
+            break;
+          case 'bool':
+            if (raw > 1n) note('bool' + f.number, f.name + ' holds ' + raw + '; the form writes 1');
+            text = raw === 0n ? 'false' : 'true';
+            break;
+          default:
+            throw new Error(f.name + ' is a varint, but declared ' + f.type);
+        }
+        var again = [];
+        encodeScalar(again, f, text, f.name);
+        if (again.length !== v.byteLen) {
+          note('varint' + f.number, f.name + ' is a ' + v.byteLen + '-byte varint; the form writes '
+            + 'its value, ' + text + ', in ' + again.length);
+        }
+        return { value: text, end: v.end };
+      }
+      if (wire === WIRE_FIXED64) {
+        if (off + 8 > end) throw new Error('a fixed64 runs past the end of its message');
+        var u64 = readLittle(bytes, off, 8);
+        text = (t === 'sfixed64' ? BigInt.asIntN(64, u64) : u64).toString();
+        return { value: text, end: off + 8 };
+      }
+      if (wire === WIRE_FIXED32) {
+        if (off + 4 > end) throw new Error('a fixed32 runs past the end of its message');
+        var u32 = readLittle(bytes, off, 4);
+        text = (t === 'sfixed32' ? BigInt.asIntN(32, u32) : u32).toString();
+        return { value: text, end: off + 4 };
+      }
+      // Length-delimited: a string or bytes.
+      var len = readVarint(bytes, off);
+      var payloadEnd = len.end + Number(len.value);
+      if (t === 'bytes') {
+        text = bytesToHex(bytes, len.end, payloadEnd);
+      } else {
+        text = utf8Decode(bytes, len.end, payloadEnd);
+        var encoded = utf8Encode(text);
+        var same = encoded.length === payloadEnd - len.end;
+        for (var i = 0; same && i < encoded.length; i++) same = encoded[i] === bytes[len.end + i];
+        if (!same) {
+          note('utf8' + f.number, f.name + ' is not valid UTF-8; the form writes U+FFFD for '
+            + 'its invalid bytes');
+        }
+      }
+      return { value: text, end: payloadEnd };
+    }
+
+    // What the form makes of a message's bytes: the values it can hold, and,
+    // in `notes`, what it cannot (a field the schema lacks, a wire type its
+    // declaration does not allow, a second value of a single field, two
+    // members of a oneof) or will write otherwise (field order, packing, a
+    // varint's length, invalid UTF-8). Reads what it can before a malformed
+    // byte.
+    function modelFromBytes(type, bytes, start, end, notes, path) {
+      var def = msgDef(type);
+      var model = emptyModel(type);
+      var noted = {};
+      function note(key, text) {
+        if (noted[key]) return;
+        noted[key] = true;
+        notes.push(path + ': ' + text);
+      }
+      var lastIndex = -1;
+      var off = start;
+      while (off < end) {
+        var at = off;
+        try {
+          var tag = readVarint(bytes, off);
+          var number = Number(tag.value >> 3n);
+          var wire = Number(tag.value & 7n);
+          var valueEnd = wireEnd(bytes, tag.end, wire, end);
+          off = valueEnd;
+          var f = findField(def, number);
+          if (!f) {
+            note('unknown' + number, 'field #' + number + ' (wire type ' + wire + ', byte ' + at
+              + ') is not in catalog.proto\'s ' + type + '; the form leaves it out');
+            continue;
+          }
+          var index = def.fields.indexOf(f);
+          if (index < lastIndex) {
+            note('order', f.name + ' comes after ' + def.fields[lastIndex].name
+              + ', which the .proto declares later; the form writes declaration order');
+          }
+          lastIndex = Math.max(lastIndex, index);
+          var fpath = path + '.' + f.name;
+          var packedOnWire = wire === WIRE_LEN_DELIM && f.repeated && isNumeric(f);
+          if (wire !== expectedWireType(f) && !packedOnWire) {
+            note('wire' + number, f.name + ' is written with wire type ' + wire
+              + ', but declared ' + f.type + '; the form leaves it out');
+            continue;
+          }
+          if (f.repeated) {
+            var items = model.fields[f.name].items;
+            if (packedOnWire) {
+              if (!packs(f)) {
+                note('packed' + number, f.name + ' is written packed; the form writes it a tag '
+                  + 'a value, as catalog.proto\'s [packed = false] says');
+              }
+              var len = readVarint(bytes, tag.end);
+              for (var p = len.end; p < valueEnd; ) {
+                var r = readScalar(f, bytes, p, numericWireType(f), valueEnd, note);
+                items.push(r.value);
+                p = r.end;
+              }
+            } else {
+              if (packs(f)) {
+                note('unpacked' + number, f.name + ' is written a tag a value; the form packs it, '
+                  + 'as ProtoCodec packs a repeated number not marked [packed = false]');
+              }
+              items.push(readFieldValue(f, bytes, tag.end, valueEnd, wire, notes, note,
+                fpath + '[' + items.length + ']'));
+            }
+          } else if (f.oneof) {
+            var choice = model.fields[f.oneof];
+            if (choice.choice !== null) {
+              note('oneof' + f.oneof, choice.choice === f.name
+                ? f.name + ' appears more than once; the form keeps the last'
+                : 'oneof ' + f.oneof + ' holds both ' + choice.choice + ' and ' + f.name
+                  + '; the form keeps the last');
+            }
+            choice.choice = f.name;
+            choice.value = readFieldValue(f, bytes, tag.end, valueEnd, wire, notes, note, fpath);
+          } else {
+            var slot = model.fields[f.name];
+            if (slot.present) {
+              note('twice' + number, f.name + ' appears more than once; the form keeps the last');
+            }
+            slot.present = true;
+            slot.value = readFieldValue(f, bytes, tag.end, valueEnd, wire, notes, note, fpath);
+          }
+        } catch (e) {
+          if (e instanceof BuildError) throw e;
+          notes.push(path + ': cannot read past byte ' + at + ' (' + e.message
+            + '); the form holds what came before');
+          break;
+        }
+      }
+      return model;
+    }
+
+    function readFieldValue(f, bytes, off, end, wire, notes, note, path) {
+      if (fieldClass(f) === 'message') {
+        var len = readVarint(bytes, off);
+        return modelFromBytes(f.type, bytes, len.end, end, notes, path);
+      }
+      return readScalar(f, bytes, off, wire, end, note).value;
+    }
+
+    // ---- The form ----
+    function bindAct(binding) {
+      state.build.bindings.push(binding);
+      return state.build.bindings.length - 1;
+    }
+
+    function nameHtml(f) {
+      return '<span title="' + escapeHtml(f.comment || '') + '">' + escapeHtml(f.name)
+        + '<span class="bf-num">= ' + f.number + '</span></span>';
+    }
+
+    function typeHtml(f, prefix) {
+      return '<span class="bf-type">' + escapeHtml((prefix || '') + f.type) + '</span>';
+    }
+
+    function controlHtml(f, value, path, binding, disabled) {
+      var attrs = ' data-b="' + bindAct(binding) + '" data-path="' + escapeHtml(path) + '"'
+        + (disabled ? ' disabled' : '');
+      var text = String(value);
+      if (fieldClass(f) === 'enum') {
+        var values = state.schema.enums[f.type];
+        var options = '';
+        var found = false;
+        for (var i = 0; i < values.length; i++) {
+          var selected = String(values[i].number) === text;
+          if (selected) found = true;
+          options += '<option value="' + values[i].number + '"' + (selected ? ' selected' : '') + '>'
+            + escapeHtml(values[i].name) + ' (' + values[i].number + ')</option>';
+        }
+        if (!found) {
+          options += '<option value="' + escapeHtml(text) + '" selected>' + escapeHtml(text)
+            + ' (undeclared)</option>';
+        }
+        return '<select' + attrs + '>' + options + '</select>';
+      }
+      if (f.type === 'bool') {
+        return '<select' + attrs + '><option value="false"' + (text === 'false' ? ' selected' : '')
+          + '>false</option><option value="true"' + (text === 'true' ? ' selected' : '')
+          + '>true</option></select>';
+      }
+      var placeholder = f.type === 'bytes' ? 'hex' : (f.type === 'string' ? 'UTF-8 text' : f.type);
+      var multiline = f.type === 'string' ? (text.indexOf('\n') >= 0 || text.length > 60)
+        : (f.type === 'bytes' && text.length > 64);
+      if (multiline) {
+        // The newline after <textarea> is not part of its value: a value's own
+        // leading newline survives.
+        return '<textarea rows="' + Math.min(8, Math.max(2, Math.ceil(text.length / 48)))
+          + '" spellcheck="false" placeholder="' + placeholder + '"' + attrs + '>\n'
+          + escapeHtml(text) + '</textarea>';
+      }
+      return '<input type="text" spellcheck="false" autocomplete="off" placeholder="'
+        + placeholder + '"' + (isNumeric(f) ? ' inputmode="numeric"' : '') + attrs
+        + ' value="' + escapeHtml(text) + '">';
+    }
+
+    function messageFormHtml(type, model, path, depth) {
+      var def = msgDef(type);
+      if (def.fields.length === 0) return '<div class="bf-empty">No fields.</div>';
+      var html = '';
+      var oneofsDone = {};
+      for (var i = 0; i < def.fields.length; i++) {
+        var f = def.fields[i];
+        var fpath = path + '.' + f.name;
+        if (f.oneof) {
+          if (oneofsDone[f.oneof]) continue;
+          oneofsDone[f.oneof] = true;
+          html += oneofHtml(def, f.oneof, model.fields[f.oneof], path, depth);
+        } else if (f.repeated) {
+          html += repeatedHtml(f, model.fields[f.name], fpath, depth);
+        } else if (fieldClass(f) === 'message') {
+          html += nestedHtml(f, model.fields[f.name], fpath, depth);
+        } else {
+          html += scalarRowHtml(f, model.fields[f.name], fpath);
+        }
+      }
+      return html;
+    }
+
+    function presenceHtml(f, slot) {
+      return '<input type="checkbox" data-b="' + bindAct({ act: 'present', slot: slot, field: f })
+        + '"' + (slot.present ? ' checked' : '') + ' title="Present: written to the bytes">';
+    }
+
+    function scalarRowHtml(f, slot, path) {
+      return '<div class="bf-row' + (slot.present ? '' : ' bf-absent') + '">'
+        + '<label class="bf-label">' + presenceHtml(f, slot) + nameHtml(f) + '</label>'
+        + '<div class="bf-val">'
+        + controlHtml(f, slot.value, path, { act: 'value', slot: slot, key: 'value' }, !slot.present)
+        + typeHtml(f) + '</div></div>';
+    }
+
+    function nestedHtml(f, slot, path, depth) {
+      var html = '<div class="bf-msg' + (slot.present ? '' : ' bf-absent') + '">'
+        + '<div class="bf-head"><label class="bf-label">' + presenceHtml(f, slot) + nameHtml(f)
+        + '</label>' + typeHtml(f) + '</div>';
+      if (slot.present) {
+        html += '<div class="bf-body">' + messageFormHtml(f.type, slot.value, path, depth + 1)
+          + '</div>';
+      }
+      return html + '</div>';
+    }
+
+    function repeatedHtml(f, slot, path, depth) {
+      var add = '<button type="button" class="bf-btn" data-b="'
+        + bindAct({ act: 'add', items: slot.items, field: f })
+        + '" title="Add an element">+ add</button>';
+      var html = '<div class="bf-rep"><div class="bf-head"><span class="bf-label">' + nameHtml(f)
+        + '</span>' + typeHtml(f, packs(f) ? 'repeated, packed: ' : 'repeated ') + add + '</div>';
+      if (slot.items.length === 0) html += '<div class="bf-none">none</div>';
+      for (var i = 0; i < slot.items.length; i++) {
+        var remove = '<button type="button" class="bf-btn" data-b="'
+          + bindAct({ act: 'remove', items: slot.items, index: i })
+          + '" title="Remove this element">remove</button>';
+        var ipath = path + '[' + i + ']';
+        if (fieldClass(f) === 'message') {
+          html += '<div class="bf-msg bf-item"><div class="bf-head"><span class="bf-idx">[' + i
+            + ']</span>' + typeHtml(f) + remove + '</div><div class="bf-body">'
+            + messageFormHtml(f.type, slot.items[i], ipath, depth + 1) + '</div></div>';
+        } else {
+          html += '<div class="bf-item bf-scalar-item"><span class="bf-idx">[' + i + ']</span>'
+            + controlHtml(f, slot.items[i], ipath, { act: 'value', slot: slot.items, key: i }, false)
+            + remove + '</div>';
+        }
+      }
+      return html + '</div>';
+    }
+
+    function oneofHtml(def, name, slot, path, depth) {
+      var members = def.fields.filter(function (f) { return f.oneof === name; });
+      var options = '<option value=""' + (slot.choice === null ? ' selected' : '')
+        + '>(none)</option>';
+      var chosen = null;
+      for (var i = 0; i < members.length; i++) {
+        var m = members[i];
+        if (m.name === slot.choice) chosen = m;
+        options += '<option value="' + escapeHtml(m.name) + '"'
+          + (m.name === slot.choice ? ' selected' : '') + '>' + escapeHtml(m.name) + ' = '
+          + m.number + ' (' + escapeHtml(m.type) + ')</option>';
+      }
+      var html = '<div class="bf-oneof"><div class="bf-head"><span class="bf-label">oneof '
+        + escapeHtml(name) + '</span><select data-b="'
+        + bindAct({ act: 'choice', slot: slot, members: members }) + '">' + options
+        + '</select></div>';
+      if (chosen) {
+        var cpath = path + '.' + chosen.name;
+        if (fieldClass(chosen) === 'message') {
+          html += '<div class="bf-body"><div class="bf-row"><span class="bf-label">'
+            + nameHtml(chosen) + '</span><div class="bf-val">' + typeHtml(chosen) + '</div></div>'
+            + messageFormHtml(chosen.type, slot.value, cpath, depth + 1) + '</div>';
+        } else {
+          html += '<div class="bf-row"><span class="bf-label">' + nameHtml(chosen)
+            + '</span><div class="bf-val">'
+            + controlHtml(chosen, slot.value, cpath, { act: 'value', slot: slot, key: 'value' }, false)
+            + typeHtml(chosen) + '</div></div>';
+        }
+      }
+      return html + '</div>';
+    }
+
+    // The whole form's HTML; its controls' actions are state.build.bindings.
+    function buildFormHtml() {
+      state.build.bindings = [];
+      return messageFormHtml(state.build.type, state.build.model, state.build.type, 0);
+    }
+
+    // A control's edit: the model changes. Returns 'render' when the form's
+    // shape changed, 'encode' when only a value did, null for no binding.
+    function applyFormAction(index, payload) {
+      var b = state.build.bindings[index];
+      if (!b) return null;
+      switch (b.act) {
+        case 'value':
+          b.slot[b.key] = payload.value;
+          return 'encode';
+        case 'present':
+          b.slot.present = !!payload.checked;
+          if (b.slot.present && fieldClass(b.field) === 'message' && !b.slot.value) {
+            b.slot.value = defaultModel(b.field.type, 0);
+          }
+          return 'render';
+        case 'choice':
+          var member = null;
+          for (var i = 0; i < b.members.length; i++) {
+            if (b.members[i].name === payload.value) member = b.members[i];
+          }
+          b.slot.choice = member ? member.name : null;
+          b.slot.value = member ? newValue(member, 0) : null;
+          return 'render';
+        case 'add':
+          b.items.push(newValue(b.field, 0));
+          return 'render';
+        case 'remove':
+          b.items.splice(b.index, 1);
+          return 'render';
+        default:
+          return null;
+      }
+    }
+
+    // ---- Links: #build=<MessageName>:<lowercase hex> ----
+    function buildHash() {
+      return '#build=' + state.build.type + ':' + bytesToHex(state.bytes);
+    }
+
+    // A build link: {type, bytes (null: the form's defaults), error}; null if
+    // the hash is not one.
+    function parseBuildHash(hash) {
+      if (!hash || hash.indexOf('#build=') !== 0) return null;
+      var rest = hash.slice('#build='.length);
+      var colon = rest.indexOf(':');
+      var name = colon < 0 ? rest : rest.slice(0, colon);
+      try { name = decodeURIComponent(name); } catch (e) { /* keep it as written */ }
+      var hex = colon < 0 ? null : rest.slice(colon + 1).replace(/%20|\s+/g, '').toLowerCase();
+      var link = { type: name, bytes: null, error: null };
+      if (!state.schema.messages[name]) {
+        link.error = 'the schema has no message ' + JSON.stringify(name) + '; the form shows '
+          + BUILD_DEFAULT_TYPE + '\'s defaults';
+        link.type = BUILD_DEFAULT_TYPE;
+      } else if (hex !== null) {
+        if (/^([0-9a-f]{2})*$/.test(hex)) {
+          link.bytes = hexToBytes(hex);
+        } else {
+          link.error = 'the link\'s bytes are not hex (two hex digits a byte); the form shows '
+            + name + '\'s defaults';
+        }
+      }
+      return link;
+    }
+
+    function writeHash() {
+      var hash = buildHash();
+      state.build.lastHash = hash;
+      if (location.hash === hash) return;
+      try {
+        history.replaceState(null, '', hash);
+      } catch (e) {
+        location.hash = hash;
+      }
+    }
+
+    // ---- Wiring ----
+    // Opens build mode on a message of `type`: from `bytes`, or with the
+    // form's defaults when it is null.
+    function enterBuildMode(type, bytes, linkError) {
+      var b = state.build;
+      b.active = true;
+      b.type = type;
+      b.error = null;
+      b.linkError = linkError || null;
+      b.linkNotes = [];
+      b.linkDiffers = false;
+      document.body.classList.add('building');
+      document.getElementById('build-toggle').textContent = 'Back to scenarios';
+      document.getElementById('build-type').value = type;
+      state.notes = [];
+      state.scenarioLevelNotes = [];
+      state.structuralViews = [];
+      state.dynamicStructuralViews = [];
+      state.decodeToken++;
+      state.loadedFileName = null;
+      state.selectedId = null;
+      if (bytes) {
+        b.model = modelFromBytes(type, bytes, 0, bytes.length, b.linkNotes, type);
+        var again;
+        try { again = encodeModel(type, b.model, type); } catch (e) { again = null; }
+        b.linkDiffers = !again || bytesToHex(Uint8Array.from(again)) !== bytesToHex(bytes);
+      } else {
+        b.model = defaultModel(type, 0);
+        bytes = Uint8Array.from(encodeModel(type, b.model, type));
+      }
+      state.origBytes = new Uint8Array(bytes);
+      state.bytes = new Uint8Array(bytes);
+      renderBuildForm();
+      writeHash();
+      decodeAndRender();
+      renderBuildDesc();
+    }
+
+    // Back to whole files: the scenario build mode was opened from.
+    function leaveBuildMode() {
+      exitBuildState();
+      document.getElementById('scenario').value = String(state.scenarioIndex);
+      loadScenario(state.scenarioIndex);
+    }
+
+    function exitBuildState() {
+      if (!state.build.active) return;
+      state.build.active = false;
+      document.body.classList.remove('building');
+      document.getElementById('build-toggle').textContent = 'Build a message';
+      document.getElementById('form').innerHTML = '';
+      state.build.lastHash = null;
+      if (location.hash.indexOf('#build=') === 0) {
+        try {
+          history.replaceState(null, '', location.pathname + location.search);
+        } catch (e) {
+          location.hash = '';
+        }
+      }
+    }
+
+    function openBuildLink(link) {
+      enterBuildMode(link.type, link.bytes, link.error);
+    }
+
+    function renderBuildForm() {
+      document.getElementById('form').innerHTML = buildFormHtml();
+    }
+
+    // The form's model encoded into the panes and the link; a value that does
+    // not encode is marked, and the panes keep the last bytes that did.
+    function encodeBuild() {
+      var b = state.build;
+      var marked = document.querySelectorAll('#form .bf-invalid');
+      for (var i = 0; i < marked.length; i++) marked[i].classList.remove('bf-invalid');
+      var bytes;
+      try {
+        bytes = Uint8Array.from(encodeModel(b.type, b.model, b.type));
+      } catch (e) {
+        if (!(e instanceof BuildError)) throw e;
+        b.error = e;
+        var controls = document.querySelectorAll('#form [data-path]');
+        for (var j = 0; j < controls.length; j++) {
+          if (controls[j].getAttribute('data-path') === e.path) controls[j].classList.add('bf-invalid');
+        }
+        renderBuildDesc();
+        return;
+      }
+      b.error = null;
+      b.linkError = null;
+      b.linkNotes = [];
+      b.linkDiffers = false;
+      var keep = selectionKey();
+      state.bytes = bytes;
+      state.dynamicStructuralViews = [];
+      state.decodeToken++;
+      state.selectedId = null;
+      writeHash();
+      decodeAndRender();
+      restoreSelection(keep);
+      renderBuildDesc();
+    }
+
+    // The selected node, as the n-th node of its kind and schema path, so an
+    // edit keeps it selected where it still is.
+    function selectionKey() {
+      if (state.selectedId == null || !state.nodes[state.selectedId]) return null;
+      var n = state.nodes[state.selectedId];
+      var key = n.kind + '|' + (n.schemaPath || n.label);
+      var nth = 0;
+      for (var i = 0; i < state.selectedId; i++) {
+        var m = state.nodes[i];
+        if (m.kind + '|' + (m.schemaPath || m.label) === key) nth++;
+      }
+      return { key: key, nth: nth };
+    }
+
+    function restoreSelection(k) {
+      if (!k) return;
+      var nth = 0;
+      for (var i = 0; i < state.nodes.length; i++) {
+        var m = state.nodes[i];
+        if (m.kind + '|' + (m.schemaPath || m.label) !== k.key) continue;
+        if (nth++ === k.nth) {
+          select(m.id);
+          return;
+        }
+      }
+    }
+
+    function renderBuildDesc() {
+      var b = state.build;
+      var hash = buildHash();
+      var shown = hash.length > 96 ? hash.slice(0, 93) + '…' : hash;
+      var html = '<div class="build-desc"><p style="margin:0 0 4px">Build mode: a <code>'
+        + escapeHtml(b.type) + '</code> from the form, its fields in the order the .proto declares '
+        + 'them, each written when present (zeros too): ProtoCodec\'s conventions. The panes decode '
+        + 'its ' + state.bytes.length + ' byte' + (state.bytes.length === 1 ? '' : 's')
+        + ' from offset 0.</p><p style="margin:0">Link: <a href="' + escapeHtml(hash) + '">'
+        + escapeHtml(shown) + '</a></p>';
+      if (b.linkError) html += '<p class="bd-error">' + escapeHtml(b.linkError) + '.</p>';
+      if (b.error) {
+        html += '<p class="bd-error">Not encoded: <code>' + escapeHtml(b.error.path) + '</code>: '
+          + escapeHtml(b.error.message) + '. The panes show the last bytes that encoded.</p>';
+      }
+      if (b.linkNotes.length > 0 || b.linkDiffers) {
+        html += '<div class="bd-notes"><b>'
+          + (b.linkDiffers
+            ? 'The form cannot hold these bytes as they are: the panes show the link\'s bytes, and '
+              + 'an edit rewrites them as the form encodes.'
+            : 'These bytes depart from catalog.proto; the form encodes them as they are.')
+          + '</b><ul>';
+        for (var i = 0; i < b.linkNotes.length; i++) {
+          html += '<li>' + escapeHtml(b.linkNotes[i]) + '</li>';
+        }
+        html += '</ul></div>';
+      }
+      document.getElementById('scenario-desc').innerHTML = html + '</div>';
+    }
+
+    function setupBuild() {
+      var typeSelect = document.getElementById('build-type');
+      var names = Object.keys(state.schema.messages);
+      for (var i = 0; i < names.length; i++) {
+        var opt = document.createElement('option');
+        opt.value = names[i];
+        opt.textContent = names[i];
+        typeSelect.appendChild(opt);
+      }
+      typeSelect.addEventListener('change', function () {
+        enterBuildMode(typeSelect.value, null, null);
+      });
+      document.getElementById('build-toggle').addEventListener('click', function () {
+        if (state.build.active) leaveBuildMode();
+        else enterBuildMode(state.build.type || BUILD_DEFAULT_TYPE, null, null);
+      });
+      var form = document.getElementById('form');
+      function handle(ev) {
+        var el = ev.target && ev.target.closest ? ev.target.closest('[data-b]') : null;
+        if (!el) return;
+        var tag = el.tagName;
+        var isText = tag === 'TEXTAREA' || (tag === 'INPUT' && el.type === 'text');
+        var isChoice = tag === 'SELECT' || (tag === 'INPUT' && el.type === 'checkbox');
+        if (!((ev.type === 'input' && isText) || (ev.type === 'change' && isChoice)
+            || (ev.type === 'click' && tag === 'BUTTON'))) {
+          return;
+        }
+        var result = applyFormAction(parseInt(el.getAttribute('data-b'), 10),
+          { value: el.value, checked: el.checked });
+        if (result === 'render') renderBuildForm();
+        if (result) encodeBuild();
+      }
+      form.addEventListener('input', handle);
+      form.addEventListener('change', handle);
+      form.addEventListener('click', handle);
+      window.addEventListener('hashchange', function () {
+        if (location.hash === state.build.lastHash) return;
+        var link = parseBuildHash(location.hash);
+        if (link) openBuildLink(link);
+        else if (state.build.active) leaveBuildMode();
+      });
+    }
+
+    // ============================================================
     // Bootstrap
     // ============================================================
     // Headless hook for check.mjs: decode with the embedded schema, no DOM.
@@ -3305,7 +4433,34 @@
         state.bytes = bytes;
         return { tree: decodeFile(bytes), nodes: state.nodes };
       },
-      structuralView: function (inner) { return buildStructuralViewFromInner(inner, inner, ''); }
+      structuralView: function (inner) { return buildStructuralViewFromInner(inner, inner, ''); },
+      // Build mode, headless (build-check.mjs): one message's tree, the form's
+      // defaults, a model read from bytes with its notes, a model's bytes, a
+      // link, and the form's HTML and edits.
+      decodeMessage: function (type, bytes) {
+        state.bytes = bytes;
+        return { tree: decodeOneMessage(bytes, type), nodes: state.nodes };
+      },
+      defaultForm: function (type) { return defaultModel(type, 0); },
+      formFromBytes: function (type, bytes) {
+        var notes = [];
+        return { model: modelFromBytes(type, bytes, 0, bytes.length, notes, type), notes: notes };
+      },
+      encodeForm: function (type, model) {
+        try {
+          return Uint8Array.from(encodeModel(type, model, type));
+        } catch (e) {
+          if (e instanceof BuildError) throw new Error(e.path + ': ' + e.message);
+          throw e;
+        }
+      },
+      parseLink: function (hash) { return parseBuildHash(hash); },
+      formHtml: function (type, model) {
+        state.build.type = type;
+        state.build.model = model;
+        return buildFormHtml();
+      },
+      formAction: function (index, payload) { return applyFormAction(index, payload); }
     };
 
     document.addEventListener('DOMContentLoaded', function () {
@@ -3320,7 +4475,10 @@
       setupScenarioPicker();
       setupActions();
       attachClickHandlers();   // attach once; survives re-renders.
-      loadScenario(0);
+      setupBuild();
+      var link = parseBuildHash(location.hash);
+      if (link) openBuildLink(link);
+      else loadScenario(0);
     });
   })();
   </script>

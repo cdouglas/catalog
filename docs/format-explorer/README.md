@@ -7,7 +7,8 @@ the format's schemas of record, intentlog-core's `log.proto` for the envelope of
 each record, and the catalog module's `catalog.proto` for the catalog's messages inside them, which
 are embedded in the page as one schema with a set of scenarios. The scenarios are generated from the
 codecs (`FormatExplorerFixtures`), and `TestFormatExplorer` fails the build when the embedded copy
-is stale, so the page always shows what the implementation writes.
+is stale, so the page always shows what the implementation writes. Its build mode encodes one
+message from a form generated from the same schema.
 
 ## Open the explorer
 
@@ -41,6 +42,58 @@ view JSON, gets **Show recovered JSON**):
 same two expanders: **Show recovered JSON** and **Show compact form**. The decode runs
 asynchronously; a node clicked before it finishes shows a placeholder until the detail pane
 re-renders.
+
+## Build a message
+
+**Build a message** opens build mode: pick a message type (any message in the embedded schema;
+`Action` to start), fill in its fields in the form, and the hex, tree and detail panes show the
+bytes, decoded from offset 0 as one message of that type. The form is generated from the schema:
+
+- a scalar gets an input of its type: an integer in decimal (or hex after `0x`), `true` or
+  `false`, a string's text (encoded as UTF-8), a bytes field's hex; an enum gets a dropdown of
+  its declared values;
+- each single scalar has a presence checkbox, and only a present field is written;
+- a nested message has a checkbox that adds it, and a sub-form for its fields;
+- a repeated field has **+ add**, and **remove** on each element; a map's entries are messages of
+  `key` and `value`;
+- a oneof is a dropdown of its members, or none.
+
+A new form has every scalar outside a oneof present, each oneof's first member chosen, every
+nested message absent and every repeated field empty.
+
+The form writes fields in the order the .proto declares them (a oneof's chosen member in its
+slot), with the codecs' conventions
+([SPEC.md, "Wire Format Details"](../SPEC.md#wire-format-details)):
+
+- a present scalar is written, zero and the empty string included;
+- a negative `int32` or enum is the 5-byte varint of its 32-bit two's complement, a negative
+  `int64` the 10-byte varint of its 64-bit one; `sint32` and `sint64` are zigzag; `fixed64` and
+  `fixed32` take a signed or an unsigned value, the bits of a Java `long` or `int`;
+- a repeated number is packed, one length-delimited field and none when the list is empty,
+  unless catalog.proto marks it `[packed = false]`; any other repeated field takes a tag an
+  element;
+- a map entry writes its key and its value.
+
+A value that does not encode (not a number, outside its type's range, odd hex) is marked red,
+and the panes keep the last bytes that did. **Reset** goes back to the bytes build mode opened
+with, and **Back to scenarios** leaves it.
+
+### Links to a message
+
+`index.html#build=<MessageName>:<lowercase hex>` opens build mode with those bytes in the panes
+and the form read from them, and each edit of the form rewrites the hash, so the address always
+links to what the panes show. For example, `#build=Action:420a080310071a046d61696e` is an
+`Action` whose `read_table` (field 8) is a `ReadTable` with `id` 3, `version` 7 and `refs`
+`["main"]`. `#build=<MessageName>` with no colon opens the message's new form. A link whose
+message the schema lacks, or whose bytes are not hex, opens a new form with a note saying so.
+
+The form holds what it can read of a link's bytes. Bytes it cannot hold as they are still decode
+in the panes as they are, and the bar above the panes lists each thing the form leaves out or
+would write otherwise: a field the schema lacks, a wire type the declaration does not allow, a
+single field written twice, two members of a oneof, fields out of declaration order, packing
+other than the codecs', a varint longer than the one the form writes, invalid UTF-8, or bytes
+that end inside a field (the form holds what came before them). The first edit rewrites the
+bytes as the form encodes them.
 
 ## What it flags
 
