@@ -95,6 +95,45 @@ other than the codecs', a varint longer than the one the form writes, invalid UT
 that end inside a field (the form holds what came before them). The first edit rewrites the
 bytes as the form encodes them.
 
+## Conflict stamps
+
+`Table.conflict_state` and `InlineTable.conflict_state` hold the catalog's conflict encoding's
+state of the table. Under the concern encodings it is `ConcernStamps`: stamps, each the table
+version at which something last changed (0: never since the table was created), as varints of
+field 1, repeated and unpacked, in this order: the concerns; then each ref kind's buckets
+(`ADVANCE`, `RESET`, `DROP`, `RETENTION`); then each partition kind's buckets (`DELETES_ADDED`,
+`DATA_ADDED`, `DATA_REMOVED`). The tree shows the field's stamp count, and selecting it shows its
+non-zero stamps by name (`schema`, `ref ADVANCE, bucket 9`, `partition DATA_ADDED, bucket 12`)
+with their versions and bytes, and how many are 0.
+
+The layout is the encoding's (its `ConcernEncoding` constructor's), which the file's
+`Checkpoint.conflict_encoding` names (absent: `lamport`):
+
+| Encoding | Concerns | Ref buckets | Partition buckets | Stamps |
+|---|---|---|---|---|
+| `lamport` | none: it keeps no `conflict_state` | | | 0 |
+| `lamport-minus-properties` | 2: properties, other than properties | 1 | 0 | 6 |
+| `concern-vector`, `manifest-window` | 7: `TableChange.Concern`'s properties, schema, partition specs, sort orders, the table, statistics, snapshot removal | 16 | 0 | 71 |
+| `blind-append`, `partition-vector` | the same 7 | 16 | 64 | 263 |
+
+Without a checkpoint (in build mode), the page takes the encoding whose layout has as many
+stamps as the field holds; a dropdown picks another. It flags a stamp count other than the
+layout's (the decoder reads missing stamps as 0 and ignores extra ones), a field other than
+stamps, and a `conflict_state` that is empty or all zeros, which `ProtoCodec` leaves out.
+
+The ref calculator under the stamps takes a ref's name and gives its bucket,
+`Math.floorMod(name.hashCode(), buckets)` with Java's `String.hashCode` over UTF-16 code units
+(of 16 buckets, `main` is in bucket 9, `audit` in 11, `wap` in 6), and the four stamps of that
+bucket, which every ref in it shares.
+
+No bundled scenario holds a `conflict_state`. This link builds a `Table` at version 5 whose
+`concern-vector` stamps say its schema changed at version 3 and the table itself at 2, and that
+a branch of bucket 9 (`main`'s) advanced at 5 and was reset at 4:
+
+```
+index.html#build=Table:0801100518012201742a016d328e0108000803080008000802080008000800080008000800080008000800080008000805080008000800080008000800080008000800080008000800080008000800080408000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800
+```
+
 ## What it flags
 
 Nodes marked ⚠ (red) are explained in the detail pane:

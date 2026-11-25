@@ -345,6 +345,42 @@
       border-top: 1px solid var(--c-border);
     }
 
+    /* Conflict stamps (Table.conflict_state, InlineTable.conflict_state) */
+    #detail .stamps-body {
+      padding: 6px 10px 8px;
+      font-size: 12.5px;
+      border-top: 1px solid var(--c-border);
+    }
+    #detail .stamps-body p { margin: 4px 0; }
+    #detail .stamps-body select, #detail .stamps-body input[type="text"] {
+      font: 12.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      padding: 1px 4px;
+      border: 1px solid var(--c-border);
+      border-radius: 3px;
+      background: #fff;
+    }
+    #detail .stamps-muted { color: var(--c-muted); }
+    #detail .stamps-warn {
+      color: #5d2222;
+      background: #fff5f4;
+      border-left: 3px solid var(--c-quirk);
+      padding: 3px 8px;
+    }
+    #detail table.stamps-table { border-collapse: collapse; width: 100%; font-size: 12px; margin: 4px 0; }
+    #detail table.stamps-table th {
+      text-align: left;
+      font-weight: 600;
+      color: var(--c-muted);
+      padding: 2px 6px;
+      border-bottom: 1px solid var(--c-border);
+    }
+    #detail table.stamps-table td { padding: 2px 6px; border-bottom: 1px solid #eef0f4; }
+    #detail table.stamps-table td.num {
+      text-align: right;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    #detail .ref-calc { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--c-border); }
+
     /* ============================================================
        Legend (footer)
        ============================================================ */
@@ -1587,6 +1623,10 @@
       decodeToken: 0,
       // Set when the user has loaded a file from disk (not a bundled scenario).
       loadedFileName: null,
+      // Conflict stamps: the encoding chosen in the detail pane (null: the
+      // file's, or the one whose layout fits), and the ref calculator's name.
+      stampEncoding: null,
+      refCalcName: 'main',
       // Build mode: one message of `type`, from the form's `model` (see "Build mode").
       build: {
         active: false,
@@ -2109,6 +2149,12 @@
               // recovered JSON and the gzip envelope as a compact-form segment.
               bytesNode.decodedValue = '<' + (payloadEnd - payloadStart)
                 + ' bytes gzip(JSON); expand below>';
+            } else if (STAMP_FIELDS[schemaPath]) {
+              var stamps = decodeStamps(bytes, payloadStart, payloadEnd).stamps;
+              bytesNode.decodedValue = '<' + (payloadEnd - payloadStart) + ' bytes: '
+                + stamps.length + ' stamps, '
+                + stamps.filter(function (s) { return s.value !== 0; }).length
+                + ' non-zero; see the detail pane>';
             } else if (isJson) {
               bytesNode.decodedValue = '<' + (payloadEnd - payloadStart) + ' bytes JSON; expand below>';
               bytesNode.jsonText = utf8Decode(bytes, payloadStart, payloadEnd);
@@ -2570,6 +2616,9 @@
         html += '<div class="quirk-block"><b>' + escapeHtml(node.quirkNote.slice(0, colon + 1))
           + '</b>' + escapeHtml(node.quirkNote.slice(colon + 1)) + '</div>';
       }
+
+      // A table's conflict stamps, named by the catalog's conflict encoding.
+      if (node.kind === 'bytes' && STAMP_FIELDS[node.schemaPath]) html += stampsHtml(node);
 
       // Codec-encoded inline-TM bytes and gzip-wrapped JSON delta bytes both
       // prefer a pre-decoded StructuralView (recovered JSON + labelled
@@ -3316,6 +3365,18 @@
         if (!isNaN(id)) hoverNode(id);
       });
       document.getElementById('detail').addEventListener('mouseleave', clearHover);
+
+      // ---- Conflict stamps: the encoding chooser and the ref calculator ----
+      document.getElementById('detail').addEventListener('input', function (ev) {
+        if (!ev.target || ev.target.id !== 'ref-calc') return;
+        state.refCalcName = ev.target.value;
+        updateRefCalc();
+      });
+      document.getElementById('detail').addEventListener('change', function (ev) {
+        if (!ev.target || ev.target.id !== 'stamp-encoding') return;
+        state.stampEncoding = ev.target.value || null;
+        renderDetail();
+      });
     }
 
     function hexToBytes(hex) {
@@ -3451,6 +3512,271 @@
         alert('Failed to read file: ' + (reader.error && reader.error.message));
       };
       reader.readAsArrayBuffer(file);
+    }
+
+    // ============================================================
+    // Conflict stamps
+    //
+    // Table.conflict_state and InlineTable.conflict_state hold the conflict
+    // encoding's state of the table: for the concern encodings, ConcernStamps,
+    // each stamp the table version at which something last changed, as
+    // varints of field 1, repeated and unpacked: the concerns; then each ref
+    // kind's buckets (ADVANCE, RESET, DROP, RETENTION); then each partition
+    // kind's buckets (DELETES_ADDED, DATA_ADDED, DATA_REMOVED). The encoding
+    // is the catalog's, Checkpoint.conflict_encoding; its layout is its
+    // ConcernEncoding constructor's.
+    // ============================================================
+    var STAMP_FIELDS = { 'Table.conflict_state': true, 'InlineTable.conflict_state': true };
+    // TableChange.Concern, in order, by label (what a conflict's reason says)
+    var CONCERNS = ['properties', 'schema', 'partition specs', 'sort orders', 'the table',
+      'statistics', 'snapshot removal'];
+    var CONCERN_CONSTANTS = ['PROPERTIES', 'SCHEMA', 'SPECS', 'SORT', 'TABLE', 'STATISTICS',
+      'REMOVAL'];
+    var REF_KINDS = ['ADVANCE', 'RESET', 'DROP', 'RETENTION'];               // ConcernStamps.Ref
+    var PARTITION_KINDS = ['DELETES_ADDED', 'DATA_ADDED', 'DATA_REMOVED'];   // ConcernStamps.Partition
+    var STAMP_LAYOUTS = {
+      // LamportEncoding: EncodingState.Codec.NONE, no stamps
+      'lamport': null,
+      // super(2, 1, 0): properties and the rest, and one ref bucket of each kind
+      'lamport-minus-properties': {
+        concerns: ['properties', 'other than properties'], constants: ['PROPERTIES', 'REST'],
+        refBuckets: 1, partitionBuckets: 0
+      },
+      // super(Concern.values().length, BUCKETS = 16, 0); manifest-window is super(0) too
+      'concern-vector': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 0 },
+      'manifest-window': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 0 },
+      // ConcernVectorEncoding(PARTITION_BUCKETS = 64)
+      'blind-append': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 64 },
+      'partition-vector': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 64 }
+    };
+
+    function stampCount(layout) {
+      return layout.concerns.length + REF_KINDS.length * layout.refBuckets
+        + PARTITION_KINDS.length * layout.partitionBuckets;
+    }
+
+    // The i-th stamp of `layout`: {name, constant (a concern's), ref kind or
+    // partition kind and bucket}; null past the layout.
+    function stampName(layout, i) {
+      var c = layout.concerns.length;
+      if (i < c) return { name: layout.concerns[i], constant: layout.constants[i] };
+      var j = i - c;
+      var refs = REF_KINDS.length * layout.refBuckets;
+      if (j < refs) {
+        var kind = REF_KINDS[Math.floor(j / layout.refBuckets)];
+        var bucket = j % layout.refBuckets;
+        return { name: 'ref ' + kind + ', bucket ' + bucket, refKind: kind, bucket: bucket };
+      }
+      var k = j - refs;
+      if (k < PARTITION_KINDS.length * layout.partitionBuckets) {
+        var pkind = PARTITION_KINDS[Math.floor(k / layout.partitionBuckets)];
+        var pbucket = k % layout.partitionBuckets;
+        return { name: 'partition ' + pkind + ', bucket ' + pbucket, partitionKind: pkind, bucket: pbucket };
+      }
+      return null;
+    }
+
+    // The stamps in [start, end): {stamps: [{value, start, end}], other: the
+    // fields not field 1 as a varint, error}.
+    function decodeStamps(bytes, start, end) {
+      var out = { stamps: [], other: [], error: null };
+      var off = start;
+      while (off < end) {
+        var at = off;
+        try {
+          var tag = readVarint(bytes, off);
+          var number = Number(tag.value >> 3n);
+          var wire = Number(tag.value & 7n);
+          var valueEnd = wireEnd(bytes, tag.end, wire, end);
+          if (number === 1 && wire === WIRE_VARINT) {
+            out.stamps.push({ value: asInt32(readVarint(bytes, tag.end).value), start: at, end: valueEnd });
+          } else {
+            out.other.push({ number: number, wire: wire, start: at });
+          }
+          off = valueEnd;
+        } catch (e) {
+          out.error = 'byte ' + at + ': ' + e.message;
+          break;
+        }
+      }
+      return out;
+    }
+
+    // Java's String.hashCode: over UTF-16 code units, wrapping at 32 bits.
+    function javaHashCode(s) {
+      var h = 0;
+      for (var i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+      return h;
+    }
+
+    // ConcernStamps.bucket: Math.floorMod(ref.hashCode(), buckets).
+    function refBucket(name, buckets) {
+      var h = javaHashCode(name);
+      return ((h % buckets) + buckets) % buckets;
+    }
+
+    // The encoding a file's checkpoint names, or lamport when it has a
+    // checkpoint that names none; null without a checkpoint (build mode).
+    function checkpointEncoding() {
+      var checkpoint = false;
+      for (var i = 0; i < state.nodes.length; i++) {
+        var n = state.nodes[i];
+        if (n.kind === 'msg' && n.messageType === 'Checkpoint') checkpoint = true;
+        if (n.kind === 'string' && n.schemaPath === 'Checkpoint.conflict_encoding') {
+          try {
+            return { name: JSON.parse(n.decodedValue), source: 'the checkpoint\'s conflict_encoding' };
+          } catch (e) { /* not a string */ }
+        }
+      }
+      return checkpoint
+        ? { name: 'lamport', source: 'the checkpoint names no conflict_encoding: lamport' }
+        : null;
+    }
+
+    // The encoding whose layout has `count` stamps (the first of those that share one).
+    function encodingOfCount(count) {
+      var names = Object.keys(STAMP_LAYOUTS);
+      for (var i = 0; i < names.length; i++) {
+        var layout = STAMP_LAYOUTS[names[i]];
+        if (layout && stampCount(layout) === count) return names[i];
+      }
+      return null;
+    }
+
+    // A conflict_state node's stamps, and the encoding and layout to name them by.
+    function stampContext(node) {
+      var d = decodeStamps(state.bytes, node.byteStart, node.byteEnd);
+      var auto = checkpointEncoding();
+      if (!auto) {
+        var inferred = encodingOfCount(d.stamps.length);
+        auto = inferred
+          ? { name: inferred, source: 'no checkpoint here names the encoding: the one whose layout '
+              + 'has ' + d.stamps.length + ' stamps' }
+          : { name: null, source: 'no checkpoint here names the encoding, and no layout has '
+              + d.stamps.length + ' stamps' };
+      }
+      var chosen = state.stampEncoding
+        ? { name: state.stampEncoding, source: 'chosen here' }
+        : auto;
+      return {
+        stamps: d, auto: auto, name: chosen.name, source: chosen.source,
+        layout: chosen.name !== null && Object.prototype.hasOwnProperty.call(STAMP_LAYOUTS, chosen.name)
+          ? STAMP_LAYOUTS[chosen.name] : undefined
+      };
+    }
+
+    function stampsHtml(node) {
+      var c = stampContext(node);
+      var d = c.stamps;
+      var names = Object.keys(STAMP_LAYOUTS);
+      var options = '<option value=""' + (state.stampEncoding ? '' : ' selected') + '>auto'
+        + (c.auto.name ? ': ' + escapeHtml(c.auto.name) : '') + '</option>';
+      for (var i = 0; i < names.length; i++) {
+        options += '<option value="' + names[i] + '"'
+          + (state.stampEncoding === names[i] ? ' selected' : '') + '>' + names[i] + '</option>';
+      }
+      var nonZero = d.stamps.filter(function (s) { return s.value !== 0; }).length;
+      var html = '<details open><summary>Conflict stamps (' + d.stamps.length + ', '
+        + nonZero + ' non-zero)</summary><div class="stamps-body">'
+        + '<p><label>Encoding <select id="stamp-encoding">' + options + '</select></label> '
+        + '<span class="stamps-muted">' + escapeHtml(c.source) + '</span></p>';
+      var layout = c.layout;
+      if (layout === null) {
+        html += '<p class="stamps-warn">' + escapeHtml(c.name) + ' keeps no state, so ProtoCodec '
+          + 'writes no conflict_state under it; these bytes are not what it writes.</p>';
+      } else if (layout === undefined) {
+        html += '<p class="stamps-warn">' + (c.name ? 'The explorer does not know the encoding '
+          + escapeHtml(JSON.stringify(c.name)) + '. ' : '') + 'The stamps by position:</p>';
+      } else {
+        var expected = stampCount(layout);
+        html += '<p>' + escapeHtml(c.name) + ' keeps ' + expected + ' stamps: '
+          + layout.concerns.length + ' concerns; then ' + REF_KINDS.join(', ') + ' (ConcernStamps.Ref), '
+          + layout.refBuckets + ' ref bucket' + (layout.refBuckets === 1 ? '' : 's') + ' each'
+          + (layout.partitionBuckets
+            ? '; then ' + PARTITION_KINDS.join(', ') + ' (ConcernStamps.Partition), '
+              + layout.partitionBuckets + ' partition buckets each'
+            : '; no partition buckets')
+          + '. Each is the table version at which it last changed; 0 is never since the table was '
+          + 'created.</p>';
+        if (d.stamps.length < expected) {
+          html += '<p class="stamps-warn">' + d.stamps.length + ' stamps on the wire: the decoder '
+            + 'reads the other ' + (expected - d.stamps.length) + ' as 0.</p>';
+        } else if (d.stamps.length > expected) {
+          html += '<p class="stamps-warn">' + d.stamps.length + ' stamps on the wire: the decoder '
+            + 'ignores the last ' + (d.stamps.length - expected) + '.</p>';
+        }
+      }
+      if (node.byteEnd === node.byteStart) {
+        html += '<p class="stamps-warn">Empty: ProtoCodec leaves conflict_state out for a table '
+          + 'with no stamps rather than write it empty.</p>';
+      } else if (d.stamps.length > 0 && nonZero === 0) {
+        html += '<p class="stamps-warn">Every stamp is 0: ProtoCodec leaves conflict_state out for '
+          + 'such a table (ConcernStamps.Codec.encode).</p>';
+      }
+      if (nonZero > 0) {
+        html += '<table class="stamps-table"><thead><tr><th>#</th><th>stamp</th><th>version</th>'
+          + '<th>bytes</th></tr></thead><tbody>';
+        for (var j = 0; j < d.stamps.length; j++) {
+          var s = d.stamps[j];
+          if (s.value === 0) continue;
+          var named = layout ? stampName(layout, j) : null;
+          html += '<tr><td class="num">' + j + '</td><td'
+            + (named && named.constant ? ' title="TableChange.Concern.' + named.constant + '"' : '')
+            + '>' + escapeHtml(named ? named.name : (layout ? 'past the layout' : 'stamp ' + j))
+            + '</td><td class="num">' + s.value + '</td><td class="num">[' + s.start + '..'
+            + s.end + ')</td></tr>';
+        }
+        html += '</tbody></table>';
+      }
+      if (d.stamps.length > nonZero) {
+        html += '<p class="stamps-muted">' + (d.stamps.length - nonZero) + ' stamp'
+          + (d.stamps.length - nonZero === 1 ? ' is' : 's are') + ' 0.</p>';
+      }
+      if (d.other.length > 0) {
+        html += '<p class="stamps-warn">' + d.other.length + ' field' + (d.other.length === 1 ? '' : 's')
+          + ' other than stamps (field 1, varint), first at byte ' + d.other[0].start + ': #'
+          + d.other[0].number + ', wire type ' + d.other[0].wire + '. ConcernStamps.Codec.decode '
+          + 'skips another field, and reads field 1 as a varint whatever its wire type.</p>';
+      }
+      if (d.error) html += '<p class="stamps-warn">Cannot read past ' + escapeHtml(d.error) + '.</p>';
+      if (layout) {
+        html += '<div class="ref-calc"><label>Ref bucket of <input type="text" id="ref-calc" '
+          + 'spellcheck="false" autocomplete="off" placeholder="a ref\'s name" value="'
+          + escapeHtml(state.refCalcName) + '"></label><div id="ref-calc-out">'
+          + refCalcHtml(c) + '</div></div>';
+      }
+      return html + '</div></details>';
+    }
+
+    // The ref calculator's answer: the name's bucket, and its stamps there.
+    function refCalcHtml(c) {
+      var layout = c.layout;
+      var name = state.refCalcName;
+      var h = javaHashCode(name);
+      var bucket = refBucket(name, layout.refBuckets);
+      var html = '<p><code>' + escapeHtml(JSON.stringify(name)) + '.hashCode()</code> = ' + h
+        + ', and <code>Math.floorMod(' + h + ', ' + layout.refBuckets + ')</code> = <b>bucket '
+        + bucket + '</b>'
+        + (layout.refBuckets === 1
+          ? ': this encoding keeps one ref bucket, which every ref shares.'
+          : ', whose stamps every ref of that bucket shares:') + '</p>'
+        + '<table class="stamps-table"><thead><tr><th>#</th><th>stamp</th><th>version</th></tr>'
+        + '</thead><tbody>';
+      for (var k = 0; k < REF_KINDS.length; k++) {
+        var index = layout.concerns.length + k * layout.refBuckets + bucket;
+        var stamp = c.stamps.stamps[index];
+        html += '<tr><td class="num">' + index + '</td><td>ref ' + REF_KINDS[k] + ', bucket ' + bucket
+          + '</td><td class="num">' + (stamp ? stamp.value : '0 (not on the wire)') + '</td></tr>';
+      }
+      return html + '</tbody></table>';
+    }
+
+    function updateRefCalc() {
+      var node = state.selectedId == null ? null : state.nodes[state.selectedId];
+      var out = document.getElementById('ref-calc-out');
+      if (!node || !out || !STAMP_FIELDS[node.schemaPath]) return;
+      var c = stampContext(node);
+      if (c.layout) out.innerHTML = refCalcHtml(c);
     }
 
     // ============================================================
@@ -4460,7 +4786,28 @@
         state.build.model = model;
         return buildFormHtml();
       },
-      formAction: function (index, payload) { return applyFormAction(index, payload); }
+      formAction: function (index, payload) { return applyFormAction(index, payload); },
+      // Conflict stamps, headless: a conflict_state's stamps named by an
+      // encoding's layout, and a ref's bucket.
+      stamps: function (bytes, encoding) {
+        var d = decodeStamps(bytes, 0, bytes.length);
+        var layout = STAMP_LAYOUTS[encoding];
+        return {
+          count: layout ? stampCount(layout) : 0,
+          stamps: d.stamps.map(function (s, i) {
+            var named = layout ? stampName(layout, i) : null;
+            return { index: i, name: named ? named.name : null, value: s.value };
+          }),
+          other: d.other, error: d.error
+        };
+      },
+      refBucket: function (name, buckets) { return refBucket(name, buckets); },
+      stampsHtml: function (bytes, encoding) {
+        state.bytes = bytes;
+        state.nodes = [];
+        state.stampEncoding = encoding || null;
+        return stampsHtml({ byteStart: 0, byteEnd: bytes.length, schemaPath: 'Table.conflict_state' });
+      }
     };
 
     document.addEventListener('DOMContentLoaded', function () {
