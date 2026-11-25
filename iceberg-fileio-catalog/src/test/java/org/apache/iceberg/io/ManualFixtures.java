@@ -1,0 +1,675 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.iceberg.io;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Types;
+import org.intentlog.Replica;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+
+/**
+ * The generated blocks of the format manual ({@code docs/manual}). A page marks each block
+ * {@code <!-- generated: KIND ARGS -->} ... {@code <!-- end generated -->}, and this class
+ * computes its content from the code: field tables from catalog.proto ({@link CatalogProto}),
+ * byte dumps of records a writer stages ({@link CatalogMutation}, encoded by {@link ProtoCodec}),
+ * replay's verdicts on them after other writers' changes (each action's own {@code verify} and
+ * {@code explain} on the state where it lands), and the conflict encodings' stamp layouts and
+ * buckets. {@link TestManual} fails when a page's blocks are stale.
+ *
+ * <pre>
+ *   mvn test -Dtest=ManualFixtures -Dmanual.regenerate=true
+ * </pre>
+ */
+class ManualFixtures {
+
+  static final Path MANUAL = Paths.get(System.getProperty("repo.root", ".."), "docs/manual");
+  static final Path EXPLORER =
+      Paths.get(System.getProperty("repo.root", ".."), "docs/format-explorer/index.html");
+
+  static final Pattern BLOCK =
+      Pattern.compile(
+          "(^<!-- generated: ([^>]*?) -->\\n)(.*?)(^<!-- end generated -->)",
+          Pattern.DOTALL | Pattern.MULTILINE);
+
+  private static final TableIdentifier T = TableIdentifier.of("ns", "t");
+  private static final Schema SCHEMA =
+      new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+  /** The time a generated delta says it was made, so its bytes repeat. */
+  private static final long DELTA_MILLIS = 1_767_225_600_000L; // 2026-01-01T00:00:00Z
+
+  @Test
+  @EnabledIfSystemProperty(named = "manual.regenerate", matches = "true")
+  void regenerate() throws IOException {
+    for (Path page : pages()) {
+      String text = Files.readString(page);
+      String filled = fill(page, text);
+      if (!filled.equals(text)) {
+        Files.writeString(page, filled);
+      }
+    }
+  }
+
+  /** The manual's pages. */
+  static List<Path> pages() {
+    try (Stream<Path> files = Files.walk(MANUAL)) {
+      return files.filter(p -> p.toString().endsWith(".md")).sorted().collect(Collectors.toList());
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /** {@code text}, the page at {@code page}, with every generated block computed afresh. */
+  static String fill(Path page, String text) {
+    Matcher m = BLOCK.matcher(text);
+    StringBuilder out = new StringBuilder();
+    while (m.find()) {
+      String content = block(page, m.group(2).trim());
+      m.appendReplacement(out, Matcher.quoteReplacement(m.group(1) + content + m.group(4)));
+    }
+    m.appendTail(out);
+    return out.toString();
+  }
+
+  static String block(Path page, String spec) {
+    String[] words = spec.split("\\s+");
+    switch (words[0]) {
+      case "fields":
+        return fields(words[1]);
+      case "dump":
+        return dump(page, words[1]);
+      case "judge":
+        return judge(words[1]);
+      case "layout":
+        return layout();
+      case "buckets":
+        return buckets();
+      case "stamps":
+        return stamps(words[1]);
+      default:
+        throw new IllegalArgumentException("Unknown generated block: " + spec);
+    }
+  }
+
+  // ============================================================
+  // Field tables, from catalog.proto
+  // ============================================================
+
+  static String fields(String messageName) {
+    CatalogProto.Schema schema = CatalogProto.schema();
+    CatalogProto.Message message = schema.messages.get(messageName);
+    if (message == null) {
+      throw new IllegalArgumentException("catalog.proto declares no message " + messageName);
+    }
+    StringBuilder out = new StringBuilder();
+    out.append("| # | Field | Type | catalog.proto says |\n|---:|---|---|---|\n");
+    for (CatalogProto.Field field : message.fields) {
+      String type = (field.repeated && !field.type.startsWith("map<") ? "repeated " : "")
+          + field.type + (packed(schema, field) ? " (packed)" : "");
+      if (field.oneof != null) {
+        type = type + ", oneof `" + field.oneof + "`";
+      }
+      String comment = field.comment == null ? "" : field.comment.replaceAll("\\s+", " ").trim();
+      out.append("| ").append(field.number).append(" | `").append(field.name).append("` | ")
+          .append(type).append(" | ").append(comment.replace("|", "\\|")).append(" |\n");
+    }
+    return out.toString();
+  }
+
+  private static final java.util.Set<String> NUMERIC = java.util.Set.of("int32", "int64",
+      "uint32", "uint64", "sint32", "sint64", "bool", "fixed32", "fixed64", "sfixed32",
+      "sfixed64", "float", "double");
+
+  /** Whether a repeated field is packed: only numbers and enums can be, by proto3's default. */
+  static boolean packed(CatalogProto.Schema schema, CatalogProto.Field field) {
+    return field.repeated && field.packed
+        && (NUMERIC.contains(field.type) || schema.enums.containsKey(field.type));
+  }
+
+  // ============================================================
+  // Examples: records a writer stages, and their bytes
+  // ============================================================
+
+  /** A record's action as a writer stages it, after a setup, and the catalog it was staged on. */
+  static final class Staged {
+    final LogCatalog catalog;
+    final InMemoryAtomicFileIO io;
+    final ProtoCodec.Action action;
+
+    Staged(LogCatalog catalog, InMemoryAtomicFileIO io, ProtoCodec.Action action) {
+      this.catalog = catalog;
+      this.io = io;
+      this.action = action;
+    }
+
+    /** A second writer of the same catalog, to land a change before the staged record does. */
+    LogCatalog other(String encoding) {
+      return writer(io, encoding);
+    }
+
+    /** Replay's verdict on the staged action where it lands now: null if it applies. */
+    String verdict() {
+      CatalogState.Builder landing = catalog.log().read().state().toBuilder();
+      return action.verify(landing) ? null : action.explain(landing);
+    }
+  }
+
+  private static LogCatalog writer(InMemoryAtomicFileIO io, String encoding) {
+    Map<String, String> props = new HashMap<>();
+    props.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+    return LocalCatalogMode.APPEND_ML.catalog(io, "mem:///w", "c", props);
+  }
+
+  private static DataFile file(String name) {
+    return DataFiles.builder(PartitionSpec.unpartitioned())
+        .withPath("mem:///data/" + name + ".parquet")
+        .withFileSizeInBytes(10)
+        .withRecordCount(1)
+        .build();
+  }
+
+  /**
+   * Namespace {@code ns} holding inline table {@code ns.t}: created (version 1), two appends to
+   * main (2, 3), and branch {@code b} on main's head (4); and child namespace {@code ns.old}.
+   */
+  private static LogCatalog tableSetup(InMemoryAtomicFileIO io, String encoding) {
+    LogCatalog a = writer(io, encoding);
+    a.createNamespace(Namespace.of("ns"));
+    a.createNamespace(Namespace.of("ns", "old"));
+    Table table = a.createTable(T, SCHEMA);
+    table.newFastAppend().appendFile(file("f1")).commit();
+    table.newFastAppend().appendFile(file("f2")).commit();
+    table.manageSnapshots().createBranch("b").commit();
+    return a;
+  }
+
+  /** The examples by name: each stages one record on {@link #tableSetup} under an encoding. */
+  private static final Map<String, Function<String, Staged>> EXAMPLES = new LinkedHashMap<>();
+
+  static {
+    EXAMPLES.put("read-witness", encoding -> stage(encoding, m -> m.readRef(T, "main"),
+        ProtoCodec.ReadTableAction.class));
+    EXAMPLES.put("read-pin", encoding -> stage(encoding, m -> m.readTable(T),
+        ProtoCodec.ReadTableAction.class));
+    EXAMPLES.put("property-delta", encoding -> stage(encoding,
+        m -> m.updateTableInlineDelta(T,
+            CatalogTestSupport.propertyDelta("retention", "7d", DELTA_MILLIS)),
+        ProtoCodec.UpdateTableInlineAction.class));
+    EXAMPLES.put("namespace-by-name", encoding -> stageNamespace(CatalogMutation.CreateCondition.NAME));
+    EXAMPLES.put("namespace-by-version",
+        encoding -> stageNamespace(CatalogMutation.CreateCondition.NAMESPACE));
+  }
+
+  private static Staged stage(String encoding, Consumer<CatalogMutation> change,
+      Class<? extends ProtoCodec.Action> kind) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog a = tableSetup(io, encoding);
+    CatalogMutation mutation = new CatalogMutation(a.log().read());
+    change.accept(mutation);
+    return new Staged(a, io, only(mutation, kind));
+  }
+
+  private static Staged stageNamespace(CatalogMutation.CreateCondition condition) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog a = tableSetup(io, ManifestWindowEncoding.NAME);
+    Replica<CatalogState> read = a.log().read();
+    CatalogMutation mutation = new CatalogMutation(read, condition)
+        .createNamespace(Namespace.of("ns", "new"));
+    return new Staged(a, io, only(mutation, ProtoCodec.CreateNamespaceAction.class));
+  }
+
+  private static ProtoCodec.Action only(
+      CatalogMutation mutation, Class<? extends ProtoCodec.Action> kind) {
+    List<ProtoCodec.Action> actions = mutation.intention().actions();
+    if (actions.size() != 1 || !kind.isInstance(actions.get(0))) {
+      throw new IllegalStateException("Expected one " + kind.getSimpleName() + ": " + actions);
+    }
+    return actions.get(0);
+  }
+
+  /** The bytes of {@code action} as catalog.proto's Action: its intention's one field 3. */
+  static byte[] actionBytes(ProtoCodec.Action action) {
+    byte[] intention = ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(action)));
+    int[] at = {0};
+    long tag = varint(intention, at);
+    if (tag != ((3 << 3) | 2)) {
+      throw new IllegalStateException("An intention starts with its actions");
+    }
+    int length = (int) varint(intention, at);
+    byte[] bytes = new byte[length];
+    System.arraycopy(intention, at[0], bytes, 0, length);
+    return bytes;
+  }
+
+  // ============================================================
+  // Dumps: a record's bytes, field by field
+  // ============================================================
+
+  static String dump(Path page, String example) {
+    Staged staged = EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME);
+    byte[] bytes = actionBytes(staged.action);
+    List<String[]> rows = new ArrayList<>();
+    walk(CatalogProto.schema(), "Action", bytes, 0, bytes.length, 0, rows);
+    StringBuilder out = new StringBuilder("```\n");
+    out.append(String.format("%6s  %-26s %-34s %s%n", "offset", "bytes", "field", "value"));
+    for (String[] row : rows) {
+      out.append(String.format("%6s  %-26s %-34s %s", row[0], row[1], row[2], row[3]).stripTrailing())
+          .append('\n');
+    }
+    out.append("```\n\n");
+    String link = page.getParent().relativize(EXPLORER).toString().replace('\\', '/');
+    out.append(bytes.length).append(" bytes. [Open in the explorer](").append(link)
+        .append("#build=Action:").append(hex(bytes, 0, bytes.length, "")).append(")\n");
+    return out.toString();
+  }
+
+  private static void walk(CatalogProto.Schema schema, String messageName, byte[] bytes,
+      int start, int end, int depth, List<String[]> rows) {
+    CatalogProto.Message message = schema.messages.get(messageName);
+    int[] at = {start};
+    while (at[0] < end) {
+      int rowStart = at[0];
+      long tag = varint(bytes, at);
+      int number = (int) (tag >>> 3);
+      int wire = (int) (tag & 7);
+      CatalogProto.Field field = message != null ? message.field(number) : null;
+      String name = field != null ? field.name : "unknown";
+      String label = "  ".repeat(depth) + (depth == 0 ? messageName + "." : "") + name
+          + " = " + number;
+      switch (wire) {
+        case 0: {
+          long value = varint(bytes, at);
+          rows.add(row(rowStart, bytes, at[0], label, varintText(schema, field, value)));
+          break;
+        }
+        case 1: {
+          long value = ByteBuffer.wrap(bytes, at[0], 8)
+              .order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong();
+          at[0] += 8;
+          rows.add(row(rowStart, bytes, at[0], label, Long.toString(value)));
+          break;
+        }
+        case 2: {
+          int length = (int) varint(bytes, at);
+          int payload = at[0];
+          at[0] += length;
+          String type = field != null ? field.type : "bytes";
+          if (type.startsWith("map<")) {
+            rows.add(row(rowStart, bytes, at[0], label, mapEntry(bytes, payload, payload + length)));
+          } else if (schema.messages.containsKey(type)) {
+            rows.add(row(rowStart, bytes, payload, label, type + ", " + length + " bytes"));
+            walk(schema, type, bytes, payload, payload + length, depth + 1, rows);
+          } else if ("string".equals(type)) {
+            String text = new String(bytes, payload, length, StandardCharsets.UTF_8);
+            rows.add(row(rowStart, bytes, at[0], label, "\"" + text + "\""));
+          } else {
+            rows.add(row(rowStart, bytes, at[0], label, length + " bytes"));
+          }
+          break;
+        }
+        case 5:
+          at[0] += 4;
+          rows.add(row(rowStart, bytes, at[0], label, "fixed32"));
+          break;
+        default:
+          throw new IllegalStateException("Wire type " + wire + " at " + rowStart);
+      }
+    }
+  }
+
+  /** A map entry, {@code key: value}: field 1 the key, field 2 the value, each a string. */
+  private static String mapEntry(byte[] bytes, int start, int end) {
+    String[] kv = {"", ""};
+    int[] at = {start};
+    while (at[0] < end) {
+      long tag = varint(bytes, at);
+      int number = (int) (tag >>> 3);
+      if ((tag & 7) == 2) {
+        int length = (int) varint(bytes, at);
+        String text = new String(bytes, at[0], length, StandardCharsets.UTF_8);
+        at[0] += length;
+        if (number == 1 || number == 2) {
+          kv[number - 1] = "\"" + text + "\"";
+        }
+      } else {
+        long value = varint(bytes, at);
+        if (number == 1 || number == 2) {
+          kv[number - 1] = Long.toString(value);
+        }
+      }
+    }
+    return kv[0] + ": " + kv[1];
+  }
+
+  private static String varintText(CatalogProto.Schema schema, CatalogProto.Field field,
+      long value) {
+    if (field == null) {
+      return Long.toString(value);
+    }
+    switch (field.type) {
+      case "int32":
+        return Integer.toString((int) value);
+      case "sint64":
+      case "sint32":
+        return Long.toString((value >>> 1) ^ -(value & 1));
+      case "bool":
+        return value != 0 ? "true" : "false";
+      default:
+        CatalogProto.EnumDef enumDef = schema.enums.get(field.type);
+        if (enumDef != null) {
+          for (Map.Entry<String, Integer> entry : enumDef.values.entrySet()) {
+            if (entry.getValue() == value) {
+              return entry.getKey();
+            }
+          }
+        }
+        return Long.toString(value);
+    }
+  }
+
+  /** A dump row: the bytes from {@code start} to {@code end}, at most 8 of them shown. */
+  private static String[] row(int start, byte[] bytes, int end, String label, String value) {
+    int shown = Math.min(end - start, 8);
+    String hex = hex(bytes, start, start + shown, " ") + (end - start > shown ? " …" : "");
+    return new String[] {Integer.toString(start), hex, label, value};
+  }
+
+  private static long varint(byte[] bytes, int[] at) {
+    long value = 0;
+    for (int shift = 0; ; shift += 7) {
+      byte b = bytes[at[0]++];
+      value |= (long) (b & 0x7f) << shift;
+      if ((b & 0x80) == 0) {
+        return value;
+      }
+    }
+  }
+
+  private static String hex(byte[] bytes, int start, int end, String separator) {
+    StringBuilder out = new StringBuilder();
+    for (int i = start; i < end; i++) {
+      if (i > start) {
+        out.append(separator);
+      }
+      out.append(String.format("%02x", bytes[i] & 0xff));
+    }
+    return out.toString();
+  }
+
+  // ============================================================
+  // Verdicts: replay's judgment of a staged record after another writer's change
+  // ============================================================
+
+  /** Changes another writer lands on {@link #tableSetup}'s table before the staged record. */
+  private static final Map<String, Consumer<LogCatalog>> TABLE_CHANGES = new LinkedHashMap<>();
+
+  static {
+    TABLE_CHANGES.put("nothing", c -> { });
+    TABLE_CHANGES.put("a property set", c ->
+        c.loadTable(T).updateProperties().set("owner", "etl").commit());
+    TABLE_CHANGES.put("an append to main", c ->
+        c.loadTable(T).newFastAppend().appendFile(file("g")).commit());
+    TABLE_CHANGES.put("an append to branch `b`", c ->
+        c.loadTable(T).newFastAppend().appendFile(file("h")).toBranch("b").commit());
+    TABLE_CHANGES.put("an expiry of main's first snapshot", c -> {
+      Table table = c.loadTable(T);
+      long first = table.currentSnapshot().parentId();
+      table.expireSnapshots().expireSnapshotId(first).cleanExpiredFiles(false).commit();
+    });
+    TABLE_CHANGES.put("main rolled back", c -> {
+      Table table = c.loadTable(T);
+      table.manageSnapshots().rollbackTo(table.currentSnapshot().parentId()).commit();
+    });
+    TABLE_CHANGES.put("a column renamed", c ->
+        c.loadTable(T).updateSchema().renameColumn("id", "key").commit());
+  }
+
+  /** Changes another writer lands in namespace {@code ns} before a staged create there. */
+  private static final Map<String, Consumer<LogCatalog>> NAMESPACE_CHANGES =
+      new LinkedHashMap<>();
+
+  static {
+    NAMESPACE_CHANGES.put("nothing", c -> { });
+    NAMESPACE_CHANGES.put("a property of `ns` set", c ->
+        c.setProperties(Namespace.of("ns"), Map.of("owner", "etl")));
+    NAMESPACE_CHANGES.put("`ns.other` created", c -> c.createNamespace(Namespace.of("ns", "other")));
+    NAMESPACE_CHANGES.put("table `ns.u` created", c -> c.createTable(
+        TableIdentifier.of("ns", "u"), SCHEMA));
+    NAMESPACE_CHANGES.put("`ns.old` dropped", c -> c.dropNamespace(Namespace.of("ns", "old")));
+    NAMESPACE_CHANGES.put("`ns.new` created", c -> c.createNamespace(Namespace.of("ns", "new")));
+  }
+
+  static String judge(String example) {
+    boolean namespace = example.startsWith("namespace");
+    List<String> columns = namespace
+        ? List.of("namespace-by-name", "namespace-by-version")
+        : LocalCatalogMode.ENCODINGS;
+    Map<String, Consumer<LogCatalog>> changes = namespace ? NAMESPACE_CHANGES : TABLE_CHANGES;
+    StringBuilder out = new StringBuilder("| Lands first |");
+    for (String column : columns) {
+      out.append(" ").append(namespace ? (column.endsWith("name") ? "`name`" : "`namespace`")
+          : "`" + column + "`").append(" |");
+    }
+    out.append("\n|---|").append("---|".repeat(columns.size())).append('\n');
+    for (Map.Entry<String, Consumer<LogCatalog>> change : changes.entrySet()) {
+      out.append("| ").append(change.getKey()).append(" |");
+      for (String column : columns) {
+        Staged staged = namespace
+            ? EXAMPLES.get(column).apply(ManifestWindowEncoding.NAME)
+            : EXAMPLES.get(example).apply(column);
+        change.getValue().accept(staged.other(namespace ? ManifestWindowEncoding.NAME : column));
+        String verdict = staged.verdict();
+        out.append(" ").append(verdict == null ? "✓" : "`" + verdict + "`").append(" |");
+      }
+      out.append('\n');
+    }
+    return out.toString();
+  }
+
+  // ============================================================
+  // The conflict encodings' stamps
+  // ============================================================
+
+  /** The number of stamps of each kind an encoding's state holds, from its codec. */
+  static final class Dimensions {
+    final int concerns;
+    final int refBuckets;
+    final int partitionBuckets;
+
+    Dimensions(String encoding) {
+      EncodingState.Codec codec = ConflictEncodings.byName(encoding).stateCodec();
+      EncodingState empty = codec.empty();
+      if (!(empty instanceof ConcernStamps)) {
+        concerns = 0;
+        refBuckets = 0;
+        partitionBuckets = 0;
+        return;
+      }
+      ConcernStamps stamps = (ConcernStamps) empty;
+      stamps.stampAll(1);
+      byte[] bytes = codec.encode(stamps);
+      int total = bytes.length / 2; // each stamp of 1: tag 0x08, then 0x01
+      refBuckets = stamps.refBuckets();
+      partitionBuckets = stamps.partitionBuckets();
+      concerns = total - ConcernStamps.Ref.values().length * refBuckets
+          - ConcernStamps.Partition.values().length * partitionBuckets;
+    }
+
+    int total() {
+      return concerns + ConcernStamps.Ref.values().length * refBuckets
+          + ConcernStamps.Partition.values().length * partitionBuckets;
+    }
+
+    /** The name of stamp {@code index} of {@code encoding}'s state. */
+    String name(String encoding, int index) {
+      if (index < concerns) {
+        return ((ConcernEncoding) (Object) ConflictEncodings.byName(encoding)).concernName(index);
+      }
+      int at = index - concerns;
+      int refStamps = ConcernStamps.Ref.values().length * refBuckets;
+      if (at < refStamps) {
+        return "ref " + ConcernStamps.Ref.values()[at / refBuckets] + ", bucket "
+            + at % refBuckets;
+      }
+      at -= refStamps;
+      return "partition " + ConcernStamps.Partition.values()[at / partitionBuckets] + ", bucket "
+          + at % partitionBuckets;
+    }
+  }
+
+  static String layout() {
+    StringBuilder out = new StringBuilder();
+    out.append("| Encoding | Stamps | Concerns | Ref kinds × buckets | Partition kinds × buckets "
+        + "| Bytes, every stamp below 128 | Bytes, below 16,384 |\n");
+    out.append("|---|---:|---:|---|---|---:|---:|\n");
+    for (String encoding : LocalCatalogMode.ENCODINGS) {
+      Dimensions d = new Dimensions(encoding);
+      out.append("| `").append(encoding).append("` | ").append(d.total()).append(" | ")
+          .append(d.concerns).append(" | ")
+          .append(d.refBuckets == 0 ? "none"
+              : ConcernStamps.Ref.values().length + " × " + d.refBuckets)
+          .append(" | ")
+          .append(d.partitionBuckets == 0 ? "none"
+              : ConcernStamps.Partition.values().length + " × " + d.partitionBuckets)
+          .append(" | ").append(2 * d.total()).append(" | ").append(3 * d.total())
+          .append(" |\n");
+    }
+    Dimensions widest = new Dimensions(BlindAppendEncoding.NAME);
+    out.append("\nThe order of the stamps, `").append(BlindAppendEncoding.NAME)
+        .append("`'s (the others keep a prefix of it, but `lamport-minus-properties`, "
+            + "whose two concerns are its own):\n\n```\n");
+    int at = 0;
+    out.append(range(at, widest.concerns, "concerns: "
+        + java.util.Arrays.stream(TableChange.Concern.values())
+            .map(c -> c.label).collect(Collectors.joining(", "))));
+    at += widest.concerns;
+    for (ConcernStamps.Ref kind : ConcernStamps.Ref.values()) {
+      out.append(range(at, widest.refBuckets, "ref " + kind + " (" + kind.label + "), buckets 0-"
+          + (widest.refBuckets - 1)));
+      at += widest.refBuckets;
+    }
+    for (ConcernStamps.Partition kind : ConcernStamps.Partition.values()) {
+      out.append(range(at, widest.partitionBuckets, "partition " + kind + " (" + kind.label
+          + "), buckets 0-" + (widest.partitionBuckets - 1)));
+      at += widest.partitionBuckets;
+    }
+    out.append("```\n");
+    return out.toString();
+  }
+
+  private static String range(int start, int count, String what) {
+    return String.format("%3d-%-3d  %s%n", start, start + count - 1, what);
+  }
+
+  static String buckets() {
+    StringBuilder out = new StringBuilder();
+    ConcernStamps refs = (ConcernStamps) ConflictEncodings.byName(ConcernVectorEncoding.NAME)
+        .stateCodec().empty();
+    out.append("| Ref | `String.hashCode` | Bucket of ").append(refs.refBuckets())
+        .append(" |\n|---|---:|---:|\n");
+    for (String ref : List.of("main", "b", "audit", "wap", "release-2026.11", "été")) {
+      out.append("| `").append(ref).append("` | ").append(ref.hashCode()).append(" | ")
+          .append(refs.bucket(ref)).append(" |\n");
+    }
+    int buckets = BlindAppendEncoding.PARTITION_BUCKETS;
+    out.append("\n| Partition | Spec id | Values, serialized | Hash | Bucket of ").append(buckets)
+        .append(" |\n|---|---:|---|---:|---:|\n");
+    partition(out, "unpartitioned", 0, List.of(), buckets);
+    partition(out, "`category = 'books'`", 1,
+        List.of(Conversions.toByteBuffer(Types.StringType.get(), "books")), buckets);
+    partition(out, "`id_bucket = 7`", 2,
+        List.of(Conversions.toByteBuffer(Types.IntegerType.get(), 7)), buckets);
+    partition(out, "`ts_day = 2026-01-01`", 3,
+        List.of(Conversions.toByteBuffer(Types.DateType.get(), 20454)), buckets);
+    partition(out, "`category = 'books'`, `id_bucket = 7`", 4,
+        List.of(Conversions.toByteBuffer(Types.StringType.get(), "books"),
+            Conversions.toByteBuffer(Types.IntegerType.get(), 7)), buckets);
+    return out.toString();
+  }
+
+  private static void partition(StringBuilder out, String name, int specId,
+      List<ByteBuffer> values, int buckets) {
+    int hash = Integer.hashCode(specId);
+    List<String> serialized = new ArrayList<>();
+    for (ByteBuffer value : values) {
+      hash = 31 * hash + value.hashCode();
+      byte[] b = new byte[value.remaining()];
+      value.duplicate().get(b);
+      serialized.add("`" + hex(b, 0, b.length, " ") + "`");
+    }
+    int bucket = PartitionKey.bucket(new Footprint.Partition(specId, values), buckets);
+    if (bucket != Math.floorMod(hash, buckets)) {
+      throw new IllegalStateException("The manual's partition hash is not PartitionKey's");
+    }
+    out.append("| ").append(name).append(" | ").append(specId).append(" | ")
+        .append(serialized.isEmpty() ? "none" : String.join(", ", serialized)).append(" | ")
+        .append(hash).append(" | ").append(bucket).append(" |\n");
+  }
+
+  /** The stamps of {@link #tableSetup}'s table under {@code encoding}, and their bytes. */
+  static String stamps(String encoding) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog a = tableSetup(io, encoding);
+    CatalogState state = a.log().read().state();
+    int table = state.tableId(T);
+    EncodingState stamps = state.toBuilder().conflictState(table);
+    byte[] bytes = ConflictEncodings.byName(encoding).stateCodec().encode(stamps);
+    Dimensions d = new Dimensions(encoding);
+    StringBuilder out = new StringBuilder();
+    out.append("`ns.t` at version ").append(state.tableVersion(table)).append(" under `")
+        .append(encoding).append("`: ").append(bytes.length).append(" bytes, ")
+        .append(d.total()).append(" stamps, these not 0:\n\n");
+    out.append("| Stamp | What | Version |\n|---:|---|---:|\n");
+    int[] at = {0};
+    for (int index = 0; at[0] < bytes.length; index++) {
+      varint(bytes, at); // the tag, 0x08
+      long version = varint(bytes, at);
+      if (version != 0) {
+        out.append("| ").append(index).append(" | ").append(d.name(encoding, index)).append(" | ")
+            .append(version).append(" |\n");
+      }
+    }
+    return out.toString();
+  }
+}
