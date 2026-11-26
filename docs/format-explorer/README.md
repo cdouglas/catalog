@@ -165,9 +165,10 @@ Nodes marked ⚠ (red) are explained in the detail pane:
 | 12 | `views-inline-and-pointer` | views (docs/VIEWS.md): a `View` row in the checkpoint (`min_reader_version` 2), `CreateView` inline, a table create rejected on the view's name, an `UpdateView` that moves the view to a metadata file, `RenameView` |
 | 13 | `inline-manifest-list` | an inline-ML table: the manifest pool, per-snapshot indices, `AddManifestDelta.position`; what a delta names by reference: manifests by UUID and number under the table's prefix, removals by index in the parent's list, the parent's summary entries, the delta's one new snapshot's id |
 | 14 | `compaction-with-committed-set-gc` | the committed-transaction set, its GC horizon and the unknown answer below it |
-| 15 | `concurrent-appends-merged` | `SetConflictEncoding` (manifest-window); two appends to one version, both committed: replay merges the second where it lands (re-parented, renumbered, its list on the first's) |
-| 16 | `concurrent-append-refused` | the same race with an expiry between: the second record names its expired parent by reference and is refused; its writer's retry commits |
-| 17 | `a-day-of-commits` | a structural-codec inline-ML table after 100 appends (merges every few), an expiry and a CAS write, measured against the metadata.json files and manifest lists Iceberg writes for the same history |
+| 15 | `compaction-pages-committed-set` | a CAS write that pages the committed set: the floor, a page reference (`CommittedPageRef`), the inline blocks above the floor, and a `PageOut` record that seals the next block |
+| 16 | `concurrent-appends-merged` | `SetConflictEncoding` (manifest-window); two appends to one version, both committed: replay merges the second where it lands (re-parented, renumbered, its list on the first's) |
+| 17 | `concurrent-append-refused` | the same race with an expiry between: the second record names its expired parent by reference and is refused; its writer's retry commits |
+| 18 | `a-day-of-commits` | a structural-codec inline-ML table after 100 appends (merges every few), an expiry and a CAS write, measured against the metadata.json files and manifest lists Iceberg writes for the same history |
 
 Each record's note says what it does and how replay treats it. Notes on the whole file appear
 under the scenario's description.
@@ -266,7 +267,9 @@ node docs/format-explorer/anatomy.mjs --every 50 bench/results/captures/cap-i1-*
 - `check.mjs`: the headless decoder check
 - `build-check.mjs`: the headless check of build mode's encoder against the codecs
 - `anatomy.mjs`: record bytes by field, over a captured log
-- `../../src/test/java/org/apache/iceberg/io/FormatExplorerFixtures.java`: the fixture generator
-- `../../src/test/java/org/apache/iceberg/io/TestFormatExplorer.java`: the drift and freshness checks
-- `../../src/test/java/org/apache/iceberg/io/CatalogProto.java`: the catalog.proto parser and
-  conformance check
+- `../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/FormatExplorerFixtures.java`:
+  the fixture generator
+- `../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestFormatExplorer.java`: the
+  drift and freshness checks
+- `../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/CatalogProto.java`: the
+  catalog.proto parser and conformance check
