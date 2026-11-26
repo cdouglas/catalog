@@ -215,6 +215,39 @@ mvn test -Dtest=TestLocalCatalog -Dexplorer.dump=target/explorer-dump
 node docs/format-explorer/check.mjs target/explorer-dump # every file the suite wrote
 ```
 
+## Check the builder
+
+`build-check.mjs` checks build mode's encoder against the codecs, in Node with the page's own
+code. It reads every message in the embedded scenarios (and in the catalog files given) into the
+form's model, encodes the model as the form does, and compares the bytes with the codec's. It
+lists each difference by message and field, with an example and the form's note on it:
+
+- **order**: the codec writes the fields in another order than the form, which writes them in
+  declaration order;
+- **framing**: a field written packed where the form writes a tag a value, or the other way;
+- **left out**: a field the form cannot hold (one the schema lacks, a wire type its declaration
+  does not allow);
+- **value**: a field whose bytes differ, such as a varint longer than the form writes.
+
+A difference inside a nested message is listed at that message, not again at the messages that
+hold it. It also checks that every message's new form encodes, reads back to the same bytes and
+decodes without drift, and that the link in [Links to a message](#links-to-a-message) reads as
+it says. It exits 1 on any difference.
+
+```bash
+node docs/format-explorer/build-check.mjs                      # the embedded scenarios
+node docs/format-explorer/build-check.mjs target/explorer-dump # and every file a suite wrote
+```
+
+The differences it lists are field order alone: the codecs write some fields out of their
+declaration order, which the form keeps. `ProtoCodec` writes a `Checkpoint`'s
+`min_reader_version` first, an `InlineTable`'s `metadata_codec` and `conflict_state` before its
+manifest pool, its `pool_ordinals` before `next_ordinal` and its `snapshot_refs` after both, and a
+`ManifestFileEntry`'s `manifest_uuid` and `manifest_number` first; `InlineDeltaCodec` writes a
+`TableMetadataDelta`'s `updates` after `last_updated_ms` and the base numbers, and a
+`CompactSummary`'s `extra` after every count; `LogEnvelope` writes a `LogCheckpoint`'s `through`
+after `log_id`.
+
 ## Where record bytes go
 
 `anatomy.mjs` decodes every Nth record of a log the contention driver captured
@@ -231,6 +264,7 @@ node docs/format-explorer/anatomy.mjs --every 50 bench/results/captures/cap-i1-*
 
 - `index.html`: the explorer (HTML, CSS, JS and the embedded fixtures)
 - `check.mjs`: the headless decoder check
+- `build-check.mjs`: the headless check of build mode's encoder against the codecs
 - `anatomy.mjs`: record bytes by field, over a captured log
 - `../../src/test/java/org/apache/iceberg/io/FormatExplorerFixtures.java`: the fixture generator
 - `../../src/test/java/org/apache/iceberg/io/TestFormatExplorer.java`: the drift and freshness checks
