@@ -725,8 +725,8 @@ is the table's version (`lamport`, `removes snapshots`, `removes a snapshot a
 ref names`, `commit once: a schema change`, `pinned (a catalog transaction's
 table)`, `pinned: an expiry (fileio.catalog.expiry.merge off)`, `a read pin`, `full
 metadata`, `a pointer table`, ...); the first stamp it reads that moved
-(`concern: <concern>`, `ref: <advanced | reset | dropped manifests |
-retention>`, `ref: reset (any ref)` for an expiry, `partition: <kind>`);
+(`concern: <concern>`, `ref: <advanced | reset | dropped manifests>`,
+`ref: reset (any ref)` for an expiry, `partition: <kind>`);
 `window: <why>` for `manifest-window`'s
 walk; or `merge: <Landing's reason>` / `unresolved: <reason>` for a record the
 encoding admitted that cannot merge or name its parents. Other actions say

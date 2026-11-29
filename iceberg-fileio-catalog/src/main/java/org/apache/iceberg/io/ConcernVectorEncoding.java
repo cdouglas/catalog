@@ -170,8 +170,9 @@ class ConcernVectorEncoding extends ConcernEncoding {
     for (String ref : change.reset) {
       stamps.stampRef(ConcernStamps.Ref.RESET, ref, version);
     }
-    for (String ref : change.retained) {
-      stamps.stampRef(ConcernStamps.Ref.RETENTION, ref, version);
-    }
+    // A ref given new retention on its snapshot stamps nothing: no witness depends on a ref's
+    // retention (a data commit keeps the retention its branch has where it lands, and an expiry
+    // that merges is serialized before the changes since, so a retention change after it cannot
+    // keep what it removed); its record is commit-once, judged by the version.
   }
 }

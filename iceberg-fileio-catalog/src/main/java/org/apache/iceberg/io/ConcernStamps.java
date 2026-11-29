@@ -42,9 +42,7 @@ final class ConcernStamps implements EncodingState {
     /** Any other change of its snapshot: a rollback, a fast-forward, a ref created or removed. */
     RESET("reset"),
     /** An advance whose snapshot drops manifests from its parent's list (a delete, a rewrite). */
-    DROP("dropped manifests"),
-    /** New retention, on the snapshot it had. */
-    RETENTION("retention");
+    DROP("dropped manifests");
 
     /** Its name in a conflict's reason. */
     final String label;
