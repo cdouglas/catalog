@@ -3521,7 +3521,7 @@
     // encoding's state of the table: for the concern encodings, ConcernStamps,
     // each stamp the table version at which something last changed, as
     // varints of field 1, repeated and unpacked: the concerns; then each ref
-    // kind's buckets (ADVANCE, RESET, DROP, RETENTION); then each partition
+    // kind's buckets (ADVANCE, RESET, DROP); then each partition
     // kind's buckets (DELETES_ADDED, DATA_ADDED, DATA_REMOVED). The encoding
     // is the catalog's, Checkpoint.conflict_encoding; its layout is its
     // ConcernEncoding constructor's.
@@ -3532,15 +3532,15 @@
       'statistics', 'snapshot removal'];
     var CONCERN_CONSTANTS = ['PROPERTIES', 'SCHEMA', 'SPECS', 'SORT', 'TABLE', 'STATISTICS',
       'REMOVAL'];
-    var REF_KINDS = ['ADVANCE', 'RESET', 'DROP', 'RETENTION'];               // ConcernStamps.Ref
+    var REF_KINDS = ['ADVANCE', 'RESET', 'DROP'];                            // ConcernStamps.Ref
     var PARTITION_KINDS = ['DELETES_ADDED', 'DATA_ADDED', 'DATA_REMOVED'];   // ConcernStamps.Partition
     var STAMP_LAYOUTS = {
       // LamportEncoding: EncodingState.Codec.NONE, no stamps
       'lamport': null,
-      // super(2, 1, 0): properties and the rest, and one ref bucket of each kind
+      // super(2, 0, 0): properties and the rest, and no ref buckets
       'lamport-minus-properties': {
         concerns: ['properties', 'other than properties'], constants: ['PROPERTIES', 'REST'],
-        refBuckets: 1, partitionBuckets: 0
+        refBuckets: 0, partitionBuckets: 0
       },
       // super(Concern.values().length, BUCKETS = 16, 0); manifest-window is super(0) too
       'concern-vector': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 0 },
@@ -3690,8 +3690,11 @@
       } else {
         var expected = stampCount(layout);
         html += '<p>' + escapeHtml(c.name) + ' keeps ' + expected + ' stamps: '
-          + layout.concerns.length + ' concerns; then ' + REF_KINDS.join(', ') + ' (ConcernStamps.Ref), '
-          + layout.refBuckets + ' ref bucket' + (layout.refBuckets === 1 ? '' : 's') + ' each'
+          + layout.concerns.length + ' concerns'
+          + (layout.refBuckets
+            ? '; then ' + REF_KINDS.join(', ') + ' (ConcernStamps.Ref), '
+              + layout.refBuckets + ' ref buckets each'
+            : '; no ref buckets')
           + (layout.partitionBuckets
             ? '; then ' + PARTITION_KINDS.join(', ') + ' (ConcernStamps.Partition), '
               + layout.partitionBuckets + ' partition buckets each'
@@ -3739,7 +3742,7 @@
           + 'skips another field, and reads field 1 as a varint whatever its wire type.</p>';
       }
       if (d.error) html += '<p class="stamps-warn">Cannot read past ' + escapeHtml(d.error) + '.</p>';
-      if (layout) {
+      if (layout && layout.refBuckets) {
         html += '<div class="ref-calc"><label>Ref bucket of <input type="text" id="ref-calc" '
           + 'spellcheck="false" autocomplete="off" placeholder="a ref\'s name" value="'
           + escapeHtml(state.refCalcName) + '"></label><div id="ref-calc-out">'
@@ -3757,9 +3760,7 @@
       var html = '<p><code>' + escapeHtml(JSON.stringify(name)) + '.hashCode()</code> = ' + h
         + ', and <code>Math.floorMod(' + h + ', ' + layout.refBuckets + ')</code> = <b>bucket '
         + bucket + '</b>'
-        + (layout.refBuckets === 1
-          ? ': this encoding keeps one ref bucket, which every ref shares.'
-          : ', whose stamps every ref of that bucket shares:') + '</p>'
+        + ', whose stamps every ref of that bucket shares:</p>'
         + '<table class="stamps-table"><thead><tr><th>#</th><th>stamp</th><th>version</th></tr>'
         + '</thead><tbody>';
       for (var k = 0; k < REF_KINDS.length; k++) {
@@ -3776,7 +3777,7 @@
       var out = document.getElementById('ref-calc-out');
       if (!node || !out || !STAMP_FIELDS[node.schemaPath]) return;
       var c = stampContext(node);
-      if (c.layout) out.innerHTML = refCalcHtml(c);
+      if (c.layout && c.layout.refBuckets) out.innerHTML = refCalcHtml(c);
     }
 
     // ============================================================

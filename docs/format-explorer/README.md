@@ -101,7 +101,7 @@ bytes as the form encodes them.
 state of the table. Under the concern encodings it is `ConcernStamps`: stamps, each the table
 version at which something last changed (0: never since the table was created), as varints of
 field 1, repeated and unpacked, in this order: the concerns; then each ref kind's buckets
-(`ADVANCE`, `RESET`, `DROP`, `RETENTION`); then each partition kind's buckets (`DELETES_ADDED`,
+(`ADVANCE`, `RESET`, `DROP`); then each partition kind's buckets (`DELETES_ADDED`,
 `DATA_ADDED`, `DATA_REMOVED`). The tree shows the field's stamp count, and selecting it shows its
 non-zero stamps by name (`schema`, `ref ADVANCE, bucket 9`, `partition DATA_ADDED, bucket 12`)
 with their versions and bytes, and how many are 0.
@@ -112,9 +112,9 @@ The layout is the encoding's (its `ConcernEncoding` constructor's), which the fi
 | Encoding | Concerns | Ref buckets | Partition buckets | Stamps |
 |---|---|---|---|---|
 | `lamport` | none: it keeps no `conflict_state` | | | 0 |
-| `lamport-minus-properties` | 2: properties, other than properties | 1 | 0 | 6 |
-| `concern-vector`, `manifest-window` | 7: `TableChange.Concern`'s properties, schema, partition specs, sort orders, the table, statistics, snapshot removal | 16 | 0 | 71 |
-| `blind-append`, `partition-vector` | the same 7 | 16 | 64 | 263 |
+| `lamport-minus-properties` | 2: properties, other than properties | 0 | 0 | 2 |
+| `concern-vector`, `manifest-window` | 7: `TableChange.Concern`'s properties, schema, partition specs, sort orders, the table, statistics, snapshot removal | 16 | 0 | 55 |
+| `blind-append`, `partition-vector` | the same 7 | 16 | 64 | 247 |
 
 Without a checkpoint (in build mode), the page takes the encoding whose layout has as many
 stamps as the field holds; a dropdown picks another. It flags a stamp count other than the
