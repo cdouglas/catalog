@@ -984,7 +984,7 @@ the id is a UUIDv7, and `CatalogIntention.verify` accepts it.
 | UpdateTableLocation      | the conflict encoding admits it: the table version matches |
 | ReadTable                | the conflict encoding admits it: a read pin's table version matches; a read witness's refs and the table's schema are unchanged since its version |
 | CreateTableInline        | the name binds in the namespace (below)                   |
-| UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches |
+| UpdateTableInline        | it carries a delta or full metadata; the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches |
 | RenameTable              | table version matches; the new name binds in the destination namespace (below) |
 | CreateView               | well-formed metadata; the name binds in the namespace (below) |
 | UpdateView               | well-formed metadata; view version matches (every encoding) |

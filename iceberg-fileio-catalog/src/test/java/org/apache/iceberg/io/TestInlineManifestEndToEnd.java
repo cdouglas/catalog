@@ -470,7 +470,6 @@ public class TestInlineManifestEndToEnd {
 
       ProtoCodec.UpdateTableInlineAction action = lastInlineUpdateAction(io);
       assertThat(action.fullMetadata).isNull();
-      assertThat(action.metadataLocation).isNull();
       assertThat(action.deltaBytes).as("a stats-only commit is a delta").isNotNull();
       assertThat(InlineDeltaCodec.decodeDelta(action.deltaBytes).updates)
           .singleElement()
@@ -520,7 +519,6 @@ public class TestInlineManifestEndToEnd {
               + "receives the bytes that seed future deltas")
           .isNotNull();
       assertThat(action.deltaBytes).isNull();
-      assertThat(action.metadataLocation).isNull();
 
       // Catalog state: table is now inline.
       CatalogState afterUpdate = log.read().state();

@@ -282,7 +282,6 @@ public class ProtoCodec {
   // oneof payload field numbers:
   private static final int UPDATE_INLINE_DELTA = 3;
   private static final int UPDATE_INLINE_FULL_METADATA = 4;
-  private static final int UPDATE_INLINE_METADATA_LOCATION = 5;
   // Codec for full_metadata bytes; ignored in delta / pointer modes.
   private static final int UPDATE_INLINE_FULL_METADATA_CODEC = 6;
   // Optional ML pool delta bytes carried alongside FULL mode: the commit's
@@ -1399,8 +1398,6 @@ public class ProtoCodec {
           }
           writeLengthDelimited(inner, UPDATE_INLINE_REMOVED_SNAPSHOT_IDS, packed.toByteArray());
         }
-      } else if (a.metadataLocation != null) {
-        writeString(inner, UPDATE_INLINE_METADATA_LOCATION, a.metadataLocation);
       }
       if (a.pinned) {
         writeVarint(inner, UPDATE_INLINE_PINNED, 1);
@@ -2012,7 +2009,6 @@ public class ProtoCodec {
     int id = 0, version = 0;
     byte[] deltaBytes = null;
     byte[] fullMetadata = null;
-    String metadataLocation = null;
     Byte fullMetadataCodec = null;
     byte[] mlDeltaBytes = null;
     boolean pinned = false;
@@ -2036,9 +2032,6 @@ public class ProtoCodec {
           break;
         case UPDATE_INLINE_FULL_METADATA:
           fullMetadata = readLengthDelimitedBytes(in);
-          break;
-        case UPDATE_INLINE_METADATA_LOCATION:
-          metadataLocation = readString(in);
           break;
         case UPDATE_INLINE_FULL_METADATA_CODEC:
           fullMetadataCodec = (byte) readVarint(in);
@@ -2079,7 +2072,7 @@ public class ProtoCodec {
     return new UpdateTableInlineAction(
         id, version, deltaBytes, fullMetadata,
         fullMetadataCodec != null ? fullMetadataCodec : InlineMetadataCodecs.TAG_JSON_GZIP,
-        metadataLocation, mlDeltaBytes, pinned, headOnly,
+        mlDeltaBytes, pinned, headOnly,
         removed.stream().mapToLong(Long::longValue).toArray())
         .bringingBack(broughtBack)
         .importing(imported);
@@ -3308,11 +3301,10 @@ public class ProtoCodec {
   }
 
   /**
-   * Updates an inline table's metadata. Supports three modes:
-   * - Delta: applies structured changes (deltaBytes != null)
-   * - Full: replaces entire metadata (fullMetadata != null)
-   * - Pointer: evicts to external file (metadataLocation != null)
-   * Exactly one of deltaBytes, fullMetadata, or metadataLocation should be non-null.
+   * Updates an inline table's metadata, by a delta (structured changes, {@code deltaBytes}) or
+   * full metadata ({@code fullMetadata}): exactly one is non-null, or the update does not apply
+   * ({@code update: no payload}). An update that moves the table to a metadata file (an eviction)
+   * is an {@link UpdateTableLocationAction}.
    */
   /** Why a table update that would change a pooled manifest's entry does not apply. */
   static final String POOL_RESTATED = "pool: restates a pooled manifest";
@@ -3322,9 +3314,8 @@ public class ProtoCodec {
     final int version;
     final byte[] deltaBytes;         // non-null for DELTA mode
     final byte[] fullMetadata;       // non-null for FULL mode
-    /** Codec for {@link #fullMetadata}. Ignored for DELTA / POINTER modes. */
+    /** Codec for {@link #fullMetadata}. Ignored for DELTA mode. */
     final byte fullMetadataCodec;
-    final String metadataLocation;   // non-null for POINTER mode
     /**
      * Optional ML pool delta bundled with FULL mode. Non-null only when
      * {@link #fullMetadata} is non-null and the commit had staged manifest-list
@@ -3353,28 +3344,26 @@ public class ProtoCodec {
     private InlineDeltaCodec.DecodedDelta mlDelta;
 
     public UpdateTableInlineAction(
-        int id, int version, byte[] deltaBytes, byte[] fullMetadata,
-        byte fullMetadataCodec, String metadataLocation) {
-      this(id, version, deltaBytes, fullMetadata, fullMetadataCodec, metadataLocation, null);
+        int id, int version, byte[] deltaBytes, byte[] fullMetadata, byte fullMetadataCodec) {
+      this(id, version, deltaBytes, fullMetadata, fullMetadataCodec, null);
     }
 
     public UpdateTableInlineAction(
         int id, int version, byte[] deltaBytes, byte[] fullMetadata,
-        byte fullMetadataCodec, String metadataLocation, byte[] mlDeltaBytes) {
-      this(id, version, deltaBytes, fullMetadata, fullMetadataCodec, metadataLocation,
-          mlDeltaBytes, false);
+        byte fullMetadataCodec, byte[] mlDeltaBytes) {
+      this(id, version, deltaBytes, fullMetadata, fullMetadataCodec, mlDeltaBytes, false);
     }
 
     public UpdateTableInlineAction(
         int id, int version, byte[] deltaBytes, byte[] fullMetadata,
-        byte fullMetadataCodec, String metadataLocation, byte[] mlDeltaBytes, boolean pinned) {
-      this(id, version, deltaBytes, fullMetadata, fullMetadataCodec, metadataLocation,
-          mlDeltaBytes, pinned, false, new long[0]);
+        byte fullMetadataCodec, byte[] mlDeltaBytes, boolean pinned) {
+      this(id, version, deltaBytes, fullMetadata, fullMetadataCodec, mlDeltaBytes, pinned, false,
+          new long[0]);
     }
 
     public UpdateTableInlineAction(
         int id, int version, byte[] deltaBytes, byte[] fullMetadata,
-        byte fullMetadataCodec, String metadataLocation, byte[] mlDeltaBytes, boolean pinned,
+        byte fullMetadataCodec, byte[] mlDeltaBytes, boolean pinned,
         boolean headOnly, long[] removedSnapshotIds) {
       this.headOnly = headOnly;
       this.removedSnapshotIds = removedSnapshotIds != null ? removedSnapshotIds : new long[0];
@@ -3383,7 +3372,6 @@ public class ProtoCodec {
       this.deltaBytes = deltaBytes;
       this.fullMetadata = fullMetadata;
       this.fullMetadataCodec = fullMetadataCodec;
-      this.metadataLocation = metadataLocation;
       this.mlDeltaBytes = mlDeltaBytes;
       this.pinned = pinned;
     }
@@ -3391,7 +3379,7 @@ public class ProtoCodec {
     /** This update, applying only on the version it names ({@link #pinned}). */
     public UpdateTableInlineAction pin() {
       return new UpdateTableInlineAction(
-          id, version, deltaBytes, fullMetadata, fullMetadataCodec, metadataLocation, mlDeltaBytes,
+          id, version, deltaBytes, fullMetadata, fullMetadataCodec, mlDeltaBytes,
           true, headOnly, removedSnapshotIds).bringingBack(broughtBack).importing(imported);
     }
 
@@ -3433,20 +3421,19 @@ public class ProtoCodec {
      */
     public UpdateTableInlineAction headOnly(long[] removed) {
       return new UpdateTableInlineAction(
-          id, version, deltaBytes, fullMetadata, fullMetadataCodec, metadataLocation, mlDeltaBytes,
+          id, version, deltaBytes, fullMetadata, fullMetadataCodec, mlDeltaBytes,
           pinned, true, removed).bringingBack(broughtBack).importing(imported);
     }
 
     /** Creates an UpdateTableInlineAction in DELTA mode (codec inherited from base). */
     public static UpdateTableInlineAction delta(int id, int version, byte[] deltaBytes) {
-      return new UpdateTableInlineAction(id, version, deltaBytes, null, (byte) 0, null);
+      return new UpdateTableInlineAction(id, version, deltaBytes, null, (byte) 0);
     }
 
     /** Creates an UpdateTableInlineAction in FULL mode with an explicit codec. */
     public static UpdateTableInlineAction full(
         int id, int version, byte[] fullMetadata, byte fullMetadataCodec) {
-      return new UpdateTableInlineAction(
-          id, version, null, fullMetadata, fullMetadataCodec, null);
+      return new UpdateTableInlineAction(id, version, null, fullMetadata, fullMetadataCodec);
     }
 
     /**
@@ -3458,12 +3445,7 @@ public class ProtoCodec {
     public static UpdateTableInlineAction full(
         int id, int version, byte[] fullMetadata, byte fullMetadataCodec, byte[] mlDeltaBytes) {
       return new UpdateTableInlineAction(
-          id, version, null, fullMetadata, fullMetadataCodec, null, mlDeltaBytes);
-    }
-
-    /** Creates an UpdateTableInlineAction in POINTER mode (codec field unused). */
-    public static UpdateTableInlineAction pointer(int id, int version, String metadataLocation) {
-      return new UpdateTableInlineAction(id, version, null, null, (byte) 0, metadataLocation);
+          id, version, null, fullMetadata, fullMetadataCodec, mlDeltaBytes);
     }
 
     /** The update as the catalog's conflict encoding sees it. */
@@ -3471,9 +3453,7 @@ public class ProtoCodec {
       if (table == null) {
         table = deltaBytes != null
             ? TableAction.delta(id, version, deltaBytes, pinned).bringingBack(broughtBack)
-            : TableAction.of(
-                fullMetadata != null ? TableAction.Kind.FULL : TableAction.Kind.LOCATION,
-                id, version);
+            : TableAction.of(TableAction.Kind.FULL, id, version);
       }
       return table;
     }
@@ -3483,7 +3463,8 @@ public class ProtoCodec {
       // The table's version must be the one the update read, unless the catalog's conflict
       // encoding admits a delta on a version that changed since, finalized where it lands; and
       // its manifest updates must leave every pooled entry as it is.
-      return ConflictEncodings.admits(table(), builder) && !restatesPooledManifest(builder)
+      return (deltaBytes != null || fullMetadata != null)
+          && ConflictEncodings.admits(table(), builder) && !restatesPooledManifest(builder)
           && !headOnlyOnAPointerTable(builder) && sealed(builder) == null;
     }
 
@@ -3556,6 +3537,9 @@ public class ProtoCodec {
      */
     @Override
     public String explain(CatalogState.Builder builder) {
+      if (deltaBytes == null && fullMetadata == null) {
+        return "update: no payload";
+      }
       String needed = sealedSnapshotNeeded(builder);
       if (needed != null) {
         return needed;
@@ -3707,8 +3691,8 @@ public class ProtoCodec {
         // the version it read lacks, and its refs' targets, and names those of that version's it
         // drops: replay keeps the others (NativeDelta.full), never building the whole table from
         // the record. On a pointer table it holds the whole table, which returns to inline storage.
-        // Either way the manifest pool is kept (removeInlineMetadata, the POINTER branch below,
-        // clears it, as an eviction must), and the bundled manifest updates (if any) land the new
+        // Either way the manifest pool is kept (an eviction, UpdateTableLocation, clears it), and
+        // the bundled manifest updates (if any) land the new
         // snapshots' lists with the metadata: a full-mode commit carries them whenever it adds an
         // inline-ML snapshot or names one the table has no list for (Bug 62).
         CatalogState.TblEntry old = builder.tableEntry(id);
@@ -3763,10 +3747,6 @@ public class ProtoCodec {
             }
           }
         }
-      } else if (metadataLocation != null) {
-        // POINTER mode: evict from inline to pointer
-        builder.removeInlineMetadata(id);
-        builder.updateTableLocation(id, next, metadataLocation);
       }
       ConflictEncodings.observe(table(), before, builder);
     }

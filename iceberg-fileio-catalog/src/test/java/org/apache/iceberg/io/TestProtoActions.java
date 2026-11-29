@@ -296,12 +296,6 @@ public class TestProtoActions {
     return ProtoCodec.UpdateTableInlineAction.full(id, version, fullMetadata, codec);
   }
 
-  /** UpdateTableInline in POINTER mode (evict to external file). */
-  static ProtoCodec.UpdateTableInlineAction updateTblInlinePointer(
-      int id, int version, String metadataLocation) {
-    return ProtoCodec.UpdateTableInlineAction.pointer(id, version, metadataLocation);
-  }
-
   static ProtoCodec.RenameTableAction renameTbl(
       int id, int version, int newNsId, int newNsVersion, String newName) {
     return new ProtoCodec.RenameTableAction(id, version, newNsId, newNsVersion, newName);
@@ -1415,20 +1409,20 @@ public class TestProtoActions {
     }
 
     @Test
-    void updateInlineTablePointerModeEvicts() {
+    void updateInlineTableWithNoPayloadDoesNotApply() {
       byte[] file = catalog()
           .ns(1, 0, "db", 1)
           .inlineTbl(1, 1, "tbl", 1, SAMPLE_INLINE_METADATA, SAMPLE_MANIFEST_PREFIX)
           .build();
-      Replica<CatalogState> result = apply(file,
-          txn(updateTblInlinePointer(1, 1, "s3://bucket/evicted/v1.metadata.json")));
+      ProtoCodec.UpdateTableInlineAction empty =
+          new ProtoCodec.UpdateTableInlineAction(1, 1, null, null, (byte) 0);
+      ProtoCodec.Transaction t = txn(empty);
+      Replica<CatalogState> result = apply(file, t);
 
+      assertThat(result.committed().contains(t.id())).isFalse();
+      assertThat(empty.explain(result.state().toBuilder())).isEqualTo("update: no payload");
       TableIdentifier tbl = TableIdentifier.of(Namespace.of("db"), "tbl");
-      // Table is now a pointer, no longer inline
-      assertThat(result.state().isInlineTable(result.state().tableId(tbl))).isFalse();
-      assertThat(result.state().location(tbl)).isEqualTo("s3://bucket/evicted/v1.metadata.json");
-      assertThat(result.state().inlineMetadata(result.state().tableId(tbl))).isNull();
-      assertThat(result.state().tableVersion(result.state().tableId(tbl))).isEqualTo(2);
+      assertThat(result.state().tableVersion(result.state().tableId(tbl))).isEqualTo(1);
     }
 
     @Test

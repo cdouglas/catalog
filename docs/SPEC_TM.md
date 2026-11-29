@@ -174,12 +174,11 @@ message UpdateTableInline {
   int32 id                  = 1;
   int32 version             = 2;  // must match current
 
-  oneof payload {
-    TableMetadataDelta delta             = 3;  // structured changes
+  oneof payload {                              // exactly one; an eviction is an
+    TableMetadataDelta delta             = 3;  //   UpdateTableLocation
     bytes              full_metadata     = 4;  // codec-encoded TableMetadata
-    string             metadata_location = 5;  // pointer fallback (writers
-                                                   //   evict with UpdateTableLocation)
   }
+  reserved 5;
   InlineMetadataCodec full_metadata_codec = 6;  // required with full_metadata,
                                                 //   0 (gzip) included; absent otherwise
   TableMetadataDelta  ml_delta            = 7;  // optional, with full_metadata

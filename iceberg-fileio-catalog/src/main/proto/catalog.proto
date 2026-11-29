@@ -517,11 +517,13 @@ message UpdateTableInline {
   int32 id      = 1;
   int32 version = 2;              // must match current
 
+  // Exactly one; a table moved to a metadata file (an eviction) is an
+  // UpdateTableLocation.
   oneof payload {
     TableMetadataDelta delta = 3;   // structured metadata changes
     bytes  full_metadata     = 4;   // encoded TableMetadata; see full_metadata_codec
-    string metadata_location = 5;   // pointer fallback (eviction)
   }
+  reserved 5;                       // was metadata_location, which no writer sent
   // Codec for `full_metadata`. Only meaningful when the oneof is set to
   // full_metadata; ignored otherwise.
   InlineMetadataCodec full_metadata_codec = 6;
