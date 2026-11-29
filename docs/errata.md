@@ -409,6 +409,82 @@ bytes against 161; a replace's record of 29 against 145).
 **Trigger to revisit:** checkpoint bytes of a pointer catalog with many tables
 or views mattering in a measured workload.
 
+### D30. Conflict buckets are Java's hash codes
+
+The conflict encodings bucket refs and partitions with Java's own hashes
+(SPEC.md "Conflict Encodings"). A ref's bucket of 16 is
+`floorMod(String.hashCode(name), 16)`, over the name's UTF-16 code units
+(`ConcernStamps.bucket`). A partition's bucket of 64 folds `h = 31·h + b` from
+`Integer.hashCode(spec_id)` over each value's `ByteBuffer.hashCode`, itself
+`b = 31·b + byte` from the last byte to the first, bytes signed
+(`PartitionKey.bucket`). A bucket decides whether a record is admitted, so
+every implementation of replay must compute these bit for bit (S1): a port
+(to Rust, say) must transcode a ref's name to UTF-16 and reproduce
+`ByteBuffer`'s order and sign. The format's other hashes are standard: CRC32
+(`manifest_prefix_digest`), CRC32C (frame trailers), SHA-256 (committed-set
+and snapshot pages).
+
+The proposal: Iceberg's own bucket hash, Murmur3 x86 32-bit with seed 0 (the
+table spec's Appendix B; `BucketUtil`, and iceberg-rust's bucket transform).
+A ref's bucket is `(murmur3(utf8(name)) & 0x7fffffff) % 16`, which is Iceberg's
+`bucket[16]` of the name as a string. A partition's bucket is the same over
+the spec id (4 bytes, little-endian) followed by each value's single-value
+serialization, each prefixed by its length. The catalog's first record would
+name the hash and the bucket counts next to the encoding (`SetConflictEncoding`,
+about 6 bytes once), so a reader takes them from the log rather than from its
+code, and a later hash is a new name. Stamps' sizes are unchanged; only which
+refs and partitions share a bucket changes. Decide with D31, which changes the
+same layout.
+
+**Trigger to revisit:** a second implementation of replay, or D31.
+
+### D31. conflict_state keeps stamps no witness reads, two bytes each
+
+A table's `conflict_state` is a sequence of field-1 varints, one per stamp,
+unpacked: two bytes a stamp below version 128, three below 16,384. Some stamps
+are written and never read:
+
+| Encoding | Stamps | Never read |
+|---|---:|---|
+| `lamport-minus-properties` | 2 | the properties stamp: a record that touches properties is judged by the version |
+| `concern-vector`, `manifest-window` | 55 | the statistics concern: a statistics change is judged by the version |
+| `blind-append` | 247 | the statistics concern, and the 128 `DATA_ADDED` and `DATA_REMOVED` partition stamps, which only `partition-vector`'s witnesses read (`stamp` is shared) |
+| `partition-vector` | 247 | the statistics concern |
+
+Keeping only what an encoding's witnesses read, packed (one varint each, one
+tag and length), a table's state at versions below 128 would be 2 bytes under
+`lamport-minus-properties` (4 now), 56 under `concern-vector` and the default
+`manifest-window` (110 now), 120 under `blind-append` (494) and 249 under
+`partition-vector` (494); 56 KB against 110 KB in every checkpoint of a
+1,000-table catalog on the default encoding. A test would hold each
+encoding's layout to the stamps its witnesses read (the contract's witnesses
+reading only declared kinds). The 4 ref stamps `lamport-minus-properties`
+kept and the 16 `RETENTION` stamps the others did, none of them read, are gone.
+
+**Trigger to revisit:** D30's decision, which changes the same layout; or
+checkpoint bytes of many tables mattering in a measured workload.
+
+### D32. The codecs write some messages in an order catalog.proto does not declare
+
+catalog.proto documents the bytes, and a field's order in it is the order the
+codecs write, but in six messages: `Checkpoint` (`min_reader_version`, 4,
+first), `LogCheckpoint` (`through`, 5, after `log_id`), `InlineTable` (9, 10,
+7, 12, 11, 8, 13), `TableMetadataDelta` (2, 3, 4, then 1, then 5),
+`ManifestFileEntry` (19 and 20 first) and `CompactSummary` (`extra`, 15, after
+16-31); by reading the code, also `UpdateTableInline`'s full update (7, 10,
+9, 8) and `SnapshotPage` (8 after 3). Values, packing and lengths agree (the
+format explorer's `build-check.mjs` over the 18 scenarios and about 22,000
+files the suites write). The explorer's build mode writes declaration order,
+so it cannot reproduce those messages' bytes. Either catalog.proto's
+declarations move to the codecs' order (no byte changes; `CatalogProto` could
+then reject a file whose fields are out of declaration order, keeping the
+schema the exact order of every file), the explorer learns each message's
+order, or the codecs write declaration order (every message's bytes change,
+and with them fixtures and the pages named by their bytes' digests).
+
+**Trigger to revisit:** the format manual's message pages (their dumps show
+the codecs' order).
+
 ### D8. Typed-protobuf encoding for Iceberg structural types (skip JSON serde)
 
 `AddSortOrderUpdate` is encoded structurally (see SPEC_TM.md §"Other
@@ -562,6 +638,14 @@ mode, so a catalog's FileIO should leave them off, and nothing makes it.
 
 **Trigger to revisit:** when a catalog's FileIO enables an accelerated read
 path.
+
+### T9. No format explorer scenario holds conflict stamps
+
+Every catalog the explorer's scenarios write keeps an empty `conflict_state`,
+so its decoding into named stamps (build mode's stamp view) has no fixture;
+`build-check.mjs` checked it against the 4,169 non-empty states the suites
+wrote, all matching their encoding's layout. A scenario of a table under `blind-append` after appends on two branches would
+cover it.
 
 ## Known Unknowns
 
