@@ -319,6 +319,26 @@ public class TestFormatExplorer {
     throw new AssertionError("no rename scenario: " + REGENERATE);
   }
 
+  /**
+   * The conformance check fails a file whose fields are out of the order catalog.proto declares:
+   * the schema documents the codecs' bytes exactly, order included.
+   */
+  @Test
+  public void conformanceFindsAFieldOutOfDeclarationOrder() throws IOException {
+    String proto = Files.readString(CatalogProto.PROTO_FILE);
+    // Checkpoint declares min_reader_version (written first) after the id counters instead
+    String line = "  int32 min_reader_version = 4;\n";
+    String counters = "  int32 next_table_id = 3;\n";
+    assertThat(proto).contains(line).contains(counters);
+    String reordered = proto.replaceFirst(java.util.regex.Pattern.quote(line), "")
+        .replaceFirst(java.util.regex.Pattern.quote(counters), counters + line);
+    CatalogProto.Schema schema =
+        CatalogProto.parse(Files.readString(CatalogProto.LOG_PROTO_FILE), reordered);
+    JsonNode scenario = new ObjectMapper().readTree(embedded()).path("scenarios").get(0);
+    assertThat(CatalogProto.violation(schema, hex(scenario.path("hex").asText())))
+        .contains("field next_namespace_id (#2) comes after min_reader_version (#4)");
+  }
+
   private static String embedded() throws IOException {
     String embedded =
         FormatExplorerFixtures.embeddedFixtures(Files.readString(FormatExplorerFixtures.HTML));

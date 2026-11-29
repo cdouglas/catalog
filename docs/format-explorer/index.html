@@ -430,9 +430,9 @@
         "fields": [
           {"number": 1, "name": "min_reader_version", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "The envelope reader version this checkpoint needs (LogEnvelope SUPPORTED_READER_VERSION, now 2); a reader that supports less refuses it. Written first, so a reader fails before it decodes the rest."},
           {"number": 2, "name": "log_id", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "The log's identity: a UUIDv7 (16 bytes), minted when the log is created."},
+          {"number": 5, "name": "through", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "The position the checkpoint covers, as the log's provider encodes it (LogTail.position: InMemorySharedLog's is the record count, a big-endian int64): a read checks that the records after the checkpoint start there (docs/TAIL_READS.md \"Positions\"). Written by a log that stores checkpoints apart from its records; absent from one written with its records in one write (AtomicFileLog's replace, whose frames' trailers check the joint)."},
           {"number": 3, "name": "committed", "type": "CommittedTransactions", "repeated": false, "packed": false, "oneof": null, "comment": "The ids of the records replay applied, less those GC dropped. Absent when the set is empty and no GC has run."},
-          {"number": 4, "name": "state", "type": "Checkpoint", "repeated": false, "packed": false, "oneof": null, "comment": "The state machine's checkpoint (the catalog: iceberg.catalog.Checkpoint)."},
-          {"number": 5, "name": "through", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "The position the checkpoint covers, as the log's provider encodes it (LogTail.position: InMemorySharedLog's is the record count, a big-endian int64): a read checks that the records after the checkpoint start there (docs/TAIL_READS.md \"Positions\"). Written, after log_id, by a log that stores checkpoints apart from its records; absent from one written with its records in one write (AtomicFileLog's replace, whose frames' trailers check the joint)."}
+          {"number": 4, "name": "state", "type": "Checkpoint", "repeated": false, "packed": false, "oneof": null, "comment": "The state machine's checkpoint (the catalog: iceberg.catalog.Checkpoint)."}
         ]
       },
       "CommittedTransactions": {
@@ -512,10 +512,10 @@
       },
       "Checkpoint": {
         "fields": [
+          {"number": 4, "name": "min_reader_version", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "The reader version this checkpoint needs: 2 (ProtoCodec SUPPORTED_READER_VERSION, VIEWS_READER_VERSION) when it holds a view, else 1, the version before views; a reader that supports less refuses it. First, so a reader can refuse the checkpoint before decoding the rest."},
           {"number": 2, "name": "next_namespace_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "ID allocation state: replay binds a transaction's late-bound ids to these, in log order (see CreateNamespace)."},
           {"number": 3, "name": "next_table_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 7, "name": "next_view_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "Absent until the catalog's first view (then past 1); absent reads as 1."},
-          {"number": 4, "name": "min_reader_version", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "The reader version this checkpoint needs: 2 (ProtoCodec SUPPORTED_READER_VERSION, VIEWS_READER_VERSION) when it holds a view, else 1, the version before views; a reader that supports less refuses it."},
           {"number": 5, "name": "conflict_encoding", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": "The catalog's conflict encoding (ConflictEncoding): how replay decides whether a table update conflicts with what landed since its writer read the table. Absent until a record sets one (SetConflictEncoding), and then replay judges by the Lamport clock, \"lamport\". A reader that does not know the encoding refuses the checkpoint."},
           {"number": 6, "name": "snapshot_paging", "type": "SnapshotPaging", "repeated": false, "packed": false, "oneof": null, "comment": "How the catalog pages its inline tables' old snapshots (docs/SNAPSHOT_PAGING.md): absent until a record sets it (SetSnapshotPaging), and then no snapshot is paged."},
           {"number": 10, "name": "namespaces", "type": "Namespace", "repeated": true, "packed": true, "oneof": null, "comment": "Catalog contents, each in order of its key (id; namespace id and then key for properties), so that a checkpoint is a function of the state (I11)"},
@@ -576,12 +576,12 @@
           {"number": 4, "name": "name", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 5, "name": "metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "encoded TableMetadata bytes; see metadata_codec"},
           {"number": 6, "name": "manifest_prefix", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": "The table's metadata directory when it went inline (its write.metadata.path, or its location's metadata folder): the dictionary entry its manifests' names are under (ManifestFileEntry)."},
-          {"number": 7, "name": "manifest_pool", "type": "ManifestFileEntry", "repeated": true, "packed": true, "oneof": null, "comment": "The table's pooled manifests, each once, in the order of their ordinals (pool_ordinals)."},
-          {"number": 8, "name": "snapshot_refs", "type": "SnapshotManifestRefs", "repeated": true, "packed": true, "oneof": null, "comment": "Each snapshot's manifest list, whole or as a change of its parent's, a parent's before its children's (SnapshotManifestRefs)."},
           {"number": 9, "name": "metadata_codec", "type": "InlineMetadataCodec", "repeated": false, "packed": false, "oneof": null, "comment": "codec for `metadata`"},
           {"number": 10, "name": "conflict_state", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "as Table.conflict_state"},
-          {"number": 11, "name": "next_ordinal", "type": "uint32", "repeated": false, "packed": false, "oneof": null, "comment": "The ordinal the table's next newly pooled manifest takes: a pooled manifest's ordinal is assigned once, when the table first pools it, so a new manifest renumbers nothing (SNAPSHOT_PAGING.md \"Lists\")."},
+          {"number": 7, "name": "manifest_pool", "type": "ManifestFileEntry", "repeated": true, "packed": true, "oneof": null, "comment": "The table's pooled manifests, each once, in the order of their ordinals (pool_ordinals)."},
           {"number": 12, "name": "pool_ordinals", "type": "uint32", "repeated": true, "packed": true, "oneof": null, "comment": "The ordinal of each manifest_pool entry, in its order."},
+          {"number": 11, "name": "next_ordinal", "type": "uint32", "repeated": false, "packed": false, "oneof": null, "comment": "The ordinal the table's next newly pooled manifest takes: a pooled manifest's ordinal is assigned once, when the table first pools it, so a new manifest renumbers nothing (SNAPSHOT_PAGING.md \"Lists\")."},
+          {"number": 8, "name": "snapshot_refs", "type": "SnapshotManifestRefs", "repeated": true, "packed": true, "oneof": null, "comment": "Each snapshot's manifest list, whole or as a change of its parent's, a parent's before its children's (SnapshotManifestRefs)."},
           {"number": 13, "name": "sealed_blocks", "type": "SealedBlock", "repeated": true, "packed": true, "oneof": null, "comment": "The table's sealed snapshot blocks, by block (docs/SNAPSHOT_PAGING.md): their snapshots are in pages, not in `metadata`, nor their lists in snapshot_refs, nor the entries only they name in manifest_pool."}
         ]
       },
@@ -609,11 +609,11 @@
           {"number": 1, "name": "min_reader_version", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "SnapshotPages.READER_VERSION, now 1"},
           {"number": 2, "name": "table_uuid", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 3, "name": "table_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 8, "name": "table_version", "type": "uint32", "repeated": false, "packed": false, "oneof": null, "comment": "The table's version at the record that sealed it: a table that leaves inline storage and comes back seals its blocks under new names, so a page dropped once is garbage for good"},
           {"number": 4, "name": "block", "type": "uint64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 5, "name": "snapshots", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "StructuralInlineMetadataCodec's snapshot block of them, gzipped, in the table's order"},
           {"number": 6, "name": "pool", "type": "ManifestFileEntry", "repeated": true, "packed": true, "oneof": null, "comment": "The entries their lists name, each once, in the order first named"},
-          {"number": 7, "name": "lists", "type": "SnapshotManifestRefs", "repeated": true, "packed": true, "oneof": null, "comment": "Each inline list, whole or as a change of its parent's in the page, by index in `pool`, in the page's order"},
-          {"number": 8, "name": "table_version", "type": "uint32", "repeated": false, "packed": false, "oneof": null, "comment": "The table's version at the record that sealed it: a table that leaves inline storage and comes back seals its blocks under new names, so a page dropped once is garbage for good"}
+          {"number": 7, "name": "lists", "type": "SnapshotManifestRefs", "repeated": true, "packed": true, "oneof": null, "comment": "Each inline list, whole or as a change of its parent's in the page, by index in `pool`, in the page's order"}
         ]
       },
       "Intention": {
@@ -783,19 +783,19 @@
           {"number": 4, "name": "full_metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": "payload", "comment": "encoded TableMetadata; see full_metadata_codec"},
           {"number": 6, "name": "full_metadata_codec", "type": "InlineMetadataCodec", "repeated": false, "packed": false, "oneof": null, "comment": "Codec for `full_metadata`. Only meaningful when the oneof is set to full_metadata; ignored otherwise."},
           {"number": 7, "name": "ml_delta", "type": "TableMetadataDelta", "repeated": false, "packed": false, "oneof": null, "comment": "Optional, with full_metadata only: manifest updates for the lists of the inline-ML snapshots the commit adds, and of any inline snapshot the table holds no list for (Bug 62), so they land with the metadata."},
-          {"number": 8, "name": "pinned", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "True when the update applies only on the version it names, whatever the catalog's conflict encoding: a table a catalog transaction writes, which must be at the version the transaction first read (errata D12), or an update Iceberg commits once (a schema or spec update, a ref change through manageSnapshots). Absent: a delta may apply on a later version if the encoding admits it there, finalized where it lands (SPEC_TM.md \"Late-bound fields\")."},
-          {"number": 9, "name": "removed_snapshot_ids", "type": "int64", "repeated": true, "packed": true, "oneof": null, "comment": "With head_only: the ids of the snapshots of the version the update read that it drops."},
           {"number": 10, "name": "head_only", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "With full_metadata on an inline table: full_metadata holds the table's head with only the snapshots the version it read lacks, and the ones its refs target. Replay keeps that version's other snapshots, minus removed_snapshot_ids, in their order, and appends the new ones (SNAPSHOT_PAGING.md step 1), never building the whole table from the record. Absent, full_metadata holds the whole table (as on a pointer table returning to inline storage), which replaces the table's."},
+          {"number": 9, "name": "removed_snapshot_ids", "type": "int64", "repeated": true, "packed": true, "oneof": null, "comment": "With head_only: the ids of the snapshots of the version the update read that it drops."},
+          {"number": 8, "name": "pinned", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "True when the update applies only on the version it names, whatever the catalog's conflict encoding: a table a catalog transaction writes, which must be at the version the transaction first read (errata D12), or an update Iceberg commits once (a schema or spec update, a ref change through manageSnapshots). Absent: a delta may apply on a later version if the encoding admits it there, finalized where it lands (SPEC_TM.md \"Late-bound fields\")."},
           {"number": 11, "name": "brought_back", "type": "BroughtBack", "repeated": true, "packed": true, "oneof": null, "comment": "Sealed snapshots it brings back inline first, each with its proof"},
           {"number": 12, "name": "imported_blocks", "type": "SealedBlock", "repeated": true, "packed": true, "oneof": null, "comment": "With full_metadata on a pointer table (re-inlining), the blocks of its history its writer put as import pages before sending it: replay installs them as sealed, on the writer's word, and reads no page (SNAPSHOT_PAGING.md, \"Re-inlining\")"}
         ]
       },
       "TableMetadataDelta": {
         "fields": [
-          {"number": 1, "name": "updates", "type": "TableMetadataUpdate", "repeated": true, "packed": true, "oneof": null, "comment": ""},
           {"number": 2, "name": "last_updated_ms", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": "Required: the committed metadata's last-updated-ms, which replay sets (Iceberg no longer derives it from a snapshot's timestamp), no earlier than the last-updated-ms of a later version it lands on. A new snapshot's timestamp is relative to it."},
           {"number": 3, "name": "base_last_sequence_number", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": "The base the writer computed the delta on: its last sequence number, and its next row id (v3). Replay moves the sequence numbers and row ids the delta's snapshots assigned by how far the table it lands on has moved past them (SPEC_TM.md \"Late-bound fields\"). Absent in a delta of manifest updates only (CreateTableInline.delta, UpdateTableInline.ml_delta)."},
           {"number": 4, "name": "base_next_row_id", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 1, "name": "updates", "type": "TableMetadataUpdate", "repeated": true, "packed": true, "oneof": null, "comment": ""},
           {"number": 5, "name": "manifest_prefix_digest", "type": "fixed32", "repeated": false, "packed": false, "oneof": null, "comment": "The CRC-32 of the manifest prefix of the table the writer read, when a manifest it adds is named under it: replay resolves the names under the prefix of the table where the record lands, which must be the same (a table that left inline storage and returned may have another)."}
         ]
       },
@@ -915,7 +915,6 @@
           {"number": 12, "name": "changed_partition_count", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 13, "name": "deleted_data_files", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 14, "name": "deleted_records", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
-          {"number": 15, "name": "extra", "type": "map\u003cstring,string>", "repeated": true, "packed": false, "oneof": null, "comment": ""},
           {"number": 16, "name": "removed_files_size", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 17, "name": "manifests_created", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 18, "name": "manifests_replaced", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
@@ -932,6 +931,7 @@
           {"number": 29, "name": "removed_equality_delete_files", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 30, "name": "added_dvs", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 31, "name": "removed_dvs", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 15, "name": "extra", "type": "map\u003cstring,string>", "repeated": true, "packed": false, "oneof": null, "comment": ""},
           {"number": 32, "name": "inherits_parent_extra", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "In an AddSnapshot of a delta (TableMetadataDelta): the summary also has the extra entries of its parent's summary (the entries of it these typed fields would not hold), less those named in dropped_extra and those extra sets. Its parent is the snapshot AddSnapshot names, which the writer read: replay takes them from the parent where the record lands, and a record whose parent the table no longer has does not apply there (SPEC_TM.md \"Summaries\"). Iceberg's iceberg-version and the engine's entries are the same in every snapshot a writer makes."},
           {"number": 33, "name": "dropped_extra", "type": "string", "repeated": true, "packed": true, "oneof": null, "comment": ""}
         ]
@@ -1018,12 +1018,15 @@
       },
       "ManifestFileEntry": {
         "fields": [
+          {"number": 19, "name": "manifest_uuid", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "16 bytes"},
+          {"number": 20, "name": "manifest_number", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 1, "name": "manifest_path", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 2, "name": "manifest_length", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 3, "name": "partition_spec_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 4, "name": "content", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "0=data, 1=deletes"},
           {"number": 5, "name": "sequence_number", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 6, "name": "min_sequence_number", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 18, "name": "no_added_snapshot_id", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "In an AddManifestDelta: true when the manifest has no added snapshot id."},
           {"number": 7, "name": "added_snapshot_id", "type": "fixed64", "repeated": false, "packed": false, "oneof": null, "comment": "Absent: the manifest has none, but in an AddManifestDelta, where it is the delta update's snapshot (no_added_snapshot_id says it has none)."},
           {"number": 8, "name": "added_files_count", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 9, "name": "existing_files_count", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": ""},
@@ -1032,12 +1035,9 @@
           {"number": 12, "name": "existing_rows_count", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 13, "name": "deleted_rows_count", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 14, "name": "partitions", "type": "PartitionFieldSummaryEntry", "repeated": true, "packed": true, "oneof": null, "comment": ""},
-          {"number": 15, "name": "key_metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": ""},
-          {"number": 16, "name": "first_row_id", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": "Present whenever the manifest has one, 0 included (a v3 table's first data manifest); absent for a manifest whose rows have no ids yet."},
           {"number": 17, "name": "no_partitions", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "True when the manifest has no partition summaries (null, as in a v1 manifest); absent for a list, which may be empty (an unpartitioned spec)."},
-          {"number": 18, "name": "no_added_snapshot_id", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "In an AddManifestDelta: true when the manifest has no added snapshot id."},
-          {"number": 19, "name": "manifest_uuid", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "16 bytes"},
-          {"number": 20, "name": "manifest_number", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""}
+          {"number": 15, "name": "key_metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 16, "name": "first_row_id", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": "Present whenever the manifest has one, 0 included (a v3 table's first data manifest); absent for a manifest whose rows have no ids yet."}
         ]
       },
       "PartitionFieldSummaryEntry": {

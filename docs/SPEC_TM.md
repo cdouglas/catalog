@@ -43,14 +43,14 @@ message InlineTable {
                                     //   identified by `metadata_codec`
   string manifest_prefix      = 6;  // per-table path dictionary: the
                                     //   metadata directory (see below)
-  repeated ManifestFileEntry     manifest_pool  = 7;  // see SPEC_ML.md
-  repeated SnapshotManifestRefs  snapshot_refs  = 8;  // see SPEC_ML.md
   InlineMetadataCodec metadata_codec = 9;  // required, 0 included (see
                                            //   "Inline-TM codecs")
   bytes  conflict_state       = 10; // the conflict encoding's state of the
                                     //   table (SPEC.md "Conflict Encodings")
-  uint32 next_ordinal         = 11; // see SPEC_ML.md
+  repeated ManifestFileEntry     manifest_pool  = 7;  // see SPEC_ML.md
   repeated uint32 pool_ordinals = 12;  // see SPEC_ML.md
+  uint32 next_ordinal         = 11; // see SPEC_ML.md
+  repeated SnapshotManifestRefs  snapshot_refs  = 8;  // see SPEC_ML.md
   repeated SealedBlock sealed_blocks = 13;  // "Sealed snapshot blocks"
 }
 ```
@@ -183,15 +183,15 @@ message UpdateTableInline {
   TableMetadataDelta  ml_delta            = 7;  // optional, with full_metadata
                                                 //   only: manifest updates
                                                 //   (see SPEC_ML.md)
-  bool                pinned              = 8;  // applies only on `version`,
-                                                //   whatever the encoding
-  repeated int64      removed_snapshot_ids = 9; // with head_only: the snapshots
-                                                //   of `version` it drops
   bool                head_only           = 10; // full_metadata holds the head
                                                 //   and only the snapshots
                                                 //   `version` lacks (and its
                                                 //   refs' targets); only on an
                                                 //   inline table
+  repeated int64      removed_snapshot_ids = 9; // with head_only: the snapshots
+                                                //   of `version` it drops
+  bool                pinned              = 8;  // applies only on `version`,
+                                                //   whatever the encoding
   repeated BroughtBack brought_back       = 11; // sealed snapshots it brings
                                                 //   back inline first ("Sealed
                                                 //   snapshot blocks")
@@ -237,12 +237,14 @@ logical change to `TableMetadata`. These correspond to Iceberg's
 
 ```protobuf
 message TableMetadataDelta {
-  repeated TableMetadataUpdate updates = 1;
   int64 last_updated_ms = 2;   // required: the committed last-updated-ms,
                                //   which replay sets
   int64 base_last_sequence_number = 3;  // the writer's base's; absent in a
   int64 base_next_row_id          = 4;  //   delta of manifest updates only;
                                         //   base_next_row_id for v3 only
+  repeated TableMetadataUpdate updates = 1;
+  fixed32 manifest_prefix_digest  = 5;  // CRC32 of the manifest prefix it
+                                        //   names added manifests under
 }
 
 message TableMetadataUpdate {

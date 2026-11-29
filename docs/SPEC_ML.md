@@ -65,18 +65,23 @@ snapshots' references.
 
 ```protobuf
 message InlineTable {
-  // fields 1-6 and 9: see SPEC_TM.md
+  // fields 1-6, 9 and 10: see SPEC_TM.md
   repeated ManifestFileEntry     manifest_pool  = 7;
+  repeated uint32                pool_ordinals  = 12;
+  uint32                         next_ordinal   = 11;
   repeated SnapshotManifestRefs  snapshot_refs  = 8;
 }
 
 message ManifestFileEntry {
+  bytes   manifest_uuid          = 19;  // <manifest_prefix><uuid>-m<number>.avro
+  int64   manifest_number        = 20;  //   (SPEC_TM.md, field 6)
   string  manifest_path          = 1;   // the path whole, unless 19-20 name it
   int64   manifest_length        = 2;
   int32   partition_spec_id      = 3;
   int32   content                = 4;   // 0 = data, 1 = deletes
   int64   sequence_number        = 5;
   int64   min_sequence_number    = 6;
+  bool    no_added_snapshot_id   = 18;  // in a delta: the manifest has none
   fixed64 added_snapshot_id      = 7;
   int32   added_files_count      = 8;   // counts 8-13: omitted when null
   int32   existing_files_count   = 9;   //   or 0, and decode as 0
@@ -85,12 +90,9 @@ message ManifestFileEntry {
   int64   existing_rows_count    = 12;
   int64   deleted_rows_count     = 13;
   repeated PartitionFieldSummaryEntry partitions = 14;
+  bool    no_partitions          = 17;  // partitions is null, not an empty list
   bytes   key_metadata           = 15;
   int64   first_row_id           = 16;  // present whenever set, 0 included
-  bool    no_partitions          = 17;  // partitions is null, not an empty list
-  bool    no_added_snapshot_id   = 18;  // in a delta: the manifest has none
-  bytes   manifest_uuid          = 19;  // <manifest_prefix><uuid>-m<number>.avro
-  int64   manifest_number        = 20;  //   (SPEC_TM.md, field 6)
 }
 
 message PartitionFieldSummaryEntry {

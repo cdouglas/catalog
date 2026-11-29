@@ -15,7 +15,7 @@ none of them. `TestIcebergCoreIssues` asserts each is absent; on stock Iceberg
 1.12.0 C2-C36 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
-Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D26, D29, T1, T2,
+Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D26, D29, D32, T1, T2,
 T4, T5, T7, T8, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
@@ -463,27 +463,6 @@ kept and the 16 `RETENTION` stamps the others did, none of them read, are gone.
 
 **Trigger to revisit:** D30's decision, which changes the same layout; or
 checkpoint bytes of many tables mattering in a measured workload.
-
-### D32. The codecs write some messages in an order catalog.proto does not declare
-
-catalog.proto documents the bytes, and a field's order in it is the order the
-codecs write, but in six messages: `Checkpoint` (`min_reader_version`, 4,
-first), `LogCheckpoint` (`through`, 5, after `log_id`), `InlineTable` (9, 10,
-7, 12, 11, 8, 13), `TableMetadataDelta` (2, 3, 4, then 1, then 5),
-`ManifestFileEntry` (19 and 20 first) and `CompactSummary` (`extra`, 15, after
-16-31); by reading the code, also `UpdateTableInline`'s full update (7, 10,
-9, 8) and `SnapshotPage` (8 after 3). Values, packing and lengths agree (the
-format explorer's `build-check.mjs` over the 18 scenarios and about 22,000
-files the suites write). The explorer's build mode writes declaration order,
-so it cannot reproduce those messages' bytes. Either catalog.proto's
-declarations move to the codecs' order (no byte changes; `CatalogProto` could
-then reject a file whose fields are out of declaration order, keeping the
-schema the exact order of every file), the explorer learns each message's
-order, or the codecs write declaration order (every message's bytes change,
-and with them fixtures and the pages named by their bytes' digests).
-
-**Trigger to revisit:** the format manual's message pages (their dumps show
-the codecs' order).
 
 ### D8. Typed-protobuf encoding for Iceberg structural types (skip JSON serde)
 

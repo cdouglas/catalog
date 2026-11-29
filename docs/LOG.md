@@ -243,6 +243,7 @@ machine's bytes ride in `state` and `intention`.
 message LogCheckpoint {
   int32  min_reader_version         = 1;   // LogEnvelope.SUPPORTED_READER_VERSION, now 2; required, first
   bytes  log_id                     = 2;   // UUIDv7, 16 bytes, minted when the log is created; required
+  bytes  through                    = 5;   // the position it covers ("Positions"); absent on one object
   CommittedTransactions committed   = 3;   // absent when the set is empty with no horizon
   bytes  state                      = 4;   // the state machine's checkpoint; required
 }

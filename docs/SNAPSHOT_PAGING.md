@@ -180,12 +180,13 @@ with only the refs' snapshots.
 ```protobuf
 message SnapshotPage {
   int32  min_reader_version = 1;
-  bytes  log_id             = 2;
-  int64  table_id           = 3;
+  string table_uuid         = 2;
+  int32  table_id           = 3;
+  uint32 table_version      = 8;   // the table's at the record that sealed it
   uint64 block              = 4;   // k: sequence numbers [k·B, (k+1)·B)
   bytes  snapshots          = 5;   // the structural codec's snapshot block, these snapshots only
-  repeated ManifestFileEntry pool = 6;   // the entries the block's lists name, by ordinal
-  repeated ListDelta lists  = 7;   // per snapshot, sequence order
+  repeated ManifestFileEntry pool = 6;   // the entries the block's lists name, each once
+  repeated SnapshotManifestRefs lists = 7;   // per snapshot, the page's order
 }
 ```
 

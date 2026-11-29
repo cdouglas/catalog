@@ -62,13 +62,13 @@ log stores apart from its records.
 
 ```protobuf
 message Checkpoint {
+  // The reader version this checkpoint needs: 2 when it holds a view, else 1
+  // (ProtoCodec SUPPORTED_READER_VERSION, now 2). Written first; required.
+  int32  min_reader_version        = 4;
   // Replay binds a transaction's late-bound ids to these, in log order.
   int32  next_namespace_id         = 2;
   int32  next_table_id             = 3;
   int32  next_view_id              = 7;   // absent until the first view; absent: 1
-  // The reader version this checkpoint needs: 2 when it holds a view, else 1
-  // (ProtoCodec SUPPORTED_READER_VERSION, now 2). Written first; required.
-  int32  min_reader_version        = 4;
   // The catalog's conflict encoding; absent until a record sets one
   // (SetConflictEncoding), and then replay judges by "lamport".
   string conflict_encoding         = 5;

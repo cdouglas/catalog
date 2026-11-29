@@ -413,6 +413,7 @@ final class CatalogProto {
       Set<Integer> seen = new HashSet<>();
       Map<String, String> oneofs = new LinkedHashMap<>();
       Map<Integer, Integer> counts = new LinkedHashMap<>();
+      Field last = null;
       while (pos < end) {
         int tagStart = pos;
         long tag = varint(end, path);
@@ -430,6 +431,20 @@ final class CatalogProto {
                   type,
                   message.reserved.contains(number) ? " (it is reserved)" : ""));
         }
+        // The codecs write a message's fields in the order catalog.proto declares them (a
+        // repeated field's values together), so the file documents the bytes exactly
+        if (last != null && field != last
+            && message.fields.indexOf(field) < message.fields.indexOf(last)) {
+          throw new Violation(String.format(
+              "%s: field %s (#%d) comes after %s (#%d), which %s declares after it",
+              path, field.name, field.number, last.name, last.number, type));
+        }
+        if (field.repeated && field != last && counts.containsKey(number)) {
+          throw new Violation(String.format(
+              "%s: repeated field %s (#%d) appears again after %s", path, field.name,
+              field.number, last.name));
+        }
+        last = field;
         int index = counts.merge(number, 1, Integer::sum) - 1;
         String fieldPath = path + "." + field.name + (field.repeated ? "[" + index + "]" : "");
         if (!field.repeated && !seen.add(number)) {
