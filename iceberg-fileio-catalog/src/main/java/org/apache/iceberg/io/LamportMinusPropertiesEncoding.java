@@ -23,9 +23,9 @@ package org.apache.iceberg.io;
  * that does not touch properties applies on a table whose properties alone changed since its
  * writer read it; any other change is a conflict, as under the Lamport clock.
  *
- * <p>The state is two stamps: the version at which properties last changed, and the version at
- * which anything else did. A change of properties alone moves the first; any other change moves
- * the second (and the first, if it touches properties too).
+ * <p>The state is two stamps, and nothing else: the version at which properties last changed, and
+ * the version at which anything else did. A change of properties alone moves the first; any other
+ * change moves the second (and the first, if it touches properties too).
  */
 final class LamportMinusPropertiesEncoding extends ConcernEncoding {
 
@@ -37,7 +37,7 @@ final class LamportMinusPropertiesEncoding extends ConcernEncoding {
   private static final int REST = 1;
 
   private LamportMinusPropertiesEncoding() {
-    super(2, 1, 0);
+    super(2, 0, 0); // no ref stamps: no witness of its reads a ref
   }
 
   @Override

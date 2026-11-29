@@ -102,7 +102,7 @@ final class ConcernStamps implements EncodingState {
     return partitions[kind.ordinal()][bucket];
   }
 
-  /** The bucket of the ref named {@code ref}. */
+  /** The bucket of the ref named {@code ref}; only for an encoding that keeps ref buckets. */
   int bucket(String ref) {
     return Math.floorMod(ref.hashCode(), refs[0].length);
   }
