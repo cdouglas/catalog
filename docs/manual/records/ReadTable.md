@@ -19,11 +19,13 @@ changes. Without `refs` it is a **read pin**: the table must be at the version r
 ### Fields
 
 <!-- generated: fields ReadTable -->
-| # | Field | Type | catalog.proto says |
-|---:|---|---|---|
-| 1 | `id` | int32 |  |
-| 2 | `version` | int32 | version that was read |
-| 3 | `refs` | repeated string | a read witness, in name order |
+
+|   # | Field     | Type            | catalog.proto says            |
+| --: | --------- | --------------- | ----------------------------- |
+|   1 | `id`      | int32           |                               |
+|   2 | `version` | int32           | version that was read         |
+|   3 | `refs`    | repeated string | a read witness, in name order |
+
 <!-- end generated -->
 
 ProtoCodec writes `id` and `version` always, then one `refs` field per ref, in name order.
@@ -52,6 +54,7 @@ Nothing. The table's version stays where it is, and the encoding observes no cha
 A read witness of `main`, staged on table `ns.t` (id 1) at version 4:
 
 <!-- generated: dump read-witness -->
+
 ```
 offset  bytes                      field                              value
      0  42 0a                      Action.read_table = 8              ReadTable, 10 bytes
@@ -61,11 +64,13 @@ offset  bytes                      field                              value
 ```
 
 12 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:420a080110041a046d61696e)
+
 <!-- end generated -->
 
 A read pin of the same table:
 
 <!-- generated: dump read-pin -->
+
 ```
 offset  bytes                      field                              value
      0  42 04                      Action.read_table = 8              ReadTable, 4 bytes
@@ -74,6 +79,7 @@ offset  bytes                      field                              value
 ```
 
 6 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:420408011004)
+
 <!-- end generated -->
 
 ### Code
@@ -110,29 +116,33 @@ What replay decides for the read witness above when another writer's change land
 cell is a real replay: [ManualFixtures][ManualFixtures]):
 
 <!-- generated: judge read-witness -->
-| Lands first | `lamport` | `lamport-minus-properties` | `concern-vector` | `blind-append` | `partition-vector` | `manifest-window` |
-|---|---|---|---|---|---|---|
-| nothing | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| a property set | `whole: lamport` | ✓ | ✓ | ✓ | ✓ | ✓ |
-| an append to main | `whole: lamport` | `concern: other than properties` | `ref: advanced` | `ref: advanced` | `ref: advanced` | `ref: advanced` |
-| an append to branch `b` | `whole: lamport` | `concern: other than properties` | ✓ | ✓ | ✓ | ✓ |
-| an expiry of main's first snapshot | `whole: lamport` | `concern: other than properties` | ✓ | ✓ | ✓ | ✓ |
-| main rolled back | `whole: lamport` | `concern: other than properties` | `ref: reset` | `ref: reset` | `ref: reset` | `ref: reset` |
-| a column renamed | `whole: lamport` | `concern: other than properties` | `concern: schema` | `concern: schema` | `concern: schema` | `concern: schema` |
+
+| Lands first                        | `lamport`        | `lamport-minus-properties`       | `concern-vector`  | `blind-append`    | `partition-vector` | `manifest-window` |
+| ---------------------------------- | ---------------- | -------------------------------- | ----------------- | ----------------- | ------------------ | ----------------- |
+| nothing                            | ✓                | ✓                                | ✓                 | ✓                 | ✓                  | ✓                 |
+| a property set                     | `whole: lamport` | ✓                                | ✓                 | ✓                 | ✓                  | ✓                 |
+| an append to main                  | `whole: lamport` | `concern: other than properties` | `ref: advanced`   | `ref: advanced`   | `ref: advanced`    | `ref: advanced`   |
+| an append to branch `b`            | `whole: lamport` | `concern: other than properties` | ✓                 | ✓                 | ✓                  | ✓                 |
+| an expiry of main's first snapshot | `whole: lamport` | `concern: other than properties` | ✓                 | ✓                 | ✓                  | ✓                 |
+| main rolled back                   | `whole: lamport` | `concern: other than properties` | `ref: reset`      | `ref: reset`      | `ref: reset`       | `ref: reset`      |
+| a column renamed                   | `whole: lamport` | `concern: other than properties` | `concern: schema` | `concern: schema` | `concern: schema`  | `concern: schema` |
+
 <!-- end generated -->
 
 The same for the read pin, which every encoding holds to the version:
 
 <!-- generated: judge read-pin -->
-| Lands first | `lamport` | `lamport-minus-properties` | `concern-vector` | `blind-append` | `partition-vector` | `manifest-window` |
-|---|---|---|---|---|---|---|
-| nothing | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| a property set | `whole: lamport` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
-| an append to main | `whole: lamport` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
-| an append to branch `b` | `whole: lamport` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
-| an expiry of main's first snapshot | `whole: lamport` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
-| main rolled back | `whole: lamport` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
-| a column renamed | `whole: lamport` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+
+| Lands first                        | `lamport`        | `lamport-minus-properties` | `concern-vector`    | `blind-append`      | `partition-vector`  | `manifest-window`   |
+| ---------------------------------- | ---------------- | -------------------------- | ------------------- | ------------------- | ------------------- | ------------------- |
+| nothing                            | ✓                | ✓                          | ✓                   | ✓                   | ✓                   | ✓                   |
+| a property set                     | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| an append to main                  | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| an append to branch `b`            | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| an expiry of main's first snapshot | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| main rolled back                   | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| a column renamed                   | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+
 <!-- end generated -->
 
 - `lamport` keeps no stamps, so any change fails a read.

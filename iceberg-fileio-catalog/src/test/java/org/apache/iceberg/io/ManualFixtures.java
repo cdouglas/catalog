@@ -106,7 +106,9 @@ class ManualFixtures {
     StringBuilder out = new StringBuilder();
     while (m.find()) {
       String content = block(page, m.group(2).trim());
-      m.appendReplacement(out, Matcher.quoteReplacement(m.group(1) + content + m.group(4)));
+      // a blank line on each side: Obsidian renders a table directly after a comment as text
+      m.appendReplacement(
+          out, Matcher.quoteReplacement(m.group(1) + "\n" + content + "\n" + m.group(4)));
     }
     m.appendTail(out);
     return out.toString();
@@ -133,6 +135,50 @@ class ManualFixtures {
   }
 
   // ============================================================
+  // Tables
+  // ============================================================
+
+  /**
+   * A markdown table with each column padded to its widest cell, as an editor's formatter writes
+   * one, so that a page saved by one keeps its generated tables as they are. {@code align} has a
+   * character a column: {@code r} right-aligned, anything else left. A cell's width is its code
+   * points.
+   */
+  static String table(String align, List<String> header, List<List<String>> rows) {
+    int[] widths = new int[header.size()];
+    for (int c = 0; c < widths.length; c++) {
+      widths[c] = Math.max(3, width(header.get(c)));
+      for (List<String> row : rows) {
+        widths[c] = Math.max(widths[c], width(row.get(c)));
+      }
+    }
+    StringBuilder out = new StringBuilder();
+    line(out, header, widths, align);
+    List<String> rule = new ArrayList<>();
+    for (int c = 0; c < widths.length; c++) {
+      rule.add(align.charAt(c) == 'r' ? "-".repeat(widths[c] - 1) + ":" : "-".repeat(widths[c]));
+    }
+    line(out, rule, widths, align);
+    for (List<String> row : rows) {
+      line(out, row, widths, align);
+    }
+    return out.toString();
+  }
+
+  private static void line(StringBuilder out, List<String> cells, int[] widths, String align) {
+    for (int c = 0; c < cells.size(); c++) {
+      String pad = " ".repeat(widths[c] - width(cells.get(c)));
+      out.append(c == 0 ? "| " : " | ")
+          .append(align.charAt(c) == 'r' ? pad + cells.get(c) : cells.get(c) + pad);
+    }
+    out.append(" |\n");
+  }
+
+  private static int width(String cell) {
+    return cell.codePointCount(0, cell.length());
+  }
+
+  // ============================================================
   // Field tables, from catalog.proto
   // ============================================================
 
@@ -142,8 +188,7 @@ class ManualFixtures {
     if (message == null) {
       throw new IllegalArgumentException("catalog.proto declares no message " + messageName);
     }
-    StringBuilder out = new StringBuilder();
-    out.append("| # | Field | Type | catalog.proto says |\n|---:|---|---|---|\n");
+    List<List<String>> rows = new ArrayList<>();
     for (CatalogProto.Field field : message.fields) {
       String type = (field.repeated && !field.type.startsWith("map<") ? "repeated " : "")
           + field.type + (packed(schema, field) ? " (packed)" : "");
@@ -151,10 +196,10 @@ class ManualFixtures {
         type = type + ", oneof `" + field.oneof + "`";
       }
       String comment = field.comment == null ? "" : field.comment.replaceAll("\\s+", " ").trim();
-      out.append("| ").append(field.number).append(" | `").append(field.name).append("` | ")
-          .append(type).append(" | ").append(comment.replace("|", "\\|")).append(" |\n");
+      rows.add(List.of(Integer.toString(field.number), "`" + field.name + "`", type,
+          comment.replace("|", "\\|")));
     }
-    return out.toString();
+    return table("rlll", List.of("#", "Field", "Type", "catalog.proto says"), rows);
   }
 
   private static final java.util.Set<String> NUMERIC = java.util.Set.of("int32", "int64",
@@ -486,25 +531,25 @@ class ManualFixtures {
         ? List.of("namespace-by-name", "namespace-by-version")
         : LocalCatalogMode.ENCODINGS;
     Map<String, Consumer<LogCatalog>> changes = namespace ? NAMESPACE_CHANGES : TABLE_CHANGES;
-    StringBuilder out = new StringBuilder("| Lands first |");
+    List<String> header = new ArrayList<>(List.of("Lands first"));
     for (String column : columns) {
-      out.append(" ").append(namespace ? (column.endsWith("name") ? "`name`" : "`namespace`")
-          : "`" + column + "`").append(" |");
+      header.add(namespace ? (column.endsWith("name") ? "`name`" : "`namespace`")
+          : "`" + column + "`");
     }
-    out.append("\n|---|").append("---|".repeat(columns.size())).append('\n');
+    List<List<String>> rows = new ArrayList<>();
     for (Map.Entry<String, Consumer<LogCatalog>> change : changes.entrySet()) {
-      out.append("| ").append(change.getKey()).append(" |");
+      List<String> row = new ArrayList<>(List.of(change.getKey()));
       for (String column : columns) {
         Staged staged = namespace
             ? EXAMPLES.get(column).apply(ManifestWindowEncoding.NAME)
             : EXAMPLES.get(example).apply(column);
         change.getValue().accept(staged.other(namespace ? ManifestWindowEncoding.NAME : column));
         String verdict = staged.verdict();
-        out.append(" ").append(verdict == null ? "✓" : "`" + verdict + "`").append(" |");
+        row.add(verdict == null ? "✓" : "`" + verdict + "`");
       }
-      out.append('\n');
+      rows.add(row);
     }
-    return out.toString();
+    return table("l".repeat(header.size()), header, rows);
   }
 
   // ============================================================
@@ -559,22 +604,19 @@ class ManualFixtures {
   }
 
   static String layout() {
-    StringBuilder out = new StringBuilder();
-    out.append("| Encoding | Stamps | Concerns | Ref kinds × buckets | Partition kinds × buckets "
-        + "| Bytes, every stamp below 128 | Bytes, below 16,384 |\n");
-    out.append("|---|---:|---:|---|---|---:|---:|\n");
+    List<List<String>> rows = new ArrayList<>();
     for (String encoding : LocalCatalogMode.ENCODINGS) {
       Dimensions d = new Dimensions(encoding);
-      out.append("| `").append(encoding).append("` | ").append(d.total()).append(" | ")
-          .append(d.concerns).append(" | ")
-          .append(d.refBuckets == 0 ? "none"
-              : ConcernStamps.Ref.values().length + " × " + d.refBuckets)
-          .append(" | ")
-          .append(d.partitionBuckets == 0 ? "none"
-              : ConcernStamps.Partition.values().length + " × " + d.partitionBuckets)
-          .append(" | ").append(2 * d.total()).append(" | ").append(3 * d.total())
-          .append(" |\n");
+      rows.add(List.of("`" + encoding + "`", Integer.toString(d.total()),
+          Integer.toString(d.concerns),
+          d.refBuckets == 0 ? "none" : ConcernStamps.Ref.values().length + " × " + d.refBuckets,
+          d.partitionBuckets == 0 ? "none"
+              : ConcernStamps.Partition.values().length + " × " + d.partitionBuckets,
+          Integer.toString(2 * d.total()), Integer.toString(3 * d.total())));
     }
+    StringBuilder out = new StringBuilder(table("lrrllrr", List.of("Encoding", "Stamps",
+        "Concerns", "Ref kinds × buckets", "Partition kinds × buckets",
+        "Bytes, every stamp below 128", "Bytes, below 16,384"), rows));
     Dimensions widest = new Dimensions(BlindAppendEncoding.NAME);
     out.append("\nThe order of the stamps, `").append(BlindAppendEncoding.NAME)
         .append("`'s (the others keep a prefix of it, but `lamport-minus-properties`, "
@@ -603,32 +645,31 @@ class ManualFixtures {
   }
 
   static String buckets() {
-    StringBuilder out = new StringBuilder();
     ConcernStamps refs = (ConcernStamps) ConflictEncodings.byName(ConcernVectorEncoding.NAME)
         .stateCodec().empty();
-    out.append("| Ref | `String.hashCode` | Bucket of ").append(refs.refBuckets())
-        .append(" |\n|---|---:|---:|\n");
+    List<List<String>> refRows = new ArrayList<>();
     for (String ref : List.of("main", "b", "audit", "wap", "release-2026.11", "été")) {
-      out.append("| `").append(ref).append("` | ").append(ref.hashCode()).append(" | ")
-          .append(refs.bucket(ref)).append(" |\n");
+      refRows.add(List.of("`" + ref + "`", Integer.toString(ref.hashCode()),
+          Integer.toString(refs.bucket(ref))));
     }
     int buckets = BlindAppendEncoding.PARTITION_BUCKETS;
-    out.append("\n| Partition | Spec id | Values, serialized | Hash | Bucket of ").append(buckets)
-        .append(" |\n|---|---:|---|---:|---:|\n");
-    partition(out, "unpartitioned", 0, List.of(), buckets);
-    partition(out, "`category = 'books'`", 1,
+    List<List<String>> rows = new ArrayList<>();
+    partition(rows, "unpartitioned", 0, List.of(), buckets);
+    partition(rows, "`category = 'books'`", 1,
         List.of(Conversions.toByteBuffer(Types.StringType.get(), "books")), buckets);
-    partition(out, "`id_bucket = 7`", 2,
+    partition(rows, "`id_bucket = 7`", 2,
         List.of(Conversions.toByteBuffer(Types.IntegerType.get(), 7)), buckets);
-    partition(out, "`ts_day = 2026-01-01`", 3,
+    partition(rows, "`ts_day = 2026-01-01`", 3,
         List.of(Conversions.toByteBuffer(Types.DateType.get(), 20454)), buckets);
-    partition(out, "`category = 'books'`, `id_bucket = 7`", 4,
+    partition(rows, "`category = 'books'`, `id_bucket = 7`", 4,
         List.of(Conversions.toByteBuffer(Types.StringType.get(), "books"),
             Conversions.toByteBuffer(Types.IntegerType.get(), 7)), buckets);
-    return out.toString();
+    return table("lrr", List.of("Ref", "`String.hashCode`", "Bucket of " + refs.refBuckets()),
+        refRows) + "\n" + table("lrlrr", List.of("Partition", "Spec id", "Values, serialized",
+            "Hash", "Bucket of " + buckets), rows);
   }
 
-  private static void partition(StringBuilder out, String name, int specId,
+  private static void partition(List<List<String>> rows, String name, int specId,
       List<ByteBuffer> values, int buckets) {
     int hash = Integer.hashCode(specId);
     List<String> serialized = new ArrayList<>();
@@ -642,9 +683,9 @@ class ManualFixtures {
     if (bucket != Math.floorMod(hash, buckets)) {
       throw new IllegalStateException("The manual's partition hash is not PartitionKey's");
     }
-    out.append("| ").append(name).append(" | ").append(specId).append(" | ")
-        .append(serialized.isEmpty() ? "none" : String.join(", ", serialized)).append(" | ")
-        .append(hash).append(" | ").append(bucket).append(" |\n");
+    rows.add(List.of(name, Integer.toString(specId),
+        serialized.isEmpty() ? "none" : String.join(", ", serialized), Integer.toString(hash),
+        Integer.toString(bucket)));
   }
 
   /** The stamps of {@link #tableSetup}'s table under {@code encoding}, and their bytes. */
@@ -660,16 +701,15 @@ class ManualFixtures {
     out.append("`ns.t` at version ").append(state.tableVersion(table)).append(" under `")
         .append(encoding).append("`: ").append(bytes.length).append(" bytes, ")
         .append(d.total()).append(" stamps, these not 0:\n\n");
-    out.append("| Stamp | What | Version |\n|---:|---|---:|\n");
+    List<List<String>> rows = new ArrayList<>();
     int[] at = {0};
     for (int index = 0; at[0] < bytes.length; index++) {
       varint(bytes, at); // the tag, 0x08
       long version = varint(bytes, at);
       if (version != 0) {
-        out.append("| ").append(index).append(" | ").append(d.name(encoding, index)).append(" | ")
-            .append(version).append(" |\n");
+        rows.add(List.of(Integer.toString(index), d.name(encoding, index), Long.toString(version)));
       }
     }
-    return out.toString();
+    return out.append(table("rlr", List.of("Stamp", "What", "Version"), rows)).toString();
   }
 }

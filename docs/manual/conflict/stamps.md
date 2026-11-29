@@ -23,14 +23,15 @@ that fails once fails on every later version (S2).
 ## Layout
 
 <!-- generated: layout -->
-| Encoding | Stamps | Concerns | Ref kinds × buckets | Partition kinds × buckets | Bytes, every stamp below 128 | Bytes, below 16,384 |
-|---|---:|---:|---|---|---:|---:|
-| `lamport` | 0 | 0 | none | none | 0 | 0 |
-| `lamport-minus-properties` | 6 | 2 | 4 × 1 | none | 12 | 18 |
-| `concern-vector` | 71 | 7 | 4 × 16 | none | 142 | 213 |
-| `blind-append` | 263 | 7 | 4 × 16 | 3 × 64 | 526 | 789 |
-| `partition-vector` | 263 | 7 | 4 × 16 | 3 × 64 | 526 | 789 |
-| `manifest-window` | 71 | 7 | 4 × 16 | none | 142 | 213 |
+
+| Encoding                   | Stamps | Concerns | Ref kinds × buckets | Partition kinds × buckets | Bytes, every stamp below 128 | Bytes, below 16,384 |
+| -------------------------- | -----: | -------: | ------------------- | ------------------------- | ---------------------------: | ------------------: |
+| `lamport`                  |      0 |        0 | none                | none                      |                            0 |                   0 |
+| `lamport-minus-properties` |      6 |        2 | 4 × 1               | none                      |                           12 |                  18 |
+| `concern-vector`           |     71 |        7 | 4 × 16              | none                      |                          142 |                 213 |
+| `blind-append`             |    263 |        7 | 4 × 16              | 3 × 64                    |                          526 |                 789 |
+| `partition-vector`         |    263 |        7 | 4 × 16              | 3 × 64                    |                          526 |                 789 |
+| `manifest-window`          |     71 |        7 | 4 × 16              | none                      |                          142 |                 213 |
 
 The order of the stamps, `blind-append`'s (the others keep a prefix of it, but `lamport-minus-properties`, whose two concerns are its own):
 
@@ -44,6 +45,7 @@ The order of the stamps, `blind-append`'s (the others keep a prefix of it, but `
 135-198  partition DATA_ADDED (data files added), buckets 0-63
 199-262  partition DATA_REMOVED (data files removed), buckets 0-63
 ```
+
 <!-- end generated -->
 
 `lamport-minus-properties` keeps two concerns of its own (properties, and everything else) and
@@ -68,22 +70,24 @@ bounds differ, or include a null or NaN) are in every bucket; so are the delete 
 unpartitioned spec. An unpartitioned spec's data files are in the bucket of its spec id.
 
 <!-- generated: buckets -->
-| Ref | `String.hashCode` | Bucket of 16 |
-|---|---:|---:|
-| `main` | 3343801 | 9 |
-| `b` | 98 | 2 |
-| `audit` | 93166555 | 11 |
-| `wap` | 117478 | 6 |
-| `release-2026.11` | 1535580870 | 6 |
-| `été` | 227742 | 14 |
 
-| Partition | Spec id | Values, serialized | Hash | Bucket of 64 |
-|---|---:|---|---:|---:|
-| unpartitioned | 0 | none | 0 | 0 |
-| `category = 'books'` | 1 | `62 6f 6f 6b 73` | 138131944 | 40 |
-| `id_bucket = 7` | 2 | `07 00 00 00` | 923590 | 6 |
-| `ts_day = 2026-01-01` | 3 | `e6 4f 00 00` | 926037 | 21 |
-| `category = 'books'`, `id_bucket = 7` | 4 | `62 6f 6f 6b 73`, `07 00 00 00` | -11950621 | 35 |
+| Ref               | `String.hashCode` | Bucket of 16 |
+| ----------------- | ----------------: | -----------: |
+| `main`            |           3343801 |            9 |
+| `b`               |                98 |            2 |
+| `audit`           |          93166555 |           11 |
+| `wap`             |            117478 |            6 |
+| `release-2026.11` |        1535580870 |            6 |
+| `été`             |            227742 |           14 |
+
+| Partition                             | Spec id | Values, serialized              |      Hash | Bucket of 64 |
+| ------------------------------------- | ------: | ------------------------------- | --------: | -----------: |
+| unpartitioned                         |       0 | none                            |         0 |            0 |
+| `category = 'books'`                  |       1 | `62 6f 6f 6b 73`                | 138131944 |           40 |
+| `id_bucket = 7`                       |       2 | `07 00 00 00`                   |    923590 |            6 |
+| `ts_day = 2026-01-01`                 |       3 | `e6 4f 00 00`                   |    926037 |           21 |
+| `category = 'books'`, `id_bucket = 7` |       4 | `62 6f 6f 6b 73`, `07 00 00 00` | -11950621 |           35 |
+
 <!-- end generated -->
 
 ## Example
@@ -92,22 +96,26 @@ Table `ns.t` after its create (version 1), two appends to main (2 and 3), and br
 on main's head (4):
 
 <!-- generated: stamps concern-vector -->
+
 `ns.t` at version 4 under `concern-vector`: 142 bytes, 71 stamps, these not 0:
 
-| Stamp | What | Version |
-|---:|---|---:|
-| 16 | ref ADVANCE, bucket 9 | 3 |
-| 25 | ref RESET, bucket 2 | 4 |
+| Stamp | What                  | Version |
+| ----: | --------------------- | ------: |
+|    16 | ref ADVANCE, bucket 9 |       3 |
+|    25 | ref RESET, bucket 2   |       4 |
+
 <!-- end generated -->
 
 <!-- generated: stamps blind-append -->
+
 `ns.t` at version 4 under `blind-append`: 526 bytes, 263 stamps, these not 0:
 
-| Stamp | What | Version |
-|---:|---|---:|
-| 16 | ref ADVANCE, bucket 9 | 3 |
-| 25 | ref RESET, bucket 2 | 4 |
-| 135 | partition DATA_ADDED, bucket 0 | 3 |
+| Stamp | What                           | Version |
+| ----: | ------------------------------ | ------: |
+|    16 | ref ADVANCE, bucket 9          |       3 |
+|    25 | ref RESET, bucket 2            |       4 |
+|   135 | partition DATA_ADDED, bucket 0 |       3 |
+
 <!-- end generated -->
 
 The appends advanced `main` (bucket 9) at 3, the latest; creating `b` reset bucket 2 at 4; under

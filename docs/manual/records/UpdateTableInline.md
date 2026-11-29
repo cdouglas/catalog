@@ -20,20 +20,22 @@ the catalog. Every commit to an inline table through Iceberg's API is one of the
 ### Fields
 
 <!-- generated: fields UpdateTableInline -->
-| # | Field | Type | catalog.proto says |
-|---:|---|---|---|
-| 1 | `id` | int32 |  |
-| 2 | `version` | int32 | must match current |
-| 3 | `delta` | TableMetadataDelta, oneof `payload` | structured metadata changes |
-| 4 | `full_metadata` | bytes, oneof `payload` | encoded TableMetadata; see full_metadata_codec |
-| 5 | `metadata_location` | string, oneof `payload` | pointer fallback (eviction) |
-| 6 | `full_metadata_codec` | InlineMetadataCodec | Codec for `full_metadata`. Only meaningful when the oneof is set to full_metadata; ignored otherwise. |
-| 7 | `ml_delta` | TableMetadataDelta | Optional, with full_metadata only: manifest updates for the lists of the inline-ML snapshots the commit adds, and of any inline snapshot the table holds no list for (Bug 62), so they land with the metadata. |
-| 8 | `pinned` | bool | True when the update applies only on the version it names, whatever the catalog's conflict encoding: a table a catalog transaction writes, which must be at the version the transaction first read (errata D12), or an update Iceberg commits once (a schema or spec update, a ref change through manageSnapshots). Absent: a delta may apply on a later version if the encoding admits it there, finalized where it lands (SPEC_TM.md "Late-bound fields"). |
-| 9 | `removed_snapshot_ids` | repeated int64 (packed) | With head_only: the ids of the snapshots of the version the update read that it drops. |
-| 10 | `head_only` | bool | With full_metadata on an inline table: full_metadata holds the table's head with only the snapshots the version it read lacks, and the ones its refs target. Replay keeps that version's other snapshots, minus removed_snapshot_ids, in their order, and appends the new ones (SNAPSHOT_PAGING.md step 1), never building the whole table from the record. Absent, full_metadata holds the whole table (as on a pointer table returning to inline storage), which replaces the table's. |
-| 11 | `brought_back` | repeated BroughtBack | Sealed snapshots it brings back inline first, each with its proof |
-| 12 | `imported_blocks` | repeated SealedBlock | With full_metadata on a pointer table (re-inlining), the blocks of its history its writer put as import pages before sending it: replay installs them as sealed, on the writer's word, and reads no page (SNAPSHOT_PAGING.md, "Re-inlining") |
+
+|   # | Field                  | Type                                | catalog.proto says                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --: | ---------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|   1 | `id`                   | int32                               |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+|   2 | `version`              | int32                               | must match current                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+|   3 | `delta`                | TableMetadataDelta, oneof `payload` | structured metadata changes                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+|   4 | `full_metadata`        | bytes, oneof `payload`              | encoded TableMetadata; see full_metadata_codec                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+|   5 | `metadata_location`    | string, oneof `payload`             | pointer fallback (eviction)                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+|   6 | `full_metadata_codec`  | InlineMetadataCodec                 | Codec for `full_metadata`. Only meaningful when the oneof is set to full_metadata; ignored otherwise.                                                                                                                                                                                                                                                                                                                                                                                    |
+|   7 | `ml_delta`             | TableMetadataDelta                  | Optional, with full_metadata only: manifest updates for the lists of the inline-ML snapshots the commit adds, and of any inline snapshot the table holds no list for (Bug 62), so they land with the metadata.                                                                                                                                                                                                                                                                           |
+|   8 | `pinned`               | bool                                | True when the update applies only on the version it names, whatever the catalog's conflict encoding: a table a catalog transaction writes, which must be at the version the transaction first read (errata D12), or an update Iceberg commits once (a schema or spec update, a ref change through manageSnapshots). Absent: a delta may apply on a later version if the encoding admits it there, finalized where it lands (SPEC_TM.md "Late-bound fields").                             |
+|   9 | `removed_snapshot_ids` | repeated int64 (packed)             | With head_only: the ids of the snapshots of the version the update read that it drops.                                                                                                                                                                                                                                                                                                                                                                                                   |
+|  10 | `head_only`            | bool                                | With full_metadata on an inline table: full_metadata holds the table's head with only the snapshots the version it read lacks, and the ones its refs target. Replay keeps that version's other snapshots, minus removed_snapshot_ids, in their order, and appends the new ones (SNAPSHOT_PAGING.md step 1), never building the whole table from the record. Absent, full_metadata holds the whole table (as on a pointer table returning to inline storage), which replaces the table's. |
+|  11 | `brought_back`         | repeated BroughtBack                | Sealed snapshots it brings back inline first, each with its proof                                                                                                                                                                                                                                                                                                                                                                                                                        |
+|  12 | `imported_blocks`      | repeated SealedBlock                | With full_metadata on a pointer table (re-inlining), the blocks of its history its writer put as import pages before sending it: replay installs them as sealed, on the writer's word, and reads no page (SNAPSHOT_PAGING.md, "Re-inlining")                                                                                                                                                                                                                                             |
+
 <!-- end generated -->
 
 ProtoCodec writes `id`, `version` and the payload's field, then the payload's companions
@@ -87,6 +89,7 @@ apply(u, S)
 A property set (`retention` = `7d`), staged as a delta on `ns.t` (id 1) at version 4:
 
 <!-- generated: dump property-delta -->
+
 ```
 offset  bytes                      field                              value
      0  4a 22                      Action.update_table_inline = 9     UpdateTableInline, 34 bytes
@@ -100,6 +103,7 @@ offset  bytes                      field                              value
 ```
 
 36 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:4a22080110041a1c1080d0eab6b7330a1352110a0f0a09726574656e74696f6e12023764)
+
 <!-- end generated -->
 
 ### Code
@@ -144,15 +148,17 @@ What replay decides for the property set above when another writer's change land
 cell is a real replay):
 
 <!-- generated: judge property-delta -->
-| Lands first | `lamport` | `lamport-minus-properties` | `concern-vector` | `blind-append` | `partition-vector` | `manifest-window` |
-|---|---|---|---|---|---|---|
-| nothing | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| a property set | `whole: lamport` | `whole: touches properties` | `concern: properties` | `concern: properties` | `concern: properties` | `concern: properties` |
-| an append to main | `whole: lamport` | `whole: touches properties` | ✓ | ✓ | ✓ | ✓ |
-| an append to branch `b` | `whole: lamport` | `whole: touches properties` | ✓ | ✓ | ✓ | ✓ |
-| an expiry of main's first snapshot | `whole: lamport` | `whole: touches properties` | ✓ | ✓ | ✓ | ✓ |
-| main rolled back | `whole: lamport` | `whole: touches properties` | ✓ | ✓ | ✓ | ✓ |
-| a column renamed | `whole: lamport` | `whole: touches properties` | ✓ | ✓ | ✓ | ✓ |
+
+| Lands first                        | `lamport`        | `lamport-minus-properties`  | `concern-vector`      | `blind-append`        | `partition-vector`    | `manifest-window`     |
+| ---------------------------------- | ---------------- | --------------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
+| nothing                            | ✓                | ✓                           | ✓                     | ✓                     | ✓                     | ✓                     |
+| a property set                     | `whole: lamport` | `whole: touches properties` | `concern: properties` | `concern: properties` | `concern: properties` | `concern: properties` |
+| an append to main                  | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an append to branch `b`            | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an expiry of main's first snapshot | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| main rolled back                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| a column renamed                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+
 <!-- end generated -->
 
 ### Snapshot paging

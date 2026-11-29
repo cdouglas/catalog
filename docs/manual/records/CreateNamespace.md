@@ -19,14 +19,16 @@ version as read (`parent_version`), or its removals as read and the name free (`
 ### Fields
 
 <!-- generated: fields CreateNamespace -->
-| # | Field | Type | catalog.proto says |
-|---:|---|---|---|
-| 1 | `id` | int32 | late-bound (negative); 0, the root, is rejected |
-| 2 | `version` | int32 | the new namespace's version (1) |
-| 3 | `parent_id` | int32 | 0 = root; negative if created in this transaction |
-| 4 | `parent_version` | int32, oneof `parent_condition` | must match; -1 if the parent is late-bound |
-| 6 | `parent_removals` | int32, oneof `parent_condition` | must match, and the name free; -1 if late-bound |
-| 5 | `name` | string |  |
+
+|   # | Field             | Type                            | catalog.proto says                                |
+| --: | ----------------- | ------------------------------- | ------------------------------------------------- |
+|   1 | `id`              | int32                           | late-bound (negative); 0, the root, is rejected   |
+|   2 | `version`         | int32                           | the new namespace's version (1)                   |
+|   3 | `parent_id`       | int32                           | 0 = root; negative if created in this transaction |
+|   4 | `parent_version`  | int32, oneof `parent_condition` | must match; -1 if the parent is late-bound        |
+|   6 | `parent_removals` | int32, oneof `parent_condition` | must match, and the name free; -1 if late-bound   |
+|   5 | `name`            | string                          |                                                   |
+
 <!-- end generated -->
 
 ProtoCodec writes every field, zeros included, in the order catalog.proto declares them, so the
@@ -68,6 +70,7 @@ apply(c, S)
 `ns.new` created by name, under `ns` (id 1), which had freed no name:
 
 <!-- generated: dump namespace-by-name -->
+
 ```
 offset  bytes                      field                              value
      0  0a 11                      Action.create_namespace = 1        CreateNamespace, 17 bytes
@@ -79,6 +82,7 @@ offset  bytes                      field                              value
 ```
 
 19 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:0a1108ffffffff0f1001180130002a036e6577)
+
 <!-- end generated -->
 
 ### Code
@@ -110,14 +114,16 @@ report a rejection as a definite failure.
 What replay decides when another writer's change lands first (each cell a real replay):
 
 <!-- generated: judge namespace -->
-| Lands first | `name` | `namespace` |
-|---|---|---|
-| nothing | ✓ | ✓ |
-| a property of `ns` set | ✓ | `precondition: CreateNamespaceAction` |
-| `ns.other` created | ✓ | `precondition: CreateNamespaceAction` |
-| table `ns.u` created | ✓ | `precondition: CreateNamespaceAction` |
-| `ns.old` dropped | `name: a name freed since` | `precondition: CreateNamespaceAction` |
-| `ns.new` created | `name: taken` | `precondition: CreateNamespaceAction` |
+
+| Lands first            | `name`                     | `namespace`                           |
+| ---------------------- | -------------------------- | ------------------------------------- |
+| nothing                | ✓                          | ✓                                     |
+| a property of `ns` set | ✓                          | `precondition: CreateNamespaceAction` |
+| `ns.other` created     | ✓                          | `precondition: CreateNamespaceAction` |
+| table `ns.u` created   | ✓                          | `precondition: CreateNamespaceAction` |
+| `ns.old` dropped       | `name: a name freed since` | `precondition: CreateNamespaceAction` |
+| `ns.new` created       | `name: taken`              | `precondition: CreateNamespaceAction` |
+
 <!-- end generated -->
 
 A writer whose create was rejected reads again and retries, up to 5 times, waiting as the commit

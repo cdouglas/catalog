@@ -105,7 +105,9 @@ stages, encoded by `ProtoCodec`), `judge <example>` (replay's verdicts after oth
 changes), and `layout`, `buckets` and `stamps <encoding>` (the conflict encodings' state).
 [`ManualFixtures`][ManualFixtures] computes them, and [`TestManual`][TestManual], in every
 `mvn test`, fails when a block is stale, a code reference names a class or member its file does
-not declare, or a link names a file that does not exist. After a change to the format:
+not declare, or a link names a file that does not exist. A block's tables come column-aligned, as
+an editor's table formatter writes them, and the check ignores the spacing of a table's cells, so
+a page saved from an editor (Obsidian, VS Code) stays current. After a change to the format:
 
 ```bash
 # From fileio-catalog/

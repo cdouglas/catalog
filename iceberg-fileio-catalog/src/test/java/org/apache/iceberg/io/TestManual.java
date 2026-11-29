@@ -60,14 +60,62 @@ class TestManual {
     return defined;
   }
 
+  /**
+   * A page's blocks hold what {@link ManualFixtures} computes now, whatever an editor did to their
+   * tables' spacing: an editor that formats tables pads cells and delimiter rows otherwise.
+   */
   @Test
   void generatedBlocksAreCurrent() throws IOException {
     for (Path page : ManualFixtures.pages()) {
       String text = Files.readString(page);
-      assertThat(ManualFixtures.fill(page, text))
+      assertThat(tablesNormalized(ManualFixtures.fill(page, text)))
           .as("%s is stale: mvn test -Dtest=ManualFixtures -Dmanual.regenerate=true", page)
-          .isEqualTo(text);
+          .isEqualTo(tablesNormalized(text));
     }
+  }
+
+  @Test
+  void aReformattedTableIsNotStale() {
+    String generated = ManualFixtures.table("rl", List.of("#", "Field"),
+        List.of(List.of("1", "`id`"), List.of("12", "`a \\| b`")));
+    assertThat(generated).isEqualTo(
+        "|   # | Field    |\n| --: | -------- |\n|   1 | `id`     |\n|  12 | `a \\| b` |\n");
+    String reformatted = "|#|Field|\n|---:|:---|\n| 1 | `id` |\n|12|`a \\| b`|\n";
+    assertThat(tablesNormalized(reformatted)).isEqualTo(tablesNormalized(generated));
+    assertThat(tablesNormalized("|#|Field|\n|---:|---|\n| 1 | `ip` |\n"))
+        .isNotEqualTo(tablesNormalized(generated));
+  }
+
+  private static final Pattern CELL_SEPARATOR = Pattern.compile("(?<!\\\\)\\|");
+  private static final Pattern RULE_CELL = Pattern.compile(":?-+:?");
+
+  /**
+   * {@code text} with every table row's cells trimmed and each delimiter cell reduced to its
+   * alignment ({@code ---}, {@code --:}; a left colon counts as no colon), and trailing spaces
+   * gone.
+   */
+  static String tablesNormalized(String text) {
+    StringBuilder out = new StringBuilder();
+    for (String line : text.split("\n", -1)) {
+      String trimmed = line.strip();
+      if (trimmed.length() > 1 && trimmed.startsWith("|") && trimmed.endsWith("|")) {
+        String[] cells = CELL_SEPARATOR.split(trimmed.substring(1, trimmed.length() - 1), -1);
+        boolean rule = true;
+        for (String cell : cells) {
+          rule &= RULE_CELL.matcher(cell.strip()).matches();
+        }
+        StringBuilder row = new StringBuilder("|");
+        for (String cell : cells) {
+          String c = cell.strip();
+          row.append(' ').append(rule ? (c.endsWith(":") ? "--:" : "---") : c).append(" |");
+        }
+        out.append(row);
+      } else {
+        out.append(line.stripTrailing());
+      }
+      out.append('\n');
+    }
+    return out.toString();
   }
 
   @Test
