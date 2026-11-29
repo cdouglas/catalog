@@ -499,7 +499,6 @@ provider stores no pages; the runtime then never pages. `PageStore` has
 
 ```protobuf
 message CommittedTransactions {
-  reserved 1, 2;                               // max_timestamp_ms, packed_entries: one blob before
   fixed64 highest_dropped_timestamp_ms = 3;    // H, as now
   fixed64 floor_ms                     = 4;    // F; absent: H
   repeated CommittedPageRef pages      = 5;    // (H, F], oldest first

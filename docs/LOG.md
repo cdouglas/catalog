@@ -268,7 +268,6 @@ message PageOut {                          // COMMITTED_PAGING.md "Paging out: t
 }
 
 message CommittedTransactions {
-  reserved 1, 2;                               // the one-blob set of reader version 1
   // GC horizon: the largest timestamp of any id a GC record dropped.
   // 0 (absent) until the first drop; ids at or below it are UNKNOWN.
   fixed64 highest_dropped_timestamp_ms = 3;

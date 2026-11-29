@@ -85,8 +85,6 @@ option java_outer_classname = "CatalogProto";
 // log.proto LogCheckpoint), which also carries the catalog's identity (its
 // log_id) and the committed transactions.
 message Checkpoint {
-  reserved 1, 20;                   // were catalog_uuid and committed_transactions
-
   // ID allocation state: replay binds a transaction's late-bound ids to
   // these, in log order (see CreateNamespace).
   int32 next_namespace_id = 2;
@@ -285,7 +283,6 @@ message SnapshotPage {
 // A transaction's actions, the `intention` of a log record (intentlog-core's
 // log.proto LogRecord), which also carries the transaction's id.
 message Intention {
-  reserved 1, 2;                    // were transaction_id and `sealed`
   repeated Action actions = 3;
 }
 
@@ -525,7 +522,6 @@ message UpdateTableInline {
     TableMetadataDelta delta = 3;   // structured metadata changes
     bytes  full_metadata     = 4;   // encoded TableMetadata; see full_metadata_codec
   }
-  reserved 5;                       // was metadata_location, which no writer sent
   // Codec for `full_metadata`. Only meaningful when the oneof is set to
   // full_metadata; ignored otherwise.
   InlineMetadataCodec full_metadata_codec = 6;

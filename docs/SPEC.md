@@ -62,7 +62,6 @@ log stores apart from its records.
 
 ```protobuf
 message Checkpoint {
-  reserved 1, 20;                         // were catalog_uuid and committed_transactions
   // Replay binds a transaction's late-bound ids to these, in log order.
   int32  next_namespace_id         = 2;
   int32  next_table_id             = 3;
@@ -167,7 +166,6 @@ in one record, whose `id` is the transaction id.
 
 ```protobuf
 message Intention {
-  reserved 1, 2;                         // were transaction_id and `sealed`
   repeated Action actions        = 3;
 }
 
@@ -1046,10 +1044,9 @@ that falls out of these rules.
 ## Schema Evolution
 
 Protobuf's forward and backward compatibility applies: new field numbers
-can be added without breaking old readers, and removed fields leave their
-numbers reserved (`Intention` reserves 1 and 2, the former transaction id
-and `sealed`; `Checkpoint` reserves 1 and 20, the former catalog UUID and
-committed set, now the envelope's).
+can be added without breaking old readers. The format has never been
+deployed, so a removed field's number is not reserved, and some numbers are
+unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2).
 
 - Unknown fields are silently skipped during decode (`ProtoCodec.skipField`,
   for wire types 0, 1, 2 and 5); an unknown wire type throws, failing the

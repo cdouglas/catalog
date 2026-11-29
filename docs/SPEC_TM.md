@@ -178,7 +178,6 @@ message UpdateTableInline {
     TableMetadataDelta delta             = 3;  //   UpdateTableLocation
     bytes              full_metadata     = 4;  // codec-encoded TableMetadata
   }
-  reserved 5;
   InlineMetadataCodec full_metadata_codec = 6;  // required with full_metadata,
                                                 //   0 (gzip) included; absent otherwise
   TableMetadataDelta  ml_delta            = 7;  // optional, with full_metadata

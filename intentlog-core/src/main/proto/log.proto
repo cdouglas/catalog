@@ -74,9 +74,6 @@ message LogCheckpoint {
 // copies each block's bytes. The ids in (H, F] are in pages, immutable objects
 // apart from the log (CommittedPage), which the set names by reference.
 message CommittedTransactions {
-  // max_timestamp_ms and packed_entries: the set as one blob (reader version 1).
-  reserved 1, 2;
-
   // GC horizon H: the largest timestamp_ms of any UUIDv7 that has been
   // dropped from this set by a GC record. 0 (absent) means no GC has happened
   // yet. Queries for UUIDs whose timestamp_ms <= this value are UNKNOWN: the
