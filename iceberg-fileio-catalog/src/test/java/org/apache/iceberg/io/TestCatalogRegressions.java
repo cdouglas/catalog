@@ -5822,7 +5822,9 @@ public class TestCatalogRegressions {
     @EnumSource(names = {"APPEND_ML", "CAS_ML", "COMPACT_ML"})
     void anExpiryBesideCommitsLeavesNoManifestNoListNames(LocalCatalogMode mode) {
       InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
-      LogCatalog catalog = mode.catalog(io, "mem:///w", "c", Map.of());
+      // Unpaged whatever the suite's paging: the test counts every snapshot's list inline
+      LogCatalog catalog = mode.catalog(io, "mem:///w", "c",
+          Map.of(LogCatalogProperties.SNAPSHOT_BLOCK, "0"));
       catalog.createNamespace(Namespace.of("ns"));
       Table table = catalog.createTable(id, intSchema);
       table.newFastAppend().appendFile(file("f1")).commit();
@@ -6987,10 +6989,15 @@ public class TestCatalogRegressions {
     /** The segments' blocks: each update below fits in one, and the transactions' records don't. */
     private static final int BLOCK = 8192;
 
-    /** A catalog in {@code mode} (an AZLOG one) whose log's segments take blocks of {@code bytes}. */
+    /**
+     * A catalog in {@code mode} (an AZLOG one) whose log's segments take blocks of {@code bytes}.
+     * Unpaged whatever the suite's paging: at a window of 0, the commit a test races a transaction
+     * with seals the snapshot the transaction's append is on, and replay refuses the record as
+     * {@code sealed: ...} before any eviction is judged.
+     */
     private LogCatalog onBlocks(InMemoryAtomicFileIO io, LocalCatalogMode mode, long bytes) {
       LocalCatalogMode.azureStore(io, CATALOG).limitBlockBytes(bytes);
-      return catalog(io, mode);
+      return mode.catalog(io, WAREHOUSE, "c", Map.of(LogCatalogProperties.SNAPSHOT_BLOCK, "0"));
     }
 
     private TableIdentifier table(String name) {
