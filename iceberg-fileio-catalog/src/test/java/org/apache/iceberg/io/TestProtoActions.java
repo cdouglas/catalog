@@ -335,6 +335,58 @@ public class TestProtoActions {
   }
 
   // ============================================================
+  // Rejection reasons
+  // ============================================================
+
+  /**
+   * Each action says what of its own check failed (Action#explain): a reason writers count
+   * conflicts by, never the action's class.
+   */
+  @Nested
+  class Explanations {
+    // db (namespace 1) at version 2, table t (1) in it at version 3; ids 9 are gone
+    private final CatalogState state = apply(catalog()
+        .ns(1, 0, "db", 2)
+        .tbl(1, 1, "t", 3, "s3://bucket/t/v3.metadata.json")
+        .build()).state();
+
+    private String explain(ProtoCodec.Action action) {
+      assertThat(action.verify(state.toBuilder())).as("fails its check").isFalse();
+      return action.explain(state.toBuilder());
+    }
+
+    @Test
+    void namespaceActionsSayWhetherTheNamespaceMovedOrIsGone() {
+      assertThat(explain(createNs(-1, 1, "x", 1, 1))).isEqualTo("namespace: version");
+      assertThat(explain(createNs(-1, 9, "x", 1, 1))).isEqualTo("namespace: gone");
+      assertThat(explain(createNs(0, 1, "x", 1, 2))).isEqualTo("namespace: the root");
+      assertThat(explain(dropNs(1, 1))).isEqualTo("namespace: version");
+      assertThat(explain(dropNs(9, 1))).isEqualTo("namespace: gone");
+      assertThat(explain(dropNs(0, 1))).isEqualTo("namespace: the root");
+      assertThat(explain(setNsProp(1, 1, "k", "v"))).isEqualTo("namespace: version");
+      assertThat(explain(removeNsProp(9, 1, "k"))).isEqualTo("namespace: gone");
+    }
+
+    @Test
+    void tableActionsSayWhatOfTheirCheckFailed() {
+      assertThat(explain(createTbl(-1, 1, "u", 1, 1, "s3://bucket/u")))
+          .isEqualTo("namespace: version");
+      assertThat(explain(dropTbl(1, 2))).isEqualTo("table: version");
+      assertThat(explain(dropTbl(9, 1))).isEqualTo("table: gone");
+      assertThat(explain(renameTbl(1, 2, 1, 2, "u"))).isEqualTo("table: version");
+      assertThat(explain(renameTbl(1, 3, 1, 1, "u"))).isEqualTo("namespace: version");
+    }
+
+    @Test
+    void catalogSettingsSayWhyTheyCameTooLate() {
+      assertThat(explain(new ProtoCodec.SetSnapshotPagingAction(4, 8)))
+          .isEqualTo("paging: the catalog has had tables");
+      assertThat(explain(new ProtoCodec.SetSnapshotPagingAction(0, 8)))
+          .isEqualTo("paging: malformed");
+    }
+  }
+
+  // ============================================================
   // CreateNamespace
   // ============================================================
 

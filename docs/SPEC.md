@@ -730,7 +730,13 @@ retention>`, `ref: reset (any ref)` for an expiry, `partition: <kind>`);
 `window: <why>` for `manifest-window`'s
 walk; or `merge: <Landing's reason>` / `unresolved: <reason>` for a record the
 encoding admitted that cannot merge or name its parents. Other actions say
-`precondition: <action>`. Writers count their conflicts by reason
+what of their own check failed: `namespace: version` or `table: version` (the
+version they read moved), `namespace: gone`, `table: gone`, `namespace: the
+root`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
+gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `encoding:
+already set`, `paging: the catalog has had tables`. No code branches on a
+reason: a writer's exception comes from the state its commit lost to.
+Writers count their conflicts by reason
 (`CatalogLog.CommitCounts.conflictReasons`), and a replay of a log can count
 its rejected records the same way (LOG.md §"Replay"); `TestConflictAttribution`
 races one commit ahead of another for each kind.

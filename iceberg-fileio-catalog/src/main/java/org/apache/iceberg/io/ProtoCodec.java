@@ -2848,11 +2848,11 @@ public class ProtoCodec {
 
     /**
      * Why {@link #verify} fails on {@code builder}'s state, where it does: a short reason, for
-     * counting conflicts by their cause (CatalogIntention#explain).
+     * counting conflicts by their cause (CatalogIntention#explain) and for messages; no code
+     * branches on it. Each action says what of its own check failed, in the form {@code
+     * <what>: <why>}.
      */
-    default String explain(CatalogState.Builder builder) {
-      return "precondition: " + getClass().getSimpleName();
-    }
+    String explain(CatalogState.Builder builder);
 
     /**
      * Returns this action with its late-bound ids bound to real ids. Actions
@@ -2885,7 +2885,7 @@ public class ProtoCodec {
   static String bindingProblem(CatalogState.Builder builder, int nsId, boolean byName, int read,
       Binds kind, String name) {
     if (!byName) {
-      return read < 0 || builder.namespaceVersion(nsId) == read ? null : "namespace: version";
+      return read < 0 ? null : versionProblem("namespace", builder.namespaceVersion(nsId), read);
     }
     if (nsId < 0 || read < 0) {
       return nsId < 0 && read == -1 ? null : "name: malformed";
@@ -2900,6 +2900,14 @@ public class ProtoCodec {
       return "name: taken";
     }
     return null;
+  }
+
+  /**
+   * Why an entry at version {@code current} (-1: gone) fails a check that it is at {@code read}:
+   * {@code <kind>: gone} or {@code <kind>: version}; null if it is at {@code read}.
+   */
+  static String versionProblem(String kind, int current, int read) {
+    return current == read ? null : current < 0 ? kind + ": gone" : kind + ": version";
   }
 
   /** What an action binds a name for, which decides the names it may not take. */
@@ -2977,9 +2985,8 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      String problem = id == CatalogState.ROOT_ID || !byName
-          ? null : bindingProblem(builder, parentId, true, parentRemovals, Binds.NAMESPACE, name);
-      return problem != null ? problem : Action.super.explain(builder);
+      return id == CatalogState.ROOT_ID ? "namespace: the root"
+          : bindingProblem(builder, parentId, byName, parentRead(), Binds.NAMESPACE, name);
     }
 
     @Override
@@ -3019,6 +3026,12 @@ public class ProtoCodec {
     }
 
     @Override
+    public String explain(CatalogState.Builder builder) {
+      return id == CatalogState.ROOT_ID ? "namespace: the root"
+          : versionProblem("namespace", builder.namespaceVersion(id), version);
+    }
+
+    @Override
     public void apply(CatalogState.Builder builder) {
       // Capture parent before removing so we can bump the parent's version
       // (dropping a child mutates the parent's children set), and count the
@@ -3054,6 +3067,12 @@ public class ProtoCodec {
     }
 
     @Override
+    public String explain(CatalogState.Builder builder) {
+      return namespaceVersion < 0 ? null
+          : versionProblem("namespace", builder.namespaceVersion(namespaceId), namespaceVersion);
+    }
+
+    @Override
     public Action bind(IdBinding ids) {
       return new SetNamespacePropertyAction(ids.namespace(namespaceId), namespaceVersion, key, value);
     }
@@ -3083,6 +3102,12 @@ public class ProtoCodec {
         return currentVersion == namespaceVersion;
       }
       return true;
+    }
+
+    @Override
+    public String explain(CatalogState.Builder builder) {
+      return namespaceVersion < 0 ? null
+          : versionProblem("namespace", builder.namespaceVersion(namespaceId), namespaceVersion);
     }
 
     @Override
@@ -3146,9 +3171,7 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      String problem = byName
-          ? bindingProblem(builder, namespaceId, true, namespaceRemovals, Binds.TABLE, name) : null;
-      return problem != null ? problem : Action.super.explain(builder);
+      return bindingProblem(builder, namespaceId, byName, namespaceRead(), Binds.TABLE, name);
     }
 
     @Override
@@ -3180,6 +3203,11 @@ public class ProtoCodec {
     public boolean verify(CatalogState.Builder builder) {
       int currentVersion = builder.tableVersion(id);
       return currentVersion == version;
+    }
+
+    @Override
+    public String explain(CatalogState.Builder builder) {
+      return versionProblem("table", builder.tableVersion(id), version);
     }
 
     @Override
@@ -3814,9 +3842,7 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      String problem = byName
-          ? bindingProblem(builder, namespaceId, true, namespaceRemovals, Binds.TABLE, name) : null;
-      return problem != null ? problem : Action.super.explain(builder);
+      return bindingProblem(builder, namespaceId, byName, namespaceRead(), Binds.TABLE, name);
     }
 
     @Override
@@ -3917,10 +3943,9 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      String problem = byName && builder.tableVersion(id) == version
-          ? bindingProblem(builder, newNamespaceId, true, newNamespaceRemovals, Binds.TABLE, newName)
-          : null;
-      return problem != null ? problem : Action.super.explain(builder);
+      String problem = versionProblem("table", builder.tableVersion(id), version);
+      return problem != null ? problem
+          : bindingProblem(builder, newNamespaceId, byName, newNamespaceRead(), Binds.TABLE, newName);
     }
 
     @Override
@@ -3988,9 +4013,7 @@ public class ProtoCodec {
       if (!metadata.wellFormed()) {
         return "view: malformed metadata";
       }
-      String problem = byName
-          ? bindingProblem(builder, namespaceId, true, namespaceRead, Binds.VIEW, name) : null;
-      return problem != null ? problem : Action.super.explain(builder);
+      return bindingProblem(builder, namespaceId, byName, namespaceRead, Binds.VIEW, name);
     }
 
     @Override
@@ -4111,9 +4134,7 @@ public class ProtoCodec {
       if (builder.viewVersion(id) != version) {
         return "view: version";
       }
-      String problem = byName
-          ? bindingProblem(builder, newNamespaceId, true, newNamespaceRead, Binds.VIEW, newName) : null;
-      return problem != null ? problem : Action.super.explain(builder);
+      return bindingProblem(builder, newNamespaceId, byName, newNamespaceRead, Binds.VIEW, newName);
     }
 
     @Override
@@ -4159,6 +4180,12 @@ public class ProtoCodec {
     }
 
     @Override
+    public String explain(CatalogState.Builder builder) {
+      return builder.conflictEncodingName() != null ? "encoding: already set"
+          : builder.nextTableId() != 1 ? "encoding: the catalog has had tables" : null;
+    }
+
+    @Override
     public void apply(CatalogState.Builder builder) {
       builder.setConflictEncoding(name);
     }
@@ -4186,6 +4213,13 @@ public class ProtoCodec {
     }
 
     @Override
+    public String explain(CatalogState.Builder builder) {
+      return block <= 0 || window < 0 ? "paging: malformed"
+          : builder.snapshotBlock() != 0 ? "paging: already set"
+          : builder.nextTableId() != 1 ? "paging: the catalog has had tables" : null;
+    }
+
+    @Override
     public void apply(CatalogState.Builder builder) {
       builder.setSnapshotPaging(block, window);
     }
@@ -4208,6 +4242,11 @@ public class ProtoCodec {
     public boolean verify(CatalogState.Builder builder) {
       // Unknown actions always verify (forward compatibility)
       return true;
+    }
+
+    @Override
+    public String explain(CatalogState.Builder builder) {
+      return null; // it never fails
     }
 
     @Override

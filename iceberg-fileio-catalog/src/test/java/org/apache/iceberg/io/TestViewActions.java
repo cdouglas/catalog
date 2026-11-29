@@ -184,10 +184,13 @@ public class TestViewActions {
     @Test
     void aCreateByVersionFailsOnceTheNamespaceMoved() {
       byte[] file = catalog().ns(1, 0, "db", 3).build();
-      ProtoCodec.Transaction t = txn(
-          new ProtoCodec.CreateViewAction(-1, 1, 1, false, 2, "v", inline("SELECT 1")));
+      ProtoCodec.CreateViewAction create =
+          new ProtoCodec.CreateViewAction(-1, 1, 1, false, 2, "v", inline("SELECT 1"));
+      ProtoCodec.Transaction t = txn(create);
 
-      assertThat(landed(apply(file, t), t)).isFalse();
+      Replica<CatalogState> result = apply(file, t);
+      assertThat(landed(result, t)).isFalse();
+      assertThat(create.explain(result.state().toBuilder())).isEqualTo("namespace: version");
     }
   }
 
