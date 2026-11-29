@@ -18,10 +18,20 @@
  */
 package org.apache.iceberg.io;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+
 /** The Lamport clock meets the conflict-encoding contract. */
 class TestLamportEncoding extends ConflictEncodingContract {
   @Override
   String encoding() {
     return LamportEncoding.NAME;
+  }
+
+  /** Its state keeps what its witnesses read: none: the version is the table's. */
+  @Test
+  void itsStateKeepsTheStampsItsWitnessesRead() {
+    assertThat(stamps()).isEqualTo(0);
   }
 }

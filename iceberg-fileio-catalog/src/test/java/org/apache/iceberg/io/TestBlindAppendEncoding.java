@@ -18,10 +18,23 @@
  */
 package org.apache.iceberg.io;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+
 /** {@code BlindAppendEncoding} meets the conflict-encoding contract. */
 class TestBlindAppendEncoding extends ConflictEncodingContract {
   @Override
   String encoding() {
     return BlindAppendEncoding.NAME;
+  }
+
+  /**
+   * Its state keeps what its witnesses read: concern-vector's, and delete files added in each of 64
+   * partition buckets.
+   */
+  @Test
+  void itsStateKeepsTheStampsItsWitnessesRead() {
+    assertThat(stamps()).isEqualTo(6 + 3 * 16 + 64);
   }
 }

@@ -131,10 +131,48 @@ abstract class ConcernEncoding implements ConflictEncoding<ConcernEncoding.Witne
 
   private final ConcernStamps.Codec codec;
 
-  /** An encoding of {@code concerns} concerns and these numbers of ref and partition buckets. */
-  ConcernEncoding(int concerns, int refBuckets, int partitionBuckets) {
-    this.codec = new ConcernStamps.Codec(concerns, ConcernStamps.Ref.values().length, refBuckets,
-        ConcernStamps.Partition.values().length, partitionBuckets);
+  /** An encoding that keeps the stamps of {@code layout}: those its witnesses read. */
+  ConcernEncoding(ConcernStamps.Layout layout) {
+    this.codec = new ConcernStamps.Codec(layout);
+  }
+
+  /** The stamps it keeps. */
+  ConcernStamps.Layout layout() {
+    return codec.layout();
+  }
+
+  /**
+   * The first stamp {@code witness} reads that the encoding's layout does not keep, for the
+   * contract's check that its witnesses read only what it keeps; null if it keeps all of them.
+   */
+  String unkept(Witness witness) {
+    ConcernStamps.Layout layout = layout();
+    for (int c = witness.concerns.nextSetBit(0); c >= 0; c = witness.concerns.nextSetBit(c + 1)) {
+      if (!layout.keepsConcern(c)) {
+        return "concern " + concernName(c);
+      }
+    }
+    for (Map.Entry<String, EnumSet<ConcernStamps.Ref>> ref : witness.refs.entrySet()) {
+      for (ConcernStamps.Ref kind : ref.getValue()) {
+        if (!layout.keepsRef(kind)) {
+          return "ref " + ref.getKey() + " " + kind.label;
+        }
+      }
+    }
+    for (ConcernStamps.Ref kind : witness.anyRef) {
+      if (!layout.keepsRef(kind)) {
+        return "any ref " + kind.label;
+      }
+    }
+    for (Map.Entry<ConcernStamps.Partition, Set<Integer>> kind : witness.partitions.entrySet()) {
+      for (int bucket : kind.getValue()) {
+        if (!layout.keepsPartition(kind.getKey())
+            || bucket != PartitionKey.ALL && (bucket < 0 || bucket >= layout.partitionBuckets())) {
+          return "partition " + kind.getKey().label + " " + bucket;
+        }
+      }
+    }
+    return null;
   }
 
   /**

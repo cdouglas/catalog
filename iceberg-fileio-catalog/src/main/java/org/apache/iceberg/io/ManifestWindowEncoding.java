@@ -64,7 +64,7 @@ final class ManifestWindowEncoding extends ConcernVectorEncoding {
   static final int MAX_WINDOW = 1000;
 
   private ManifestWindowEncoding() {
-    super(0);
+    super(java.util.EnumSet.noneOf(ConcernStamps.Partition.class), 0);
   }
 
   @Override

@@ -23,15 +23,18 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.Set;
 import org.intentlog.wire.ProtoWire;
 
 /**
  * An encoding's state of a table as stamps, each the version of the table at which something last
- * changed: each of a fixed set of the table's concerns; each kind of change ({@link Ref}) to the
- * refs of each of a fixed number of ref buckets (a ref's name hashed); and each kind of change
- * ({@link Partition}) to the files of each of a fixed number of partition buckets. Stamps only
- * grow, so a witness that a stamp is at or below the version its writer read, once false, stays
- * false (S2). 0 is never changed since the table was created, before any version a writer can read.
+ * changed: each of the table's concerns the encoding keeps; each kind of change ({@link Ref}) it
+ * keeps to the refs of each of a fixed number of ref buckets (a ref's name hashed); and each kind
+ * of change ({@link Partition}) it keeps to the files of each of a fixed number of partition
+ * buckets. Which it keeps is its {@link Layout}: only what its witnesses read. Stamps only grow, so
+ * a witness that a stamp is at or below the version its writer read, once false, stays false (S2).
+ * 0 is never changed since the table was created, before any version a writer can read.
  */
 final class ConcernStamps implements EncodingState {
 
@@ -69,93 +72,259 @@ final class ConcernStamps implements EncodingState {
     }
   }
 
-  private final int[] concerns;
-  private final int[][] refs;
-  private final int[][] partitions;
+  /**
+   * The stamps an encoding keeps, each a slot, in the order its codec writes them: the concerns it
+   * keeps, in the order given; then, for each kind of change to a ref it keeps, in {@link Ref}'s
+   * order, its ref buckets' stamps; then, for each kind of change to a partition it keeps, in
+   * {@link Partition}'s order, its partition buckets'. Stamping a slot the layout does not keep
+   * changes nothing (an encoding's changes stamp what any of its kind's witnesses read); reading
+   * one throws, since a witness that read it would be judged by a stamp no change moves.
+   */
+  static final class Layout {
+    /** The concerns kept, by index, in slot order. */
+    private final int[] concerns;
+    /** By concern index: its slot, or -1. */
+    private final int[] concernSlots;
+    /** By ref kind: the slot of its first bucket, or -1. */
+    private final int[] refSlots = new int[Ref.values().length];
+    /** By partition kind: the slot of its first bucket, or -1. */
+    private final int[] partitionSlots = new int[Partition.values().length];
+    private final int refBuckets;
+    private final int partitionBuckets;
+    private final int size;
 
-  ConcernStamps(int concerns, int refKinds, int refBuckets, int partitionKinds,
-      int partitionBuckets) {
-    this(new int[concerns], new int[refKinds][refBuckets],
-        new int[partitionKinds][partitionBuckets]);
+    /**
+     * A layout of {@code concerns} (indices, in slot order), {@code refs} for each of {@code
+     * refBuckets} ref buckets, and {@code partitions} for each of {@code partitionBuckets}
+     * partition buckets; a count is 0 where the layout keeps no kind of it.
+     */
+    Layout(int[] concerns, Set<Ref> refs, int refBuckets, Set<Partition> partitions,
+        int partitionBuckets) {
+      if (refs.isEmpty() != (refBuckets == 0) || partitions.isEmpty() != (partitionBuckets == 0)
+          || refBuckets < 0 || partitionBuckets < 0) {
+        throw new IllegalArgumentException(String.format(
+            "A layout of %s in %d ref buckets and %s in %d partition buckets", refs, refBuckets,
+            partitions, partitionBuckets));
+      }
+      this.concerns = concerns.clone();
+      this.concernSlots = new int[Arrays.stream(concerns).max().orElse(-1) + 1];
+      Arrays.fill(concernSlots, -1);
+      int slot = 0;
+      for (int concern : concerns) {
+        if (concernSlots[concern] >= 0) {
+          throw new IllegalArgumentException("Concern " + concern + " kept twice");
+        }
+        concernSlots[concern] = slot++;
+      }
+      Arrays.fill(refSlots, -1);
+      for (Ref kind : Ref.values()) {
+        if (refs.contains(kind)) {
+          refSlots[kind.ordinal()] = slot;
+          slot += refBuckets;
+        }
+      }
+      Arrays.fill(partitionSlots, -1);
+      for (Partition kind : Partition.values()) {
+        if (partitions.contains(kind)) {
+          partitionSlots[kind.ordinal()] = slot;
+          slot += partitionBuckets;
+        }
+      }
+      this.refBuckets = refBuckets;
+      this.partitionBuckets = partitionBuckets;
+      this.size = slot;
+    }
+
+    /** The stamps it keeps. */
+    int size() {
+      return size;
+    }
+
+    boolean keepsConcern(int concern) {
+      return concern >= 0 && concern < concernSlots.length && concernSlots[concern] >= 0;
+    }
+
+    boolean keepsRef(Ref kind) {
+      return refSlots[kind.ordinal()] >= 0;
+    }
+
+    boolean keepsPartition(Partition kind) {
+      return partitionSlots[kind.ordinal()] >= 0;
+    }
+
+    /** The ref buckets; 0 if it keeps no ref stamps. */
+    int refBuckets() {
+      return refBuckets;
+    }
+
+    /** The partition buckets; 0 if it keeps no partition stamps. */
+    int partitionBuckets() {
+      return partitionBuckets;
+    }
+
+    /** The bucket of the ref named {@code ref}. */
+    int bucket(String ref) {
+      if (refBuckets == 0) {
+        throw new IllegalStateException("The layout keeps no ref stamps: " + this);
+      }
+      return Math.floorMod(ref.hashCode(), refBuckets);
+    }
+
+    private int concernSlot(int concern) {
+      if (!keepsConcern(concern)) {
+        throw new IllegalStateException(
+            "The layout does not keep concern " + concern + ": " + this);
+      }
+      return concernSlots[concern];
+    }
+
+    private int refSlot(Ref kind, int bucket) {
+      if (!keepsRef(kind) || bucket < 0 || bucket >= refBuckets) {
+        throw new IllegalStateException(
+            "The layout does not keep ref stamp " + kind + " " + bucket + ": " + this);
+      }
+      return refSlots[kind.ordinal()] + bucket;
+    }
+
+    private int partitionSlot(Partition kind, int bucket) {
+      if (!keepsPartition(kind) || bucket < 0 || bucket >= partitionBuckets) {
+        throw new IllegalStateException(
+            "The layout does not keep partition stamp " + kind + " " + bucket + ": " + this);
+      }
+      return partitionSlots[kind.ordinal()] + bucket;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (!(other instanceof Layout)) {
+        return false;
+      }
+      Layout that = (Layout) other;
+      return Arrays.equals(concerns, that.concerns) && Arrays.equals(refSlots, that.refSlots)
+          && Arrays.equals(partitionSlots, that.partitionSlots) && refBuckets == that.refBuckets
+          && partitionBuckets == that.partitionBuckets;
+    }
+
+    @Override
+    public int hashCode() {
+      return Arrays.hashCode(concerns) * 31 + Arrays.hashCode(refSlots) * 7
+          + Arrays.hashCode(partitionSlots) + refBuckets * 3 + partitionBuckets;
+    }
+
+    @Override
+    public String toString() {
+      EnumSet<Ref> refs = EnumSet.noneOf(Ref.class);
+      for (Ref kind : Ref.values()) {
+        if (keepsRef(kind)) {
+          refs.add(kind);
+        }
+      }
+      EnumSet<Partition> partitions = EnumSet.noneOf(Partition.class);
+      for (Partition kind : Partition.values()) {
+        if (keepsPartition(kind)) {
+          partitions.add(kind);
+        }
+      }
+      return "concerns " + Arrays.toString(concerns) + ", refs " + refs + " x " + refBuckets
+          + ", partitions " + partitions + " x " + partitionBuckets;
+    }
   }
 
-  private ConcernStamps(int[] concerns, int[][] refs, int[][] partitions) {
-    this.concerns = concerns;
-    this.refs = refs;
-    this.partitions = partitions;
+  private final Layout layout;
+  private final int[] stamps;
+
+  ConcernStamps(Layout layout) {
+    this(layout, new int[layout.size()]);
+  }
+
+  private ConcernStamps(Layout layout, int[] stamps) {
+    this.layout = layout;
+    this.stamps = stamps;
+  }
+
+  /** What it keeps. */
+  Layout layout() {
+    return layout;
   }
 
   /** The version at which concern {@code concern} last changed. */
   int concern(int concern) {
-    return concerns[concern];
+    return stamps[layout.concernSlot(concern)];
   }
 
   /** The version at which a ref in {@code bucket} last changed by {@code kind}. */
   int ref(Ref kind, int bucket) {
-    return refs[kind.ordinal()][bucket];
+    return stamps[layout.refSlot(kind, bucket)];
   }
 
   /** The version at which a partition in {@code bucket} last changed by {@code kind}. */
   int partition(Partition kind, int bucket) {
-    return partitions[kind.ordinal()][bucket];
+    return stamps[layout.partitionSlot(kind, bucket)];
   }
 
-  /** The bucket of the ref named {@code ref}; only for an encoding that keeps ref buckets. */
+  /** The bucket of the ref named {@code ref}; only for a layout that keeps ref stamps. */
   int bucket(String ref) {
-    return Math.floorMod(ref.hashCode(), refs[0].length);
+    return layout.bucket(ref);
   }
 
   /** The ref buckets. */
   int refBuckets() {
-    return refs[0].length;
+    return layout.refBuckets();
   }
 
   int partitionBuckets() {
-    return partitions.length > 0 ? partitions[0].length : 0;
+    return layout.partitionBuckets();
+  }
+
+  private void stamp(int slot, int version) {
+    stamps[slot] = Math.max(stamps[slot], version);
   }
 
   void stampConcern(int concern, int version) {
-    concerns[concern] = Math.max(concerns[concern], version);
+    if (layout.keepsConcern(concern)) {
+      stamp(layout.concernSlot(concern), version);
+    }
   }
 
   void stampRef(Ref kind, String ref, int version) {
-    int bucket = bucket(ref);
-    refs[kind.ordinal()][bucket] = Math.max(refs[kind.ordinal()][bucket], version);
+    if (layout.keepsRef(kind)) {
+      stamp(layout.refSlot(kind, layout.bucket(ref)), version);
+    }
   }
 
   /** Stamps partition bucket {@code bucket}, or every one if it is {@link PartitionKey#ALL}. */
   void stampPartition(Partition kind, int bucket, int version) {
-    int[] stamps = partitions[kind.ordinal()];
+    if (!layout.keepsPartition(kind)) {
+      return;
+    }
     if (bucket == PartitionKey.ALL) {
-      Arrays.setAll(stamps, i -> Math.max(stamps[i], version));
+      for (int b = 0; b < layout.partitionBuckets(); b++) {
+        stamp(layout.partitionSlot(kind, b), version);
+      }
     } else {
-      stamps[bucket] = Math.max(stamps[bucket], version);
+      stamp(layout.partitionSlot(kind, bucket), version);
     }
   }
 
   /** Stamps everything: a change the encoding cannot see into. */
   void stampAll(int version) {
-    for (int i = 0; i < concerns.length; i++) {
-      stampConcern(i, version);
+    for (int slot = 0; slot < stamps.length; slot++) {
+      stamp(slot, version);
     }
-    for (int[][] kinds : new int[][][] {refs, partitions}) {
-      for (int[] stamps : kinds) {
-        Arrays.setAll(stamps, i -> Math.max(stamps[i], version));
+  }
+
+  private boolean isEmpty() {
+    for (int stamp : stamps) {
+      if (stamp != 0) {
+        return false;
       }
     }
+    return true;
   }
 
   @Override
   public EncodingState copy() {
-    return new ConcernStamps(concerns.clone(), deepClone(refs), deepClone(partitions));
-  }
-
-  private static int[][] deepClone(int[][] stamps) {
-    int[][] copy = new int[stamps.length][];
-    for (int i = 0; i < stamps.length; i++) {
-      copy[i] = stamps[i].clone();
-    }
-    return copy;
+    return new ConcernStamps(layout, stamps.clone());
   }
 
   @Override
@@ -164,66 +333,76 @@ final class ConcernStamps implements EncodingState {
       return false;
     }
     ConcernStamps that = (ConcernStamps) other;
-    return Arrays.equals(concerns, that.concerns)
-        && Arrays.deepEquals(refs, that.refs)
-        && Arrays.deepEquals(partitions, that.partitions);
+    return layout.equals(that.layout) && Arrays.equals(stamps, that.stamps);
   }
 
   @Override
   public int hashCode() {
-    return Arrays.hashCode(concerns) * 31 + Arrays.deepHashCode(refs) * 7
-        + Arrays.deepHashCode(partitions);
+    return layout.hashCode() * 31 + Arrays.hashCode(stamps);
   }
 
   @Override
   public String toString() {
-    return "concerns " + Arrays.toString(concerns) + ", refs " + Arrays.deepToString(refs)
-        + (partitions.length > 0 ? ", partitions " + Arrays.deepToString(partitions) : "");
+    int concerns = layout.concerns.length;
+    StringBuilder out = new StringBuilder("concerns ")
+        .append(Arrays.toString(Arrays.copyOfRange(stamps, 0, concerns)));
+    int slot = concerns;
+    for (Ref kind : Ref.values()) {
+      if (layout.keepsRef(kind)) {
+        out.append(", ").append(kind).append(' ').append(
+            Arrays.toString(Arrays.copyOfRange(stamps, slot, slot + layout.refBuckets())));
+        slot += layout.refBuckets();
+      }
+    }
+    for (Partition kind : Partition.values()) {
+      if (layout.keepsPartition(kind)) {
+        out.append(", ").append(kind).append(' ').append(Arrays.toString(
+            Arrays.copyOfRange(stamps, slot, slot + layout.partitionBuckets())));
+        slot += layout.partitionBuckets();
+      }
+    }
+    return out.toString();
   }
 
   /**
-   * The stamps' codec: the concerns', then each ref kind's buckets, then each partition kind's
-   * buckets, as varints (field 1, repeated, unpacked); none for a table never observed.
+   * The stamps' codec: every stamp of the layout, in its order, as varints of one packed field 1
+   * (a tag, a length, the varints); nothing while every stamp is 0 (a table never observed, or
+   * observed by no change it keeps). A decode reads a field 1 packed or not, and fails unless it
+   * holds as many stamps as the layout keeps.
    */
   static final class Codec implements EncodingState.Codec {
-    private static final int STAMP = 1;
-    private final int concerns;
-    private final int refKinds;
-    private final int refBuckets;
-    private final int partitionKinds;
-    private final int partitionBuckets;
+    private static final int STAMPS = 1;
+    private static final int VARINT = 0;
+    private static final int LENGTH_DELIMITED = 2;
+    private final Layout layout;
 
-    Codec(int concerns, int refKinds, int refBuckets, int partitionKinds, int partitionBuckets) {
-      this.concerns = concerns;
-      this.refKinds = refKinds;
-      this.refBuckets = refBuckets;
-      this.partitionKinds = partitionKinds;
-      this.partitionBuckets = partitionBuckets;
+    Codec(Layout layout) {
+      this.layout = layout;
+    }
+
+    /** The stamps it reads and writes. */
+    Layout layout() {
+      return layout;
     }
 
     @Override
     public EncodingState empty() {
-      return new ConcernStamps(concerns, refKinds, refBuckets, partitionKinds, partitionBuckets);
+      return new ConcernStamps(layout);
     }
 
     @Override
     public byte[] encode(EncodingState state) {
       ConcernStamps stamps = (ConcernStamps) state;
-      if (stamps.equals(empty())) {
+      if (stamps.isEmpty()) {
         return new byte[0];
       }
       try {
+        ByteArrayOutputStream packed = new ByteArrayOutputStream();
+        for (int stamp : stamps.stamps) {
+          ProtoWire.writeRawVarint(packed, stamp);
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        for (int stamp : stamps.concerns) {
-          ProtoWire.writeVarint(out, STAMP, stamp);
-        }
-        for (int[][] kinds : new int[][][] {stamps.refs, stamps.partitions}) {
-          for (int[] kind : kinds) {
-            for (int stamp : kind) {
-              ProtoWire.writeVarint(out, STAMP, stamp);
-            }
-          }
-        }
+        ProtoWire.writeLengthDelimited(out, STAMPS, packed.toByteArray());
         return out.toByteArray();
       } catch (IOException e) {
         throw new UncheckedIOException(e);
@@ -232,15 +411,23 @@ final class ConcernStamps implements EncodingState {
 
     @Override
     public EncodingState decode(byte[] bytes) {
-      int[] values =
-          new int[concerns + refKinds * refBuckets + partitionKinds * partitionBuckets];
+      int[] values = new int[layout.size()];
+      if (bytes.length == 0) {
+        return new ConcernStamps(layout, values);
+      }
       int n = 0;
       try {
         ByteArrayInputStream in = new ByteArrayInputStream(bytes);
         while (in.available() > 0) {
           int tag = ProtoWire.readVarint(in);
-          if (tag >>> 3 == STAMP && n < values.length) {
-            values[n++] = ProtoWire.readVarint(in);
+          if (tag >>> 3 == STAMPS && (tag & 0x7) == LENGTH_DELIMITED) {
+            ByteArrayInputStream packed =
+                new ByteArrayInputStream(ProtoWire.readLengthDelimitedBytes(in));
+            while (packed.available() > 0) {
+              n = put(values, n, ProtoWire.readVarint(packed));
+            }
+          } else if (tag >>> 3 == STAMPS && (tag & 0x7) == VARINT) {
+            n = put(values, n, ProtoWire.readVarint(in));
           } else {
             ProtoWire.skipField(in, tag & 0x7);
           }
@@ -248,16 +435,22 @@ final class ConcernStamps implements EncodingState {
       } catch (IOException e) {
         throw new UncheckedIOException(e);
       }
-      int at = concerns;
-      int[][] refs = new int[refKinds][];
-      for (int k = 0; k < refKinds; k++, at += refBuckets) {
-        refs[k] = Arrays.copyOfRange(values, at, at + refBuckets);
+      if (n != values.length) {
+        throw new IllegalStateException(String.format(
+            "A conflict state of %d stamps, where its layout keeps %d (%s)", n, values.length,
+            layout));
       }
-      int[][] partitions = new int[partitionKinds][];
-      for (int k = 0; k < partitionKinds; k++, at += partitionBuckets) {
-        partitions[k] = Arrays.copyOfRange(values, at, at + partitionBuckets);
+      return new ConcernStamps(layout, values);
+    }
+
+    private int put(int[] values, int n, int stamp) {
+      if (n >= values.length) {
+        throw new IllegalStateException(String.format(
+            "A conflict state of more stamps than its layout keeps, %d (%s)", values.length,
+            layout));
       }
-      return new ConcernStamps(Arrays.copyOf(values, concerns), refs, partitions);
+      values[n] = stamp;
+      return n + 1;
     }
   }
 }

@@ -18,14 +18,16 @@
  */
 package org.apache.iceberg.io;
 
+import java.util.EnumSet;
+
 /**
  * The smallest separation of a table's concerns: its properties, and everything else. A record
  * that does not touch properties applies on a table whose properties alone changed since its
  * writer read it; any other change is a conflict, as under the Lamport clock.
  *
- * <p>The state is two stamps, and nothing else: the version at which properties last changed, and
- * the version at which anything else did. A change of properties alone moves the first; any other
- * change moves the second (and the first, if it touches properties too).
+ * <p>The state is one stamp: the version at which anything other than properties last changed,
+ * which every change but one of properties alone moves. A record that touches properties has the
+ * Lamport witness, so no witness reads when properties changed, and the state does not keep it.
  */
 final class LamportMinusPropertiesEncoding extends ConcernEncoding {
 
@@ -33,11 +35,13 @@ final class LamportMinusPropertiesEncoding extends ConcernEncoding {
 
   static final LamportMinusPropertiesEncoding INSTANCE = new LamportMinusPropertiesEncoding();
 
-  private static final int PROPERTIES = 0;
-  private static final int REST = 1;
+  /** Its one concern: anything other than properties. */
+  private static final int REST = 0;
 
   private LamportMinusPropertiesEncoding() {
-    super(2, 0, 0); // no ref stamps: no witness of its reads a ref
+    // no ref or partition stamps: no witness of its reads one
+    super(new ConcernStamps.Layout(new int[] {REST}, EnumSet.noneOf(ConcernStamps.Ref.class), 0,
+        EnumSet.noneOf(ConcernStamps.Partition.class), 0));
   }
 
   @Override
@@ -66,14 +70,11 @@ final class LamportMinusPropertiesEncoding extends ConcernEncoding {
 
   @Override
   String concernName(int concern) {
-    return concern == PROPERTIES ? "properties" : "other than properties";
+    return "other than properties";
   }
 
   @Override
   void stamp(TableChange change, int version, ConcernStamps stamps) {
-    if (change.concerns.contains(TableChange.Concern.PROPERTIES)) {
-      stamps.stampConcern(PROPERTIES, version);
-    }
     if (!change.onlyProperties()) {
       stamps.stampConcern(REST, version);
     }

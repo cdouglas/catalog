@@ -29,14 +29,18 @@ class TestLamportMinusPropertiesEncoding extends ConflictEncodingContract {
     return LamportMinusPropertiesEncoding.NAME;
   }
 
-  /** Its state is its two concerns' stamps: no witness of its reads a ref, so it keeps none. */
+  /**
+   * Its state is one stamp, of changes other than properties: a record that touches properties has
+   * the Lamport witness, and no witness reads a ref.
+   */
   @Test
-  void itsStateIsTwoStamps() {
+  void itsStateIsOneStamp() {
+    assertThat(stamps()).isEqualTo(1);
     EncodingState.Codec codec = LamportMinusPropertiesEncoding.INSTANCE.stateCodec();
     ConcernStamps stamps = (ConcernStamps) codec.empty();
     stamps.stampAll(1);
     assertThat(stamps.refBuckets()).isZero();
-    assertThat(codec.encode(stamps)).hasSize(4); // two field-1 varints of 1
+    assertThat(codec.encode(stamps)).containsExactly(0x0a, 1, 1); // field 1, packed: one varint
     assertThat(codec.decode(codec.encode(stamps))).isEqualTo(stamps);
   }
 }

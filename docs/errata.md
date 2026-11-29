@@ -15,7 +15,7 @@ none of them. `TestIcebergCoreIssues` asserts each is absent; on stock Iceberg
 1.12.0 C2-C36 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
-Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D26, D29, D32, T1, T2,
+Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D26, D29, D31, D32, T1, T2,
 T4, T5, T7, T8, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
@@ -433,36 +433,9 @@ serialization, each prefixed by its length. The catalog's first record would
 name the hash and the bucket counts next to the encoding (`SetConflictEncoding`,
 about 6 bytes once), so a reader takes them from the log rather than from its
 code, and a later hash is a new name. Stamps' sizes are unchanged; only which
-refs and partitions share a bucket changes. Decide with D31, which changes the
-same layout.
+refs and partitions share a bucket changes.
 
-**Trigger to revisit:** a second implementation of replay, or D31.
-
-### D31. conflict_state keeps stamps no witness reads, two bytes each
-
-A table's `conflict_state` is a sequence of field-1 varints, one per stamp,
-unpacked: two bytes a stamp below version 128, three below 16,384. Some stamps
-are written and never read:
-
-| Encoding | Stamps | Never read |
-|---|---:|---|
-| `lamport-minus-properties` | 2 | the properties stamp: a record that touches properties is judged by the version |
-| `concern-vector`, `manifest-window` | 55 | the statistics concern: a statistics change is judged by the version |
-| `blind-append` | 247 | the statistics concern, and the 128 `DATA_ADDED` and `DATA_REMOVED` partition stamps, which only `partition-vector`'s witnesses read (`stamp` is shared) |
-| `partition-vector` | 247 | the statistics concern |
-
-Keeping only what an encoding's witnesses read, packed (one varint each, one
-tag and length), a table's state at versions below 128 would be 2 bytes under
-`lamport-minus-properties` (4 now), 56 under `concern-vector` and the default
-`manifest-window` (110 now), 120 under `blind-append` (494) and 249 under
-`partition-vector` (494); 56 KB against 110 KB in every checkpoint of a
-1,000-table catalog on the default encoding. A test would hold each
-encoding's layout to the stamps its witnesses read (the contract's witnesses
-reading only declared kinds). The 4 ref stamps `lamport-minus-properties`
-kept and the 16 `RETENTION` stamps the others did, none of them read, are gone.
-
-**Trigger to revisit:** D30's decision, which changes the same layout; or
-checkpoint bytes of many tables mattering in a measured workload.
+**Trigger to revisit:** a second implementation of replay.
 
 ### D8. Typed-protobuf encoding for Iceberg structural types (skip JSON serde)
 

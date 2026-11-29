@@ -18,10 +18,23 @@
  */
 package org.apache.iceberg.io;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+
 /** {@code ConcernVectorEncoding} meets the conflict-encoding contract. */
 class TestConcernVectorEncoding extends ConflictEncodingContract {
   @Override
   String encoding() {
     return ConcernVectorEncoding.NAME;
+  }
+
+  /**
+   * Its state keeps what its witnesses read: its concerns but statistics, and each kind of change
+   * to a ref in each of 16 ref buckets.
+   */
+  @Test
+  void itsStateKeepsTheStampsItsWitnessesRead() {
+    assertThat(stamps()).isEqualTo(6 + 3 * 16);
   }
 }

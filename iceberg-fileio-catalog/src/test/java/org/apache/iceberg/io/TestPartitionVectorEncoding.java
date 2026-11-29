@@ -18,10 +18,23 @@
  */
 package org.apache.iceberg.io;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+
 /** {@code PartitionVectorEncoding} meets the conflict-encoding contract. */
 class TestPartitionVectorEncoding extends ConflictEncodingContract {
   @Override
   String encoding() {
     return PartitionVectorEncoding.NAME;
+  }
+
+  /**
+   * Its state keeps what its witnesses read: concern-vector's, and each kind of change to the files
+   * of each of 64 partition buckets.
+   */
+  @Test
+  void itsStateKeepsTheStampsItsWitnessesRead() {
+    assertThat(stamps()).isEqualTo(6 + 3 * 16 + 3 * 64);
   }
 }

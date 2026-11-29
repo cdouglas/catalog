@@ -18,10 +18,22 @@
  */
 package org.apache.iceberg.io;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+
 /** {@code ManifestWindowEncoding} meets the conflict-encoding contract. */
 class TestManifestWindowEncoding extends ConflictEncodingContract {
   @Override
   String encoding() {
     return ManifestWindowEncoding.NAME;
+  }
+
+  /**
+   * Its state keeps what its witnesses read: concern-vector's: its window is the table's own state.
+   */
+  @Test
+  void itsStateKeepsTheStampsItsWitnessesRead() {
+    assertThat(stamps()).isEqualTo(6 + 3 * 16);
   }
 }

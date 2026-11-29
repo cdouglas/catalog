@@ -57,7 +57,7 @@ final class PartitionVectorEncoding extends BlindAppendEncoding {
   static final PartitionVectorEncoding INSTANCE = new PartitionVectorEncoding();
 
   private PartitionVectorEncoding() {
-    super(PARTITION_BUCKETS);
+    super(java.util.EnumSet.allOf(ConcernStamps.Partition.class));
   }
 
   @Override

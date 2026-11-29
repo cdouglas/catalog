@@ -647,11 +647,11 @@ The encodings:
 | Encoding | Witness | State (`conflict_state`) | Admits beyond Lamport |
 |---|---|---|---|
 | `lamport` | the version read | none | nothing |
-| `lamport-minus-properties` | the version read, and whether the record touches properties | the version at which properties last changed, and at which anything else did | a record that does not touch properties, on a table whose properties alone changed |
-| `concern-vector` | the concerns the record reads, and the branches it advances; for an expiry, snapshot removal and every ref's resets | the version at which each concern last changed (properties, schema, specs, sort orders, the table itself, statistics, snapshot removal), and for 16 buckets of ref names, the version at which a ref in it last advanced, was last reset, and last dropped manifests | a commit racing property, statistics or sort-order changes, or commits and refs on other branches; an expiry racing commits that add snapshots |
-| `blind-append` | as `concern-vector`; for a blind record (every new snapshot's producer `BLIND`), no base version: its branch not reset (nor, if it merged manifests, dropping manifests), no snapshots removed, specs and the table unchanged, and in v3 no delete files added in its partitions | `concern-vector`'s, and for 64 partition buckets the version at which data files were last added, delete files added, and data files removed there | concurrent appends to one branch (streaming ingest), each merged onto the one before |
-| `partition-vector` | as `blind-append`; for a validated record (every new snapshot's producer `VALIDATED` or `BLIND`, on one branch), no base version: blind-append's guards and the schema, and for each of its checks, no change of the check's kind in the partition buckets its scope covers | `blind-append`'s | as `blind-append`, and overwrites, row deltas (MERGE, UPDATE, DELETE), deletes, rewrites (compaction) and dynamic overwrites racing commits in other partitions, or commits their checks do not read (a compaction racing appends) |
-| `manifest-window` | as `concern-vector`; for a blind or validated record of one snapshot on one branch: blind-append's guards (and the schema, if validated), and its checks, judged against each manifest written by the snapshots from its parent to its branch's head where it lands | `concern-vector`'s | as `partition-vector`, and a check whose scope buckets cannot name (a range filter), and commits on other branches |
+| `lamport-minus-properties` | the version read, and whether the record touches properties | one stamp: the version at which anything other than properties last changed | a record that does not touch properties, on a table whose properties alone changed |
+| `concern-vector` | the concerns the record reads, and the branches it advances; for an expiry, snapshot removal and every ref's resets | 54 stamps: the version at which each concern a witness reads last changed (properties, schema, specs, sort orders, the table itself, snapshot removal; not statistics, which no witness reads), and for each of 16 buckets of ref names, the version at which a ref in it last advanced, was last reset, and last dropped manifests | a commit racing property, statistics or sort-order changes, or commits and refs on other branches; an expiry racing commits that add snapshots |
+| `blind-append` | as `concern-vector`; for a blind record (every new snapshot's producer `BLIND`), no base version: its branch not reset (nor, if it merged manifests, dropping manifests), no snapshots removed, specs and the table unchanged, and in v3 no delete files added in its partitions | 118 stamps: `concern-vector`'s, and for each of 64 partition buckets the version at which delete files were last added there | concurrent appends to one branch (streaming ingest), each merged onto the one before |
+| `partition-vector` | as `blind-append`; for a validated record (every new snapshot's producer `VALIDATED` or `BLIND`, on one branch), no base version: blind-append's guards and the schema, and for each of its checks, no change of the check's kind in the partition buckets its scope covers | 246 stamps: `concern-vector`'s, and for each of 64 partition buckets the version at which delete files were last added, data files added, and data files removed there | as `blind-append`, and overwrites, row deltas (MERGE, UPDATE, DELETE), deletes, rewrites (compaction) and dynamic overwrites racing commits in other partitions, or commits their checks do not read (a compaction racing appends) |
+| `manifest-window` | as `concern-vector`; for a blind or validated record of one snapshot on one branch: blind-append's guards (and the schema, if validated), and its checks, judged against each manifest written by the snapshots from its parent to its branch's head where it lands | 54 stamps: `concern-vector`'s | as `partition-vector`, and a check whose scope buckets cannot name (a range filter), and commits on other branches |
 
 The concern encodings (`ConcernEncoding`) keep the Lamport witness for
 what Iceberg commits once: a schema or partition-spec update, or a ref
@@ -693,6 +693,25 @@ stamps the concerns its updates change; full metadata stamps what changed
 if only properties or statistics did, and every stamp otherwise; a metadata
 location or a rename stamps every one. A stamp is a table version, so it
 only grows (`ConcernStamps`).
+
+A concern encoding keeps only the stamps its witnesses read, its layout
+(`ConcernStamps.Layout`, the table's State column above): a change stamps
+nothing where the layout keeps no stamp, and a witness that read one would
+be judged by a stamp no change moves, so reading one throws
+(`IllegalStateException`), a programming error rather than an admission.
+`ConflictEncodingContract` checks that every witness it draws reads only
+stamps its encoding keeps. `conflict_state` holds the layout's stamps as one
+packed field (`repeated uint32 stamps = 1`: a tag, a length, a varint each)
+in the layout's order: the concerns (`lamport-minus-properties`' one; the
+others' six, in the table's order), then each kind of change to a ref the
+layout keeps (advanced, reset, dropped manifests) for every ref bucket, then
+each kind of change to a partition it keeps (delete files added, data files
+added, data files removed) for every partition bucket. It is absent while
+every stamp is 0, and a decode fails unless it holds as many stamps as the
+layout keeps. A table at versions below 128 takes 3 bytes under
+`lamport-minus-properties`, 56 under `concern-vector` and
+`manifest-window`, 120 under `blind-append` and 249 under
+`partition-vector` (catalog.proto `Table.conflict_state`).
 
 A validated record's checks are its producer's (`Footprint`, carried with
 each new snapshot, [SPEC_TM.md](SPEC_TM.md)): each says that no commit

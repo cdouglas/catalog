@@ -18,13 +18,17 @@
  */
 package org.apache.iceberg.io;
 
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import org.apache.iceberg.SnapshotRef;
 
 /**
  * A table versioned by a vector clock over its concerns: properties, schema, partition specs, sort
- * orders, the table itself (location, format, uuid), statistics, snapshot removal, and its refs,
- * whose stamps are hashed into buckets, each with an advance stamp and a reset stamp.
+ * orders, the table itself (location, format, uuid), snapshot removal, and its refs, whose stamps
+ * are hashed into buckets, each with an advance stamp, a reset stamp and a stamp of dropped
+ * manifests. A statistics change has the Lamport witness, and no witness reads one, so its state
+ * keeps no statistics stamp.
  *
  * <p>A record applies on a table that changed since its writer read it if none of what it reads
  * changed:
@@ -52,18 +56,35 @@ class ConcernVectorEncoding extends ConcernEncoding {
 
   static final String NAME = "concern-vector";
 
+  /**
+   * The concerns its witnesses read, in the order its state keeps them: all but statistics, which
+   * no witness reads (a record that changes them has the Lamport witness).
+   */
+  private static final int[] CONCERNS = {
+    TableChange.Concern.PROPERTIES.ordinal(),
+    TableChange.Concern.SCHEMA.ordinal(),
+    TableChange.Concern.SPECS.ordinal(),
+    TableChange.Concern.SORT.ordinal(),
+    TableChange.Concern.TABLE.ordinal(),
+    TableChange.Concern.REMOVAL.ordinal()
+  };
+
   static final ConcernVectorEncoding INSTANCE = new ConcernVectorEncoding();
 
   /** The ref buckets: a ref's stamps are its bucket's. */
   static final int BUCKETS = 16;
 
   private ConcernVectorEncoding() {
-    this(0);
+    this(EnumSet.noneOf(ConcernStamps.Partition.class), 0);
   }
 
-  /** An encoding that also keeps {@code partitionBuckets} partition buckets. */
-  ConcernVectorEncoding(int partitionBuckets) {
-    super(TableChange.Concern.values().length, BUCKETS, partitionBuckets);
+  /**
+   * An encoding that keeps its concerns, every kind of change to each of {@link #BUCKETS} ref
+   * buckets, and {@code partitions} for each of {@code partitionBuckets} partition buckets.
+   */
+  ConcernVectorEncoding(Set<ConcernStamps.Partition> partitions, int partitionBuckets) {
+    super(new ConcernStamps.Layout(CONCERNS, EnumSet.allOf(ConcernStamps.Ref.class), BUCKETS,
+        partitions, partitionBuckets));
   }
 
   @Override

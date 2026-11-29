@@ -18,6 +18,8 @@
  */
 package org.apache.iceberg.io;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -42,6 +44,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.intentlog.Replay;
 import org.intentlog.memory.InMemorySharedLog;
 import org.intentlog.wire.LogEnvelope;
+import org.junit.jupiter.api.Test;
 
 /**
  * The contract every conflict encoding meets ({@link ConflictEncoding}), which each encoding's
@@ -69,13 +72,16 @@ import org.intentlog.wire.LogEnvelope;
  *   <li>where R's record applies, each table it updates moves one past its version there (S3,
  *       which the stamps' stability rests on);
  *   <li>an action the encoding cannot see into (a pointer table's, a full or location payload, a
- *       read pin, a pinned update) is admitted only on its base version (coarsens when blind).
+ *       read pin, a pinned update) is admitted only on its base version (coarsens when blind);
+ *   <li>the witness of each of its table actions, where it landed and wherever a copy is judged,
+ *       reads only stamps the encoding's state keeps ({@link ConcernStamps.Layout}): one it does
+ *       not keep no change moves.
  * </ul>
  *
  * And a read witness, a serializable catalog transaction's read of a table's refs (errata D12),
  * judged after each command of an extension, is admitted only where each ref it read names the
  * snapshot it did and the table's schema, which a branch's scan reads with, is the one it read
- * (Bug 120), and once rejected stays rejected (S2).
+ * (Bug 120), once rejected stays rejected (S2), and reads only stamps the encoding keeps.
  *
  * Whether an admitted record is what its operation would commit is {@code TestRebaseProperties}'s
  * to check.
@@ -88,6 +94,40 @@ abstract class ConflictEncodingContract {
 
   /** The name of the encoding under test. */
   abstract String encoding();
+
+  /** The stamps the encoding under test keeps of a table; 0 for an encoding that keeps none. */
+  final int stamps() {
+    ConflictEncoding<?> encoding = ConflictEncodings.byName(encoding());
+    return encoding instanceof ConcernEncoding ? ((ConcernEncoding) encoding).layout().size() : 0;
+  }
+
+  /**
+   * A state with every stamp the encoding keeps at 1 is one packed field: a tag, a length, a
+   * varint each; a state with none moved is no bytes; both decode as they were.
+   */
+  @Test
+  void itsStateIsOnePackedField() {
+    EncodingState.Codec codec = ConflictEncodings.byName(encoding()).stateCodec();
+    EncodingState empty = codec.empty();
+    assertThat(codec.encode(empty)).isEmpty();
+    assertThat(codec.decode(new byte[0])).isEqualTo(empty);
+    if (!(empty instanceof ConcernStamps)) {
+      assertThat(stamps()).isZero();
+      return;
+    }
+    ConcernStamps stamps = (ConcernStamps) empty.copy();
+    stamps.stampAll(1);
+    byte[] bytes = codec.encode(stamps);
+    int n = stamps();
+    int length = n < 128 ? 1 : 2;
+    assertThat(bytes).hasSize(1 + length + n);
+    assertThat(bytes[0]).isEqualTo((byte) 0x0a); // field 1, length-delimited
+    for (int i = 1 + length; i < bytes.length; i++) {
+      assertThat(bytes[i]).isEqualTo((byte) 1);
+    }
+    assertThat(codec.decode(bytes)).isEqualTo(stamps);
+    assertThat(codec.decode(bytes)).isNotEqualTo(empty);
+  }
 
   /**
    * The catalogs and log of a try, after its prefix: R's writer, the racer's, which commits the
@@ -230,6 +270,7 @@ abstract class ConflictEncodingContract {
     CatalogState.Builder first = replay(log, at, null).builder();
     CatalogState.Builder second = replay(log, at, null).builder();
     boolean admitted = judge(capture.record, first, trace);
+    readsKeptStamps(capture.record, first, trace);
     if (admitted != applied || judge(capture.record, second, trace) != admitted) {
       throw new AssertionError(String.format(
           "R's record judged %s where it landed, but the log's replay %s it%n%s",
@@ -385,6 +426,7 @@ abstract class ConflictEncodingContract {
       for (int w = 0; w < refs.size(); w++) {
         ProtoCodec.ReadTableAction witness =
             new ProtoCodec.ReadTableAction(tableId, version, refs.get(w));
+        readsKeptStamps(witness.table(), builder, trace);
         boolean admitted;
         try {
           admitted = witness.verify(builder);
@@ -432,6 +474,7 @@ abstract class ConflictEncodingContract {
   private static int judgeCopy(
       InMemorySharedLog log, byte[] record, boolean admitted, StringBuilder trace) {
     CatalogState.Builder builder = replay(log, log.records().size(), null).builder();
+    readsKeptStamps(record, builder, trace);
     boolean again = judge(record, builder, trace);
     if (again && !admitted) {
       throw new AssertionError(
@@ -446,6 +489,42 @@ abstract class ConflictEncodingContract {
       }
     }
     return 1;
+  }
+
+  /**
+   * Checks that the witness the catalog's encoding gives each table action of {@code record} on
+   * {@code builder} reads only stamps the encoding keeps of the table.
+   */
+  private static void readsKeptStamps(
+      byte[] record, CatalogState.Builder builder, StringBuilder trace) {
+    for (ProtoCodec.Action action : intention(record).actions()) {
+      TableAction table = tableAction(action);
+      if (table != null) {
+        readsKeptStamps(table, builder, trace);
+      }
+    }
+  }
+
+  /**
+   * Checks that the witness the catalog's encoding gives {@code action} on {@code builder} reads
+   * only stamps the encoding keeps of the table ({@link ConcernStamps.Layout}).
+   */
+  private static void readsKeptStamps(
+      TableAction action, CatalogState.Builder builder, StringBuilder trace) {
+    ConflictEncoding<?> encoding = builder.conflictEncoding();
+    ReplayView landing = ReplayView.of(builder, action.tableId());
+    if (!(encoding instanceof ConcernEncoding) || !landing.exists()) {
+      return;
+    }
+    ConcernEncoding concerns = (ConcernEncoding) encoding;
+    ConcernEncoding.Witness witness = concerns.witness(action, landing);
+    String unkept = concerns.unkept(witness);
+    if (unkept != null) {
+      throw new AssertionError(String.format(
+          "the witness %s of %s reads %s, which %s does not keep (%s)%n%s", witness, action,
+          unkept, encoding.name(), concerns.layout(), trace));
+    }
+    Statistics.label("witness reads").collect(witness.whole ? "the version" : "kept stamps");
   }
 
   /** Whether {@code record}'s intention verifies on {@code builder}, which it does not change. */

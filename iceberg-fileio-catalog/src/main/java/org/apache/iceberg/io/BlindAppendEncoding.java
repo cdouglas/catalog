@@ -18,6 +18,8 @@
  */
 package org.apache.iceberg.io;
 
+import java.util.EnumSet;
+import java.util.Set;
 import org.apache.iceberg.ManifestContent;
 import org.apache.iceberg.ManifestFile;
 
@@ -56,12 +58,15 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
   static final int PARTITION_BUCKETS = 64;
 
   private BlindAppendEncoding() {
-    this(PARTITION_BUCKETS);
+    this(EnumSet.of(ConcernStamps.Partition.DELETES_ADDED));
   }
 
-  /** An encoding of {@code partitionBuckets} partition buckets. */
-  BlindAppendEncoding(int partitionBuckets) {
-    super(partitionBuckets);
+  /**
+   * An encoding that keeps, for each of {@link #PARTITION_BUCKETS} partition buckets, the stamps
+   * of {@code partitions}: those its witnesses read (here, delete files added).
+   */
+  BlindAppendEncoding(Set<ConcernStamps.Partition> partitions) {
+    super(partitions, PARTITION_BUCKETS);
   }
 
   @Override
@@ -109,11 +114,12 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
   }
 
   /**
-   * Stamps, in the bucket of each manifest the change's snapshots wrote, what its files did: data
-   * files added or removed, delete files added. A manifest with neither (a merged or rewritten
-   * one's existing files) changes no partition; delete files removed are not a change any check
-   * reads. A snapshot whose manifest list is a file (a writer that does not inline lists) sends no
-   * manifests in its delta, so what it changed is unseen: it stamps every bucket (Bug 97).
+   * Stamps, in the bucket of each manifest the change's snapshots wrote, what its files did of what
+   * the layout keeps: delete files added, and under partition-vector data files added or removed.
+   * A manifest with neither (a merged or rewritten one's existing files) changes no partition;
+   * delete files removed are not a change any check reads. A snapshot whose manifest list is a
+   * file (a writer that does not inline lists) sends no manifests in its delta, so what it changed
+   * is unseen: it stamps every bucket (Bug 97).
    */
   @Override
   void stamp(TableChange change, int version, ConcernStamps stamps) {
