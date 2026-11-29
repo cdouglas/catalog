@@ -240,14 +240,10 @@ node docs/format-explorer/build-check.mjs                      # the embedded sc
 node docs/format-explorer/build-check.mjs target/explorer-dump # and every file a suite wrote
 ```
 
-The differences it lists are field order alone: the codecs write some fields out of their
-declaration order, which the form keeps. `ProtoCodec` writes a `Checkpoint`'s
-`min_reader_version` first, an `InlineTable`'s `metadata_codec` and `conflict_state` before its
-manifest pool, its `pool_ordinals` before `next_ordinal` and its `snapshot_refs` after both, and a
-`ManifestFileEntry`'s `manifest_uuid` and `manifest_number` first; `InlineDeltaCodec` writes a
-`TableMetadataDelta`'s `updates` after `last_updated_ms` and the base numbers, and a
-`CompactSummary`'s `extra` after every count; `LogEnvelope` writes a `LogCheckpoint`'s `through`
-after `log_id`.
+It finds none: the codecs write each message's fields in the order catalog.proto and log.proto
+declare them (`CatalogProto`, which walks every catalog file the suites write, rejects one that
+does not), with the conventions above, so the form writes every message of the scenarios byte for
+byte as the codec did.
 
 ## Where record bytes go
 
