@@ -121,8 +121,9 @@ cell is a real replay: [ManualFixtures][ManualFixtures]):
 | ---------------------------------- | ---------------- | -------------------------------- | ----------------- | ----------------- | ------------------ | ----------------- |
 | nothing                            | ✓                | ✓                                | ✓                 | ✓                 | ✓                  | ✓                 |
 | a property set                     | `whole: lamport` | ✓                                | ✓                 | ✓                 | ✓                  | ✓                 |
-| an append to main                  | `whole: lamport` | `concern: other than properties` | `ref: advanced`   | `ref: advanced`   | `ref: advanced`    | `ref: advanced`   |
-| an append to branch `b`            | `whole: lamport` | `concern: other than properties` | ✓                 | ✓                 | ✓                  | ✓                 |
+| an append to main in `books`       | `whole: lamport` | `concern: other than properties` | `ref: advanced`   | `ref: advanced`   | `ref: advanced`    | `ref: advanced`   |
+| an append to main in `music`       | `whole: lamport` | `concern: other than properties` | `ref: advanced`   | `ref: advanced`   | `ref: advanced`    | `ref: advanced`   |
+| an append to branch `b` in `books` | `whole: lamport` | `concern: other than properties` | ✓                 | ✓                 | ✓                  | ✓                 |
 | an expiry of main's first snapshot | `whole: lamport` | `concern: other than properties` | ✓                 | ✓                 | ✓                  | ✓                 |
 | main rolled back                   | `whole: lamport` | `concern: other than properties` | `ref: reset`      | `ref: reset`      | `ref: reset`       | `ref: reset`      |
 | a column renamed                   | `whole: lamport` | `concern: other than properties` | `concern: schema` | `concern: schema` | `concern: schema`  | `concern: schema` |
@@ -137,8 +138,9 @@ The same for the read pin, which every encoding holds to the version:
 | ---------------------------------- | ---------------- | -------------------------- | ------------------- | ------------------- | ------------------- | ------------------- |
 | nothing                            | ✓                | ✓                          | ✓                   | ✓                   | ✓                   | ✓                   |
 | a property set                     | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
-| an append to main                  | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
-| an append to branch `b`            | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| an append to main in `books`       | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| an append to main in `music`       | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
+| an append to branch `b` in `books` | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
 | an expiry of main's first snapshot | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
 | main rolled back                   | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
 | a column renamed                   | `whole: lamport` | `whole: a read pin`        | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` | `whole: a read pin` |
@@ -151,6 +153,31 @@ The same for the read pin, which every encoding holds to the version:
   bucket: `ADVANCE` (a commit to the branch) and `RESET` (any other move). A ref shares its bucket
   with the refs whose names hash alike ([buckets](../conflict/stamps.md#buckets)), so a commit to
   another branch in the same bucket fails the witness too: a false conflict, never a missed one.
+
+The read witness of main under `concern-vector`, after an append to branch `b` ([reading the
+figure](../conflict/README.md#reading-the-figures)):
+
+<!-- generated: grid read-witness concern-vector append-b -->
+
+`read-witness` under `concern-vector`, after an append to branch `b` in `books`: the record read `ns.t` at version 4 and lands on version 5.
+
+```
+                  props schema specs sort table stats removal
+concerns          ·     ○      ·     ·    ·     ·     ·
+
+                  0         1
+ref bucket        0123456789012345
+  ADVANCE         ··●······○······
+  RESET           ·········○······
+  DROP            ················
+  RETENTION       ················
+                  main 9, b 2
+
+○ read   ● changed since 4   ✗ read and changed: a conflict
+✓ admitted
+```
+
+<!-- end generated -->
 
 ### Edge cases
 

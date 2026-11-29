@@ -5,10 +5,11 @@ in [catalog.proto][proto] · read by the [conflict encoding](README.md) for
 [ReadTable](../records/ReadTable.md), [UpdateTableInline](../records/UpdateTableInline.md) and
 `UpdateTableLocation`; written for every change to the table
 
-What the catalog's conflict encoding keeps of a table: for each thing a record may depend on,
-the table version at which it last changed. A record's witness reads some of these stamps, and
-holds where each is at or below the version its writer read. A stamp only grows, so a witness
-that fails once fails on every later version (S2).
+What the catalog's conflict encoding keeps of a table: for each piece of the table's state a
+record may depend on, the table version at which it last changed. This page is the reference for
+the stamps' layout and bytes. [Conflict encodings](README.md) explains how a record's witness
+reads them, and [the encodings, one at a time](encodings.md) shows each encoding's stamps in real
+replays.
 
 ## At a glance
 
@@ -92,8 +93,8 @@ unpartitioned spec. An unpartitioned spec's data files are in the bucket of its 
 
 ## Example
 
-Table `ns.t` after its create (version 1), two appends to main (2 and 3), and branch `b` created
-on main's head (4):
+Table `ns.t`, partitioned by `category`, after its create (version 1), an append to main in
+`books` (2) and one in `music` (3), and branch `b` created on main's head (4):
 
 <!-- generated: stamps concern-vector -->
 
@@ -114,14 +115,16 @@ on main's head (4):
 | ----: | ------------------------------ | ------: |
 |    16 | ref ADVANCE, bucket 9          |       3 |
 |    25 | ref RESET, bucket 2            |       4 |
-|   135 | partition DATA_ADDED, bucket 0 |       3 |
+|   139 | partition DATA_ADDED, bucket 4 |       3 |
+|   144 | partition DATA_ADDED, bucket 9 |       2 |
 
 <!-- end generated -->
 
-The appends advanced `main` (bucket 9) at 3, the latest; creating `b` reset bucket 2 at 4; under
-`blind-append` the appends' data files are in the bucket of the unpartitioned spec, 0. A read
-witness of `main` at version 4 reads stamps 1 (the schema), 16 (`ADVANCE` of bucket 9) and 32
-(`RESET` of bucket 9): all at or below 4, so it holds.
+The appends advanced `main` (bucket 9) at 2 and 3, and a stamp keeps the latest; creating `b`
+reset bucket 2 at 4. Under `blind-append` the appends' data files were added in `books`
+(partition bucket 9) at 2 and in `music` (bucket 4) at 3. A read witness of `main` at version 4
+reads stamps 1 (the schema), 16 (`ADVANCE` of bucket 9) and 32 (`RESET` of bucket 9): all at or
+below 4, so it holds.
 
 ## Code
 

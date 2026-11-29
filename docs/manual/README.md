@@ -7,8 +7,9 @@ stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md
 looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
 the build, so they say what the code does today.
 
-This is a sample: three records, the [conflict encodings](conflict/README.md) and one piece of
-shared state, [conflict_state](conflict/stamps.md).
+This is a sample: three records; the [conflict encodings](conflict/README.md), how they decide,
+with [each encoding](conflict/encodings.md) in real replays; and one piece of shared state,
+[conflict_state](conflict/stamps.md).
 
 ## Records
 
@@ -65,6 +66,10 @@ A dump lists one field per line: its offset in the record (decimal), its bytes (
 eight, then `…`), its name and number, indented by nesting, and its value. A nested message's
 line shows its tag and length; its fields follow.
 
+A grid shows a table's conflict stamps when a record lands: a row per kind of stamp, a column per
+stamp, marking those the record's witness reads and those that changed since its writer read the
+table ([reading the figures](conflict/README.md#reading-the-figures)).
+
 ### Wire format
 
 Records are protobuf, written by hand ([`ProtoCodec`][ProtoCodec]). A field is a tag, then its
@@ -101,8 +106,12 @@ A page marks what the code computes, each marker at the start of its line:
 ```
 
 The kinds are `fields <message>` (from catalog.proto), `dump <example>` (a record a writer
-stages, encoded by `ProtoCodec`), `judge <example>` (replay's verdicts after other writers'
-changes), and `layout`, `buckets` and `stamps <encoding>` (the conflict encodings' state).
+stages, encoded by `ProtoCodec`), `judge <example> [<change>…]` (replay's verdicts after other
+writers' changes, every one or those named), `grid <example> <encoding> <change>` (the stamps the
+record's witness reads after one change), and `layout`, `buckets` and `stamps <encoding>` (the
+conflict encodings' state). An example is a record staged by a `CatalogMutation`, or committed
+through Iceberg and the catalog object put back to the version it was staged on, so another
+writer's change lands first.
 [`ManualFixtures`][ManualFixtures] computes them, and [`TestManual`][TestManual], in every
 `mvn test`, fails when a block is stale, a code reference names a class or member its file does
 not declare, or a link names a file that does not exist. A block's tables come column-aligned, as

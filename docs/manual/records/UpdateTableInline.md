@@ -153,8 +153,9 @@ cell is a real replay):
 | ---------------------------------- | ---------------- | --------------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
 | nothing                            | ✓                | ✓                           | ✓                     | ✓                     | ✓                     | ✓                     |
 | a property set                     | `whole: lamport` | `whole: touches properties` | `concern: properties` | `concern: properties` | `concern: properties` | `concern: properties` |
-| an append to main                  | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
-| an append to branch `b`            | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an append to main in `books`       | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an append to main in `music`       | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an append to branch `b` in `books` | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
 | an expiry of main's first snapshot | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
 | main rolled back                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
 | a column renamed                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |

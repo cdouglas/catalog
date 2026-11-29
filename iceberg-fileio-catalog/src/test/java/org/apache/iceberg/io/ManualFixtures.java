@@ -30,6 +30,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -43,6 +44,8 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.intentlog.Replica;
@@ -55,8 +58,9 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
  * computes its content from the code: field tables from catalog.proto ({@link CatalogProto}),
  * byte dumps of records a writer stages ({@link CatalogMutation}, encoded by {@link ProtoCodec}),
  * replay's verdicts on them after other writers' changes (each action's own {@code verify} and
- * {@code explain} on the state where it lands), and the conflict encodings' stamp layouts and
- * buckets. {@link TestManual} fails when a page's blocks are stale.
+ * {@code explain} on the state where it lands), the stamps a record's witness reads beside those
+ * that changed (a grid), and the conflict encodings' stamp layouts and buckets. {@link
+ * TestManual} fails when a page's blocks are stale.
  *
  * <pre>
  *   mvn test -Dtest=ManualFixtures -Dmanual.regenerate=true
@@ -75,7 +79,15 @@ class ManualFixtures {
 
   private static final TableIdentifier T = TableIdentifier.of("ns", "t");
   private static final Schema SCHEMA =
-      new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+      new Schema(
+          Types.NestedField.required(1, "id", Types.IntegerType.get()),
+          Types.NestedField.required(2, "category", Types.StringType.get()));
+  private static final PartitionSpec SPEC =
+      PartitionSpec.builderFor(SCHEMA).identity("category").build();
+  /** The partitions the examples write in. */
+  private static final List<String> CATEGORIES = List.of("books", "music", "poetry");
+  /** The catalog object of {@link #writer}'s catalogs. */
+  private static final String CATALOG = "mem:///w/catalog-c";
   /** The time a generated delta says it was made, so its bytes repeat. */
   private static final long DELTA_MILLIS = 1_767_225_600_000L; // 2026-01-01T00:00:00Z
 
@@ -122,7 +134,9 @@ class ManualFixtures {
       case "dump":
         return dump(page, words[1]);
       case "judge":
-        return judge(words[1]);
+        return judge(words[1], List.of(words).subList(2, words.length));
+      case "grid":
+        return grid(words[1], words[2], words[3]);
       case "layout":
         return layout();
       case "buckets":
@@ -216,14 +230,12 @@ class ManualFixtures {
   // Examples: records a writer stages, and their bytes
   // ============================================================
 
-  /** A record's action as a writer stages it, after a setup, and the catalog it was staged on. */
+  /** A record's action as a writer stages it, after a setup, and the store it was staged on. */
   static final class Staged {
-    final LogCatalog catalog;
     final InMemoryAtomicFileIO io;
     final ProtoCodec.Action action;
 
-    Staged(LogCatalog catalog, InMemoryAtomicFileIO io, ProtoCodec.Action action) {
-      this.catalog = catalog;
+    Staged(InMemoryAtomicFileIO io, ProtoCodec.Action action) {
       this.io = io;
       this.action = action;
     }
@@ -233,9 +245,14 @@ class ManualFixtures {
       return writer(io, encoding);
     }
 
+    /** The catalog's state where the staged record lands now, read afresh. */
+    CatalogState.Builder landing() {
+      return CatalogTestSupport.log(io, CATALOG).read().state().toBuilder();
+    }
+
     /** Replay's verdict on the staged action where it lands now: null if it applies. */
     String verdict() {
-      CatalogState.Builder landing = catalog.log().read().state().toBuilder();
+      CatalogState.Builder landing = landing();
       return action.verify(landing) ? null : action.explain(landing);
     }
   }
@@ -246,25 +263,28 @@ class ManualFixtures {
     return LocalCatalogMode.APPEND_ML.catalog(io, "mem:///w", "c", props);
   }
 
-  private static DataFile file(String name) {
-    return DataFiles.builder(PartitionSpec.unpartitioned())
+  /** A data file of one row in partition {@code category}. */
+  private static DataFile file(String name, String category) {
+    return DataFiles.builder(SPEC)
         .withPath("mem:///data/" + name + ".parquet")
+        .withPartitionPath("category=" + category)
         .withFileSizeInBytes(10)
         .withRecordCount(1)
         .build();
   }
 
   /**
-   * Namespace {@code ns} holding inline table {@code ns.t}: created (version 1), two appends to
-   * main (2, 3), and branch {@code b} on main's head (4); and child namespace {@code ns.old}.
+   * Namespace {@code ns} holding inline table {@code ns.t}, partitioned by {@code category}:
+   * created (version 1), an append to main in {@code books} (2) and one in {@code music} (3), and
+   * branch {@code b} on main's head (4); and child namespace {@code ns.old}.
    */
   private static LogCatalog tableSetup(InMemoryAtomicFileIO io, String encoding) {
     LogCatalog a = writer(io, encoding);
     a.createNamespace(Namespace.of("ns"));
     a.createNamespace(Namespace.of("ns", "old"));
-    Table table = a.createTable(T, SCHEMA);
-    table.newFastAppend().appendFile(file("f1")).commit();
-    table.newFastAppend().appendFile(file("f2")).commit();
+    Table table = a.createTable(T, SCHEMA, SPEC);
+    table.newFastAppend().appendFile(file("f1", "books")).commit();
+    table.newFastAppend().appendFile(file("f2", "music")).commit();
     table.manageSnapshots().createBranch("b").commit();
     return a;
   }
@@ -284,6 +304,25 @@ class ManualFixtures {
     EXAMPLES.put("namespace-by-name", encoding -> stageNamespace(CatalogMutation.CreateCondition.NAME));
     EXAMPLES.put("namespace-by-version",
         encoding -> stageNamespace(CatalogMutation.CreateCondition.NAMESPACE));
+    // Iceberg's own operations: a fast append (blind), and copy-on-write overwrites under
+    // serializable isolation, as Spark sends them (validated: no data or deletes added in scope)
+    EXAMPLES.put("append", encoding -> committed(encoding,
+        table -> table.newFastAppend().appendFile(file("r", "books")).commit()));
+    EXAMPLES.put("overwrite", encoding -> committed(encoding,
+        table -> overwrite(table, Expressions.equal("category", "books"), "books")));
+    EXAMPLES.put("range-overwrite", encoding -> committed(encoding,
+        table -> overwrite(table, Expressions.greaterThanOrEqual("category", "m"), "poetry")));
+  }
+
+  private static void overwrite(Table table, Expression filter, String category) {
+    table.newOverwrite()
+        .overwriteByRowFilter(filter)
+        .addFile(file("r", category))
+        .validateFromSnapshot(table.currentSnapshot().snapshotId())
+        .conflictDetectionFilter(filter)
+        .validateNoConflictingData()
+        .validateNoConflictingDeletes()
+        .commit();
   }
 
   private static Staged stage(String encoding, Consumer<CatalogMutation> change,
@@ -292,7 +331,28 @@ class ManualFixtures {
     LogCatalog a = tableSetup(io, encoding);
     CatalogMutation mutation = new CatalogMutation(a.log().read());
     change.accept(mutation);
-    return new Staged(a, io, only(mutation, kind));
+    return new Staged(io, only(mutation.intention().actions(), kind));
+  }
+
+  /**
+   * The record an Iceberg operation commits on {@link #tableSetup}'s table: committed, taken from
+   * the catalog object, and the object put back as it was before, so the record is staged on the
+   * version its writer read and another writer's change can land first.
+   */
+  private static Staged committed(String encoding, Consumer<Table> operation) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog a = tableSetup(io, encoding);
+    byte[] read = io.bytes(CATALOG);
+    int before = CatalogTestSupport.decodeRecords(read).size();
+    operation.accept(a.loadTable(T));
+    List<ProtoCodec.Transaction> records = CatalogTestSupport.decodeRecords(io.bytes(CATALOG));
+    if (records.size() != before + 1) {
+      throw new IllegalStateException("The operation appended " + (records.size() - before)
+          + " records, not one");
+    }
+    io.seed(CATALOG, read);
+    return new Staged(io, only(records.get(before).actions(),
+        ProtoCodec.UpdateTableInlineAction.class));
   }
 
   private static Staged stageNamespace(CatalogMutation.CreateCondition condition) {
@@ -301,12 +361,12 @@ class ManualFixtures {
     Replica<CatalogState> read = a.log().read();
     CatalogMutation mutation = new CatalogMutation(read, condition)
         .createNamespace(Namespace.of("ns", "new"));
-    return new Staged(a, io, only(mutation, ProtoCodec.CreateNamespaceAction.class));
+    return new Staged(io, only(mutation.intention().actions(),
+        ProtoCodec.CreateNamespaceAction.class));
   }
 
   private static ProtoCodec.Action only(
-      CatalogMutation mutation, Class<? extends ProtoCodec.Action> kind) {
-    List<ProtoCodec.Action> actions = mutation.intention().actions();
+      List<ProtoCodec.Action> actions, Class<? extends ProtoCodec.Action> kind) {
     if (actions.size() != 1 || !kind.isInstance(actions.get(0))) {
       throw new IllegalStateException("Expected one " + kind.getSimpleName() + ": " + actions);
     }
@@ -486,27 +546,44 @@ class ManualFixtures {
   // Verdicts: replay's judgment of a staged record after another writer's change
   // ============================================================
 
-  /** Changes another writer lands on {@link #tableSetup}'s table before the staged record. */
-  private static final Map<String, Consumer<LogCatalog>> TABLE_CHANGES = new LinkedHashMap<>();
+  /** A change another writer lands on {@link #tableSetup}'s table before the staged record. */
+  static final class Change {
+    final String text;
+    final Consumer<LogCatalog> lands;
+
+    Change(String text, Consumer<LogCatalog> lands) {
+      this.text = text;
+      this.lands = lands;
+    }
+  }
+
+  /** The changes by name, as a {@code judge} or {@code grid} block names them. */
+  private static final Map<String, Change> TABLE_CHANGES = new LinkedHashMap<>();
+
+  private static void change(String name, String text, Consumer<LogCatalog> lands) {
+    TABLE_CHANGES.put(name, new Change(text, lands));
+  }
 
   static {
-    TABLE_CHANGES.put("nothing", c -> { });
-    TABLE_CHANGES.put("a property set", c ->
+    change("nothing", "nothing", c -> { });
+    change("property", "a property set", c ->
         c.loadTable(T).updateProperties().set("owner", "etl").commit());
-    TABLE_CHANGES.put("an append to main", c ->
-        c.loadTable(T).newFastAppend().appendFile(file("g")).commit());
-    TABLE_CHANGES.put("an append to branch `b`", c ->
-        c.loadTable(T).newFastAppend().appendFile(file("h")).toBranch("b").commit());
-    TABLE_CHANGES.put("an expiry of main's first snapshot", c -> {
+    change("append-books", "an append to main in `books`", c ->
+        c.loadTable(T).newFastAppend().appendFile(file("g", "books")).commit());
+    change("append-music", "an append to main in `music`", c ->
+        c.loadTable(T).newFastAppend().appendFile(file("g", "music")).commit());
+    change("append-b", "an append to branch `b` in `books`", c ->
+        c.loadTable(T).newFastAppend().appendFile(file("h", "books")).toBranch("b").commit());
+    change("expiry", "an expiry of main's first snapshot", c -> {
       Table table = c.loadTable(T);
       long first = table.currentSnapshot().parentId();
       table.expireSnapshots().expireSnapshotId(first).cleanExpiredFiles(false).commit();
     });
-    TABLE_CHANGES.put("main rolled back", c -> {
+    change("rollback", "main rolled back", c -> {
       Table table = c.loadTable(T);
       table.manageSnapshots().rollbackTo(table.currentSnapshot().parentId()).commit();
     });
-    TABLE_CHANGES.put("a column renamed", c ->
+    change("rename", "a column renamed", c ->
         c.loadTable(T).updateSchema().renameColumn("id", "key").commit());
   }
 
@@ -525,12 +602,31 @@ class ManualFixtures {
     NAMESPACE_CHANGES.put("`ns.new` created", c -> c.createNamespace(Namespace.of("ns", "new")));
   }
 
-  static String judge(String example) {
+  /**
+   * Replay's verdict on {@code example} under every encoding (or, for a namespace's create, under
+   * each create condition) after each change another writer lands first: those {@code names}
+   * names, or every one.
+   */
+  static String judge(String example, List<String> names) {
     boolean namespace = example.startsWith("namespace");
     List<String> columns = namespace
         ? List.of("namespace-by-name", "namespace-by-version")
         : LocalCatalogMode.ENCODINGS;
-    Map<String, Consumer<LogCatalog>> changes = namespace ? NAMESPACE_CHANGES : TABLE_CHANGES;
+    Map<String, Consumer<LogCatalog>> changes = new LinkedHashMap<>();
+    if (namespace) {
+      changes.putAll(NAMESPACE_CHANGES);
+    } else {
+      for (Map.Entry<String, Change> change : TABLE_CHANGES.entrySet()) {
+        if (names.isEmpty() || names.contains(change.getKey())) {
+          changes.put(change.getValue().text, change.getValue().lands);
+        }
+      }
+      for (String name : names) {
+        if (!TABLE_CHANGES.containsKey(name)) {
+          throw new IllegalArgumentException("No change " + name + ": " + TABLE_CHANGES.keySet());
+        }
+      }
+    }
     List<String> header = new ArrayList<>(List.of("Lands first"));
     for (String column : columns) {
       header.add(namespace ? (column.endsWith("name") ? "`name`" : "`namespace`")
@@ -711,5 +807,162 @@ class ManualFixtures {
       }
     }
     return out.append(table("rlr", List.of("Stamp", "What", "Version"), rows)).toString();
+  }
+
+  // ============================================================
+  // Grids: the stamps a record's witness reads, beside those that changed since it was staged
+  // ============================================================
+
+  private static final int LABEL = 18;
+
+  /**
+   * {@code example}, staged on {@link #tableSetup}'s table under {@code encoding}, judged after
+   * {@code changeName} landed first: a row a kind of stamp, a column a stamp (a concern, a ref
+   * bucket, a partition bucket), each marked by whether the record's witness reads it and whether
+   * it moved past the version the record read; for a witness that is the version alone, one cell.
+   */
+  static String grid(String example, String encoding, String changeName) {
+    Change change = TABLE_CHANGES.get(changeName);
+    if (change == null) {
+      throw new IllegalArgumentException("No change " + changeName);
+    }
+    Staged staged = EXAMPLES.get(example).apply(encoding);
+    change.lands.accept(staged.other(encoding));
+    String verdict = staged.verdict();
+    CatalogState.Builder landing = staged.landing();
+    TableAction action = tableAction(staged.action);
+    ConflictEncoding<Object> conflictEncoding = ConflictEncodings.byName(encoding);
+    ReplayView view = ReplayView.of(landing, action.tableId());
+    Object witness = conflictEncoding.witness(action, view);
+    int base = action.baseVersion();
+    StringBuilder out = new StringBuilder();
+    out.append("`").append(example).append("` under `").append(encoding).append("`, after ")
+        .append(change.text).append(": the record read `ns.t` at version ").append(base)
+        .append(" and lands on version ").append(view.version()).append(".\n\n```\n");
+    if (!(witness instanceof ConcernEncoding.Witness)
+        || ((ConcernEncoding.Witness) witness).whole) {
+      String why = witness instanceof ConcernEncoding.Witness
+          ? ((ConcernEncoding.Witness) witness).why : conflictEncoding.name();
+      out.append(pad("")).append("version\n");
+      out.append(pad("the table")).append(view.version() == base ? "○" : "✗")
+          .append("          the witness is the version read (").append(why).append(")\n");
+    } else {
+      cells(out, encoding, (ConcernEncoding.Witness) witness, view,
+          (ConcernStamps) landing.conflictStateOrEmpty(action.tableId()));
+    }
+    out.append('\n').append("○ read   ● changed since ").append(base)
+        .append("   ✗ read and changed: a conflict\n");
+    out.append(verdict == null ? "✓ admitted" : "✗ rejected: " + verdict).append("\n```\n");
+    return out.toString();
+  }
+
+  private static void cells(StringBuilder out, String name, ConcernEncoding.Witness witness,
+      ReplayView view, ConcernStamps stamps) {
+    int base = witness.base;
+    ConcernEncoding encoding = (ConcernEncoding) (Object) ConflictEncodings.byName(name);
+    int concerns = new Dimensions(name).concerns;
+    StringBuilder labels = new StringBuilder(pad(""));
+    StringBuilder marks = new StringBuilder(pad("concerns"));
+    for (int c = 0; c < concerns; c++) {
+      String label = shortName(encoding.concernName(c));
+      marks.append(" ".repeat(labels.length() - marks.length()))
+          .append(mark(witness.concerns.get(c), stamps.concern(c) > base));
+      labels.append(label).append(' ');
+    }
+    out.append(labels.toString().stripTrailing()).append('\n').append(marks).append('\n');
+    if (stamps.refBuckets() > 0) {
+      out.append('\n').append(header(stamps.refBuckets(), "ref bucket"));
+      for (ConcernStamps.Ref kind : ConcernStamps.Ref.values()) {
+        out.append(pad("  " + kind));
+        for (int bucket = 0; bucket < stamps.refBuckets(); bucket++) {
+          boolean read = witness.anyRef.contains(kind);
+          for (Map.Entry<String, java.util.EnumSet<ConcernStamps.Ref>> ref
+              : witness.refs.entrySet()) {
+            read |= stamps.bucket(ref.getKey()) == bucket && ref.getValue().contains(kind);
+          }
+          out.append(mark(read, stamps.ref(kind, bucket) > base));
+        }
+        out.append('\n');
+      }
+      List<String> refs = new ArrayList<>(view.table().refs().keySet());
+      refs.sort((x, y) -> x.equals("main") ? -1 : y.equals("main") ? 1 : x.compareTo(y));
+      out.append(pad("")).append(refs.stream().map(ref -> ref + " " + stamps.bucket(ref))
+          .collect(Collectors.joining(", "))).append('\n');
+    }
+    int buckets = stamps.partitionBuckets();
+    if (buckets > 0) {
+      out.append('\n').append(header(buckets, "partition bucket"));
+      for (ConcernStamps.Partition kind : ConcernStamps.Partition.values()) {
+        Set<Integer> read = witness.partitions.getOrDefault(kind, Set.of());
+        out.append(pad("  " + kind));
+        for (int bucket = 0; bucket < buckets; bucket++) {
+          out.append(mark(read.contains(bucket) || read.contains(PartitionKey.ALL),
+              stamps.partition(kind, bucket) > base));
+        }
+        out.append('\n');
+      }
+      out.append(pad("")).append(CATEGORIES.stream()
+          .map(category -> category + " " + PartitionKey.bucket(new Footprint.Partition(
+              SPEC.specId(), List.of(Conversions.toByteBuffer(Types.StringType.get(), category))),
+              buckets))
+          .collect(Collectors.joining(", "))).append('\n');
+    }
+    if (witness.window != null) {
+      String why = witness.window.rejects(view);
+      out.append('\n').append(pad("window")).append(why == null ? "○" : "✗")
+          .append(why == null ? "  its checks pass on the manifests written since its parent"
+              : "  " + why).append('\n');
+    }
+  }
+
+  /** Two header lines numbering {@code count} columns: their tens, then their units. */
+  private static String header(int count, String label) {
+    StringBuilder tens = new StringBuilder(pad(""));
+    StringBuilder units = new StringBuilder(pad(label));
+    for (int i = 0; i < count; i++) {
+      tens.append(i % 10 == 0 ? Integer.toString(i / 10) : " ");
+      units.append(i % 10);
+    }
+    return tens.toString().stripTrailing() + "\n" + units + "\n";
+  }
+
+  private static String mark(boolean read, boolean changed) {
+    return read && changed ? "✗" : changed ? "●" : read ? "○" : "·";
+  }
+
+  private static String pad(String label) {
+    return label + " ".repeat(Math.max(1, LABEL - label.length()));
+  }
+
+  /** A concern's name in a grid's header: a word. */
+  private static String shortName(String concern) {
+    switch (concern) {
+      case "properties":
+        return "props";
+      case "partition specs":
+        return "specs";
+      case "sort orders":
+        return "sort";
+      case "the table":
+        return "table";
+      case "statistics":
+        return "stats";
+      case "snapshot removal":
+        return "removal";
+      case "other than properties":
+        return "other";
+      default:
+        return concern.split(" ")[0];
+    }
+  }
+
+  /** The table action an action of a table update or read is to its catalog's encoding. */
+  private static TableAction tableAction(ProtoCodec.Action action) {
+    if (action instanceof ProtoCodec.UpdateTableInlineAction) {
+      return ((ProtoCodec.UpdateTableInlineAction) action).table();
+    } else if (action instanceof ProtoCodec.ReadTableAction) {
+      return ((ProtoCodec.ReadTableAction) action).table();
+    }
+    throw new IllegalArgumentException("No conflict encoding judges " + action);
   }
 }
