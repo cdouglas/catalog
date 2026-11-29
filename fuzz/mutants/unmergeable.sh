@@ -42,7 +42,7 @@ mutant() { # name main-dir test-dir
     listfile) mutate $M/Landing.java "      if (!add.manifestListSuffix.isEmpty()
           && (moved || landing.parents.containsKey(add.snapshotId))) {" "      if (false) {" ;;
     # a staged snapshot merges, as main's (Bug 132's refusal)
-    stagedmoved) mutate $M/Landing.java "      if (!branches.containsKey(first(add.snapshotId, adds))) {" "      if (false) {" ;;
+    stagedmoved) mutate $M/Landing.java "      if (!chained.contains(add.snapshotId)) {" "      if (false) {" ;;
     # a snapshot with no parent merges onto a branch that has a head
     freshhistory) mutate $M/Landing.java "      if (parent == null && head.getValue() != null) {" "      if (false) {" ;;
     # a manifest it removes need not be in its branch's head
