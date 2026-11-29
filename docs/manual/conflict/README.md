@@ -60,7 +60,7 @@ So the six encodings are six ways of partitioning a table's state and versioning
 |---|---|---|
 | `lamport` | the table, whose version is its only stamp | nothing: any change conflicts |
 | `lamport-minus-properties` | properties, and everything else | a record that leaves properties alone, after property changes |
-| `concern-vector` | 7 concerns (properties, schema, partition specs, sort orders, the table, statistics, snapshot removal), and for each of 16 ref buckets, 4 kinds of change to its refs | a data commit after changes to properties, sort orders or other branches; an expiry after data commits |
+| `concern-vector` | 7 concerns (properties, schema, partition specs, sort orders, the table, statistics, snapshot removal), and for each of 16 ref buckets, 3 kinds of change to its refs (advanced, reset, dropped manifests) | a data commit after changes to properties, sort orders or other branches; an expiry after data commits |
 | `blind-append` | `concern-vector`'s, and for each of 64 partition buckets, 3 kinds of change to its files | an append after other appends to its branch |
 | `partition-vector` | `blind-append`'s | an overwrite, delete, row delta or rewrite after commits in other partitions |
 | `manifest-window` | `concern-vector`'s; a data commit also reads the manifests its branch's newer snapshots wrote | what `partition-vector` admits, and also a commit by a range filter, and one after commits on other branches |
@@ -103,7 +103,8 @@ payload decides which pieces it reads:
   sets does not matter: which property, to what value.
 - **Which refs it moves, and how.** A branch moved to a snapshot the record adds is advanced; a
   ref moved to a snapshot the table already has, or created on one, is reset; a ref whose
-  snapshot stays but whose retention changes is retained. (A ref's removal is not a delta: it
+  snapshot stays but whose retention changes is retained, which Iceberg commits only once, so
+  the record is judged by the version. (A ref's removal is not a delta: it
   goes as full metadata.)
 - **What its new snapshots' producers say a retry would check.** The fork's snapshot producers
   attach a footprint to each new snapshot (`CommitFootprint`; [`Footprint`][Footprint] on the
@@ -153,7 +154,6 @@ ref bucket        0123456789012345
   ADVANCE         ··●······○······
   RESET           ·········○······
   DROP            ·········○······
-  RETENTION       ················
                   main 9, b 2
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
@@ -241,12 +241,12 @@ A rejected record says why (`Intention.explain`), and writers count conflicts by
 | `version: behind its base` | the table is at a version older than the one the record names: a malformed record |
 | `whole: <why>` | the witness is the version, and it moved; `<why>` says why the encoding saw no more (`lamport`, `a read pin`, `a pointer table`, `full metadata`, `pinned …`, `commit once: …`, `touches properties`, …) |
 | `concern: <concern>` | a concern the witness reads changed: `schema`, `properties`, `partition specs`, … |
-| `ref: <kind>` | a ref bucket the witness reads changed: `advanced`, `reset`, `dropped manifests`, `retention`; `(any ref)` for an expiry |
+| `ref: <kind>` | a ref bucket the witness reads changed: `advanced`, `reset`, `dropped manifests`; `(any ref)` for an expiry |
 | `partition: <kind>` | a partition bucket the witness reads changed; `(any)` for a scope of every bucket |
 | `window: <why>` | `manifest-window`'s walk of the branch found a manifest the record's checks fail, or could not walk |
 | `merge: <why>`, `unresolved: <why>` | admitted, but the record cannot merge where it lands, or names parents it does not find |
 | `sealed: <why>` | it needs a snapshot the catalog keeps in a page, which it did not bring back |
-| `precondition: <action>`, `name: <why>` | a record the encoding does not judge failed its own check |
+| `namespace: <why>`, `table: <why>`, `name: <why>`, `view: <why>`, `update: no payload` | a record the encoding does not judge failed its own check: the version it read moved (`version`), the entry is `gone`, a name is `taken` or `a name freed since` |
 
 ### Code
 

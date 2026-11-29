@@ -14,7 +14,7 @@ version as read (`parent_version`), or its removals as read and the name free (`
 | Written by | `createNamespace`, and a catalog transaction's ([`CatalogMutation#createNamespace`][CatalogMutation]); the writer chooses the condition by `fileio.catalog.create.condition`: `name` (the default) or `namespace` |
 | Applies where | by name: the parent exists, has freed no name since the read, and has no child of that name; by version: the parent is at the version read |
 | Changes | adds the namespace at version 1; bumps the parent's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`, `name: malformed`; by version: `precondition: CreateNamespaceAction` |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`, `name: malformed`; by version: `namespace: version`, `namespace: gone`; either: `namespace: the root` |
 
 ### Fields
 
@@ -39,12 +39,13 @@ condition (field 4 or 6) comes before `name` (field 5). A late-bound id is a neg
 
 ```
 verify(c, S)                          c: the CreateNamespace, S: the state where its record lands
-  if c.id = 0:                         reject                       the root exists in every catalog
+  if c.id = 0:                         reject "namespace: the root"  it exists in every catalog
   p := c.parent_id
   by version (parent_version set):
     if c.parent_version < 0:           admit                        a parent created in this record
+    if p is gone:                      reject "namespace: gone"
     if S.namespaces[p].version ≠ c.parent_version:
-                                       reject "precondition: CreateNamespaceAction"
+                                       reject "namespace: version"
   by name (parent_removals set):
     if p < 0 or c.parent_removals < 0:
       if p < 0 and c.parent_removals = -1: admit
@@ -115,14 +116,14 @@ What replay decides when another writer's change lands first (each cell a real r
 
 <!-- generated: judge namespace -->
 
-| Lands first            | `name`                     | `namespace`                           |
-| ---------------------- | -------------------------- | ------------------------------------- |
-| nothing                | ✓                          | ✓                                     |
-| a property of `ns` set | ✓                          | `precondition: CreateNamespaceAction` |
-| `ns.other` created     | ✓                          | `precondition: CreateNamespaceAction` |
-| table `ns.u` created   | ✓                          | `precondition: CreateNamespaceAction` |
-| `ns.old` dropped       | `name: a name freed since` | `precondition: CreateNamespaceAction` |
-| `ns.new` created       | `name: taken`              | `precondition: CreateNamespaceAction` |
+| Lands first            | `name`                     | `namespace`          |
+| ---------------------- | -------------------------- | -------------------- |
+| nothing                | ✓                          | ✓                    |
+| a property of `ns` set | ✓                          | `namespace: version` |
+| `ns.other` created     | ✓                          | `namespace: version` |
+| table `ns.u` created   | ✓                          | `namespace: version` |
+| `ns.old` dropped       | `name: a name freed since` | `namespace: version` |
+| `ns.new` created       | `name: taken`              | `namespace: version` |
 
 <!-- end generated -->
 

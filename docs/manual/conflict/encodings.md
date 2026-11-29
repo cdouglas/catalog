@@ -104,14 +104,6 @@ Any other record reads "everything else", so it lands after changes to propertie
                   props other
 concerns          ●     ○
 
-                  0
-ref bucket        0
-  ADVANCE         ·
-  RESET           ·
-  DROP            ·
-  RETENTION       ·
-                  main 0, b 0
-
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
 ```
@@ -129,14 +121,6 @@ branch:
                   props other
 concerns          ·     ✗
 
-                  0
-ref bucket        0
-  ADVANCE         ·
-  RESET           ·
-  DROP            ·
-  RETENTION       ·
-                  main 0, b 0
-
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✗ rejected: concern: other than properties
 ```
@@ -148,14 +132,13 @@ It is the smallest separation, for measuring what one concern buys.
 ## `concern-vector`
 
 **The pieces:** seven concerns, and a table's refs, hashed by name into 16 buckets. Each bucket
-has four stamps, one per kind of change to a ref in it:
+has three stamps, one per kind of change to a ref in it:
 
 | Stamp | Moves when |
 |---|---|
 | `ADVANCE` | a commit moves a branch to a snapshot it adds |
 | `RESET` | a ref moves to a snapshot the table already has (a rollback, a fast-forward, a cherry-pick), or is created on one (a tag, a branch) |
 | `DROP` | a commit's snapshot drops manifests from its branch's list (a delete, a rewrite, a merging append) |
-| `RETENTION` | a ref is given new retention, on the snapshot it had |
 
 **What a record reads** (the full list is in [What each record reads](README.md#what-each-record-reads)):
 
@@ -183,7 +166,6 @@ ref bucket        0123456789012345
   ADVANCE         ··●······○······
   RESET           ·········○······
   DROP            ·········○······
-  RETENTION       ················
                   main 9, b 2
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
@@ -207,7 +189,6 @@ ref bucket        0123456789012345
   ADVANCE         ·········✗······
   RESET           ·········○······
   DROP            ·········○······
-  RETENTION       ················
                   main 9, b 2
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
@@ -245,7 +226,6 @@ ref bucket        0123456789012345
   ADVANCE         ·········●······
   RESET           ·········○······
   DROP            ················
-  RETENTION       ················
                   main 9, b 2
 
                   0         1         2         3         4         5         6
@@ -300,7 +280,6 @@ ref bucket        0123456789012345
   ADVANCE         ·········●······
   RESET           ·········○······
   DROP            ················
-  RETENTION       ················
                   main 9, b 2
 
                   0         1         2         3         4         5         6
@@ -331,7 +310,6 @@ ref bucket        0123456789012345
   ADVANCE         ·········●······
   RESET           ·········○······
   DROP            ················
-  RETENTION       ················
                   main 9, b 2
 
                   0         1         2         3         4         5         6
@@ -363,7 +341,6 @@ ref bucket        0123456789012345
   ADVANCE         ·········●······
   RESET           ·········○······
   DROP            ················
-  RETENTION       ················
                   main 9, b 2
 
                   0         1         2         3         4         5         6
@@ -410,7 +387,6 @@ ref bucket        0123456789012345
   ADVANCE         ·········●······
   RESET           ·········○······
   DROP            ················
-  RETENTION       ················
                   main 9, b 2
 
 window            ○  its checks pass on the manifests written since its parent
@@ -436,7 +412,6 @@ ref bucket        0123456789012345
   ADVANCE         ·········●······
   RESET           ·········○······
   DROP            ················
-  RETENTION       ················
                   main 9, b 2
 
 window            ✗  data files added in its checks' scope

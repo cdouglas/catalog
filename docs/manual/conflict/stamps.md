@@ -28,11 +28,11 @@ replays.
 | Encoding                   | Stamps | Concerns | Ref kinds × buckets | Partition kinds × buckets | Bytes, every stamp below 128 | Bytes, below 16,384 |
 | -------------------------- | -----: | -------: | ------------------- | ------------------------- | ---------------------------: | ------------------: |
 | `lamport`                  |      0 |        0 | none                | none                      |                            0 |                   0 |
-| `lamport-minus-properties` |      6 |        2 | 4 × 1               | none                      |                           12 |                  18 |
-| `concern-vector`           |     71 |        7 | 4 × 16              | none                      |                          142 |                 213 |
-| `blind-append`             |    263 |        7 | 4 × 16              | 3 × 64                    |                          526 |                 789 |
-| `partition-vector`         |    263 |        7 | 4 × 16              | 3 × 64                    |                          526 |                 789 |
-| `manifest-window`          |     71 |        7 | 4 × 16              | none                      |                          142 |                 213 |
+| `lamport-minus-properties` |      2 |        2 | none                | none                      |                            4 |                   6 |
+| `concern-vector`           |     55 |        7 | 3 × 16              | none                      |                          110 |                 165 |
+| `blind-append`             |    247 |        7 | 3 × 16              | 3 × 64                    |                          494 |                 741 |
+| `partition-vector`         |    247 |        7 | 3 × 16              | 3 × 64                    |                          494 |                 741 |
+| `manifest-window`          |     55 |        7 | 3 × 16              | none                      |                          110 |                 165 |
 
 The order of the stamps, `blind-append`'s (the others keep a prefix of it, but `lamport-minus-properties`, whose two concerns are its own):
 
@@ -41,22 +41,29 @@ The order of the stamps, `blind-append`'s (the others keep a prefix of it, but `
   7-22   ref ADVANCE (advanced), buckets 0-15
  23-38   ref RESET (reset), buckets 0-15
  39-54   ref DROP (dropped manifests), buckets 0-15
- 55-70   ref RETENTION (retention), buckets 0-15
- 71-134  partition DELETES_ADDED (delete files added), buckets 0-63
-135-198  partition DATA_ADDED (data files added), buckets 0-63
-199-262  partition DATA_REMOVED (data files removed), buckets 0-63
+ 55-118  partition DELETES_ADDED (delete files added), buckets 0-63
+119-182  partition DATA_ADDED (data files added), buckets 0-63
+183-246  partition DATA_REMOVED (data files removed), buckets 0-63
 ```
 
 <!-- end generated -->
 
 `lamport-minus-properties` keeps two concerns of its own (properties, and everything else) and
-one ref bucket, whose four stamps it never reads: only a change it cannot see into writes them.
+no ref buckets. Some stamps are written and never read: `lamport-minus-properties`' properties
+stamp (a record that touches properties is judged by the version), every other encoding's
+statistics concern, and under `blind-append` the `DATA_ADDED` and `DATA_REMOVED` partition stamps,
+which only `partition-vector`'s witnesses read ([errata][errata] D31 (unread, unpacked stamps), with the
+bytes a layout of only the read stamps, packed, would save).
 
 ## Buckets
 
 A ref's stamps are its bucket's, and a bucket's stamps are shared by every ref whose name falls
 in it. Sharing makes conflicts coarser, never missed: a commit to one ref moves the stamps a
 witness of another ref in its bucket reads.
+
+Both bucket functions are Java's own hash codes, which another implementation of replay must
+reproduce bit for bit; [errata][errata] D30 (conflict buckets are Java hashes) proposes Iceberg's
+Murmur3 bucket hash, named in the catalog's first record.
 
 **A ref's bucket** is `floorMod(h, 16)`, where `h` is Java's `String.hashCode` of the name: over
 its UTF-16 code units `c[0..n)`, `h = 0; h = 31·h + c[i]` for each `i`, in 32-bit two's
@@ -98,7 +105,7 @@ Table `ns.t`, partitioned by `category`, after its create (version 1), an append
 
 <!-- generated: stamps concern-vector -->
 
-`ns.t` at version 4 under `concern-vector`: 142 bytes, 71 stamps, these not 0:
+`ns.t` at version 4 under `concern-vector`: 110 bytes, 55 stamps, these not 0:
 
 | Stamp | What                  | Version |
 | ----: | --------------------- | ------: |
@@ -109,20 +116,21 @@ Table `ns.t`, partitioned by `category`, after its create (version 1), an append
 
 <!-- generated: stamps blind-append -->
 
-`ns.t` at version 4 under `blind-append`: 526 bytes, 263 stamps, these not 0:
+`ns.t` at version 4 under `blind-append`: 494 bytes, 247 stamps, these not 0:
 
 | Stamp | What                           | Version |
 | ----: | ------------------------------ | ------: |
 |    16 | ref ADVANCE, bucket 9          |       3 |
 |    25 | ref RESET, bucket 2            |       4 |
-|   139 | partition DATA_ADDED, bucket 4 |       3 |
-|   144 | partition DATA_ADDED, bucket 9 |       2 |
+|   123 | partition DATA_ADDED, bucket 4 |       3 |
+|   128 | partition DATA_ADDED, bucket 9 |       2 |
 
 <!-- end generated -->
 
 The appends advanced `main` (bucket 9) at 2 and 3, and a stamp keeps the latest; creating `b`
 reset bucket 2 at 4. Under `blind-append` the appends' data files were added in `books`
-(partition bucket 9) at 2 and in `music` (bucket 4) at 3. A read witness of `main` at version 4
+(partition bucket 9) at 2 and in `music` (bucket 4) at 3, stamps no `blind-append` witness reads
+(D31). A read witness of `main` at version 4
 reads stamps 1 (the schema), 16 (`ADVANCE` of bucket 9) and 32 (`RESET` of bucket 9): all at or
 below 4, so it holds.
 
@@ -136,6 +144,7 @@ below 4, so it holds.
 | Written, read | [`ConcernEncoding#observe`][ConcernEncoding], [`ConcernEncoding#admits`][ConcernEncoding] |
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
+[errata]: ../../errata.md
 [ConcernStamps]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConcernStamps.java
 [ConcernEncoding]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConcernEncoding.java
 [ConcernVectorEncoding]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConcernVectorEncoding.java

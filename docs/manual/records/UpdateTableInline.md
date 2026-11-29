@@ -12,7 +12,7 @@ the catalog. Every commit to an inline table through Iceberg's API is one of the
 | | |
 |---|---|
 | Written by | a commit to an inline table through Iceberg's API ([`LogCatalog.FileIOTableOperations`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#updateTableInline`][CatalogMutation]) |
-| Payload | one of `delta` (a [TableMetadataDelta][SPEC_TM]), `full_metadata` (encoded by `full_metadata_codec`), `metadata_location` |
+| Payload | one of `delta` (a [TableMetadataDelta][SPEC_TM]) or `full_metadata` (encoded by `full_metadata_codec`); none: `update: no payload`. A table moving to a metadata file (an eviction) is an `UpdateTableLocation` (Action 7) |
 | Applies where | the table exists, and is at `version`; or a later version where the encoding admits the record's witness and its delta merges there (an unpinned delta only) |
 | Changes | the table's metadata, its manifest lists, its sealed blocks; its version becomes the version where the record lands, plus one; the encoding's [stamps](../conflict/stamps.md) at that version |
 | Rejections | `table: gone`, `sealed: …`, the encoding's (`whole: …`, `concern: …`, `ref: …`, `partition: …`, `window: …`), `merge: …`, `unresolved: …`, `pool: restates a pooled manifest`, `full: head only on a pointer table`, `import: …` |
@@ -27,7 +27,6 @@ the catalog. Every commit to an inline table through Iceberg's API is one of the
 |   2 | `version`              | int32                               | must match current                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 |   3 | `delta`                | TableMetadataDelta, oneof `payload` | structured metadata changes                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 |   4 | `full_metadata`        | bytes, oneof `payload`              | encoded TableMetadata; see full_metadata_codec                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-|   5 | `metadata_location`    | string, oneof `payload`             | pointer fallback (eviction)                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 |   6 | `full_metadata_codec`  | InlineMetadataCodec                 | Codec for `full_metadata`. Only meaningful when the oneof is set to full_metadata; ignored otherwise.                                                                                                                                                                                                                                                                                                                                                                                    |
 |   7 | `ml_delta`             | TableMetadataDelta                  | Optional, with full_metadata only: manifest updates for the lists of the inline-ML snapshots the commit adds, and of any inline snapshot the table holds no list for (Bug 62), so they land with the metadata.                                                                                                                                                                                                                                                                           |
 |   8 | `pinned`               | bool                                | True when the update applies only on the version it names, whatever the catalog's conflict encoding: a table a catalog transaction writes, which must be at the version the transaction first read (errata D12), or an update Iceberg commits once (a schema or spec update, a ref change through manageSnapshots). Absent: a delta may apply on a later version if the encoding admits it there, finalized where it lands (SPEC_TM.md "Late-bound fields").                             |
@@ -78,7 +77,6 @@ apply(u, S)
                       otherwise: t := u.full_metadata
                       apply ml_delta's lists; drop the lists of snapshots t no longer has;
                       install imported_blocks as sealed
-  metadata_location:  t := a pointer table at u.metadata_location; drop its inline lists
   seal the blocks of snapshots t's last sequence number has passed       (snapshot paging)
   t.version := next
   the encoding observes the change, stamping what it changed at next     (Conflict)
@@ -129,10 +127,10 @@ offset  bytes                      field                              value
   inline table it is the head only (`head_only`): the snapshots the version read lacks, and those
   its refs target, with `removed_snapshot_ids` naming the snapshots of that version it drops.
   Whole, it is a pointer table returning inline, which replaces what the catalog had.
-- **`metadata_location`**: the table moves out of the catalog into the metadata file its writer
-  wrote. Replay applies it, but no writer sends it: a writer evicts a table, when an update is
-  larger than the update size, with an `UpdateTableLocation` (Action 7) instead. Only
-  [`TestProtoActions`][TestProtoActions] writes this payload.
+
+Field 5 is reserved: the payload had a third case, a metadata location, which no writer sent. A
+writer evicts a table, when an update is larger than the update size, with an
+`UpdateTableLocation` (Action 7).
 
 ### Landing past the version read
 
@@ -178,7 +176,6 @@ returning inline puts its history in import pages first ([SNAPSHOT_PAGING.md][SN
 [Landing]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/Landing.java
 [NativeDelta]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/NativeDelta.java
 [LogCatalog]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/LogCatalog.java
-[TestProtoActions]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestProtoActions.java
 [TestRebaseProperties]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestRebaseProperties.java
 [TestConflictMatrix]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestConflictMatrix.java
 [TestInlineDeltaProperties]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestInlineDeltaProperties.java

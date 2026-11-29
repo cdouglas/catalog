@@ -170,7 +170,6 @@ ref bucket        0123456789012345
   ADVANCE         ··●······○······
   RESET           ·········○······
   DROP            ················
-  RETENTION       ················
                   main 9, b 2
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
