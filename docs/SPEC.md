@@ -546,7 +546,8 @@ The codecs use standard protobuf encoding:
 - **Wire type 1** (fixed64): snapshot IDs and the committed set's
   timestamps (`highest_dropped_timestamp_ms`, `floor_ms`)
 - **Wire type 2** (length-delimited): `string`, `bytes`, nested messages
-- **Wire type 5** (fixed32): never written; skipped on read
+- **Wire type 5** (fixed32): only `TableMetadataDelta.manifest_prefix_digest`
+  (SPEC_TM, the CRC32 of the manifest prefix it was built with)
 
 Varints use the standard protobuf unsigned encoding (7 bits per byte, MSB
 continuation). `int32` and `int64` are not zigzag-encoded: a negative `int32`
@@ -560,7 +561,12 @@ the root's `parent_id = 0`, an empty string such as the root's name). Optional
 fields are written only when present: the envelope's `committed` (omitted by
 `LogEnvelope` when the set is empty with no horizon),
 `highest_dropped_timestamp_ms` (omitted when 0), the one case of `UpdateTableInline`'s payload, and the optional inline
-fields SPEC_TM and SPEC_ML describe. `ManifestFileEntry` omits zero or null
+fields SPEC_TM and SPEC_ML describe. Some fields are omitted at their default:
+`Checkpoint.next_view_id` while it is 1 (no view was ever created),
+`conflict_state` while every stamp is 0, `CompactSummary.operation` for an
+append, `PartitionFieldSummaryEntry.contains_null` and `contains_nan` when
+false, and the zero scalars of the envelope's `PageOut`, `InstallSegment`,
+`RetiredSegment` and `CommittedPage` (log.proto). `ManifestFileEntry` omits zero or null
 counts, a zero spec id or sequence number, and the content of a data manifest. A decoder takes an
 absent scalar as zero or empty, but some fields are required, and their absence
 fails the read: `LogCheckpoint.min_reader_version`, `log_id` and `state`,
