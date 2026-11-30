@@ -1566,6 +1566,8 @@
       'UpdateTableInline.full_metadata': true,
       'AddSchema.schema_json': true,
       'AddPartitionSpec.spec_json': true,
+      'SetStatistics.statistics_json': true,
+      'SetPartitionStatistics.partition_statistics_json': true,
       'View.inline_metadata': true,
       'CreateView.inline_metadata': true,
       'UpdateView.inline_metadata': true
@@ -1581,6 +1583,9 @@
     var GZIP_JSON_BYTES_FIELDS = {
       'AddSchema.schema_json':       'Schema JSON',
       'AddPartitionSpec.spec_json':  'PartitionSpec JSON',
+      // InlineDeltaCodec gzips a statistics file's and a partition statistics file's JSON
+      'SetStatistics.statistics_json': 'StatisticsFile JSON',
+      'SetPartitionStatistics.partition_statistics_json': 'PartitionStatisticsFile JSON',
       // A view's inline metadata: its only codec is CODEC_JSON_GZIP (docs/VIEWS.md V4)
       'View.inline_metadata':        'ViewMetadata JSON',
       'CreateView.inline_metadata':  'ViewMetadata JSON',
