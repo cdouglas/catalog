@@ -591,10 +591,11 @@ message UpdateTableInline {
   // that it drops.
   repeated int64 removed_snapshot_ids = 9;
   // True when the update applies only on the version it names, whatever
-  // the catalog's conflict encoding: a table a catalog transaction writes,
-  // which must be at the version the transaction first read (errata D12),
-  // or an update Iceberg commits once (a schema or spec update, a ref
-  // change through manageSnapshots).
+  // the catalog's conflict encoding: an update Iceberg commits once (a
+  // schema or spec update, a ref change through manageSnapshots), or a
+  // catalog transaction's update that is not an inline delta, which must
+  // find the table at the version the transaction first read (errata D12).
+  // A transaction's inline delta is judged by the encoding, as a commit's.
   // Absent: a delta may apply on a later version if the encoding admits it
   // there, finalized where it lands (SPEC_TM.md "Late-bound fields").
   bool pinned = 8;

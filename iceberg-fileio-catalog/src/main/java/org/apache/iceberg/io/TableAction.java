@@ -110,8 +110,8 @@ final class TableAction {
 
   /**
    * Whether the action applies only on its base version, whatever the encoding: an action other
-   * than a delta, or a delta its writer pinned, a table a catalog transaction writes (a write must
-   * be at the version the transaction first read: errata D12).
+   * than a delta, or a delta its writer pinned (one Iceberg commits once, or a catalog
+   * transaction's that is not an inline delta: errata D12).
    */
   boolean pinned() {
     return pinned;

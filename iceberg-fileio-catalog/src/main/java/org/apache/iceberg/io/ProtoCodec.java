@@ -3386,8 +3386,9 @@ public class ProtoCodec {
     final long[] removedSnapshotIds;
     /**
      * Whether the update applies only on the version it names, whatever the catalog's conflict
-     * encoding: a table a catalog transaction writes must be at the version the transaction first
-     * read (errata D12).
+     * encoding: an update Iceberg commits once, or a catalog transaction's update that is not an
+     * inline delta, which must find the table at the version the transaction first read (errata
+     * D12).
      */
     final boolean pinned;
     // The update as the catalog's conflict encoding sees it: decoded once, for verify and apply.
