@@ -5,7 +5,9 @@ others on the one just before it) and separates one more thing:
 
 ![The six encodings, each drawn around the one it builds on, with what it adds](encodings.svg)
 
-Every verdict and figure on this page is a real replay, generated from the code ([reading the
+None of them adds a byte to a record: a writer sends the same record under each, and the
+encoding decides which of its fields replay reads ([On the wire](#on-the-wire)). Every verdict
+and figure on this page is a real replay, generated from the code ([reading the
 figures](README.md#reading-the-figures)). A writer stages a record on table `ns.t` at version 4,
 another writer's change lands first as version 5, and replay judges the record on version 5.
 
@@ -436,10 +438,135 @@ read conflicts: a snapshot without an inline list, one sealed in a page, or a wi
 1,000 snapshots. It is the catalog's default encoding, chosen from the phase 5 contention
 campaign.
 
-## What each costs
+## On the wire
+
+A record carries nothing of the catalog's encoding. Its writer stages the same record under each
+of the six, and replay computes the witness from the record itself ([where a witness comes
+from](README.md#where-a-witness-comes-from)). What the encoding decides is which of the record's
+fields its witness reads, and what the checkpoint keeps of each table.
+
+### In a record
+
+The records above, a rewrite of main's two files (in `books` and `music`) into two new ones,
+validated from the snapshot it read, and a read witness, a read pin and a property set, each an
+action of its record, with the fields a witness reads, in bytes with their tags: the version its
+writer read (the base), `pinned`, each new snapshot's footprint, and a read's refs. Each record is
+staged under all six encodings, which must write the same fields at the same sizes, and the same
+bytes in each field a witness reads, or the table does not generate:
+
+<!-- generated: wire append overwrite range-overwrite rewrite property-delta read-witness read-pin -->
+
+| Record            | Action                   | Bytes | `version` | `pinned` | Footprints                 | `refs`    |
+| ----------------- | ------------------------ | ----: | --------: | -------: | -------------------------- | --------- |
+| `append`          | UpdateTableInline `ns.t` |   163 |         2 |          | 4: `BLIND`                 |           |
+| `overwrite`       | UpdateTableInline `ns.t` |   504 |         2 |          | 270: `VALIDATED`, 5 checks |           |
+| `range-overwrite` | UpdateTableInline `ns.t` |   501 |         2 |          | 265: `VALIDATED`, 5 checks |           |
+| `rewrite`         | UpdateTableInline `ns.t` |   326 |         2 |          | 36: `VALIDATED`, 1 check   |           |
+| `property-delta`  | UpdateTableInline `ns.t` |    36 |         2 |          |                            |           |
+| `read-witness`    | ReadTable `ns.t`         |    12 |         2 |          |                            | 6: `main` |
+| `read-pin`        | ReadTable `ns.t`         |     6 |         2 |          |                            |           |
+
+<!-- end generated -->
+
+The base is a varint: 2 bytes with its tag while the version is below 128, at most 6. A footprint
+is 4 bytes when blind or opaque. A validated one adds each check: its kind, and its scope, which is
+nothing for every file, a row filter as Iceberg's expression JSON, or a list of partitions, each
+its spec id and values. So what a witness reads grows with a commit's checks and their scopes. A
+row filter is its expression, whatever the files it matches: an overwrite of a thousand files in
+`books` writes the footprint an overwrite of one does. A list of partitions grows with what it
+lists: a dynamic overwrite names each partition it replaces, and a check scoped by the data files
+a commit removes (a rewrite's or a row delta's: no delete files added for them) names each file's
+partition, one a file, repeats included, as the `rewrite` above names `books` and `music`.
+Everything else a witness reads is the payload itself: which refs the record moves, and, in a v3
+table, the partitions of the manifests it adds.
+
+The `overwrite`'s footprint is more than half its record:
+
+<!-- generated: footprint overwrite -->
+
+```
+offset  bytes                      field                              value
+     0  52 8b 02                   AddSnapshot.footprint = 10         CommitFootprint, 267 bytes
+     3  08 03                        kind = 1                         VALIDATED
+     5  12 33                        checks = 2                       FootprintCheck, 51 bytes
+     7  08 01                          kind = 1                       NO_DATA_ADDED
+     9  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
+    58  12 33                        checks = 2                       FootprintCheck, 51 bytes
+    60  08 02                          kind = 1                       NO_DELETES_ADDED
+    62  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
+   111  12 33                        checks = 2                       FootprintCheck, 51 bytes
+   113  08 03                          kind = 1                       NO_DATA_REMOVED
+   115  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
+   164  12 33                        checks = 2                       FootprintCheck, 51 bytes
+   166  08 01                          kind = 1                       NO_DATA_ADDED
+   168  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
+   217  12 33                        checks = 2                       FootprintCheck, 51 bytes
+   219  08 02                          kind = 1                       NO_DELETES_ADDED
+   221  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
+```
+
+270 bytes of the record's 504.
+
+<!-- end generated -->
+
+Its producer (the fork's `MergingSnapshotProducer#footprint`) lists each check its validation made
+(data files added, delete files added and data files removed in the filter), then those of a
+delete by a filter (data files and delete files added in the filter it deletes by), which for
+this overwrite, as for Spark's, are the same filter again. A check that repeats reads the same
+stamps, so the repeats change no verdict.
+
+### In a catalog transaction
+
+A catalog transaction commits one record, with an action for each table it touched: a
+[ReadTable](../records/ReadTable.md) for each table it read (a pin, or a witness of the refs it
+read), and an [UpdateTableInline](../records/UpdateTableInline.md) for each it wrote, each with
+its own base. The catalog's one encoding judges each action on its own table's stamps, as it
+would judge the action alone, and the record lands only where every action does
+([`ProtoCodec.CatalogIntention#verify`][ProtoCodec]); a rejection gives the first failing
+action's reason. So a transaction's witness is its actions' witnesses side by side, and its bytes
+are theirs: nothing in the record spans two tables.
+
+This transaction scans `ns.s` (a second table, created after `ns.t`'s setup with an append in
+`books`) and appends a file in `books` to `ns.t`:
+
+<!-- generated: wire transaction -->
+
+| Record        | Action                   | Bytes | `version` | `pinned` | Footprints | `refs`    |
+| ------------- | ------------------------ | ----: | --------: | -------: | ---------- | --------- |
+| `transaction` | ReadTable `ns.s`         |    12 |         2 |          |            | 6: `main` |
+| `transaction` | UpdateTableInline `ns.t` |   163 |         2 |          | 4: `BLIND` |           |
+
+<!-- end generated -->
+
+Its update of `ns.t` is an inline delta, so it carries no `pinned` and is judged as the `append`
+alone is: it lands after another append to main where the encoding merges appends. A
+transaction pins only an update that is not an inline delta, or one Iceberg commits once. Its
+read of `ns.s` fails the whole record when `ns.s`'s main moves, wherever the append alone would
+land:
+
+<!-- generated: judge transaction nothing property append-books append-b rename s-property s-append -->
+
+| Lands first                           | `lamport`        | `lamport-minus-properties`       | `concern-vector`  | `blind-append`  | `partition-vector` | `manifest-window` |
+| ------------------------------------- | ---------------- | -------------------------------- | ----------------- | --------------- | ------------------ | ----------------- |
+| nothing                               | ✓                | ✓                                | ✓                 | ✓               | ✓                  | ✓                 |
+| a property set                        | `whole: lamport` | ✓                                | ✓                 | ✓               | ✓                  | ✓                 |
+| an append to main in `books`          | `whole: lamport` | `concern: other than properties` | `ref: advanced`   | ✓               | ✓                  | ✓                 |
+| an append to branch `b` in `books`    | `whole: lamport` | `concern: other than properties` | ✓                 | ✓               | ✓                  | ✓                 |
+| a column renamed                      | `whole: lamport` | `concern: other than properties` | `concern: schema` | ✓               | ✓                  | ✓                 |
+| a property of `ns.s` set              | `whole: lamport` | ✓                                | ✓                 | ✓               | ✓                  | ✓                 |
+| an append to `ns.s`'s main in `music` | `whole: lamport` | `concern: other than properties` | `ref: advanced`   | `ref: advanced` | `ref: advanced`    | `ref: advanced`   |
+
+<!-- end generated -->
+
+### In the checkpoint
 
 A stamped encoding keeps its stamps in every checkpoint, for every table it has observed
-([conflict_state](stamps.md#layout)). A finer encoding saves retries and costs checkpoint bytes,
-and `manifest-window` costs replay a walk of the window for each data commit that lands on a
-changed table. design.md's matrix "The same table, per conflict encoding" compares the six on
-more pairs of commits.
+([conflict_state](stamps.md#layout)), whatever the table's commits: at the default bucket counts
+from 3 bytes a table under `lamport-minus-properties` to 249 under `partition-vector` while every
+stamp is below 128 (495 below 16,384). A checkpoint keeps no footprint: they go with the records it
+replaces. A finer encoding saves retries and costs checkpoint bytes, and `manifest-window` keeps
+`concern-vector`'s stamps but costs replay a walk of the window for each data commit that lands on a
+changed table, over the manifest lists an inline table holds anyway. design.md's matrix "The same
+table, per conflict encoding" compares the six on more pairs of commits.
+
+[ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

@@ -42,10 +42,12 @@ import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.CatalogTransaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.intentlog.Replica;
@@ -78,6 +80,8 @@ class ManualFixtures {
           Pattern.DOTALL | Pattern.MULTILINE);
 
   private static final TableIdentifier T = TableIdentifier.of("ns", "t");
+  /** The table a catalog transaction example reads ({@link #transactionSetup}). */
+  private static final TableIdentifier S = TableIdentifier.of("ns", "s");
   private static final Schema SCHEMA =
       new Schema(
           Types.NestedField.required(1, "id", Types.IntegerType.get()),
@@ -143,6 +147,10 @@ class ManualFixtures {
         return buckets();
       case "stamps":
         return stamps(words[1]);
+      case "wire":
+        return wire(List.of(words).subList(1, words.length));
+      case "footprint":
+        return footprint(words[1]);
       default:
         throw new IllegalArgumentException("Unknown generated block: " + spec);
     }
@@ -230,14 +238,23 @@ class ManualFixtures {
   // Examples: records a writer stages, and their bytes
   // ============================================================
 
-  /** A record's action as a writer stages it, after a setup, and the store it was staged on. */
+  /**
+   * A record's actions as a writer stages them, after a setup, and the store it was staged on;
+   * {@code action} is its only action, or null for a record of several (a catalog transaction's).
+   */
   static final class Staged {
     final InMemoryAtomicFileIO io;
+    final List<ProtoCodec.Action> actions;
     final ProtoCodec.Action action;
 
     Staged(InMemoryAtomicFileIO io, ProtoCodec.Action action) {
+      this(io, List.of(action));
+    }
+
+    Staged(InMemoryAtomicFileIO io, List<ProtoCodec.Action> actions) {
       this.io = io;
-      this.action = action;
+      this.actions = actions;
+      this.action = actions.size() == 1 ? actions.get(0) : null;
     }
 
     /** A second writer of the same catalog, to land a change before the staged record does. */
@@ -250,10 +267,25 @@ class ManualFixtures {
       return CatalogTestSupport.log(io, CATALOG).read().state().toBuilder();
     }
 
-    /** Replay's verdict on the staged action where it lands now: null if it applies. */
+    /** Replay's verdict on the staged record where it lands now: null if it applies. */
     String verdict() {
       CatalogState.Builder landing = landing();
-      return action.verify(landing) ? null : action.explain(landing);
+      if (action != null) {
+        return action.verify(landing) ? null : action.explain(landing);
+      }
+      ProtoCodec.CatalogIntention intention = new ProtoCodec.CatalogIntention(actions);
+      return intention.verify(landing) ? null : intention.explain(landing);
+    }
+
+    /** The name of the table with id {@code id} in the catalog it was staged on. */
+    String tableName(int id) {
+      CatalogState state = CatalogTestSupport.log(io, CATALOG).read().state();
+      for (TableIdentifier table : List.of(T, S)) {
+        if (Integer.valueOf(id).equals(state.tableId(table))) {
+          return table.toString();
+        }
+      }
+      throw new IllegalStateException("No example table has id " + id);
     }
   }
 
@@ -289,6 +321,16 @@ class ManualFixtures {
     return a;
   }
 
+  /**
+   * {@link #tableSetup}, and table {@code ns.s}, partitioned by {@code category} too: created
+   * (version 1), and an append to main in {@code books} (2).
+   */
+  private static LogCatalog transactionSetup(InMemoryAtomicFileIO io, String encoding) {
+    LogCatalog a = tableSetup(io, encoding);
+    a.createTable(S, SCHEMA, SPEC).newFastAppend().appendFile(file("s1", "books")).commit();
+    return a;
+  }
+
   /** The examples by name: each stages one record on {@link #tableSetup} under an encoding. */
   private static final Map<String, Function<String, Staged>> EXAMPLES = new LinkedHashMap<>();
 
@@ -312,6 +354,42 @@ class ManualFixtures {
         table -> overwrite(table, Expressions.equal("category", "books"), "books")));
     EXAMPLES.put("range-overwrite", encoding -> committed(encoding,
         table -> overwrite(table, Expressions.greaterThanOrEqual("category", "m"), "poetry")));
+    // A rewrite of main's two files (one in books, one in music) into two new ones, validated
+    // from the snapshot it read: no delete files added for the files it removes
+    EXAMPLES.put("rewrite", encoding -> committed(encoding, table -> table.newRewrite()
+        .validateFromSnapshot(table.currentSnapshot().snapshotId())
+        .deleteFile(file("f1", "books")).deleteFile(file("f2", "music"))
+        .addFile(file("c1", "books")).addFile(file("c2", "music"))
+        .commit()));
+    // A serializable catalog transaction: it scans ns.s and appends to ns.t
+    EXAMPLES.put("transaction", ManualFixtures::transaction);
+  }
+
+  /**
+   * The record of a serializable catalog transaction on {@link #transactionSetup}'s tables that
+   * scans {@code ns.s} and appends a file in {@code books} to {@code ns.t}'s main, staged as
+   * {@link #committed} stages an operation's.
+   */
+  private static Staged transaction(String encoding) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog a = transactionSetup(io, encoding);
+    byte[] read = io.bytes(CATALOG);
+    int before = CatalogTestSupport.decodeRecords(read).size();
+    CatalogTransaction txn = a.createTransaction(CatalogTransaction.IsolationLevel.SERIALIZABLE);
+    try (CloseableIterable<?> tasks = txn.asCatalog().loadTable(S).newScan().planFiles()) {
+      tasks.forEach(task -> { });
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    txn.asCatalog().loadTable(T).newFastAppend().appendFile(file("r", "books")).commit();
+    txn.commitTransaction();
+    List<ProtoCodec.Transaction> records = CatalogTestSupport.decodeRecords(io.bytes(CATALOG));
+    if (records.size() != before + 1) {
+      throw new IllegalStateException("The transaction appended " + (records.size() - before)
+          + " records, not one");
+    }
+    io.seed(CATALOG, read);
+    return new Staged(io, records.get(before).actions());
   }
 
   private static void overwrite(Table table, Expression filter, String category) {
@@ -543,17 +621,226 @@ class ManualFixtures {
   }
 
   // ============================================================
+  // On the wire: the fields of a record its witness reads
+  // ============================================================
+
+  /** A field in a message's bytes: where its tag starts, its value (after any length), its end. */
+  private static final class Node {
+    final CatalogProto.Field field;
+    final String path;
+    final int start;
+    final int payload;
+    final int end;
+
+    Node(CatalogProto.Field field, String path, int start, int payload, int end) {
+      this.field = field;
+      this.path = path;
+      this.start = start;
+      this.payload = payload;
+      this.end = end;
+    }
+
+    int size() {
+      return end - start;
+    }
+  }
+
+  /** Every field of {@code bytes} as a {@code messageName}, each nested message's after it. */
+  private static void nodes(CatalogProto.Schema schema, String messageName, byte[] bytes,
+      int start, int end, String path, List<Node> out) {
+    CatalogProto.Message message = schema.messages.get(messageName);
+    int[] at = {start};
+    while (at[0] < end) {
+      int fieldStart = at[0];
+      long tag = varint(bytes, at);
+      int number = (int) (tag >>> 3);
+      CatalogProto.Field field = message.field(number);
+      if (field == null) {
+        throw new IllegalStateException(messageName + " declares no field " + number);
+      }
+      int payload = at[0];
+      switch ((int) (tag & 7)) {
+        case 0:
+          varint(bytes, at);
+          break;
+        case 1:
+          at[0] += 8;
+          break;
+        case 5:
+          at[0] += 4;
+          break;
+        case 2:
+          int length = (int) varint(bytes, at);
+          payload = at[0];
+          at[0] += length;
+          break;
+        default:
+          throw new IllegalStateException("Wire type " + (tag & 7) + " at " + fieldStart);
+      }
+      Node node = new Node(field, path + "." + field.name, fieldStart, payload, at[0]);
+      out.add(node);
+      if ((tag & 7) == 2 && schema.messages.containsKey(field.type)) {
+        nodes(schema, field.type, bytes, payload, at[0], node.path, out);
+      }
+    }
+  }
+
+  /**
+   * What a conflict encoding's witness reads of one action's bytes, each field with its tag (and
+   * length): the version its writer read, {@code pinned}, each new snapshot's footprint, and a
+   * read's refs. Everything else a witness reads of a record is its payload: the refs it moves,
+   * the partitions of the manifests its snapshots wrote.
+   */
+  private static final class WireParts {
+    final String action;
+    final int bytes;
+    int base;
+    int pinned;
+    int footprints;
+    final List<String> footprintKinds = new ArrayList<>();
+    int refs;
+    final List<String> refNames = new ArrayList<>();
+    /** Every field's path and size, and the witness fields' bytes: what must not vary. */
+    final List<String> shape = new ArrayList<>();
+
+    WireParts(Staged staged, ProtoCodec.Action action) {
+      CatalogProto.Schema schema = CatalogProto.schema();
+      byte[] record = actionBytes(action);
+      this.bytes = record.length;
+      List<Node> nodes = new ArrayList<>();
+      nodes(schema, "Action", record, 0, record.length, "", nodes);
+      Node top = nodes.get(0);
+      int id = -1;
+      for (Node node : nodes) {
+        shape.add(node.path + " " + node.size());
+        String field = node.path.substring(top.path.length());
+        if (field.equals(".id")) {
+          int[] at = {node.payload};
+          id = (int) varint(record, at);
+        } else if (field.equals(".version")) {
+          base += node.size();
+          shape.add(hex(record, node.start, node.end, ""));
+        } else if (field.equals(".pinned")) {
+          pinned += node.size();
+          shape.add(hex(record, node.start, node.end, ""));
+        } else if (field.equals(".refs")) {
+          refs += node.size();
+          refNames.add(new String(record, node.payload, node.end - node.payload,
+              StandardCharsets.UTF_8));
+          shape.add(hex(record, node.start, node.end, ""));
+        } else if (node.field.name.equals("footprint")) {
+          footprints += node.size();
+          shape.add(hex(record, node.start, node.end, ""));
+          footprintKinds.add(footprintKind(schema, nodes, node, record));
+        }
+      }
+      this.action = top.field.type + " `" + staged.tableName(id) + "`";
+    }
+  }
+
+  /** A footprint's kind, and a validated one's count of checks. */
+  private static String footprintKind(CatalogProto.Schema schema, List<Node> nodes,
+      Node footprint, byte[] record) {
+    String kind = "`FOOTPRINT_KIND_UNSPECIFIED`";
+    int checks = 0;
+    for (Node node : nodes) {
+      if (node.path.equals(footprint.path + ".kind")
+          && node.start >= footprint.payload && node.end <= footprint.end) {
+        int[] at = {node.payload};
+        kind = "`" + varintText(schema, node.field, varint(record, at)) + "`";
+      } else if (node.path.equals(footprint.path + ".checks")
+          && node.start >= footprint.payload && node.end <= footprint.end) {
+        checks++;
+      }
+    }
+    return checks == 0 ? kind : kind + ", " + checks + (checks == 1 ? " check" : " checks");
+  }
+
+  /**
+   * Each example's record, an action a row: its bytes and, of them, the fields its witness reads.
+   * Each is staged under every encoding, which must write the same fields at the same sizes and
+   * the same bytes in each the witness reads: the record does not depend on the encoding.
+   */
+  static String wire(List<String> examples) {
+    List<List<String>> rows = new ArrayList<>();
+    for (String example : examples) {
+      List<WireParts> first = null;
+      for (String encoding : LocalCatalogMode.ENCODINGS) {
+        Staged staged = EXAMPLES.get(example).apply(encoding);
+        List<WireParts> parts = new ArrayList<>();
+        for (ProtoCodec.Action action : staged.actions) {
+          parts.add(new WireParts(staged, action));
+        }
+        if (first == null) {
+          first = parts;
+          continue;
+        }
+        for (int i = 0; i < Math.max(first.size(), parts.size()); i++) {
+          if (i >= first.size() || i >= parts.size()
+              || !first.get(i).shape.equals(parts.get(i).shape)) {
+            throw new IllegalStateException("`" + example + "`'s record differs under " + encoding
+                + " from under " + LocalCatalogMode.ENCODINGS.get(0));
+          }
+        }
+      }
+      for (WireParts parts : first) {
+        rows.add(List.of("`" + example + "`", parts.action, Integer.toString(parts.bytes),
+            Integer.toString(parts.base), parts.pinned == 0 ? "" : Integer.toString(parts.pinned),
+            parts.footprints == 0 ? ""
+                : parts.footprints + ": " + String.join("; ", parts.footprintKinds),
+            parts.refs == 0 ? ""
+                : parts.refs + ": " + parts.refNames.stream().map(r -> "`" + r + "`")
+                    .collect(Collectors.joining(", "))));
+      }
+    }
+    return table("llrrrll", List.of("Record", "Action", "Bytes", "`version`", "`pinned`",
+        "Footprints", "`refs`"), rows);
+  }
+
+  /** {@code example}'s first footprint, field by field, from its tag. */
+  static String footprint(String example) {
+    Staged staged = EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME);
+    CatalogProto.Schema schema = CatalogProto.schema();
+    for (ProtoCodec.Action action : staged.actions) {
+      byte[] record = actionBytes(action);
+      List<Node> nodes = new ArrayList<>();
+      nodes(schema, "Action", record, 0, record.length, "", nodes);
+      for (Node node : nodes) {
+        if (node.field.name.equals("footprint")) {
+          byte[] bytes = java.util.Arrays.copyOfRange(record, node.start, node.end);
+          List<String[]> rows = new ArrayList<>();
+          walk(schema, "AddSnapshot", bytes, 0, bytes.length, 0, rows);
+          StringBuilder out = new StringBuilder("```\n");
+          out.append(String.format("%6s  %-26s %-34s %s%n", "offset", "bytes", "field", "value"));
+          for (String[] row : rows) {
+            out.append(String.format("%6s  %-26s %-34s %s", row[0], row[1], row[2], row[3])
+                .stripTrailing()).append('\n');
+          }
+          return out.append("```\n\n").append(bytes.length)
+              .append(" bytes of the record's ").append(record.length).append(".\n").toString();
+        }
+      }
+    }
+    throw new IllegalArgumentException("`" + example + "` has no footprint");
+  }
+
+  // ============================================================
   // Verdicts: replay's judgment of a staged record after another writer's change
   // ============================================================
 
-  /** A change another writer lands on {@link #tableSetup}'s table before the staged record. */
+  /**
+   * A change another writer lands on {@link #tableSetup}'s table before the staged record; or, if
+   * {@code onlyNamed}, on a table only some setups have, judged only where a block names it.
+   */
   static final class Change {
     final String text;
     final Consumer<LogCatalog> lands;
+    final boolean onlyNamed;
 
-    Change(String text, Consumer<LogCatalog> lands) {
+    Change(String text, Consumer<LogCatalog> lands, boolean onlyNamed) {
       this.text = text;
       this.lands = lands;
+      this.onlyNamed = onlyNamed;
     }
   }
 
@@ -561,7 +848,7 @@ class ManualFixtures {
   private static final Map<String, Change> TABLE_CHANGES = new LinkedHashMap<>();
 
   private static void change(String name, String text, Consumer<LogCatalog> lands) {
-    TABLE_CHANGES.put(name, new Change(text, lands));
+    TABLE_CHANGES.put(name, new Change(text, lands, false));
   }
 
   static {
@@ -585,6 +872,11 @@ class ManualFixtures {
     });
     change("rename", "a column renamed", c ->
         c.loadTable(T).updateSchema().renameColumn("id", "key").commit());
+    // On the table a catalog transaction example reads ({@link #transactionSetup})
+    TABLE_CHANGES.put("s-property", new Change("a property of `ns.s` set", c ->
+        c.loadTable(S).updateProperties().set("owner", "etl").commit(), true));
+    TABLE_CHANGES.put("s-append", new Change("an append to `ns.s`'s main in `music`", c ->
+        c.loadTable(S).newFastAppend().appendFile(file("g", "music")).commit(), true));
   }
 
   /** Changes another writer lands in namespace {@code ns} before a staged create there. */
@@ -617,7 +909,7 @@ class ManualFixtures {
       changes.putAll(NAMESPACE_CHANGES);
     } else {
       for (Map.Entry<String, Change> change : TABLE_CHANGES.entrySet()) {
-        if (names.isEmpty() || names.contains(change.getKey())) {
+        if (names.isEmpty() ? !change.getValue().onlyNamed : names.contains(change.getKey())) {
           changes.put(change.getValue().text, change.getValue().lands);
         }
       }
