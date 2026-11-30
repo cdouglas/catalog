@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">The six conflict encodings, each drawn around the one it builds on</title>
+  <desc id="desc">lamport inside lamport-minus-properties, inside concern-vector. concern-vector lies inside both blind-append and manifest-window, which overlap: both let a blind commit read only its guards. blind-append lies inside partition-vector. Each label says what the encoding adds to the one inside it.</desc>
+  <style>
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; fill: #333; }
+    text.name { font-weight: 700; font-size: 13px; }
+    rect { fill: none; stroke-width: 2; }
+    .pv { stroke: #8a5cc2; fill: #8a5cc2; }
+    .ba { stroke: #2b7bd0; fill: #2b7bd0; }
+    .mw { stroke: #d9680a; fill: #d9680a; }
+    .cv { stroke: #2e9a3e; fill: #2e9a3e; }
+    .lmp { stroke: #138f9e; fill: #138f9e; }
+    .l { stroke: #7a7a7a; fill: #7a7a7a; }
+    rect.pv, rect.ba, rect.mw, rect.cv, rect.lmp, rect.l { fill: none; }
+    rect.ba, rect.mw { stroke-dasharray: 7 4; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #d4d4d4; }
+      .pv { stroke: #b28ae8; fill: #b28ae8; }
+      .ba { stroke: #6aaaf0; fill: #6aaaf0; }
+      .mw { stroke: #f39a4a; fill: #f39a4a; }
+      .cv { stroke: #5cc76b; fill: #5cc76b; }
+      .lmp { stroke: #3cc3d2; fill: #3cc3d2; }
+      .l { stroke: #a8a8a8; fill: #a8a8a8; }
+      rect.pv, rect.ba, rect.mw, rect.cv, rect.lmp, rect.l { fill: none; }
+    }
+  </style>
+
+  <rect class="pv" x="10" y="10" width="700" height="400" rx="16"/>
+  <rect class="mw" x="318" y="78" width="632" height="324" rx="16"/>
+  <rect class="ba" x="28" y="112" width="664" height="280" rx="16"/>
+  <rect class="cv" x="336" y="190" width="340" height="188" rx="14"/>
+  <rect class="lmp" x="354" y="262" width="304" height="102" rx="12"/>
+  <rect class="l" x="372" y="316" width="268" height="38" rx="10"/>
+
+  <text class="name pv" x="26" y="31">partition-vector</text>
+  <text x="26" y="49">+ per partition bucket: data files added, data files removed. A validated commit reads its guards,</text>
+  <text x="26" y="66">the schema, and its checks' kind of stamp in the buckets they name (every bucket for a range).</text>
+
+  <text class="name ba" x="44" y="135">blind-append</text>
+  <text x="44" y="154">+ per partition bucket: delete files</text>
+  <text x="44" y="171">added, which a blind commit to a v3</text>
+  <text x="44" y="188">table reads in its files' partitions.</text>
+  <text x="44" y="212">A validated commit is judged</text>
+  <text x="44" y="229">as under concern-vector.</text>
+
+  <text class="name mw" x="724" y="100">manifest-window</text>
+  <text x="724" y="119">+ a blind or validated commit of</text>
+  <text x="724" y="136">one snapshot reads its guards, the</text>
+  <text x="724" y="153">schema (if validated) and a window:</text>
+  <text x="724" y="170">its checks judged on the manifests</text>
+  <text x="724" y="187">its branch wrote since its parent,</text>
+  <text x="724" y="204">as Iceberg's retry judges them.</text>
+  <text x="724" y="228">No partition stamps: what it</text>
+  <text x="724" y="245">keeps is concern-vector's.</text>
+
+  <text x="352" y="135">Both: a blind commit reads its guards (what would</text>
+  <text x="352" y="152">fail its retry or change what it commits), not</text>
+  <text x="352" y="169">its branch's advance, so appends land together.</text>
+
+  <text class="name cv" x="352" y="212">concern-vector</text>
+  <text x="352" y="231">+ six concerns, and per ref bucket: advanced,</text>
+  <text x="352" y="248">reset, manifests dropped.</text>
+
+  <text class="name lmp" x="370" y="284">lamport-minus-properties</text>
+  <text x="370" y="302">+ one concern: everything but properties</text>
+
+  <text class="name l" x="388" y="340">lamport</text>
+  <text x="452" y="340">the table's version</text>
+</svg>

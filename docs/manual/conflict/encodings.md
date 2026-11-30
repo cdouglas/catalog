@@ -1,19 +1,22 @@
 # The encodings, one at a time
 
 Each encoding below builds on one above it (`manifest-window` on `concern-vector`, each of the
-others on the one just before it) and separates one more thing. Every verdict and figure on this
-page is a real replay, generated from the code ([reading the
+others on the one just before it) and separates one more thing:
+
+![The six encodings, each drawn around the one it builds on, with what it adds](encodings.svg)
+
+Every verdict and figure on this page is a real replay, generated from the code ([reading the
 figures](README.md#reading-the-figures)). A writer stages a record on table `ns.t` at version 4,
 another writer's change lands first as version 5, and replay judges the record on version 5.
 
 `ns.t` is an inline table partitioned by `category`: created (version 1), an append to main in
 `books` (2), one in `music` (3), and branch `b` created on main's head (4). The records:
 
-| Record | What its writer commits, through Iceberg | Its footprint |
-|---|---|---|
-| `append` | a fast append of a file in `books` to main | `BLIND` |
-| `overwrite` | a copy-on-write overwrite of `category = 'books'` under serializable isolation, as Spark sends one: it replaces the partition's files, and its retry checks that no data files or delete files were added there since it read the table, and deletes the partition's files afresh | `VALIDATED`, its scope the filter |
-| `range-overwrite` | the same, of `category >= 'm'`: it replaces the `music` file with one in `poetry` | `VALIDATED`, its scope a range |
+| Record            | What its writer commits, through Iceberg                                                                                                                                                                                                                                          | Its footprint                     |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| `append`          | a fast append of a file in `books` to main                                                                                                                                                                                                                                        | `BLIND`                           |
+| `overwrite`       | a copy-on-write overwrite of `category = 'books'` under serializable isolation, as Spark sends one: it replaces the partition's files, and its retry checks that no data files or delete files were added there since it read the table, and deletes the partition's files afresh | `VALIDATED`, its scope the filter |
+| `range-overwrite` | the same, of `category >= 'm'`: it replaces the `music` file with one in `poetry`                                                                                                                                                                                                 | `VALIDATED`, its scope a range    |
 
 The verdicts, for the changes that tell the encodings apart (`✓`: admitted and merged onto
 version 5; otherwise the reason replay gives):
@@ -263,11 +266,11 @@ files a commit's manifests changed there: `DATA_ADDED` and `DATA_REMOVED`.
 branch either. It reads `blind-append`'s guards and the schema, which its retry binds its filters
 to, and, for each check, that check's kind of stamp in the buckets its scope names:
 
-| A check's scope | The buckets it reads |
-|---|---|
-| every file | every bucket |
-| a list of partitions | each partition's bucket |
-| a row filter | the buckets of the partitions its projection onto each spec names by equality; every bucket for a range |
+| A check's scope      | The buckets it reads                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------------------- |
+| every file           | every bucket                                                                                            |
+| a list of partitions | each partition's bucket                                                                                 |
+| a row filter         | the buckets of the partitions its projection onto each spec names by equality; every bucket for a range |
 
 So the `overwrite` of `books`, whose checks read data files added, delete files added and data
 files removed in `books`'s bucket, lands after an append in `music`:
