@@ -3519,12 +3519,13 @@
     //
     // Table.conflict_state and InlineTable.conflict_state hold the conflict
     // encoding's state of the table: for the concern encodings, ConcernStamps,
-    // each stamp the table version at which something last changed, as
-    // varints of field 1, repeated and unpacked: the concerns; then each ref
-    // kind's buckets (ADVANCE, RESET, DROP); then each partition
-    // kind's buckets (DELETES_ADDED, DATA_ADDED, DATA_REMOVED). The encoding
-    // is the catalog's, Checkpoint.conflict_encoding; its layout is its
-    // ConcernEncoding constructor's.
+    // each stamp the table version at which something last changed, as the
+    // varints of one packed field 1, in the order of the encoding's layout
+    // (ConcernStamps.Layout): the concerns it keeps; then each ref kind's
+    // buckets (ADVANCE, RESET, DROP); then each partition kind's it keeps
+    // (DELETES_ADDED, DATA_ADDED, DATA_REMOVED). The encoding, its bucket
+    // counts and its hash are the catalog's, Checkpoint.conflict_encoding (a
+    // ConflictEncoding message).
     // ============================================================
     var STAMP_FIELDS = { 'Table.conflict_state': true, 'InlineTable.conflict_state': true };
     // TableChange.Concern, in order, by label (what a conflict's reason says)
@@ -3534,25 +3535,46 @@
       'REMOVAL'];
     var REF_KINDS = ['ADVANCE', 'RESET', 'DROP'];                            // ConcernStamps.Ref
     var PARTITION_KINDS = ['DELETES_ADDED', 'DATA_ADDED', 'DATA_REMOVED'];   // ConcernStamps.Partition
+    // ConcernVectorEncoding.CONCERNS: every concern but statistics, which no
+    // witness reads (a statistics change reads the version)
+    var KEPT = [0, 1, 2, 3, 4, 6];
+    var KEPT_CONCERNS = KEPT.map(function (c) { return CONCERNS[c]; });
+    var KEPT_CONSTANTS = KEPT.map(function (c) { return CONCERN_CONSTANTS[c]; });
+    // Each encoding's layout, but its bucket counts, which the catalog names
     var STAMP_LAYOUTS = {
       // LamportEncoding: EncodingState.Codec.NONE, no stamps
       'lamport': null,
-      // super(2, 0, 0): properties and the rest, and no ref buckets
+      // one stamp: a record that touches properties reads the version
       'lamport-minus-properties': {
-        concerns: ['properties', 'other than properties'], constants: ['PROPERTIES', 'REST'],
-        refBuckets: 0, partitionBuckets: 0
+        concerns: ['other than properties'], constants: ['REST'], refKinds: [], partitionKinds: []
       },
-      // super(Concern.values().length, BUCKETS = 16, 0); manifest-window is super(0) too
-      'concern-vector': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 0 },
-      'manifest-window': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 0 },
-      // ConcernVectorEncoding(PARTITION_BUCKETS = 64)
-      'blind-append': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 64 },
-      'partition-vector': { concerns: CONCERNS, constants: CONCERN_CONSTANTS, refBuckets: 16, partitionBuckets: 64 }
+      'concern-vector': { concerns: KEPT_CONCERNS, constants: KEPT_CONSTANTS, refKinds: REF_KINDS, partitionKinds: [] },
+      'manifest-window': { concerns: KEPT_CONCERNS, constants: KEPT_CONSTANTS, refKinds: REF_KINDS, partitionKinds: [] },
+      // BlindAppendEncoding: delete files added, which a blind commit to a v3 table reads
+      'blind-append': { concerns: KEPT_CONCERNS, constants: KEPT_CONSTANTS, refKinds: REF_KINDS, partitionKinds: ['DELETES_ADDED'] },
+      'partition-vector': { concerns: KEPT_CONCERNS, constants: KEPT_CONSTANTS, refKinds: REF_KINDS, partitionKinds: PARTITION_KINDS }
     };
+    // LogCatalogProperties' defaults, for a file whose checkpoint names no counts
+    var DEFAULT_BUCKETS = { refBuckets: 16, partitionBuckets: 64, hash: 'MURMUR3_X86_32' };
+
+    // `name`'s layout at `config`'s bucket counts; null for lamport, undefined
+    // for an encoding the explorer does not know.
+    function stampLayout(name, config) {
+      if (name === null || !Object.prototype.hasOwnProperty.call(STAMP_LAYOUTS, name)) return undefined;
+      var base = STAMP_LAYOUTS[name];
+      if (base === null) return null;
+      return {
+        concerns: base.concerns, constants: base.constants,
+        refKinds: base.refKinds, partitionKinds: base.partitionKinds,
+        refBuckets: base.refKinds.length ? config.refBuckets : 0,
+        partitionBuckets: base.partitionKinds.length ? config.partitionBuckets : 0,
+        hash: config.hash
+      };
+    }
 
     function stampCount(layout) {
-      return layout.concerns.length + REF_KINDS.length * layout.refBuckets
-        + PARTITION_KINDS.length * layout.partitionBuckets;
+      return layout.concerns.length + layout.refKinds.length * layout.refBuckets
+        + layout.partitionKinds.length * layout.partitionBuckets;
     }
 
     // The i-th stamp of `layout`: {name, constant (a concern's), ref kind or
@@ -3561,25 +3583,26 @@
       var c = layout.concerns.length;
       if (i < c) return { name: layout.concerns[i], constant: layout.constants[i] };
       var j = i - c;
-      var refs = REF_KINDS.length * layout.refBuckets;
+      var refs = layout.refKinds.length * layout.refBuckets;
       if (j < refs) {
-        var kind = REF_KINDS[Math.floor(j / layout.refBuckets)];
+        var kind = layout.refKinds[Math.floor(j / layout.refBuckets)];
         var bucket = j % layout.refBuckets;
         return { name: 'ref ' + kind + ', bucket ' + bucket, refKind: kind, bucket: bucket };
       }
       var k = j - refs;
-      if (k < PARTITION_KINDS.length * layout.partitionBuckets) {
-        var pkind = PARTITION_KINDS[Math.floor(k / layout.partitionBuckets)];
+      if (k < layout.partitionKinds.length * layout.partitionBuckets) {
+        var pkind = layout.partitionKinds[Math.floor(k / layout.partitionBuckets)];
         var pbucket = k % layout.partitionBuckets;
         return { name: 'partition ' + pkind + ', bucket ' + pbucket, partitionKind: pkind, bucket: pbucket };
       }
       return null;
     }
 
-    // The stamps in [start, end): {stamps: [{value, start, end}], other: the
-    // fields not field 1 as a varint, error}.
+    // The stamps in [start, end): {stamps: [{value, start, end}], packed: the
+    // fields 1 that were packed, unpacked: those that were varints, other:
+    // the fields not field 1, error}.
     function decodeStamps(bytes, start, end) {
-      var out = { stamps: [], other: [], error: null };
+      var out = { stamps: [], packed: 0, unpacked: 0, other: [], error: null };
       var off = start;
       while (off < end) {
         var at = off;
@@ -3589,7 +3612,18 @@
           var wire = Number(tag.value & 7n);
           var valueEnd = wireEnd(bytes, tag.end, wire, end);
           if (number === 1 && wire === WIRE_VARINT) {
+            out.unpacked++;
             out.stamps.push({ value: asInt32(readVarint(bytes, tag.end).value), start: at, end: valueEnd });
+          } else if (number === 1 && wire === WIRE_LEN_DELIM) {
+            out.packed++;
+            var len = readVarint(bytes, tag.end);
+            var p = len.end;
+            while (p < valueEnd) {
+              var v = readVarint(bytes, p);
+              if (v.end > valueEnd) throw new Error('a stamp runs past its packed field');
+              out.stamps.push({ value: asInt32(v.value), start: p, end: v.end });
+              p = v.end;
+            }
           } else {
             out.other.push({ number: number, wire: wire, start: at });
           }
@@ -3602,42 +3636,91 @@
       return out;
     }
 
-    // Java's String.hashCode: over UTF-16 code units, wrapping at 32 bits.
-    function javaHashCode(s) {
-      var h = 0;
-      for (var i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
-      return h;
+    // Murmur3 x86 32-bit with seed 0 over `bytes` (bytes 0-255): Iceberg's
+    // bucket hash (the table spec's Appendix B, BucketUtil), as a signed int.
+    function murmur3(bytes) {
+      var c1 = 0xcc9e2d51, c2 = 0x1b873593;
+      var h = 0, n = bytes.length, blocks = n >> 2, k;
+      for (var i = 0; i < blocks; i++) {
+        var b = 4 * i;
+        k = bytes[b] | (bytes[b + 1] << 8) | (bytes[b + 2] << 16) | (bytes[b + 3] << 24);
+        k = Math.imul(k, c1);
+        k = (k << 15) | (k >>> 17);
+        k = Math.imul(k, c2);
+        h ^= k;
+        h = (h << 13) | (h >>> 19);
+        h = (Math.imul(h, 5) + 0xe6546b64) | 0;
+      }
+      var tail = 4 * blocks;
+      k = 0;
+      switch (n & 3) {
+        case 3: k ^= bytes[tail + 2] << 16; // falls through
+        case 2: k ^= bytes[tail + 1] << 8;  // falls through
+        case 1:
+          k ^= bytes[tail];
+          k = Math.imul(k, c1);
+          k = (k << 15) | (k >>> 17);
+          k = Math.imul(k, c2);
+          h ^= k;
+      }
+      h ^= n;
+      h ^= h >>> 16;
+      h = Math.imul(h, 0x85ebca6b);
+      h ^= h >>> 13;
+      h = Math.imul(h, 0xc2b2ae35);
+      h ^= h >>> 16;
+      return h | 0;
     }
 
-    // ConcernStamps.bucket: Math.floorMod(ref.hashCode(), buckets).
-    function refBucket(name, buckets) {
-      var h = javaHashCode(name);
-      return ((h % buckets) + buckets) % buckets;
-    }
+    // BucketHash.bucket: (murmur3(utf8(name)) & 0x7fffffff) % buckets,
+    // Iceberg's bucket[n] of the name as a string.
+    function refHash(name) { return murmur3(utf8Encode(name)); }
+    function refBucket(name, buckets) { return (refHash(name) & 0x7fffffff) % buckets; }
 
-    // The encoding a file's checkpoint names, or lamport when it has a
-    // checkpoint that names none; null without a checkpoint (build mode).
+    // The catalog's conflict encoding as a file names it: the checkpoint's
+    // conflict_encoding (or, failing that, a SetConflictEncoding record's),
+    // {name, refBuckets, partitionBuckets, hash, source}; lamport when it has
+    // a checkpoint that names none; null without a checkpoint (build mode).
     function checkpointEncoding() {
       var checkpoint = false;
+      var found = null;
       for (var i = 0; i < state.nodes.length; i++) {
         var n = state.nodes[i];
         if (n.kind === 'msg' && n.messageType === 'Checkpoint') checkpoint = true;
-        if (n.kind === 'string' && n.schemaPath === 'Checkpoint.conflict_encoding') {
-          try {
-            return { name: JSON.parse(n.decodedValue), source: 'the checkpoint\'s conflict_encoding' };
-          } catch (e) { /* not a string */ }
+        var where = n.schemaPath === 'Checkpoint.conflict_encoding' ? 'the checkpoint\'s conflict_encoding'
+          : n.schemaPath === 'SetConflictEncoding.encoding' ? 'the SetConflictEncoding record' : null;
+        if (!where || n.kind !== 'msg' || (found && found.checkpoint)) continue;
+        var c = { name: '', refBuckets: 0, partitionBuckets: 0, hash: 'BUCKET_HASH_NONE',
+          source: where, checkpoint: n.schemaPath === 'Checkpoint.conflict_encoding' };
+        for (var j = 0; j < state.nodes.length; j++) {
+          var f = state.nodes[j];
+          if (f.byteStart < n.byteStart || f.byteEnd > n.byteEnd || !f.schemaPath) continue;
+          if (f.schemaPath === 'ConflictEncoding.name' && f.kind === 'string') {
+            try { c.name = JSON.parse(f.decodedValue); } catch (e) { /* not a string */ }
+          } else if (f.schemaPath === 'ConflictEncoding.ref_buckets' && f.kind === 'varint') {
+            c.refBuckets = parseInt(f.decodedValue, 10);
+          } else if (f.schemaPath === 'ConflictEncoding.partition_buckets' && f.kind === 'varint') {
+            c.partitionBuckets = parseInt(f.decodedValue, 10);
+          } else if (f.schemaPath === 'ConflictEncoding.bucket_hash' && f.kind === 'varint') {
+            var named = /\((\w+)\)/.exec(f.decodedValue);
+            c.hash = named ? named[1] : 'unknown hash ' + parseInt(f.decodedValue, 10);
+          }
         }
+        found = c;
       }
+      if (found) return found;
       return checkpoint
-        ? { name: 'lamport', source: 'the checkpoint names no conflict_encoding: lamport' }
+        ? { name: 'lamport', refBuckets: 0, partitionBuckets: 0, hash: 'BUCKET_HASH_NONE',
+            source: 'the checkpoint names no conflict_encoding: lamport' }
         : null;
     }
 
-    // The encoding whose layout has `count` stamps (the first of those that share one).
+    // The encoding whose layout at the default counts has `count` stamps (the
+    // first of those that share one).
     function encodingOfCount(count) {
       var names = Object.keys(STAMP_LAYOUTS);
       for (var i = 0; i < names.length; i++) {
-        var layout = STAMP_LAYOUTS[names[i]];
+        var layout = stampLayout(names[i], DEFAULT_BUCKETS);
         if (layout && stampCount(layout) === count) return names[i];
       }
       return null;
@@ -3647,21 +3730,23 @@
     function stampContext(node) {
       var d = decodeStamps(state.bytes, node.byteStart, node.byteEnd);
       var auto = checkpointEncoding();
+      var config = auto && auto.hash !== 'BUCKET_HASH_NONE' ? auto : DEFAULT_BUCKETS;
       if (!auto) {
         var inferred = encodingOfCount(d.stamps.length);
         auto = inferred
           ? { name: inferred, source: 'no checkpoint here names the encoding: the one whose layout '
-              + 'has ' + d.stamps.length + ' stamps' }
-          : { name: null, source: 'no checkpoint here names the encoding, and no layout has '
-              + d.stamps.length + ' stamps' };
+              + 'at the default ' + DEFAULT_BUCKETS.refBuckets + ' ref and '
+              + DEFAULT_BUCKETS.partitionBuckets + ' partition buckets has ' + d.stamps.length
+              + ' stamps' }
+          : { name: null, source: 'no checkpoint here names the encoding, and no layout at the '
+              + 'default bucket counts has ' + d.stamps.length + ' stamps' };
       }
       var chosen = state.stampEncoding
         ? { name: state.stampEncoding, source: 'chosen here' }
         : auto;
       return {
         stamps: d, auto: auto, name: chosen.name, source: chosen.source,
-        layout: chosen.name !== null && Object.prototype.hasOwnProperty.call(STAMP_LAYOUTS, chosen.name)
-          ? STAMP_LAYOUTS[chosen.name] : undefined
+        layout: stampLayout(chosen.name, config)
       };
     }
 
@@ -3690,23 +3775,22 @@
       } else {
         var expected = stampCount(layout);
         html += '<p>' + escapeHtml(c.name) + ' keeps ' + expected + ' stamps: '
-          + layout.concerns.length + ' concerns'
+          + layout.concerns.length + (layout.concerns.length === 1 ? ' concern' : ' concerns')
           + (layout.refBuckets
-            ? '; then ' + REF_KINDS.join(', ') + ' (ConcernStamps.Ref), '
+            ? '; then ' + layout.refKinds.join(', ') + ' (ConcernStamps.Ref), '
               + layout.refBuckets + ' ref buckets each'
             : '; no ref buckets')
           + (layout.partitionBuckets
-            ? '; then ' + PARTITION_KINDS.join(', ') + ' (ConcernStamps.Partition), '
+            ? '; then ' + layout.partitionKinds.join(', ') + ' (ConcernStamps.Partition), '
               + layout.partitionBuckets + ' partition buckets each'
             : '; no partition buckets')
           + '. Each is the table version at which it last changed; 0 is never since the table was '
-          + 'created.</p>';
-        if (d.stamps.length < expected) {
-          html += '<p class="stamps-warn">' + d.stamps.length + ' stamps on the wire: the decoder '
-            + 'reads the other ' + (expected - d.stamps.length) + ' as 0.</p>';
-        } else if (d.stamps.length > expected) {
-          html += '<p class="stamps-warn">' + d.stamps.length + ' stamps on the wire: the decoder '
-            + 'ignores the last ' + (d.stamps.length - expected) + '.</p>';
+          + 'created.' + (layout.refBuckets || layout.partitionBuckets ? ' Bucketed by '
+            + escapeHtml(layout.hash) + (layout.hash === 'MURMUR3_X86_32'
+              ? ', Iceberg\'s bucket hash' : '') + '.' : '') + '</p>';
+        if (d.stamps.length > 0 && d.stamps.length !== expected) {
+          html += '<p class="stamps-warn">' + d.stamps.length + ' stamps on the wire, not '
+            + expected + ': ConcernStamps.Codec.decode refuses the state.</p>';
         }
       }
       if (node.byteEnd === node.byteStart) {
@@ -3715,6 +3799,12 @@
       } else if (d.stamps.length > 0 && nonZero === 0) {
         html += '<p class="stamps-warn">Every stamp is 0: ProtoCodec leaves conflict_state out for '
           + 'such a table (ConcernStamps.Codec.encode).</p>';
+      }
+      if (d.unpacked > 0 || d.packed > 1) {
+        html += '<p class="stamps-warn">' + (d.unpacked > 0 ? d.unpacked + ' stamp'
+          + (d.unpacked === 1 ? '' : 's') + ' written as varints of field 1, not packed'
+          : d.packed + ' packed fields 1') + ': ConcernStamps.Codec.decode reads them in order, '
+          + 'but ProtoCodec writes one packed field.</p>';
       }
       if (nonZero > 0) {
         html += '<table class="stamps-table"><thead><tr><th>#</th><th>stamp</th><th>version</th>'
@@ -3737,9 +3827,9 @@
       }
       if (d.other.length > 0) {
         html += '<p class="stamps-warn">' + d.other.length + ' field' + (d.other.length === 1 ? '' : 's')
-          + ' other than stamps (field 1, varint), first at byte ' + d.other[0].start + ': #'
+          + ' other than stamps (field 1), first at byte ' + d.other[0].start + ': #'
           + d.other[0].number + ', wire type ' + d.other[0].wire + '. ConcernStamps.Codec.decode '
-          + 'skips another field, and reads field 1 as a varint whatever its wire type.</p>';
+          + 'skips another field.</p>';
       }
       if (d.error) html += '<p class="stamps-warn">Cannot read past ' + escapeHtml(d.error) + '.</p>';
       if (layout && layout.refBuckets) {
@@ -3755,19 +3845,24 @@
     function refCalcHtml(c) {
       var layout = c.layout;
       var name = state.refCalcName;
-      var h = javaHashCode(name);
+      if (layout.hash !== 'MURMUR3_X86_32') {
+        return '<p class="stamps-warn">The catalog buckets refs by ' + escapeHtml(layout.hash)
+          + ', which the explorer does not know.</p>';
+      }
+      var h = refHash(name);
       var bucket = refBucket(name, layout.refBuckets);
-      var html = '<p><code>' + escapeHtml(JSON.stringify(name)) + '.hashCode()</code> = ' + h
-        + ', and <code>Math.floorMod(' + h + ', ' + layout.refBuckets + ')</code> = <b>bucket '
-        + bucket + '</b>'
+      var html = '<p><code>murmur3(' + escapeHtml(JSON.stringify(name)) + ')</code> = ' + h
+        + ' (its UTF-8 bytes, Iceberg\'s bucket hash), and <code>(' + h + ' &amp; 0x7fffffff) % '
+        + layout.refBuckets + '</code> = <b>bucket ' + bucket + '</b>'
         + ', whose stamps every ref of that bucket shares:</p>'
         + '<table class="stamps-table"><thead><tr><th>#</th><th>stamp</th><th>version</th></tr>'
         + '</thead><tbody>';
-      for (var k = 0; k < REF_KINDS.length; k++) {
+      for (var k = 0; k < layout.refKinds.length; k++) {
         var index = layout.concerns.length + k * layout.refBuckets + bucket;
         var stamp = c.stamps.stamps[index];
-        html += '<tr><td class="num">' + index + '</td><td>ref ' + REF_KINDS[k] + ', bucket ' + bucket
-          + '</td><td class="num">' + (stamp ? stamp.value : '0 (not on the wire)') + '</td></tr>';
+        html += '<tr><td class="num">' + index + '</td><td>ref ' + layout.refKinds[k] + ', bucket '
+          + bucket + '</td><td class="num">' + (stamp ? stamp.value : '0 (not on the wire)')
+          + '</td></tr>';
       }
       return html + '</tbody></table>';
     }
@@ -4760,6 +4855,12 @@
         state.bytes = bytes;
         return { tree: decodeFile(bytes), nodes: state.nodes };
       },
+      // The conflict encoding a file names, as its stamps are read by.
+      encoding: function (bytes) {
+        state.bytes = bytes;
+        decodeFile(bytes);
+        return checkpointEncoding();
+      },
       structuralView: function (inner) { return buildStructuralViewFromInner(inner, inner, ''); },
       // Build mode, headless (build-check.mjs): one message's tree, the form's
       // defaults, a model read from bytes with its notes, a model's bytes, a
@@ -4792,7 +4893,7 @@
       // encoding's layout, and a ref's bucket.
       stamps: function (bytes, encoding) {
         var d = decodeStamps(bytes, 0, bytes.length);
-        var layout = STAMP_LAYOUTS[encoding];
+        var layout = stampLayout(encoding, DEFAULT_BUCKETS);
         return {
           count: layout ? stampCount(layout) : 0,
           stamps: d.stamps.map(function (s, i) {
@@ -4803,6 +4904,7 @@
         };
       },
       refBucket: function (name, buckets) { return refBucket(name, buckets); },
+      murmur3: function (bytes) { return murmur3(bytes); },
       stampsHtml: function (bytes, encoding) {
         state.bytes = bytes;
         state.nodes = [];

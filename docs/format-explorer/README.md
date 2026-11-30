@@ -99,39 +99,44 @@ bytes as the form encodes them.
 
 `Table.conflict_state` and `InlineTable.conflict_state` hold the catalog's conflict encoding's
 state of the table. Under the concern encodings it is `ConcernStamps`: stamps, each the table
-version at which something last changed (0: never since the table was created), as varints of
-field 1, repeated and unpacked, in this order: the concerns; then each ref kind's buckets
-(`ADVANCE`, `RESET`, `DROP`); then each partition kind's buckets (`DELETES_ADDED`,
-`DATA_ADDED`, `DATA_REMOVED`). The tree shows the field's stamp count, and selecting it shows its
-non-zero stamps by name (`schema`, `ref ADVANCE, bucket 9`, `partition DATA_ADDED, bucket 12`)
-with their versions and bytes, and how many are 0.
+version at which something last changed (0: never since the table was created), as the varints
+of one packed field 1, in this order: the concerns the encoding keeps; then each ref kind's
+buckets (`ADVANCE`, `RESET`, `DROP`); then the buckets of each partition kind it keeps
+(`DELETES_ADDED`, `DATA_ADDED`, `DATA_REMOVED`). The tree shows the field's stamp count, and
+selecting it shows its non-zero stamps by name (`schema`, `ref ADVANCE, bucket 0`,
+`partition DATA_ADDED, bucket 12`) with their versions and bytes, and how many are 0.
 
-The layout is the encoding's (its `ConcernEncoding` constructor's), which the file's
-`Checkpoint.conflict_encoding` names (absent: `lamport`):
+The layout is the encoding's (`ConcernStamps.Layout`: only the stamps its witnesses read), at
+the bucket counts the file's `Checkpoint.conflict_encoding` names with it (absent: `lamport`).
+At the default 16 ref and 64 partition buckets:
 
-| Encoding | Concerns | Ref buckets | Partition buckets | Stamps |
+| Encoding | Concerns | Ref stamps | Partition stamps | Stamps |
 |---|---|---|---|---|
 | `lamport` | none: it keeps no `conflict_state` | | | 0 |
-| `lamport-minus-properties` | 2: properties, other than properties | 0 | 0 | 2 |
-| `concern-vector`, `manifest-window` | 7: `TableChange.Concern`'s properties, schema, partition specs, sort orders, the table, statistics, snapshot removal | 16 | 0 | 55 |
-| `blind-append`, `partition-vector` | the same 7 | 16 | 64 | 247 |
+| `lamport-minus-properties` | 1: other than properties | none | none | 1 |
+| `concern-vector`, `manifest-window` | 6: `TableChange.Concern`'s properties, schema, partition specs, sort orders, the table, snapshot removal | 3 kinds × 16 | none | 54 |
+| `blind-append` | the same 6 | 3 kinds × 16 | `DELETES_ADDED` × 64 | 118 |
+| `partition-vector` | the same 6 | 3 kinds × 16 | 3 kinds × 64 | 246 |
 
-Without a checkpoint (in build mode), the page takes the encoding whose layout has as many
-stamps as the field holds; a dropdown picks another. It flags a stamp count other than the
-layout's (the decoder reads missing stamps as 0 and ignores extra ones), a field other than
-stamps, and a `conflict_state` that is empty or all zeros, which `ProtoCodec` leaves out.
+Without a checkpoint (in build mode), the page takes the encoding whose layout at the default
+counts has as many stamps as the field holds; a dropdown picks another. It flags a stamp count
+other than the layout's (the decoder refuses the state), stamps not in one packed field (the
+decoder reads them, but `ProtoCodec` writes one), a field other than stamps, and a
+`conflict_state` that is empty or all zeros, which `ProtoCodec` leaves out.
 
-The ref calculator under the stamps takes a ref's name and gives its bucket,
-`Math.floorMod(name.hashCode(), buckets)` with Java's `String.hashCode` over UTF-16 code units
-(of 16 buckets, `main` is in bucket 9, `audit` in 11, `wap` in 6), and the four stamps of that
-bucket, which every ref in it shares.
+The ref calculator under the stamps takes a ref's name and gives its bucket by the catalog's
+hash, `MURMUR3_X86_32`: `(murmur3(utf8(name)) & 0x7fffffff) % buckets`, Iceberg's bucket hash
+(Murmur3 x86 32-bit, seed 0) and exactly Iceberg's `bucket[n]` of the name as a string. Of 16
+buckets, `main` is in bucket 0, `b` and `wap` in 3, `audit` in 13; the spec's example,
+`iceberg`, hashes to 1210000089, bucket 9. It shows the three stamps of that bucket, which every
+ref in it shares.
 
 No bundled scenario holds a `conflict_state`. This link builds a `Table` at version 5 whose
 `concern-vector` stamps say its schema changed at version 3 and the table itself at 2, and that
-a branch of bucket 9 (`main`'s) advanced at 5 and was reset at 4:
+a branch of bucket 0 (`main`'s) advanced at 5 and was reset at 4:
 
 ```
-index.html#build=Table:0801100518012201742a016d328e0108000803080008000802080008000800080008000800080008000800080008000805080008000800080008000800080008000800080008000800080008000800080408000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800080008000800
+index.html#build=Table:0801100518012201742a016d32380a36000300000200050000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000
 ```
 
 ## What it flags

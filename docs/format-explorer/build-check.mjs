@@ -238,10 +238,34 @@ for (const [hash] of readme.matchAll(/#build=[A-Za-z]+:[0-9a-f]*/g)) {
   }
 }
 
-// The README's ref buckets, of 16.
-for (const [ref, bucket] of [['main', 9], ['audit', 11], ['wap', 6]]) {
+// The README's ref buckets, of 16, and the table spec's Murmur3 example (Appendix B).
+for (const [ref, bucket] of [['iceberg', 9], ['main', 0], ['b', 3], ['wap', 3], ['audit', 13]]) {
   if (explorer.refBucket(ref, 16) !== bucket) {
     failures.push(`${ref} is in bucket ${explorer.refBucket(ref, 16)}, not ${bucket}`);
+  }
+}
+if (explorer.murmur3(Array.from(Buffer.from('iceberg', 'utf8'))) !== 1210000089) {
+  failures.push(`murmur3("iceberg") is not the spec's 1210000089`);
+}
+
+// The conflict encoding a scenario names, with its buckets, as the stamps pane reads it.
+{
+  const s = fixtures.scenarios.find((x) => x.name === 'concurrent-appends-merged');
+  const e = explorer.encoding(Uint8Array.from(Buffer.from(s.hex, 'hex')));
+  const got = e && `${e.name} ${e.hash} ${e.refBuckets} ${e.partitionBuckets}`;
+  if (got !== 'manifest-window MURMUR3_X86_32 16 0') {
+    failures.push(`concurrent-appends-merged names the encoding ${got} (${e && e.source})`);
+  }
+}
+
+// The README's conflict_state link: concern-vector's 54 stamps, named by its layout.
+{
+  const link = explorer.parseLink(readme.match(/#build=Table:[0-9a-f]*/)[0]);
+  const state = link.bytes.slice(link.bytes.length - 0x38);
+  const named = explorer.stamps(state, 'concern-vector').stamps.filter((s) => s.value)
+    .map((s) => `${s.name}=${s.value}`).join(', ');
+  if (named !== 'schema=3, the table=2, ref ADVANCE, bucket 0=5, ref RESET, bucket 0=4') {
+    failures.push(`the README's Table link's stamps read as ${named}`);
   }
 }
 
