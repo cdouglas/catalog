@@ -826,8 +826,11 @@ late-bound ID, and replay binds it to a real ID:
   before children) and numbers new namespaces and tables `-1, -2, ...`
   (separate sequences). Actions later in the same transaction reference
   a new entity by its late-bound ID.
-- Version fields are set to `-1` when the referenced entity was created
-  in the same txn.
+- A namespace's version field is set to `-1` when the namespace was
+  created in the same txn. What a drop, rename or update names is never
+  late-bound, and its version, which its writer read, is 0 or more: replay
+  rejects a negative one ([SPEC.md](SPEC.md) §"Pointer-Mode Action
+  Messages").
 - On replay, `CatalogIntention.apply` binds each late-bound ID, at its
   defining create, to the replaying state's next namespace / table ID
   (`ProtoCodec.IdBinding`), and resolves later references to it. Every

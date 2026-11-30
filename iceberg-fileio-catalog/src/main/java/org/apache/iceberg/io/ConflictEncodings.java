@@ -195,7 +195,8 @@ final class ConflictEncodings {
 
   /**
    * Whether {@code action} applies where its record lands, on {@code builder}'s state: the
-   * verify of a table action. The table must exist; the catalog's encoding must admit the action;
+   * verify of a table action. Its base version must be one a writer reads (0 or more), and the
+   * table must exist; the catalog's encoding must admit the action;
    * an action on a version of the table other than its base must be an unpinned delta whose
    * late-bound fields can be finalized there ({@link Landing#unmergeable}), so that apply, which
    * must never throw, can merge it; and a delta on its base must find there the parents it names
@@ -211,6 +212,9 @@ final class ConflictEncodings {
    * rejected, so admitting costs no more than it would without one.
    */
   static String rejection(TableAction action, CatalogState.Builder builder) {
+    if (action.baseVersion() < 0) {
+      return "table: malformed"; // as ProtoCodec#versionProblem: no writer reads one
+    }
     ReplayView landing = ReplayView.of(builder, action.tableId());
     if (!landing.exists()) {
       return "table: gone";

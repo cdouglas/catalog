@@ -9237,4 +9237,104 @@ public class TestCatalogRegressions {
           cmd(TableScript.Kind.STAGED_APPEND, 0, 2, 1));
     }
   }
+
+  /**
+   * Bug 140 (drop of nothing applied): a drop, rename or update of a namespace, table or view
+   * gives the version its writer read, and replay compared it with the entry's version where the
+   * record lands, which is -1 for an entry that is gone. A record that gave -1 matched an entry
+   * that was not there, and applied: a drop of nothing bumped the root namespace's version and
+   * removals, and a rename of nothing its destination's version too. No writer sends one (what it
+   * drops, renames or updates it read, at a version of 0 or more), so such a record is malformed,
+   * and replay now rejects it wherever it lands: {@code <kind>: malformed}. Found writing the
+   * manual's DropTable page.
+   */
+  @Nested
+  class AVersionOfMinusOneForWhatIsGone {
+    // db (namespace 1) at version 2, holding table t (1) and view v (1); ids 9 are gone
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .tbl(1, 1, "t", 3, "s3://bucket/t/v3.metadata.json")
+        .view(1, 1, "v", 1, TestViewActions.pointer("s3://bucket/v/v1.metadata.json"))
+        .build();
+
+    private void rejected(ProtoCodec.Action action, String reason) {
+      Replica<CatalogState> before = TestProtoActions.apply(file);
+      ProtoCodec.Transaction txn = TestProtoActions.txn(action);
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+      assertThat(after.committed().contains(txn.id())).as("landed").isFalse();
+      for (int ns : new int[] {CatalogState.ROOT_ID, 1}) {
+        assertThat(after.state().namespaceVersion(ns)).isEqualTo(before.state().namespaceVersion(ns));
+        assertThat(after.state().namespaceRemovals(ns))
+            .isEqualTo(before.state().namespaceRemovals(ns));
+      }
+      assertThat(action.explain(before.state().toBuilder())).isEqualTo(reason);
+    }
+
+    @Test
+    void aDropOfANamespaceThatIsGone() {
+      rejected(new ProtoCodec.DropNamespaceAction(9, -1), "namespace: malformed");
+    }
+
+    @Test
+    void aDropOfATableThatIsGone() {
+      rejected(new ProtoCodec.DropTableAction(9, -1), "table: malformed");
+    }
+
+    @Test
+    void aRenameOfATableThatIsGone() {
+      rejected(new ProtoCodec.RenameTableAction(9, -1, 1, 2, "u"), "table: malformed");
+    }
+
+    @Test
+    void aDropOfAViewThatIsGone() {
+      rejected(new ProtoCodec.DropViewAction(9, -1), "view: malformed");
+    }
+
+    @Test
+    void anUpdateOfAViewThatIsGone() {
+      rejected(new ProtoCodec.UpdateViewAction(
+          9, -1, TestViewActions.pointer("s3://bucket/w/v1.metadata.json")), "view: malformed");
+    }
+
+    @Test
+    void aRenameOfAViewThatIsGone() {
+      rejected(new ProtoCodec.RenameViewAction(9, -1, 1, false, 2, "w"), "view: malformed");
+    }
+
+    @Test
+    void aDropOfAnEntryThatIsThere() {
+      rejected(new ProtoCodec.DropTableAction(1, -1), "table: malformed");
+      rejected(new ProtoCodec.DropNamespaceAction(1, -1), "namespace: malformed");
+    }
+
+    /**
+     * A table's reads and updates at -1 were rejected already, since every stamp an encoding reads
+     * moved since -1, but by a reason that named a concern or the encoding.
+     */
+    @Test
+    void aReadOrUpdateOfATableThatIsThere() {
+      TableIdentifier ident = TableIdentifier.of(Namespace.of("db"), "t");
+      for (String encoding : List.of(LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,
+          ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+          ManifestWindowEncoding.NAME)) {
+        CasFileIO io = new CasFileIO();
+        FileIOCatalog c = catalog(io, 100, Map.of(
+            LogCatalogProperties.CONFLICT_ENCODING, encoding, "fileio.catalog.inline", "true"));
+        c.createNamespace(ident.namespace());
+        c.createTable(ident, SCHEMA).newFastAppend().appendFile(file("a")).commit();
+        CatalogState state = CatalogTestSupport.log(io, "mem:///wh/catalog").read().state();
+        int id = state.tableId(ident);
+        for (ProtoCodec.Action action : List.of(
+            new ProtoCodec.ReadTableAction(id, -1, List.of("main")),
+            new ProtoCodec.ReadTableAction(id, -1),
+            new ProtoCodec.UpdateTableLocationAction(id, -1, "mem:///wh/db/t/x.metadata.json"),
+            ProtoCodec.UpdateTableInlineAction.delta(
+                id, -1, CatalogTestSupport.propertyDelta("k", "v", 1L)))) {
+          assertThat(action.verify(state.toBuilder())).as(encoding + " " + action).isFalse();
+          assertThat(action.explain(state.toBuilder())).as(encoding + " " + action)
+              .isEqualTo("table: malformed");
+        }
+      }
+    }
+  }
 }

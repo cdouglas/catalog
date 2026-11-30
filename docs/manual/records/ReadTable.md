@@ -14,7 +14,7 @@ changes. Without `refs` it is a **read pin**: the table must be at the version r
 | Written by | a catalog transaction under serializable isolation, once per table it read but did not write ([`CatalogMutation#readRef`][CatalogMutation], [`CatalogMutation#readTable`][CatalogMutation]) |
 | Applies where | the table exists and is at `version`; or, for a read witness on an inline table, nothing the witness reads has changed since `version` ([witnesses](../conflict/README.md#what-each-record-reads)) |
 | Changes | nothing: not the table, its version or its [stamps](../conflict/stamps.md) |
-| Rejections | `table: gone`, `version: behind its base`, `whole: <why>`, `concern: <concern>`, `ref: advanced`, `ref: reset` |
+| Rejections | `table: malformed`, `table: gone`, `version: behind its base`, `whole: <why>`, `concern: <concern>`, `ref: advanced`, `ref: reset` |
 
 ### Fields
 
@@ -34,6 +34,7 @@ ProtoCodec writes `id` and `version` always, then one `refs` field per ref, in n
 
 ```
 verify(r, S)                          r: the ReadTable, S: the state where its record lands
+  if r.version < 0:               reject "table: malformed"     no writer reads one
   t := S.tables[r.id]
   if t is none:                   reject "table: gone"
   if t.version = r.version:       admit
