@@ -459,8 +459,8 @@ bytes in each field a witness reads, or the table does not generate:
 | Record            | Action                   | Bytes | `version` | `pinned` | Footprints                 | `refs`    |
 | ----------------- | ------------------------ | ----: | --------: | -------: | -------------------------- | --------- |
 | `append`          | UpdateTableInline `ns.t` |   163 |         2 |          | 4: `BLIND`                 |           |
-| `overwrite`       | UpdateTableInline `ns.t` |   504 |         2 |          | 270: `VALIDATED`, 5 checks |           |
-| `range-overwrite` | UpdateTableInline `ns.t` |   501 |         2 |          | 265: `VALIDATED`, 5 checks |           |
+| `overwrite`       | UpdateTableInline `ns.t` |   398 |         2 |          | 164: `VALIDATED`, 3 checks |           |
+| `range-overwrite` | UpdateTableInline `ns.t` |   397 |         2 |          | 161: `VALIDATED`, 3 checks |           |
 | `rewrite`         | UpdateTableInline `ns.t` |   326 |         2 |          | 36: `VALIDATED`, 1 check   |           |
 | `property-delta`  | UpdateTableInline `ns.t` |    36 |         2 |          |                            |           |
 | `read-witness`    | ReadTable `ns.t`         |    12 |         2 |          |                            | 6: `main` |
@@ -475,18 +475,18 @@ its spec id and values. So what a witness reads grows with a commit's checks and
 row filter is its expression, whatever the files it matches: an overwrite of a thousand files in
 `books` writes the footprint an overwrite of one does. A list of partitions grows with what it
 lists: a dynamic overwrite names each partition it replaces, and a check scoped by the data files
-a commit removes (a rewrite's or a row delta's: no delete files added for them) names each file's
-partition, one a file, repeats included, as the `rewrite` above names `books` and `music`.
+a commit removes (a rewrite's or a row delta's: no delete files added for them) names each
+partition those files are in, once, as the `rewrite` above names `books` and `music`.
 Everything else a witness reads is the payload itself: which refs the record moves, and, in a v3
 table, the partitions of the manifests it adds.
 
-The `overwrite`'s footprint is more than half its record:
+The `overwrite`'s footprint, field by field:
 
 <!-- generated: footprint overwrite -->
 
 ```
 offset  bytes                      field                              value
-     0  52 8b 02                   AddSnapshot.footprint = 10         CommitFootprint, 267 bytes
+     0  52 a1 01                   AddSnapshot.footprint = 10         CommitFootprint, 161 bytes
      3  08 03                        kind = 1                         VALIDATED
      5  12 33                        checks = 2                       FootprintCheck, 51 bytes
      7  08 01                          kind = 1                       NO_DATA_ADDED
@@ -497,23 +497,17 @@ offset  bytes                      field                              value
    111  12 33                        checks = 2                       FootprintCheck, 51 bytes
    113  08 03                          kind = 1                       NO_DATA_REMOVED
    115  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
-   164  12 33                        checks = 2                       FootprintCheck, 51 bytes
-   166  08 01                          kind = 1                       NO_DATA_ADDED
-   168  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
-   217  12 33                        checks = 2                       FootprintCheck, 51 bytes
-   219  08 02                          kind = 1                       NO_DELETES_ADDED
-   221  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
 ```
 
-270 bytes of the record's 504.
+164 bytes of the record's 398.
 
 <!-- end generated -->
 
 Its producer (the fork's `MergingSnapshotProducer#footprint`) lists each check its validation made
-(data files added, delete files added and data files removed in the filter), then those of a
-delete by a filter (data files and delete files added in the filter it deletes by), which for
-this overwrite, as for Spark's, are the same filter again. A check that repeats reads the same
-stamps, so the repeats change no verdict.
+(data files added, delete files added and data files removed in the filter), then those its
+retry's delete by the filter needs (data files and delete files added there), each check once:
+for this overwrite, as for Spark's, the filter it deletes by is the one it validates, so the
+delete adds none. Each check carries its own scope, so the filter is written once a check.
 
 ### In a catalog transaction
 
