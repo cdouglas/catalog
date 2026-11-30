@@ -7,20 +7,20 @@ stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md
 looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
 the build, so they say what the code does today.
 
-This is a sample: three records; the [conflict encodings](conflict/README.md), how they decide,
-with [each encoding](conflict/encodings.md) in real replays; and one piece of shared state,
-[conflict_state](conflict/stamps.md).
+It holds seven of the records so far; the [conflict encodings](conflict/README.md), how they
+decide, with [each encoding](conflict/encodings.md) in real replays; and one piece of shared
+state, [conflict_state](conflict/stamps.md).
 
 ## Records
 
 | Action | Record | Judged by | Page |
 |---:|---|---|---|
 | 1 | `CreateNamespace` | its namespace's condition | [CreateNamespace](records/CreateNamespace.md) |
-| 2 | `DropNamespace` | the namespace's version | |
-| 3 | `SetNamespaceProperty` | the namespace's version | |
-| 4 | `RemoveNamespaceProperty` | the namespace's version | |
+| 2 | `DropNamespace` | the namespace's version | [DropNamespace](records/DropNamespace.md) |
+| 3 | `SetNamespaceProperty` | the namespace's version | [SetNamespaceProperty](records/SetNamespaceProperty.md) |
+| 4 | `RemoveNamespaceProperty` | the namespace's version | [RemoveNamespaceProperty](records/RemoveNamespaceProperty.md) |
 | 5 | `CreateTable` | its namespace's condition | |
-| 6 | `DropTable` | the table's version | |
+| 6 | `DropTable` | the table's version | [DropTable](records/DropTable.md) |
 | 7 | `UpdateTableLocation` | the conflict encoding (the version) | |
 | 8 | `ReadTable` | the conflict encoding | [ReadTable](records/ReadTable.md) |
 | 9 | `UpdateTableInline` | the conflict encoding | [UpdateTableInline](records/UpdateTableInline.md) |
