@@ -79,6 +79,9 @@ class ManualFixtures {
           "(^<!-- generated: ([^>]*?) -->\\n)(.*?)(^<!-- end generated -->)",
           Pattern.DOTALL | Pattern.MULTILINE);
 
+  private static final Namespace NS = Namespace.of("ns");
+  /** An empty child of {@link #NS}, which {@link #tableSetup} creates. */
+  private static final Namespace OLD = Namespace.of("ns", "old");
   private static final TableIdentifier T = TableIdentifier.of("ns", "t");
   /** The table a catalog transaction example reads ({@link #transactionSetup}). */
   private static final TableIdentifier S = TableIdentifier.of("ns", "s");
@@ -306,14 +309,15 @@ class ManualFixtures {
   }
 
   /**
-   * Namespace {@code ns} holding inline table {@code ns.t}, partitioned by {@code category}:
-   * created (version 1), an append to main in {@code books} (2) and one in {@code music} (3), and
-   * branch {@code b} on main's head (4); and child namespace {@code ns.old}.
+   * Namespace {@code ns} (id 1) holding inline table {@code ns.t} (id 1), partitioned by {@code
+   * category}: created (version 1), an append to main in {@code books} (2) and one in {@code music}
+   * (3), and branch {@code b} on main's head (4); and child namespace {@code ns.old} (id 2), which
+   * is empty. {@code ns} ends at version 3: created, then a child and a table created in it.
    */
   private static LogCatalog tableSetup(InMemoryAtomicFileIO io, String encoding) {
     LogCatalog a = writer(io, encoding);
-    a.createNamespace(Namespace.of("ns"));
-    a.createNamespace(Namespace.of("ns", "old"));
+    a.createNamespace(NS);
+    a.createNamespace(OLD);
     Table table = a.createTable(T, SCHEMA, SPEC);
     table.newFastAppend().appendFile(file("f1", "books")).commit();
     table.newFastAppend().appendFile(file("f2", "music")).commit();
@@ -346,6 +350,18 @@ class ManualFixtures {
     EXAMPLES.put("namespace-by-name", encoding -> stageNamespace(CatalogMutation.CreateCondition.NAME));
     EXAMPLES.put("namespace-by-version",
         encoding -> stageNamespace(CatalogMutation.CreateCondition.NAMESPACE));
+    // Records judged by an entry's version: each holds what it changes to the version read
+    EXAMPLES.put("drop-namespace", encoding -> stage(encoding, m -> m.dropNamespace(OLD),
+        ProtoCodec.DropNamespaceAction.class));
+    EXAMPLES.put("set-property", encoding -> stage(encoding,
+        m -> m.updateProperties(NS, Map.of("comment", "sales")),
+        ProtoCodec.SetNamespacePropertyAction.class));
+    EXAMPLES.put("remove-property", encoding -> stage(encoding,
+        a -> a.setProperties(NS, Map.of("comment", "sales")),
+        m -> m.updateProperties(NS, removal("comment")),
+        ProtoCodec.RemoveNamespacePropertyAction.class));
+    EXAMPLES.put("drop-table", encoding -> stage(encoding, m -> m.dropTable(T),
+        ProtoCodec.DropTableAction.class));
     // Iceberg's own operations: a fast append (blind), and copy-on-write overwrites under
     // serializable isolation, as Spark sends them (validated: no data or deletes added in scope)
     EXAMPLES.put("append", encoding -> committed(encoding,
@@ -405,11 +421,25 @@ class ManualFixtures {
 
   private static Staged stage(String encoding, Consumer<CatalogMutation> change,
       Class<? extends ProtoCodec.Action> kind) {
+    return stage(encoding, a -> { }, change, kind);
+  }
+
+  /** A record staged by {@code change} on {@link #tableSetup}, after {@code before} commits. */
+  private static Staged stage(String encoding, Consumer<LogCatalog> before,
+      Consumer<CatalogMutation> change, Class<? extends ProtoCodec.Action> kind) {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     LogCatalog a = tableSetup(io, encoding);
+    before.accept(a);
     CatalogMutation mutation = new CatalogMutation(a.log().read());
     change.accept(mutation);
     return new Staged(io, only(mutation.intention().actions(), kind));
+  }
+
+  /** A change of a namespace's properties that removes {@code key}: its value null. */
+  private static Map<String, String> removal(String key) {
+    Map<String, String> removal = new HashMap<>();
+    removal.put(key, null);
+    return removal;
   }
 
   /**
@@ -474,17 +504,30 @@ class ManualFixtures {
     byte[] bytes = actionBytes(staged.action);
     List<String[]> rows = new ArrayList<>();
     walk(CatalogProto.schema(), "Action", bytes, 0, bytes.length, 0, rows);
-    StringBuilder out = new StringBuilder("```\n");
-    out.append(String.format("%6s  %-26s %-34s %s%n", "offset", "bytes", "field", "value"));
-    for (String[] row : rows) {
-      out.append(String.format("%6s  %-26s %-34s %s", row[0], row[1], row[2], row[3]).stripTrailing())
-          .append('\n');
-    }
-    out.append("```\n\n");
+    StringBuilder out = new StringBuilder(dumpText(rows)).append('\n');
     String link = page.getParent().relativize(EXPLORER).toString().replace('\\', '/');
     out.append(bytes.length).append(" bytes. [Open in the explorer](").append(link)
         .append("#build=Action:").append(hex(bytes, 0, bytes.length, "")).append(")\n");
     return out.toString();
+  }
+
+  /**
+   * A dump's rows as a fenced block: offset, bytes, field and value columns, the field column 34
+   * wide or, where a label is longer, one past the longest.
+   */
+  private static String dumpText(List<String[]> rows) {
+    int field = 34;
+    for (String[] row : rows) {
+      field = Math.max(field, width(row[2]) + 1);
+    }
+    String format = "%6s  %-26s %-" + field + "s %s";
+    StringBuilder out = new StringBuilder("```\n");
+    out.append(String.format(format, "offset", "bytes", "field", "value")).append('\n');
+    for (String[] row : rows) {
+      out.append(String.format(format, row[0], row[1], row[2], row[3]).stripTrailing())
+          .append('\n');
+    }
+    return out.append("```\n").toString();
   }
 
   private static void walk(CatalogProto.Schema schema, String messageName, byte[] bytes,
@@ -810,13 +853,7 @@ class ManualFixtures {
           byte[] bytes = java.util.Arrays.copyOfRange(record, node.start, node.end);
           List<String[]> rows = new ArrayList<>();
           walk(schema, "AddSnapshot", bytes, 0, bytes.length, 0, rows);
-          StringBuilder out = new StringBuilder("```\n");
-          out.append(String.format("%6s  %-26s %-34s %s%n", "offset", "bytes", "field", "value"));
-          for (String[] row : rows) {
-            out.append(String.format("%6s  %-26s %-34s %s", row[0], row[1], row[2], row[3])
-                .stripTrailing()).append('\n');
-          }
-          return out.append("```\n\n").append(bytes.length)
+          return new StringBuilder(dumpText(rows)).append('\n').append(bytes.length)
               .append(" bytes of the record's ").append(record.length).append(".\n").toString();
         }
       }
@@ -829,8 +866,9 @@ class ManualFixtures {
   // ============================================================
 
   /**
-   * A change another writer lands on {@link #tableSetup}'s table before the staged record; or, if
-   * {@code onlyNamed}, on a table only some setups have, judged only where a block names it.
+   * A change another writer lands on {@link #tableSetup}'s catalog before the staged record. One
+   * that is {@code onlyNamed} is judged only where a block names it: a change of a namespace, or of
+   * a table only some setups have, which a table update's every-change table leaves out.
    */
   static final class Change {
     final String text;
@@ -845,10 +883,14 @@ class ManualFixtures {
   }
 
   /** The changes by name, as a {@code judge} or {@code grid} block names them. */
-  private static final Map<String, Change> TABLE_CHANGES = new LinkedHashMap<>();
+  private static final Map<String, Change> CHANGES = new LinkedHashMap<>();
 
   private static void change(String name, String text, Consumer<LogCatalog> lands) {
-    TABLE_CHANGES.put(name, new Change(text, lands, false));
+    CHANGES.put(name, new Change(text, lands, false));
+  }
+
+  private static void named(String name, String text, Consumer<LogCatalog> lands) {
+    CHANGES.put(name, new Change(text, lands, true));
   }
 
   static {
@@ -873,71 +915,109 @@ class ManualFixtures {
     change("rename", "a column renamed", c ->
         c.loadTable(T).updateSchema().renameColumn("id", "key").commit());
     // On the table a catalog transaction example reads ({@link #transactionSetup})
-    TABLE_CHANGES.put("s-property", new Change("a property of `ns.s` set", c ->
-        c.loadTable(S).updateProperties().set("owner", "etl").commit(), true));
-    TABLE_CHANGES.put("s-append", new Change("an append to `ns.s`'s main in `music`", c ->
-        c.loadTable(S).newFastAppend().appendFile(file("g", "music")).commit(), true));
+    named("s-property", "a property of `ns.s` set", c ->
+        c.loadTable(S).updateProperties().set("owner", "etl").commit());
+    named("s-append", "an append to `ns.s`'s main in `music`", c ->
+        c.loadTable(S).newFastAppend().appendFile(file("g", "music")).commit());
+    // Of table ns.t as an entry of its namespace
+    named("t-append", "an append to `ns.t`", c ->
+        c.loadTable(T).newFastAppend().appendFile(file("g", "books")).commit());
+    named("t-dropped", "`ns.t` dropped", c -> c.dropTable(T, false));
+    named("t-renamed", "`ns.t` renamed to `ns.v`", c ->
+        c.renameTable(T, TableIdentifier.of("ns", "v")));
+    // Of namespace ns
+    named("ns-property", "a property of `ns` set", c ->
+        c.setProperties(NS, Map.of("owner", "etl")));
+    named("ns-comment", "`comment` of `ns` removed", c ->
+        c.removeProperties(NS, Set.of("comment")));
+    named("ns-child", "`ns.other` created", c -> c.createNamespace(Namespace.of("ns", "other")));
+    named("ns-table", "table `ns.u` created", c ->
+        c.createTable(TableIdentifier.of("ns", "u"), SCHEMA));
+    named("ns-new", "`ns.new` created", c -> c.createNamespace(Namespace.of("ns", "new")));
+    // Of namespace ns.old
+    named("old-dropped", "`ns.old` dropped", c -> c.dropNamespace(OLD));
+    named("old-property", "a property of `ns.old` set", c ->
+        c.setProperties(OLD, Map.of("owner", "etl")));
+    named("old-child", "`ns.old.x` created", c ->
+        c.createNamespace(Namespace.of("ns", "old", "x")));
+    named("old-table", "table `ns.old.u` created", c ->
+        c.createTable(TableIdentifier.of("ns", "old", "u"), SCHEMA));
   }
 
-  /** Changes another writer lands in namespace {@code ns} before a staged create there. */
-  private static final Map<String, Consumer<LogCatalog>> NAMESPACE_CHANGES =
-      new LinkedHashMap<>();
-
-  static {
-    NAMESPACE_CHANGES.put("nothing", c -> { });
-    NAMESPACE_CHANGES.put("a property of `ns` set", c ->
-        c.setProperties(Namespace.of("ns"), Map.of("owner", "etl")));
-    NAMESPACE_CHANGES.put("`ns.other` created", c -> c.createNamespace(Namespace.of("ns", "other")));
-    NAMESPACE_CHANGES.put("table `ns.u` created", c -> c.createTable(
-        TableIdentifier.of("ns", "u"), SCHEMA));
-    NAMESPACE_CHANGES.put("`ns.old` dropped", c -> c.dropNamespace(Namespace.of("ns", "old")));
-    NAMESPACE_CHANGES.put("`ns.new` created", c -> c.createNamespace(Namespace.of("ns", "new")));
-  }
+  /** What an unnamed {@code judge namespace} block lands before a staged create in {@code ns}. */
+  private static final List<String> NAMESPACE_CHANGES =
+      List.of("nothing", "ns-property", "ns-child", "ns-table", "old-dropped", "ns-new");
 
   /**
-   * Replay's verdict on {@code example} under every encoding (or, for a namespace's create, under
-   * each create condition) after each change another writer lands first: those {@code names}
-   * names, or every one.
+   * Replay's verdict on {@code example} after each change another writer lands first: those
+   * {@code names} names, or, unnamed, every change but those {@link Change#onlyNamed} (for {@code
+   * namespace}, {@link #NAMESPACE_CHANGES}). The columns are what the verdict may depend on: for
+   * {@code namespace}, a namespace's create under each create condition; for a record the conflict
+   * encoding judges, each encoding; for any other, judged by an entry's version, one column, which
+   * must be the same verdict under every encoding.
    */
   static String judge(String example, List<String> names) {
-    boolean namespace = example.startsWith("namespace");
-    List<String> columns = namespace
-        ? List.of("namespace-by-name", "namespace-by-version")
-        : LocalCatalogMode.ENCODINGS;
-    Map<String, Consumer<LogCatalog>> changes = new LinkedHashMap<>();
-    if (namespace) {
-      changes.putAll(NAMESPACE_CHANGES);
-    } else {
-      for (Map.Entry<String, Change> change : TABLE_CHANGES.entrySet()) {
-        if (names.isEmpty() ? !change.getValue().onlyNamed : names.contains(change.getKey())) {
-          changes.put(change.getValue().text, change.getValue().lands);
-        }
-      }
-      for (String name : names) {
-        if (!TABLE_CHANGES.containsKey(name)) {
-          throw new IllegalArgumentException("No change " + name + ": " + TABLE_CHANGES.keySet());
-        }
+    boolean namespace = example.equals("namespace");
+    for (String name : names) {
+      if (!CHANGES.containsKey(name)) {
+        throw new IllegalArgumentException("No change " + name + ": " + CHANGES.keySet());
       }
     }
+    List<String> changes = !names.isEmpty() ? names
+        : namespace ? NAMESPACE_CHANGES
+        : CHANGES.keySet().stream().filter(name -> !CHANGES.get(name).onlyNamed)
+            .collect(Collectors.toList());
+    boolean byEncoding = !namespace
+        && judgedByEncoding(EXAMPLES.get(example).apply(LocalCatalogMode.ENCODINGS.get(0)));
     List<String> header = new ArrayList<>(List.of("Lands first"));
-    for (String column : columns) {
-      header.add(namespace ? (column.endsWith("name") ? "`name`" : "`namespace`")
-          : "`" + column + "`");
+    if (namespace) {
+      header.addAll(List.of("`name`", "`namespace`"));
+    } else if (byEncoding) {
+      LocalCatalogMode.ENCODINGS.forEach(encoding -> header.add("`" + encoding + "`"));
+    } else {
+      header.add("Under every encoding");
     }
     List<List<String>> rows = new ArrayList<>();
-    for (Map.Entry<String, Consumer<LogCatalog>> change : changes.entrySet()) {
-      List<String> row = new ArrayList<>(List.of(change.getKey()));
-      for (String column : columns) {
-        Staged staged = namespace
-            ? EXAMPLES.get(column).apply(ManifestWindowEncoding.NAME)
-            : EXAMPLES.get(example).apply(column);
-        change.getValue().accept(staged.other(namespace ? ManifestWindowEncoding.NAME : column));
-        String verdict = staged.verdict();
-        row.add(verdict == null ? "✓" : "`" + verdict + "`");
+    for (String name : changes) {
+      Change change = CHANGES.get(name);
+      List<String> row = new ArrayList<>(List.of(change.text));
+      if (namespace) {
+        for (String condition : List.of("namespace-by-name", "namespace-by-version")) {
+          row.add(verdict(condition, ManifestWindowEncoding.NAME, change));
+        }
+      } else if (byEncoding) {
+        for (String encoding : LocalCatalogMode.ENCODINGS) {
+          row.add(verdict(example, encoding, change));
+        }
+      } else {
+        Map<String, String> verdicts = new LinkedHashMap<>();
+        for (String encoding : LocalCatalogMode.ENCODINGS) {
+          verdicts.put(encoding, verdict(example, encoding, change));
+        }
+        if (new java.util.HashSet<>(verdicts.values()).size() != 1) {
+          throw new IllegalStateException("`" + example + "` after " + change.text
+              + " depends on the encoding: " + verdicts);
+        }
+        row.add(verdicts.values().iterator().next());
       }
       rows.add(row);
     }
     return table("l".repeat(header.size()), header, rows);
+  }
+
+  /** Replay's verdict, as a cell, on {@code example} under {@code encoding} after a change. */
+  private static String verdict(String example, String encoding, Change change) {
+    Staged staged = EXAMPLES.get(example).apply(encoding);
+    change.lands.accept(staged.other(encoding));
+    String verdict = staged.verdict();
+    return verdict == null ? "✓" : "`" + verdict + "`";
+  }
+
+  /** Whether the catalog's conflict encoding judges an action of {@code staged}'s record. */
+  private static boolean judgedByEncoding(Staged staged) {
+    return staged.actions.stream().anyMatch(action -> action instanceof ProtoCodec.ReadTableAction
+        || action instanceof ProtoCodec.UpdateTableInlineAction
+        || action instanceof ProtoCodec.UpdateTableLocationAction);
   }
 
   // ============================================================
@@ -1234,7 +1314,7 @@ class ManualFixtures {
    * it moved past the version the record read; for a witness that is the version alone, one cell.
    */
   static String grid(String example, String encoding, String changeName) {
-    Change change = TABLE_CHANGES.get(changeName);
+    Change change = CHANGES.get(changeName);
     if (change == null) {
       throw new IllegalArgumentException("No change " + changeName);
     }
