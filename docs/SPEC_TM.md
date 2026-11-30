@@ -623,9 +623,16 @@ computes them there (`SnapshotProducer.apply` and `summary`), with
   to v3), move by how far the landing table's next row id is past the
   base's.
 - **Parent and totals.** The first new snapshot of a chain a
-  `SetSnapshotRef` moves a branch to takes the branch's head as its parent,
-  and its summary's `total-*` counts are recounted from the head's summary
-  (from 0 if the branch is new), as `SnapshotProducer.summary` counts them.
+  `SetSnapshotRef` moves a branch to takes the branch's head as its parent
+  (main's, for a branch the table lacks, as `SnapshotUtil.latestSnapshot`
+  picks it), and its summary's `total-*` counts are recounted from the
+  branch's head's summary (from 0 if the branch is new), as
+  `SnapshotProducer.summary` counts them. A snapshot with no parent (a
+  replace's, or a table's first) moved onto a ref the table has where it
+  lands starts a fresh history there, which `TableChange` reads as a reset
+  (commit once: Bug 73 (replace merged as append)); one moved onto a branch
+  the table lacks, a table's first commit to it, takes main's head, as
+  Iceberg's retry does.
 - **Timestamps.** The snapshots' timestamps and the table's last-updated-ms
   are no earlier than the landing table's last-updated-ms, which keeps the
   snapshot and metadata logs in order.
@@ -651,13 +658,10 @@ reaches, its parent another new snapshot of the record or not: its record
 names no branch, and Iceberg stages on its producer's, whose head, or
 main's if it has none, is the parent, its totals counted from that head:
 Bug 132 (staged snapshot merged as main's), Bug 134 (staged snapshot on
-new parent merged)), puts a snapshot with no
-parent on a branch that has a head (a replace transaction's snapshot starts
-a fresh history, and its delta, which carries refs' final values and no ref
-removal, reads like the first append of an empty table: Bug 73), or lands
-on v3 from an earlier base. Nor where the list of its snapshot where it
-lands (its new parent's inline list, or its own on a table whose sequence
-numbers or row ids moved) is not the list Iceberg's retry would commit:
+new parent merged)), or lands on v3 from an earlier base. Nor where the
+list of its snapshot where it lands (its new parent's inline list, or its
+own on a table whose sequence numbers or row ids moved) is not the list
+Iceberg's retry would commit:
 it keeps v3 data manifests without row ids, which the retry gives ids
 (only a head the delta did not see can hold one: a rollback); it would
 replace a manifest the table's pool holds with one of another first row id

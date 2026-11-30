@@ -55,8 +55,9 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  *       last one moves with them;
  *   <li>their first row ids start at the table's next row id, and the data manifests they wrote,
  *       or gave row ids to (ones written before the table's upgrade to v3), move with them;
- *   <li>the first new snapshot of a branch takes the branch's head as its parent, and its
- *       summary's totals start from the head's (from 0 if the branch has none);
+ *   <li>the first new snapshot of a branch takes the branch's head as its parent (main's, for a
+ *       branch the table lacks), and its summary's totals start from the branch's head's (from 0
+ *       if it has none);
  *   <li>their timestamps and the table's last-updated-ms are no earlier than the table's
  *       last-updated-ms;
  *   <li>a branch they advance keeps its retention.
@@ -379,12 +380,11 @@ final class Landing {
     }
     for (Map.Entry<Long, Long> head : landing.parents.entrySet()) {
       long first = head.getKey();
+      // A snapshot with no parent moved onto a ref the table has here starts a fresh history (a
+      // replace's does), a reset that TableChange makes commit once (Bug 73 (replace merged as
+      // append)); one that gets here is a table's first commit to a branch the table lacks, which
+      // Iceberg's retry starts from main's head, as this finalizes it.
       Long parent = adds.get(first).parentSnapshotId;
-      if (parent == null && head.getValue() != null) {
-        // a snapshot with no parent starts its branch's history afresh (a replace), or was the
-        // first of an empty table: either way not a commit on the head it would land on
-        return "it starts a fresh history on a branch that has a head";
-      }
       if (head.getValue() != null && !builder.hasSnapshotManifests(tableId, head.getValue())) {
         return "the head of its branch has no inline manifest list";
       }

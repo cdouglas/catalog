@@ -1463,7 +1463,8 @@ class TestRebaseProperties {
 
   /**
    * Prefixes, a fifth of the time none: R is then the first commit of an empty table, and its
-   * snapshot has no parent, racing a window that gives main a head (Landing's fresh history).
+   * snapshot has no parent, racing a window that gives main a head. On main that is a reset
+   * (TableChange: commit once); on a branch the table lacks the merge starts it from main's head.
    */
   @Provide
   Arbitrary<List<TableScript.Cmd>> prefixesOrNone() {

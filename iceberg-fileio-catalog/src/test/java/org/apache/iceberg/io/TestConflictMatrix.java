@@ -114,10 +114,39 @@ class TestConflictMatrix {
   @ParameterizedTest(name = "{0} then {1}")
   @MethodSource("pairs")
   void outcomes(String w, String r, String expected, Cmd landed, Cmd stale) {
+    assertOutcomes(PREFIX, w, r, expected, landed, stale);
+  }
+
+  /**
+   * A table's first commits: R read the table before it had a snapshot, and W gave main its first
+   * head, so R's snapshot has no parent. Moved onto main, which the table has where it lands, it
+   * starts a fresh history there, as a replace's does: a reset, which Iceberg commits once
+   * ({@link TableChange}). On a branch the table lacks, Iceberg's retry starts it from main's head
+   * (its totals from 0, the branch having none), which is how the merge finalizes it.
+   */
+  static Stream<Arguments> firstCommits() {
+    return Stream.of(
+        row("first append", "first append to a new branch", "RRMMMM",
+            cmd(Kind.FAST_APPEND, 0, 1), cmd(Kind.BRANCH_APPEND, 0, 2)),
+        row("first append", "first append", "RRRRRR",
+            cmd(Kind.FAST_APPEND, 0, 1), cmd(Kind.FAST_APPEND, 0, 2)),
+        // the table's schema, spec (identity cat) and sort order, with an append
+        row("first append", "replace", "RRRRRR",
+            cmd(Kind.FAST_APPEND, 0, 1), new Cmd(Kind.REPLACE, 0, 1, 1)));
+  }
+
+  @ParameterizedTest(name = "{0} then {1}, on an empty table")
+  @MethodSource("firstCommits")
+  void firstCommitOutcomes(String w, String r, String expected, Cmd landed, Cmd stale) {
+    assertOutcomes(List.of(), w, r, expected, landed, stale);
+  }
+
+  private static void assertOutcomes(
+      List<Cmd> prefix, String w, String r, String expected, Cmd landed, Cmd stale) {
     List<String> actual = new ArrayList<>();
     for (String encoding : LocalCatalogMode.ENCODINGS) {
       String outcome = TestRebaseProperties.verify(
-          encoding, 2, true, LocalCatalogMode.APPEND_ML, PREFIX, List.of(landed), stale)[0];
+          encoding, 2, true, LocalCatalogMode.APPEND_ML, prefix, List.of(landed), stale)[0];
       actual.add(code(outcome));
     }
     assertThat(String.join("", actual))

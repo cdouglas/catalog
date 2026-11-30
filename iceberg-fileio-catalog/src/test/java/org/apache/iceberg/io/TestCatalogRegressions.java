@@ -5396,9 +5396,8 @@ public class TestCatalogRegressions {
    * snapshot. Landing it on a changed table, the merge re-parented the snapshot onto main's head
    * and built its manifest list from the head's: the replaced files stayed. The fault fuzzer
    * found it at phase 2, before a writer pinned what Iceberg commits once (a replace removes
-   * main). Replay no longer relies on the pin: a record that moves a ref to a snapshot starting
-   * a fresh history resets the ref (TableChange), and the merge refuses to put a parentless
-   * snapshot on a branch with a head (Landing).
+   * main). Replay no longer relies on the pin: a record that moves a ref the table has to a
+   * snapshot starting a fresh history resets the ref (TableChange), which Iceberg commits once.
    */
   @Nested
   class ReplaceIsNotAnAppend {
