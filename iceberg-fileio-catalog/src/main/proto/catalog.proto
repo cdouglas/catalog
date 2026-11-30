@@ -558,7 +558,7 @@ message CreateTableInline {
   InlineMetadataCodec metadata_codec = 7;  // codec for `metadata`
   // Optional: the manifest lists of the inline-ML snapshots a create
   // transaction commits with the table, as manifest updates only (each
-  // snapshot's list as a delta on its parent's; errata D9). Applied with
+  // snapshot's list as a delta on its parent's). Applied with
   // the metadata.
   TableMetadataDelta delta = 8;
 }

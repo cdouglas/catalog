@@ -935,7 +935,7 @@
           {"number": 5, "name": "name", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 6, "name": "metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "encoded TableMetadata bytes; see metadata_codec"},
           {"number": 7, "name": "metadata_codec", "type": "InlineMetadataCodec", "repeated": false, "packed": false, "oneof": null, "comment": "codec for `metadata`"},
-          {"number": 8, "name": "delta", "type": "TableMetadataDelta", "repeated": false, "packed": false, "oneof": null, "comment": "Optional: the manifest lists of the inline-ML snapshots a create transaction commits with the table, as manifest updates only (each snapshot's list as a delta on its parent's; errata D9). Applied with the metadata."}
+          {"number": 8, "name": "delta", "type": "TableMetadataDelta", "repeated": false, "packed": false, "oneof": null, "comment": "Optional: the manifest lists of the inline-ML snapshots a create transaction commits with the table, as manifest updates only (each snapshot's list as a delta on its parent's). Applied with the metadata."}
         ]
       },
       "UpdateTableInline": {
