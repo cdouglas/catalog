@@ -14,7 +14,7 @@ version as read (`parent_version`), or its removals as read and the name free (`
 | Written by | `createNamespace`, and a catalog transaction's ([`CatalogMutation#createNamespace`][CatalogMutation]); the writer chooses the condition by `fileio.catalog.create.condition`: `name` (the default) or `namespace` |
 | Applies where | by name: the parent exists, has freed no name since the read, and has no child of that name; by version: the parent is at the version read |
 | Changes | adds the namespace at version 1; bumps the parent's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`, `name: malformed`; by version: `namespace: version`, `namespace: gone`; either: `namespace: the root` |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`, `name: malformed`; by version: `namespace: version`, `namespace: gone`, `namespace: malformed`; either: `namespace: the root` |
 
 ### Fields
 
@@ -42,7 +42,9 @@ verify(c, S)                          c: the CreateNamespace, S: the state where
   if c.id = 0:                         reject "namespace: the root"  it exists in every catalog
   p := c.parent_id
   by version (parent_version set):
-    if c.parent_version < 0:           admit                        a parent created in this record
+    if p < 0 or c.parent_version < 0:
+      if p < 0 and c.parent_version = -1: admit                     a parent created in this record
+      else:                            reject "namespace: malformed"
     if p is gone:                      reject "namespace: gone"
     if S.namespaces[p].version ≠ c.parent_version:
                                        reject "namespace: version"

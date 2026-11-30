@@ -12,9 +12,9 @@ version.
 | | |
 |---|---|
 | Written by | `setProperties` ([`LogCatalog#setProperties`][LogCatalog]), a namespace's create with properties, and a catalog transaction's property changes ([`CatalogMutation#updateProperties`][CatalogMutation]) |
-| Applies where | the namespace is at `namespace_version`; with -1, wherever the record's create of the namespace applies |
+| Applies where | the namespace is at `namespace_version`; for a namespace the record creates (its late-bound id, with -1), wherever that create applies |
 | Changes | sets the property; bumps the namespace's version (not its removals) |
-| Rejections | `namespace: version`, `namespace: gone` |
+| Rejections | `namespace: version`, `namespace: gone`, `namespace: malformed` |
 
 ### Fields
 
@@ -31,14 +31,18 @@ version.
 
 ProtoCodec writes all four fields always. A namespace that the same record creates is named by
 its late-bound id, with `namespace_version` -1. Replay binds the id when it applies the create,
-which comes first in the record.
+which comes first in the record. Only a late-bound id comes with -1, and it with nothing else:
+replay rejects any other pairing.
 
 ### Verify
 
 ```
 verify(s, S)                          s: the SetNamespaceProperty, S: the state where its record lands
-  if s.namespace_version < 0:          admit                        a namespace this record creates
-  v := S.namespaces[s.namespace_id].version      -1 if it is gone
+  n := s.namespace_id                  n < 0: a namespace this record creates, late-bound
+  if n < 0 or s.namespace_version < 0:
+    if n < 0 and s.namespace_version = -1: admit
+    else:                              reject "namespace: malformed"
+  v := S.namespaces[n].version         -1 if it is gone
   if v ≠ s.namespace_version:
     if v < 0:                          reject "namespace: gone"
     else:                              reject "namespace: version"

@@ -2924,13 +2924,14 @@ public class ProtoCodec {
    * </ul>
    *
    * <p>A {@code read} of -1 is a namespace this record creates (late-bound, a negative id), which
-   * has nothing to check. By name, a concrete namespace with -1, or a late-bound one with a count,
-   * is malformed, and never holds: skipping the count would let a name freed later bind again.
+   * has nothing to check. A concrete namespace with -1, or a late-bound one with a version or a
+   * count, is malformed, and never holds ({@code namespace: malformed}, {@code name: malformed}):
+   * by name, skipping the count would let a name freed later bind again.
    */
   static String bindingProblem(CatalogState.Builder builder, int nsId, boolean byName, int read,
       Binds kind, String name) {
     if (!byName) {
-      return read < 0 ? null : versionProblem("namespace", builder.namespaceVersion(nsId), read);
+      return namespaceReadProblem(builder, nsId, read);
     }
     if (nsId < 0 || read < 0) {
       return nsId < 0 && read == -1 ? null : "name: malformed";
@@ -2959,6 +2960,23 @@ public class ProtoCodec {
       return kind + ": malformed";
     }
     return current == read ? null : current < 0 ? kind + ": gone" : kind + ": version";
+  }
+
+  /**
+   * Why an action's check that namespace {@code nsId} is at {@code read}, the version its writer
+   * read, does not hold on {@code builder}, or null if it holds (a property change; a binding by
+   * the namespace's version, {@link #bindingProblem}): a namespace the same record creates (a
+   * late-bound id, a negative one, with -1) has no version to check; any other is at {@code read}
+   * ({@link #versionProblem}). A concrete id with -1, or a late-bound one with a version, is
+   * malformed, and never holds: a concrete id with -1 would apply over every change to the
+   * namespace, and on a namespace that is gone store a property, or put a table, under an id no
+   * namespace has (Bug 141 (namespace at -1 unchecked)), as a binding by name refuses one.
+   */
+  static String namespaceReadProblem(CatalogState.Builder builder, int nsId, int read) {
+    if (nsId < 0 || read < 0) {
+      return nsId < 0 && read == -1 ? null : "namespace: malformed";
+    }
+    return versionProblem("namespace", builder.namespaceVersion(nsId), read);
   }
 
   /**
@@ -3116,17 +3134,12 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      if (namespaceVersion >= 0) {
-        int currentVersion = builder.namespaceVersion(namespaceId);
-        return currentVersion == namespaceVersion;
-      }
-      return true; // -1 means namespace was created in same transaction
+      return explain(builder) == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return namespaceVersion < 0 ? null
-          : versionProblem("namespace", builder.namespaceVersion(namespaceId), namespaceVersion);
+      return namespaceReadProblem(builder, namespaceId, namespaceVersion);
     }
 
     @Override
@@ -3154,17 +3167,12 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      if (namespaceVersion >= 0) {
-        int currentVersion = builder.namespaceVersion(namespaceId);
-        return currentVersion == namespaceVersion;
-      }
-      return true;
+      return explain(builder) == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return namespaceVersion < 0 ? null
-          : versionProblem("namespace", builder.namespaceVersion(namespaceId), namespaceVersion);
+      return namespaceReadProblem(builder, namespaceId, namespaceVersion);
     }
 
     @Override

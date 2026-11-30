@@ -390,7 +390,7 @@ public class TestProtoActions {
     @Test
     void appliesUnderRoot() {
       byte[] file = catalog().build();
-      Replica<CatalogState> result = apply(file, txn(createNs(1, 0, "db", 1, -1)));
+      Replica<CatalogState> result = apply(file, txn(createNs(1, 0, "db", 1, 0)));
 
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
       assertThat(result.state().namespaceVersion(result.state().namespaceId(Namespace.of("db")))).isEqualTo(1);
@@ -417,19 +417,30 @@ public class TestProtoActions {
 
     @Test
     void appliesWithLateBoundParentVersion() {
-      byte[] file = catalog().ns(1, 0, "db", 5).build();
-      // parent_version=-1 means "don't check" (late-bound)
-      Replica<CatalogState> result = apply(file, txn(createNs(2, 1, "schema", 1, -1)));
+      byte[] file = catalog().build();
+      // the parent is created by the same record: the child names its late-bound id, with -1
+      Replica<CatalogState> result =
+          apply(file, txn(createNs(1, 0, "db", 1, 0), createNs(2, 1, "schema", 1, -1)));
 
       assertThat(result.state().containsNamespace(Namespace.of("db", "schema"))).isTrue();
+    }
+
+    @Test
+    void rejectsVersionMinusOneForAParentThatExists() {
+      byte[] file = catalog().ns(1, 0, "db", 5).build();
+      ProtoCodec.Transaction t = txn(createNs(2, 1, "schema", 1, -1));
+      Replica<CatalogState> result = apply(file, t);
+
+      assertThat(result.state().containsNamespace(Namespace.of("db", "schema"))).isFalse();
+      assertThat(result.committed().contains(t.id())).isFalse();
     }
 
     @Test
     void multipleInSameTransaction() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "a", 1, -1),
-          createNs(2, 0, "b", 1, -1),
+          createNs(1, 0, "a", 1, 0),
+          createNs(2, 0, "b", 1, 0),
           createNs(3, 1, "child", 1, -1)));
 
       assertThat(result.state().containsNamespace(Namespace.of("a"))).isTrue();
@@ -509,13 +520,24 @@ public class TestProtoActions {
     }
 
     @Test
-    void appliesWithLateBoundVersion() {
+    void appliesToANamespaceItsRecordCreates() {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
-      // version=-1 means namespace was created in same txn (skip version check)
-      Replica<CatalogState> result = apply(file, txn(setNsProp(1, -1, "k", "v")));
+      // x is created by the same record: the set names its late-bound id, with version -1
+      Replica<CatalogState> result =
+          apply(file, txn(createNs(2, 0, "x", 1, 0), setNsProp(2, -1, "k", "v")));
 
-      assertThat(result.state().namespaceProperties(Namespace.of("db")))
+      assertThat(result.state().namespaceProperties(Namespace.of("x")))
           .containsEntry("k", "v");
+    }
+
+    @Test
+    void rejectsVersionMinusOneForANamespaceThatExists() {
+      byte[] file = catalog().ns(1, 0, "db", 5).build();
+      ProtoCodec.Transaction t = txn(setNsProp(1, -1, "k", "v"));
+      Replica<CatalogState> result = apply(file, t);
+
+      assertThat(result.state().namespaceProperties(Namespace.of("db"))).doesNotContainKey("k");
+      assertThat(result.committed().contains(t.id())).isFalse();
     }
 
     @Test
@@ -579,15 +601,27 @@ public class TestProtoActions {
     }
 
     @Test
-    void appliesWithLateBoundVersion() {
+    void appliesToANamespaceItsRecordCreates() {
+      byte[] file = catalog().ns(1, 0, "db", 1).build();
+      // x is created by the same record with k, which a later action removes; no writer sends it
+      Replica<CatalogState> result = apply(file, txn(createNs(2, 0, "x", 1, 0),
+          setNsProp(2, -1, "k", "v"), removeNsProp(2, -1, "k")));
+
+      assertThat(result.state().namespaceProperties(Namespace.of("x"))).doesNotContainKey("k");
+    }
+
+    @Test
+    void rejectsVersionMinusOneForANamespaceThatExists() {
       byte[] file = catalog()
           .ns(1, 0, "db", 1)
           .prop(1, "owner", "alice")
           .build();
-      Replica<CatalogState> result = apply(file, txn(removeNsProp(1, -1, "owner")));
+      ProtoCodec.Transaction t = txn(removeNsProp(1, -1, "owner"));
+      Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.state().namespaceProperties(Namespace.of("db")))
-          .doesNotContainKey("owner");
+          .containsEntry("owner", "alice");
+      assertThat(result.committed().contains(t.id())).isFalse();
     }
 
     @Test
@@ -630,21 +664,22 @@ public class TestProtoActions {
     }
 
     @Test
-    void appliesWithLateBoundNamespaceVersion() {
+    void rejectsVersionMinusOneForANamespaceThatExists() {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
-      // ns_version=-1 skips check (namespace created in same txn)
-      Replica<CatalogState> result = apply(file,
-          txn(createTbl(1, 1, "users", 1, -1, "s3://bucket/users/v1")));
+      // -1 is for a namespace the record creates, named by its late-bound id
+      ProtoCodec.Transaction t = txn(createTbl(1, 1, "users", 1, -1, "s3://bucket/users/v1"));
+      Replica<CatalogState> result = apply(file, t);
 
       TableIdentifier users = TableIdentifier.of(Namespace.of("db"), "users");
-      assertThat(result.state().location(users)).isEqualTo("s3://bucket/users/v1");
+      assertThat(result.state().location(users)).isNull();
+      assertThat(result.committed().contains(t.id())).isFalse();
     }
 
     @Test
     void createNamespaceAndTableInSameTransaction() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "db", 1, -1),
+          createNs(1, 0, "db", 1, 0),
           createTbl(1, 1, "users", 1, -1, "s3://bucket/users/v1")));
 
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
@@ -808,7 +843,7 @@ public class TestProtoActions {
       // ReadTable at correct version, paired with a create to prove the txn applied
       ProtoCodec.Transaction t = txn(
           readTbl(1, 1),
-          createNs(2, 0, "other", 1, -1));
+          createNs(2, 0, "other", 1, 0));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.committed().contains(t.id())).isTrue();
@@ -824,7 +859,7 @@ public class TestProtoActions {
       // ReadTable expects version 1, actual is 3
       ProtoCodec.Transaction t = txn(
           readTbl(1, 1),
-          createNs(2, 0, "other", 1, -1));
+          createNs(2, 0, "other", 1, 0));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.committed().contains(t.id())).isFalse();
@@ -843,7 +878,7 @@ public class TestProtoActions {
       // t2: read-your-writes check at version 1, should fail
       ProtoCodec.Transaction t2 = txn(
           readTbl(1, 1),
-          createNs(2, 0, "marker", 1, -1));
+          createNs(2, 0, "marker", 1, 0));
       Replica<CatalogState> result = apply(file, t1, t2);
 
       assertThat(result.committed().contains(t1.id())).isTrue();
@@ -965,14 +1000,14 @@ public class TestProtoActions {
 
     @Test
     void lateBindDestNamespaceSkipsVersionCheck() {
-      // Action carries newNamespaceVersion=-1 (dest ns created in same txn),
-      // so apply doesn't gate on ns_v.
+      // Action carries newNamespaceVersion=-1 and the dest ns's late-bound id (created in the
+      // same txn), so verify doesn't gate on ns_v.
       byte[] file = catalog()
           .ns(1, 0, "db", 1)
           .tbl(1, 1, "users", 1, "s3://users/v1")
           .build();
       ProtoCodec.Transaction t = txn(
-          createNs(2, 0, "archive", 1, -1),
+          createNs(2, 0, "archive", 1, 0),
           renameTbl(1, 1, 2, -1, "users"));
       Replica<CatalogState> r = apply(file, t);
 
@@ -998,7 +1033,7 @@ public class TestProtoActions {
 
       // First action is valid, second has version mismatch
       ProtoCodec.Transaction t = txn(
-          createNs(2, 0, "newns", 1, -1),
+          createNs(2, 0, "newns", 1, 0),
           updateTbl(1, 1, "s3://v4"));  // expects version 1, actual is 3
       Replica<CatalogState> result = apply(file, t);
 
@@ -1013,11 +1048,11 @@ public class TestProtoActions {
     void independentTransactionsApplySequentially() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
 
-      ProtoCodec.Transaction t1 = txn(createNs(2, 0, "analytics", 1, -1));
+      ProtoCodec.Transaction t1 = txn(createNs(2, 0, "analytics", 1, 0));
       ProtoCodec.Transaction t2 = txn(
           createTbl(1, 1, "users", 1, 1, "s3://users/v1"));
       ProtoCodec.Transaction t3 = txn(
-          createTbl(2, 2, "events", 1, -1, "s3://events/v1"));
+          createTbl(2, 2, "events", 1, 1, "s3://events/v1")); // analytics, as t1 created it
       Replica<CatalogState> result = apply(file, t1, t2, t3);
 
       assertThat(result.state().containsNamespace(Namespace.of("analytics"))).isTrue();
@@ -1035,7 +1070,7 @@ public class TestProtoActions {
       byte[] file = catalog().build();
       UUID sharedId = UuidV7.newUuidV7();
 
-      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 1, -1));
+      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 1, 0));
       // Same ID appended twice
       Replica<CatalogState> result = apply(file, t, t);
 
@@ -1052,7 +1087,7 @@ public class TestProtoActions {
           .build();
 
       // Transaction with the same ID as one already in the checkpoint
-      ProtoCodec.Transaction t = txn(priorTxnId, createNs(2, 0, "should_not_appear", 1, -1));
+      ProtoCodec.Transaction t = txn(priorTxnId, createNs(2, 0, "should_not_appear", 1, 0));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.state().containsNamespace(Namespace.of("should_not_appear"))).isFalse();
@@ -1071,7 +1106,7 @@ public class TestProtoActions {
     void lateBoundNestedNamespaceHierarchy() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "a", 1, -1),
+          createNs(1, 0, "a", 1, 0),
           createNs(2, 1, "b", 1, -1),
           createNs(3, 2, "c", 1, -1),
           createTbl(1, 3, "leaf", 1, -1, "s3://deep/leaf")));
@@ -1095,7 +1130,7 @@ public class TestProtoActions {
       // mutation), so the subsequent dropNs must capture v=2.
       ProtoCodec.Transaction t1 = txn(dropTbl(1, 1));
       ProtoCodec.Transaction t2 = txn(dropNs(1, 2));
-      ProtoCodec.Transaction t3 = txn(createNs(2, 0, "production", 1, -1));
+      ProtoCodec.Transaction t3 = txn(createNs(2, 0, "production", 1, 1)); // t2 bumped the root
       Replica<CatalogState> result = apply(file, t1, t2, t3);
 
       assertThat(result.state().containsNamespace(Namespace.of("staging"))).isFalse();
@@ -1107,7 +1142,7 @@ public class TestProtoActions {
     void createNamespaceWithPropertiesInSameTransaction() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "db", 1, -1),
+          createNs(1, 0, "db", 1, 0),
           setNsProp(1, -1, "owner", "alice"),
           setNsProp(1, -1, "env", "prod")));
 
@@ -1136,15 +1171,15 @@ public class TestProtoActions {
 
       // Step 1: create namespace structure
       ProtoCodec.Transaction t1 = txn(
-          createNs(1, 0, "warehouse", 1, -1),
+          createNs(1, 0, "warehouse", 1, 0),
           createNs(2, 1, "bronze", 1, -1),
           createNs(3, 1, "silver", 1, -1),
           setNsProp(1, -1, "owner", "data-team"));
 
       // Step 2: create tables
       ProtoCodec.Transaction t2 = txn(
-          createTbl(1, 2, "raw_events", 1, -1, "s3://wh/bronze/raw_events/v1"),
-          createTbl(2, 3, "enriched", 1, -1, "s3://wh/silver/enriched/v1"));
+          createTbl(1, 2, "raw_events", 1, 1, "s3://wh/bronze/raw_events/v1"),
+          createTbl(2, 3, "enriched", 1, 1, "s3://wh/silver/enriched/v1"));
 
       // Step 3: update a table
       ProtoCodec.Transaction t3 = txn(
@@ -1348,7 +1383,7 @@ public class TestProtoActions {
     void createTableInlineWithLateBoundNamespace() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "db", 1, -1),
+          createNs(1, 0, "db", 1, 0),
           createTblInline(1, 1, "events", 1, -1, SAMPLE_INLINE_METADATA)));
 
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
@@ -2320,7 +2355,7 @@ public class TestProtoActions {
       // of defense must hold (invariant I2).
       byte[] file = catalog().build();
       UUID sharedId = UuidV7.newUuidV7();
-      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 1, -1));
+      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 1, 0));
       Replica<CatalogState> result = apply(file, t, t);
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
       assertThat(result.state().namespaceVersion(result.state().namespaceId(Namespace.of("db"))))

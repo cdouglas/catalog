@@ -14,7 +14,7 @@ read, and replay applies them only where the namespace is still at that version.
 | Written by | `removeProperties` ([`LogCatalog#removeProperties`][LogCatalog]) and a catalog transaction's property changes ([`CatalogMutation#updateProperties`][CatalogMutation], with a null value) |
 | Applies where | the namespace is at `namespace_version` |
 | Changes | removes the key if the namespace has it; bumps the namespace's version either way |
-| Rejections | `namespace: version`, `namespace: gone` |
+| Rejections | `namespace: version`, `namespace: gone`, `namespace: malformed` |
 
 ### Fields
 
@@ -34,16 +34,19 @@ ProtoCodec writes all three fields always.
 
 ```
 verify(r, S)                          r: the RemoveNamespaceProperty, S: the state where its record lands
-  if r.namespace_version < 0:          admit                        a namespace this record creates
-  v := S.namespaces[r.namespace_id].version      -1 if it is gone
+  n := r.namespace_id                  n < 0: a namespace this record creates, late-bound
+  if n < 0 or r.namespace_version < 0:
+    if n < 0 and r.namespace_version = -1: admit
+    else:                              reject "namespace: malformed"
+  v := S.namespaces[n].version         -1 if it is gone
   if v ≠ r.namespace_version:
     if v < 0:                          reject "namespace: gone"
     else:                              reject "namespace: version"
   admit
 ```
 
-Replay admits a `namespace_version` of -1 as it does for a property set, but no writer sends
-one: a namespace the record creates has no property to remove.
+Replay admits a late-bound id with -1 as it does for a property set, but no writer sends one: a
+namespace the record creates has no property to remove.
 
 ### Apply
 

@@ -9337,4 +9337,95 @@ public class TestCatalogRegressions {
       }
     }
   }
+
+  /**
+   * Bug 141 (namespace at -1 unchecked): a property change, and a create or rename bound by the
+   * namespace's version, gives the version its writer read of the namespace, or -1 for a
+   * namespace its own record creates, which it names by that create's late-bound id. Replay
+   * skipped the check for any -1, whatever the id: one that named a namespace that exists applied
+   * over every change to it, and one that named a namespace that is gone stored a property, or
+   * put a table, under an id no namespace has. A writer sends -1 only with a late-bound id, and a
+   * late-bound id only with -1; replay now rejects any other pairing, {@code namespace:
+   * malformed}, as a binding by name rejects one ({@code name: malformed}). Found writing the
+   * manual's SetNamespaceProperty page.
+   */
+  @Nested
+  class ANamespaceNamedWithoutItsVersion {
+    // db (namespace 1) at version 2, with owner = alice; id 9 is gone
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .prop(1, "owner", "alice")
+        .build();
+
+    private void rejected(ProtoCodec.Action action) {
+      Replica<CatalogState> before = TestProtoActions.apply(file);
+      ProtoCodec.Transaction txn = TestProtoActions.txn(action);
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+      assertThat(after.committed().contains(txn.id())).as("landed").isFalse();
+      assertThat(after.state().namespaceVersion(1)).isEqualTo(2);
+      assertThat(after.state().allNamespaceProperties())
+          .isEqualTo(before.state().allNamespaceProperties());
+      assertThat(action.explain(before.state().toBuilder())).isEqualTo("namespace: malformed");
+    }
+
+    @Test
+    void aSetOnANamespaceThatIsThere() {
+      rejected(new ProtoCodec.SetNamespacePropertyAction(1, -1, "owner", "bob"));
+    }
+
+    @Test
+    void aRemovalOnANamespaceThatIsThere() {
+      rejected(new ProtoCodec.RemoveNamespacePropertyAction(1, -1, "owner"));
+    }
+
+    @Test
+    void aSetOnANamespaceThatIsGone() {
+      rejected(new ProtoCodec.SetNamespacePropertyAction(9, -1, "k", "v"));
+    }
+
+    @Test
+    void aLateBoundNamespaceWithAVersion() {
+      CatalogState state = TestProtoActions.apply(file).state();
+      assertThat(new ProtoCodec.SetNamespacePropertyAction(-1, 0, "k", "v")
+          .explain(state.toBuilder())).isEqualTo("namespace: malformed");
+      assertThat(new ProtoCodec.RemoveNamespacePropertyAction(-1, 0, "k")
+          .explain(state.toBuilder())).isEqualTo("namespace: malformed");
+    }
+
+    @Test
+    void aCreateByVersionInANamespaceThatIsThere() {
+      rejected(TestProtoActions.createTbl(1, 1, "u", 1, -1, "s3://bucket/u/v1.metadata.json"));
+    }
+
+    @Test
+    void aCreateByVersionInANamespaceThatIsGone() {
+      rejected(TestProtoActions.createTbl(1, 9, "u", 1, -1, "s3://bucket/u/v1.metadata.json"));
+      rejected(TestProtoActions.createNs(2, 9, "x", 1, -1));
+    }
+
+    @Test
+    void aRenameByVersionIntoANamespaceThatIsGone() {
+      byte[] withTable = TestProtoActions.catalog()
+          .ns(1, 0, "db", 2)
+          .tbl(1, 1, "t", 3, "s3://bucket/t/v3.metadata.json")
+          .build();
+      ProtoCodec.Action rename = TestProtoActions.renameTbl(1, 3, 9, -1, "u");
+      ProtoCodec.Transaction txn = TestProtoActions.txn(rename);
+      Replica<CatalogState> after = TestProtoActions.apply(withTable, txn);
+      assertThat(after.committed().contains(txn.id())).as("landed").isFalse();
+      assertThat(rename.explain(TestProtoActions.apply(withTable).state().toBuilder()))
+          .isEqualTo("namespace: malformed");
+    }
+
+    @Test
+    void aNamespaceItsRecordCreatesTakesProperties() {
+      // x (namespace 2) created under the root (version 0), late-bound, with a property
+      ProtoCodec.Transaction txn = TestProtoActions.txn(
+          TestProtoActions.createNs(2, 0, "x", 1, 0),
+          TestProtoActions.setNsProp(2, -1, "k", "v"));
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+      assertThat(after.committed().contains(txn.id())).as("landed").isTrue();
+      assertThat(after.state().namespaceProperties(Namespace.of("x"))).containsEntry("k", "v");
+    }
+  }
 }

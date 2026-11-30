@@ -209,7 +209,9 @@ namespaces and, separately, for tables and for views, in the order of their
 creates; later
 actions of the same transaction may name it (see [Late-Binding](#late-binding)).
 A `*_version` of -1 means the namespace it names is late-bound, so there is
-no version to check. What a drop, rename, update or read names by id
+no version to check, and a late-bound namespace's is always -1: a concrete
+namespace with -1, or a late-bound one with a version, never applies
+(`namespace: malformed`). What a drop, rename, update or read names by id
 (`DropNamespace`, `DropTable`, `RenameTable`'s table, `UpdateTableLocation`,
 `ReadTable`, `UpdateTableInline`, `UpdateView`, `DropView`, `RenameView`'s
 view) is never late-bound, and its `version` is the one its writer read, 0 or
@@ -230,8 +232,9 @@ differ), its member written even when 0:
   those the writer read, and the name is free.
 
 `-1` in either means the namespace is created in the same transaction
-(late-bound): there is nothing of it to check. By name, a concrete namespace
-with `-1`, or a late-bound one with a count, never applies.
+(late-bound): there is nothing of it to check. A concrete namespace with
+`-1`, or a late-bound one with a version or a count, never applies
+(`namespace: malformed`, `name: malformed`).
 
 ```protobuf
 message CreateNamespace {
@@ -808,7 +811,7 @@ encoding admitted that cannot merge or name its parents. Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
 version they read moved), `namespace: gone`, `table: gone`, `namespace: the
 root`, `namespace: malformed`, `table: malformed` or `view: malformed` (a
-negative version), a binding's `name: taken`, `name: a name freed since`, `name: namespace
+version no writer sends), a binding's `name: taken`, `name: a name freed since`, `name: namespace
 gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `encoding:
 already set`, `encoding: malformed`, `paging: the catalog has had tables`. No code branches on a
 reason: a writer's exception comes from the state its commit lost to.
@@ -1053,8 +1056,8 @@ the id is a UUIDv7, and `CatalogIntention.verify` accepts it.
 |--------------------------|-----------------------------------------------------------|
 | CreateNamespace          | not the root (id 0); the name binds in the parent (below) |
 | DropNamespace            | not the root (id 0); namespace version matches            |
-| SetNamespaceProperty     | namespace version matches (skipped if -1)                 |
-| RemoveNamespaceProperty  | namespace version matches (skipped if -1)                 |
+| SetNamespaceProperty     | namespace version matches; skipped for a late-bound namespace (with -1) |
+| RemoveNamespaceProperty  | namespace version matches; skipped for a late-bound namespace (with -1) |
 | CreateTable              | the name binds in the namespace (below)                   |
 | DropTable                | table version matches                                     |
 | UpdateTableLocation      | the conflict encoding admits it: the table version matches |
@@ -1078,7 +1081,7 @@ A name binds in a namespace by the condition the record names
 
 | Condition (the oneof's member) | Holds where the record lands if |
 |---|---|
-| `*_version` (`namespace`) | the namespace's version is the one read (skipped if -1: late-bound) |
+| `*_version` (`namespace`) | the namespace's version is the one read; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a version, never holds |
 | `*_removals` (`name`) | the namespace (by id) exists, its removals are those read, and no table or view of it (for a table's or a view's name) or no child namespace of it (for a namespace's) has the name; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a count, never holds |
 
 The name check is the one `CatalogMutation` makes as it stages: a table's

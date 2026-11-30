@@ -339,8 +339,9 @@ message Action {
 // reader assigns the same ids and two writers of one snapshot cannot claim
 // one id. Later actions of the same transaction may name a late-bound id;
 // a record that names one before its create is rejected. A `*_version` (or
-// `*_removals`) of -1 means the entity is late-bound, so there is no version to
-// check.
+// `*_removals`) of -1 means the namespace it names is late-bound, so there is
+// no version to check; -1 with a concrete id, or a late-bound id with
+// anything else, is rejected.
 //
 // An action that binds a name (a create, a rename's new name) says what it
 // requires of the namespace it binds it in, in a oneof the writer chooses
