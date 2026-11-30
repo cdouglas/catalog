@@ -1238,21 +1238,23 @@ class TestRebaseProperties {
   }
 
   /**
-   * Blind, validated and opaque commits; half the time one whose retry a guard's change can fail:
-   * an overwrite that validates from its snapshot's parent, a checkpoint append (which validates
-   * that no ancestor committed its checkpoint), or a cherry-pick (of a snapshot an expiry can
-   * remove).
+   * Blind, validated and opaque commits; two times in five one whose retry a guard's change can
+   * fail: an overwrite that validates from its snapshot's parent, a checkpoint append (which
+   * validates that no ancestor committed its checkpoint), or a cherry-pick (of a snapshot an expiry
+   * can remove); and one time in five a commit that validates from the snapshot it read, which a
+   * rollback of its branch takes out of the branch's history ({@link #validatingFromTheHead}).
    */
   @Provide
   Arbitrary<TableScript.Cmd> guarded() {
-    return Arbitraries.oneOf(
-            TableScript.commands(
+    return Arbitraries.frequencyOf(
+            Tuple.of(2, TableScript.commands(
                 kind -> VALIDATED.contains(kind) || APPEND_LIKE.contains(kind)
-                    || OPAQUE.contains(kind)),
-            TableScript.commands(
+                    || OPAQUE.contains(kind))),
+            Tuple.of(2, TableScript.commands(
                 kind -> kind == TableScript.Kind.LONG_OVERWRITE
                     || kind == TableScript.Kind.CHECKPOINT_APPEND
-                    || kind == TableScript.Kind.CHERRY_PICK))
+                    || kind == TableScript.Kind.CHERRY_PICK)),
+            Tuple.of(1, validatingFromTheHead()))
         .withoutEdgeCases();
   }
 
@@ -1383,10 +1385,13 @@ class TestRebaseProperties {
   }
 
   /**
-   * Windows of the changes the guards read, of data commits, and of expiries that remove all but
-   * each branch's head and nothing else (no unused schema or spec), which only the removal of
-   * snapshots stamps; half the time, two data commits and such an expiry, which leaves no history
-   * between the head and an older snapshot a ref keeps.
+   * Two times in five, windows of the changes the guards read, of data commits, and of expiries
+   * that remove all but each branch's head and nothing else (no unused schema or spec), which only
+   * the removal of snapshots stamps; two times in five, two data commits and such an expiry, which
+   * leaves no history between the head and an older snapshot a ref keeps; and one time in five, a
+   * data commit and a rollback of main (to the snapshot it picks, if that is main's ancestor),
+   * which only a branch's reset stamps: a retry that validates from the snapshot it read, no longer
+   * in main's history, fails.
    */
   @Provide
   Arbitrary<List<TableScript.Cmd>> guardWindows() {
@@ -1402,7 +1407,11 @@ class TestRebaseProperties {
         .list().ofMinSize(1).ofMaxSize(3);
     Arbitrary<List<TableScript.Cmd>> expiringHistory =
         Combinators.combine(data, data, headsOnly).as(List::of);
-    return Arbitraries.oneOf(mixed, expiringHistory).withoutEdgeCases();
+    Arbitrary<List<TableScript.Cmd>> rollingBack = Combinators.combine(data, small, small, small)
+        .as((d, a, b, c) -> List.of(d, new TableScript.Cmd(TableScript.Kind.ROLLBACK, a, b, c)));
+    return Arbitraries.frequencyOf(
+            Tuple.of(2, mixed), Tuple.of(2, expiringHistory), Tuple.of(1, rollingBack))
+        .withoutEdgeCases();
   }
 
   /** Producers whose footprint is opaque: they validate their ancestry, or pick a snapshot's. */
