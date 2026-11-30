@@ -38,7 +38,7 @@ LogCheckpoint                                  log.proto
       manifest_prefix, manifest_pool             every manifest its snapshots list, once each
       snapshot_refs                              per snapshot, its list as indices into the pool
       conflict_state                             what the catalog's encoding keeps of the table
-    conflict_encoding
+    conflict_encoding                            the encoding, its bucket hash and bucket counts
 
 LogRecord                                      log.proto
   id                                           the commit's UUIDv7

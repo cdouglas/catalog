@@ -932,7 +932,7 @@ final class TableScript {
               .commit();
           break;
         case CREATE_TAG:
-          target.manageSnapshots().createTag("t" + cmd.b % 2, pick(snapshots, cmd.c).snapshotId())
+          target.manageSnapshots().createTag(tag(cmd.b), pick(snapshots, cmd.c).snapshotId())
               .commit();
           break;
         case REMOVE_REF:
@@ -1088,8 +1088,18 @@ final class TableScript {
       return live;
     }
 
-    private static String ref(int index) {
-      return "b" + index % 2;
+    /**
+     * Branch {@code index % 2}: b2 or b3, whose ref buckets differ from each other's, from main's
+     * and from the tags' ({@link #tag}) at the default 16 (Iceberg's bucket hash of the name), so
+     * that commits and resets on them race apart under the encodings that bucket refs.
+     */
+    static String ref(int index) {
+      return "b" + (2 + index % 2);
+    }
+
+    /** Tag {@code index % 2}: t4 or t5, in buckets of their own as {@link #ref}'s branches. */
+    static String tag(int index) {
+      return "t" + (4 + index % 2);
     }
 
     private static String addedColumn(Table target, int index) {

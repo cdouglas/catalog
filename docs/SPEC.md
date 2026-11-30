@@ -69,9 +69,10 @@ message Checkpoint {
   int32  next_namespace_id         = 2;
   int32  next_table_id             = 3;
   int32  next_view_id              = 7;   // absent until the first view; absent: 1
-  // The catalog's conflict encoding; absent until a record sets one
-  // (SetConflictEncoding), and then replay judges by "lamport".
-  string conflict_encoding         = 5;
+  // The catalog's conflict encoding, with its buckets; absent until a
+  // record sets one (SetConflictEncoding), and then replay judges by
+  // "lamport".
+  ConflictEncoding conflict_encoding = 5;
   // How the catalog pages its inline tables' old snapshots; absent until a
   // record sets it (SetSnapshotPaging), and then nothing is paged
   // (SNAPSHOT_PAGING.md, SPEC_TM.md "Sealed snapshot blocks").
@@ -106,8 +107,9 @@ checkpoints (Bug 80). A decoder accepts any order.
 
 `conflict_encoding` names how replay decides whether a table update
 conflicts with what landed since its writer read the table ([Conflict
-Encodings](#conflict-encodings)). A reader that does not know the encoding
-fails the read: its replay could differ.
+Encodings](#conflict-encodings)), and how it buckets refs and partitions
+(`ConflictEncoding`, below). A reader that does not know the encoding or
+its hash fails the read: its replay could differ.
 
 ### Catalog Entities
 
@@ -306,11 +308,26 @@ message RenameTable {
   string new_name              = 5;
 }
 
-// Sets the catalog's conflict encoding. The catalog's first record carries
-// it; it applies only to a catalog with no encoding that has never had a
-// table, so no record is judged under one encoding and then another.
+// Sets the catalog's conflict encoding and its buckets. The catalog's first
+// record carries it; it applies only to a catalog with no encoding that has
+// never had a table, so no record is judged under one encoding and then
+// another, and only to a configuration of its encoding ("Conflict
+// Encodings" below).
 message SetConflictEncoding {
-  string name = 1;
+  ConflictEncoding encoding = 1;
+}
+
+// Also Checkpoint.conflict_encoding.
+message ConflictEncoding {
+  string     name              = 1;
+  BucketHash bucket_hash       = 2;   // BUCKET_HASH_NONE: it buckets nothing
+  uint32     ref_buckets       = 3;   // 0 under an encoding that buckets no refs
+  uint32     partition_buckets = 4;   // 0 under one that buckets no partitions
+}
+
+enum BucketHash {
+  BUCKET_HASH_NONE = 0;
+  MURMUR3_X86_32   = 1;   // Iceberg's bucket hash (table spec, Appendix B)
 }
 
 // Sets the catalog's snapshot paging: blocks of `block` sequence numbers,
@@ -410,7 +427,9 @@ checkpoint = framed<LogCheckpoint{ min_reader_version=1, log_id=…,
 gc         = framed<LogRecord{ advance_horizon=AdvanceHorizon{
                watermark_ms=now - retention } }>                         ; drops nothing
 record-1   = framed<LogRecord{ id=…, intention=Intention{
-               SetConflictEncoding(name="lamport") } }>                  ; the encoding
+               SetConflictEncoding(encoding=ConflictEncoding{
+                 name="lamport", bucket_hash=BUCKET_HASH_NONE,
+                 ref_buckets=0, partition_buckets=0}) } }>               ; the encoding
 record-2   = framed<LogRecord{ id=…, intention=Intention{
                CreateNamespace(id=-1, version=1,
                                parent_id=0, parent_removals=0, name="db") } }>
@@ -424,8 +443,12 @@ record-3   = framed<LogRecord{ id=…, intention=Intention{
 object ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) §"Commits on one object"): a
 checkpoint holding only the root row, a GC record, then the bootstrap
 record, which sets the catalog's conflict encoding
-(`fileio.catalog.conflict.encoding`, default `manifest-window`) and whose id joins
-the committed set like any other. Replay
+(`fileio.catalog.conflict.encoding`, default `manifest-window`) with its
+buckets (`fileio.catalog.conflict.ref.buckets`, default 16;
+`fileio.catalog.conflict.partition.buckets`, default 64;
+`fileio.catalog.conflict.bucket.hash`, default and only `murmur3_x86_32`; 0
+and `BUCKET_HASH_NONE` for what the encoding does not bucket) and whose id
+joins the committed set like any other. Replay
 binds record 2's namespace -1 to `next_namespace_id`, 1, and bumps the root to
 version 1; `parent_removals` is the root's removals when the writer read it,
 and the record applies while they are unchanged and no top-level namespace is
@@ -648,10 +671,10 @@ The encodings:
 |---|---|---|---|
 | `lamport` | the version read | none | nothing |
 | `lamport-minus-properties` | the version read, and whether the record touches properties | one stamp: the version at which anything other than properties last changed | a record that does not touch properties, on a table whose properties alone changed |
-| `concern-vector` | the concerns the record reads, and the branches it advances; for an expiry, snapshot removal and every ref's resets | 54 stamps: the version at which each concern a witness reads last changed (properties, schema, specs, sort orders, the table itself, snapshot removal; not statistics, which no witness reads), and for each of 16 buckets of ref names, the version at which a ref in it last advanced, was last reset, and last dropped manifests | a commit racing property, statistics or sort-order changes, or commits and refs on other branches; an expiry racing commits that add snapshots |
-| `blind-append` | as `concern-vector`; for a blind record (every new snapshot's producer `BLIND`), no base version: its branch not reset (nor, if it merged manifests, dropping manifests), no snapshots removed, specs and the table unchanged, and in v3 no delete files added in its partitions | 118 stamps: `concern-vector`'s, and for each of 64 partition buckets the version at which delete files were last added there | concurrent appends to one branch (streaming ingest), each merged onto the one before |
-| `partition-vector` | as `blind-append`; for a validated record (every new snapshot's producer `VALIDATED` or `BLIND`, on one branch), no base version: blind-append's guards and the schema, and for each of its checks, no change of the check's kind in the partition buckets its scope covers | 246 stamps: `concern-vector`'s, and for each of 64 partition buckets the version at which delete files were last added, data files added, and data files removed there | as `blind-append`, and overwrites, row deltas (MERGE, UPDATE, DELETE), deletes, rewrites (compaction) and dynamic overwrites racing commits in other partitions, or commits their checks do not read (a compaction racing appends) |
-| `manifest-window` | as `concern-vector`; for a blind or validated record of one snapshot on one branch: blind-append's guards (and the schema, if validated), and its checks, judged against each manifest written by the snapshots from its parent to its branch's head where it lands | 54 stamps: `concern-vector`'s | as `partition-vector`, and a check whose scope buckets cannot name (a range filter), and commits on other branches |
+| `concern-vector` | the concerns the record reads, and the branches it advances; for an expiry, snapshot removal and every ref's resets | 6 + 3 × `ref_buckets` stamps (54 at the default 16): the version at which each concern a witness reads last changed (properties, schema, specs, sort orders, the table itself, snapshot removal; not statistics, which no witness reads), and for each bucket of ref names, the version at which a ref in it last advanced, was last reset, and last dropped manifests | a commit racing property, statistics or sort-order changes, or commits and refs on other branches; an expiry racing commits that add snapshots |
+| `blind-append` | as `concern-vector`; for a blind record (every new snapshot's producer `BLIND`), no base version: its branch not reset (nor, if it merged manifests, dropping manifests), no snapshots removed, specs and the table unchanged, and in v3 no delete files added in its partitions | `concern-vector`'s and `partition_buckets` more (118 at the defaults, 16 and 64): for each partition bucket, the version at which delete files were last added there | concurrent appends to one branch (streaming ingest), each merged onto the one before |
+| `partition-vector` | as `blind-append`; for a validated record (every new snapshot's producer `VALIDATED` or `BLIND`, on one branch), no base version: blind-append's guards and the schema, and for each of its checks, no change of the check's kind in the partition buckets its scope covers | `concern-vector`'s and 3 × `partition_buckets` more (246 at the defaults): for each partition bucket, the version at which delete files were last added, data files added, and data files removed there | as `blind-append`, and overwrites, row deltas (MERGE, UPDATE, DELETE), deletes, rewrites (compaction) and dynamic overwrites racing commits in other partitions, or commits their checks do not read (a compaction racing appends) |
+| `manifest-window` | as `concern-vector`; for a blind or validated record of one snapshot on one branch: blind-append's guards (and the schema, if validated), and its checks, judged against each manifest written by the snapshots from its parent to its branch's head where it lands | `concern-vector`'s (54 at the default 16 ref buckets) | as `partition-vector`, and a check whose scope buckets cannot name (a range filter), and commits on other branches |
 
 The concern encodings (`ConcernEncoding`) keep the Lamport witness for
 what Iceberg commits once: a schema or partition-spec update, or a ref
@@ -708,10 +731,32 @@ layout keeps (advanced, reset, dropped manifests) for every ref bucket, then
 each kind of change to a partition it keeps (delete files added, data files
 added, data files removed) for every partition bucket. It is absent while
 every stamp is 0, and a decode fails unless it holds as many stamps as the
-layout keeps. A table at versions below 128 takes 3 bytes under
-`lamport-minus-properties`, 56 under `concern-vector` and
+layout keeps. At the default buckets, a table at versions below 128 takes 3
+bytes under `lamport-minus-properties`, 56 under `concern-vector` and
 `manifest-window`, 120 under `blind-append` and 249 under
 `partition-vector` (catalog.proto `Table.conflict_state`).
+
+Refs and partitions are hashed into buckets by the hash and the counts the
+catalog's first record names with its encoding (`ConflictEncoding`), which
+its checkpoints keep, so a reader takes them from the log, not from its
+code. `MURMUR3_X86_32` is Iceberg's bucket hash, Murmur3 x86 32-bit with
+seed 0 (the table spec's Appendix B; `BucketUtil`). A ref's bucket of n is
+`(murmur3(utf8(name)) & 0x7fffffff) % n`, Iceberg's `bucket[n]` of the name
+as a string. A partition's is the same over its spec id (4 bytes,
+little-endian) followed by, for each value, its length (4 bytes,
+little-endian) and its single-value serialization (`BucketHash`); an
+unpartitioned spec's data files hash the spec id alone. A partition with a
+null value, a manifest whose files may span partitions, and an
+unpartitioned spec's delete files are in every bucket (`PartitionKey`). The
+creating writer sends its properties' counts and hash
+(`fileio.catalog.conflict.ref.buckets`, `.partition.buckets`,
+`.bucket.hash`), and 0 buckets and `BUCKET_HASH_NONE` for what its encoding
+does not bucket: refs under all but `lamport` and `lamport-minus-properties`,
+partitions under `blind-append` and `partition-vector`. The record applies
+only to a configuration of its encoding, each kind it buckets in 1 to 4,096
+buckets with a hash and nothing else (`encoding: malformed`). A later hash
+is a new `BucketHash` value. Refs or partitions that share a bucket conflict
+where apart they would not: a false positive, never a false merge.
 
 A validated record's checks are its producer's (`Footprint`, carried with
 each new snapshot, [SPEC_TM.md](SPEC_TM.md)): each says that no commit
@@ -757,7 +802,7 @@ what of their own check failed: `namespace: version` or `table: version` (the
 version they read moved), `namespace: gone`, `table: gone`, `namespace: the
 root`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
 gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `encoding:
-already set`, `paging: the catalog has had tables`. No code branches on a
+already set`, `encoding: malformed`, `paging: the catalog has had tables`. No code branches on a
 reason: a writer's exception comes from the state its commit lost to.
 Writers count their conflicts by reason
 (`CatalogLog.CommitCounts.conflictReasons`), and a replay of a log can count
@@ -1013,7 +1058,7 @@ the id is a UUIDv7, and `CatalogIntention.verify` accepts it.
 | UpdateView               | well-formed metadata; view version matches (every encoding) |
 | DropView                 | view version matches                                      |
 | RenameView               | view version matches; the new name binds in the destination namespace (below) |
-| SetConflictEncoding      | the catalog has no encoding and has never had a table     |
+| SetConflictEncoding      | the catalog has no encoding and has never had a table; a configuration of its encoding ([Conflict Encodings](#conflict-encodings)) |
 | unknown action type      | always passes (`UnknownAction`)                           |
 
 A name binds in a namespace by the condition the record names

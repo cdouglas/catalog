@@ -58,13 +58,12 @@ final class ManifestWindowEncoding extends ConcernVectorEncoding {
 
   static final String NAME = "manifest-window";
 
-  static final ManifestWindowEncoding INSTANCE = new ManifestWindowEncoding();
-
   /** The most snapshots a window spans before a record conflicts. */
   static final int MAX_WINDOW = 1000;
 
-  private ManifestWindowEncoding() {
-    super(java.util.EnumSet.noneOf(ConcernStamps.Partition.class), 0);
+  /** The encoding of {@code config}, which buckets no partitions. */
+  ManifestWindowEncoding(ConflictEncodings.Config config) {
+    super(config);
   }
 
   @Override

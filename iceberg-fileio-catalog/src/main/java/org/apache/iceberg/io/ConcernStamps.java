@@ -91,20 +91,24 @@ final class ConcernStamps implements EncodingState {
     private final int[] partitionSlots = new int[Partition.values().length];
     private final int refBuckets;
     private final int partitionBuckets;
+    private final BucketHash hash;
     private final int size;
 
     /**
      * A layout of {@code concerns} (indices, in slot order), {@code refs} for each of {@code
      * refBuckets} ref buckets, and {@code partitions} for each of {@code partitionBuckets}
-     * partition buckets; a count is 0 where the layout keeps no kind of it.
+     * partition buckets, a ref's name and a partition hashed into them by {@code hash}; a count is
+     * 0 where the layout keeps no kind of it, and the hash {@link BucketHash#NONE} where it keeps
+     * neither.
      */
     Layout(int[] concerns, Set<Ref> refs, int refBuckets, Set<Partition> partitions,
-        int partitionBuckets) {
+        int partitionBuckets, BucketHash hash) {
       if (refs.isEmpty() != (refBuckets == 0) || partitions.isEmpty() != (partitionBuckets == 0)
-          || refBuckets < 0 || partitionBuckets < 0) {
+          || refBuckets < 0 || partitionBuckets < 0
+          || (refBuckets == 0 && partitionBuckets == 0) != (hash == BucketHash.NONE)) {
         throw new IllegalArgumentException(String.format(
-            "A layout of %s in %d ref buckets and %s in %d partition buckets", refs, refBuckets,
-            partitions, partitionBuckets));
+            "A layout of %s in %d ref buckets and %s in %d partition buckets by %s", refs,
+            refBuckets, partitions, partitionBuckets, hash));
       }
       this.concerns = concerns.clone();
       this.concernSlots = new int[Arrays.stream(concerns).max().orElse(-1) + 1];
@@ -132,6 +136,7 @@ final class ConcernStamps implements EncodingState {
       }
       this.refBuckets = refBuckets;
       this.partitionBuckets = partitionBuckets;
+      this.hash = hash;
       this.size = slot;
     }
 
@@ -162,12 +167,17 @@ final class ConcernStamps implements EncodingState {
       return partitionBuckets;
     }
 
+    /** The hash of its buckets; {@link BucketHash#NONE} if it keeps none. */
+    BucketHash hash() {
+      return hash;
+    }
+
     /** The bucket of the ref named {@code ref}. */
     int bucket(String ref) {
       if (refBuckets == 0) {
         throw new IllegalStateException("The layout keeps no ref stamps: " + this);
       }
-      return Math.floorMod(ref.hashCode(), refBuckets);
+      return hash.bucket(ref, refBuckets);
     }
 
     private int concernSlot(int concern) {
@@ -202,13 +212,14 @@ final class ConcernStamps implements EncodingState {
       Layout that = (Layout) other;
       return Arrays.equals(concerns, that.concerns) && Arrays.equals(refSlots, that.refSlots)
           && Arrays.equals(partitionSlots, that.partitionSlots) && refBuckets == that.refBuckets
-          && partitionBuckets == that.partitionBuckets;
+          && partitionBuckets == that.partitionBuckets && hash == that.hash;
     }
 
     @Override
     public int hashCode() {
       return Arrays.hashCode(concerns) * 31 + Arrays.hashCode(refSlots) * 7
-          + Arrays.hashCode(partitionSlots) + refBuckets * 3 + partitionBuckets;
+          + Arrays.hashCode(partitionSlots) + refBuckets * 3 + partitionBuckets
+          + hash.hashCode();
     }
 
     @Override
@@ -226,7 +237,7 @@ final class ConcernStamps implements EncodingState {
         }
       }
       return "concerns " + Arrays.toString(concerns) + ", refs " + refs + " x " + refBuckets
-          + ", partitions " + partitions + " x " + partitionBuckets;
+          + ", partitions " + partitions + " x " + partitionBuckets + ", by " + hash;
     }
   }
 

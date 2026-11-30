@@ -806,8 +806,10 @@ What the per-encoding matrix says:
    what it removes (the expiry rows' last): a reset's stamp is all an
    encoding keeps of it, and a rejection must stay one (S2).
 5. Buckets can collide: ref names hash into 16 buckets and partitions
-   into 64, so two branches or partitions that share a bucket conflict
-   (a false positive, never a false merge).
+   into 64 by default (Iceberg's Murmur3 bucket hash; the catalog's first
+   record names the hash and the counts, SPEC.md "Conflict Encodings"), so
+   two branches or partitions that share a bucket conflict (a false
+   positive, never a false merge).
 6. A catalog transaction's update of an inline table that adds snapshots
    and moves branches to them goes unpinned, as a delta from the version the
    transaction first read, and each encoding judges it as a table commit's:

@@ -69,22 +69,18 @@ class ConcernVectorEncoding extends ConcernEncoding {
     TableChange.Concern.REMOVAL.ordinal()
   };
 
-  static final ConcernVectorEncoding INSTANCE = new ConcernVectorEncoding();
-
-  /** The ref buckets: a ref's stamps are its bucket's. */
-  static final int BUCKETS = 16;
-
-  private ConcernVectorEncoding() {
-    this(EnumSet.noneOf(ConcernStamps.Partition.class), 0);
+  /** The encoding of {@code config}: a ref's stamps are its bucket's, of its ref buckets. */
+  ConcernVectorEncoding(ConflictEncodings.Config config) {
+    this(config, EnumSet.noneOf(ConcernStamps.Partition.class));
   }
 
   /**
-   * An encoding that keeps its concerns, every kind of change to each of {@link #BUCKETS} ref
-   * buckets, and {@code partitions} for each of {@code partitionBuckets} partition buckets.
+   * An encoding of {@code config} that keeps its concerns, every kind of change to each of its ref
+   * buckets, and {@code partitions} for each of its partition buckets.
    */
-  ConcernVectorEncoding(Set<ConcernStamps.Partition> partitions, int partitionBuckets) {
-    super(new ConcernStamps.Layout(CONCERNS, EnumSet.allOf(ConcernStamps.Ref.class), BUCKETS,
-        partitions, partitionBuckets));
+  ConcernVectorEncoding(ConflictEncodings.Config config, Set<ConcernStamps.Partition> partitions) {
+    super(new ConcernStamps.Layout(CONCERNS, EnumSet.allOf(ConcernStamps.Ref.class),
+        config.refBuckets(), partitions, config.partitionBuckets(), config.hash()));
   }
 
   @Override

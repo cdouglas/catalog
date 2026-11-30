@@ -257,7 +257,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     inlineSettings(); // validates the inline properties
     LogCatalogProperties.dropForce(catalogProperties); // validates it
     createCondition = LogCatalogProperties.createCondition(catalogProperties);
-    String conflictEncoding = LogCatalogProperties.conflictEncoding(catalogProperties);
+    ConflictEncodings.Config conflictEncoding =
+        LogCatalogProperties.conflictEncoding(catalogProperties);
     LogCatalogProperties.snapshotPaging(catalogProperties); // validates them
 
     // Tables go under the warehouse without its trailing slash, as the catalog object does

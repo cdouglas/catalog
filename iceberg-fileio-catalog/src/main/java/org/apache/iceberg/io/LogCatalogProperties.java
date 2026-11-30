@@ -344,19 +344,63 @@ public final class LogCatalogProperties {
   public static final String DEFAULT_CONFLICT_ENCODING = ManifestWindowEncoding.NAME;
 
   /**
-   * The conflict encoding {@code properties} name for a catalog to create.
-   *
-   * @throws IllegalArgumentException if this build does not know it
+   * The ref buckets of a catalog this one creates, under an encoding that buckets refs (all but
+   * {@code lamport} and {@code lamport-minus-properties}): a ref's stamps are its bucket's, the
+   * name hashed by {@link #CONFLICT_BUCKET_HASH}, so refs that share a bucket conflict where they
+   * would not apart. The catalog's first record names it, as the encoding; 1 to 4,096.
    */
-  public static String conflictEncoding(Map<String, String> properties) {
-    String name =
-        properties == null
-            ? DEFAULT_CONFLICT_ENCODING
-            : properties.getOrDefault(CONFLICT_ENCODING, DEFAULT_CONFLICT_ENCODING);
+  public static final String CONFLICT_REF_BUCKETS = "fileio.catalog.conflict.ref.buckets";
+
+  public static final int DEFAULT_CONFLICT_REF_BUCKETS = 16;
+
+  /**
+   * The partition buckets of a catalog this one creates, under an encoding that buckets partitions
+   * ({@code blind-append}, {@code partition-vector}), as {@link #CONFLICT_REF_BUCKETS}.
+   */
+  public static final String CONFLICT_PARTITION_BUCKETS =
+      "fileio.catalog.conflict.partition.buckets";
+
+  public static final int DEFAULT_CONFLICT_PARTITION_BUCKETS = 64;
+
+  /**
+   * How a catalog this one creates hashes refs and partitions into buckets: {@code
+   * murmur3_x86_32}, Iceberg's bucket hash (the table spec's Appendix B), the only one. The
+   * catalog's first record names it, as the encoding.
+   */
+  public static final String CONFLICT_BUCKET_HASH = "fileio.catalog.conflict.bucket.hash";
+
+  public static final String DEFAULT_CONFLICT_BUCKET_HASH = "murmur3_x86_32";
+
+  /**
+   * The conflict encoding {@code properties} name for a catalog to create, with its buckets: 0 and
+   * no hash for what it does not bucket.
+   *
+   * @throws IllegalArgumentException if this build does not know it, or its buckets are not a
+   *     configuration of it
+   */
+  static ConflictEncodings.Config conflictEncoding(Map<String, String> properties) {
+    Map<String, String> props = properties == null ? Map.of() : properties;
+    String name = props.getOrDefault(CONFLICT_ENCODING, DEFAULT_CONFLICT_ENCODING);
     Preconditions.checkArgument(
         ConflictEncodings.known(name),
         "Unknown %s: %s (known: %s)", CONFLICT_ENCODING, name, ConflictEncodings.names());
-    return name;
+    String hashName = props.getOrDefault(CONFLICT_BUCKET_HASH, DEFAULT_CONFLICT_BUCKET_HASH);
+    BucketHash hash = null;
+    for (BucketHash known : BucketHash.values()) {
+      if (known != BucketHash.NONE && known.name().equalsIgnoreCase(hashName)) {
+        hash = known;
+      }
+    }
+    Preconditions.checkArgument(
+        hash != null, "Unknown %s: %s (known: %s)", CONFLICT_BUCKET_HASH, hashName,
+        DEFAULT_CONFLICT_BUCKET_HASH);
+    ConflictEncodings.Config config = ConflictEncodings.config(name, hash,
+        intProperty(props, CONFLICT_REF_BUCKETS, DEFAULT_CONFLICT_REF_BUCKETS),
+        intProperty(props, CONFLICT_PARTITION_BUCKETS, DEFAULT_CONFLICT_PARTITION_BUCKETS));
+    String malformed = ConflictEncodings.malformed(config);
+    Preconditions.checkArgument(malformed == null, "Invalid %s or %s for %s: %s",
+        CONFLICT_REF_BUCKETS, CONFLICT_PARTITION_BUCKETS, name, malformed);
+    return config;
   }
 
   /**

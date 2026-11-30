@@ -99,10 +99,11 @@ message Checkpoint {
 
   // The catalog's conflict encoding (ConflictEncoding): how replay decides
   // whether a table update conflicts with what landed since its writer read
-  // the table. Absent until a record sets one (SetConflictEncoding), and
-  // then replay judges by the Lamport clock, "lamport". A reader that does
-  // not know the encoding refuses the checkpoint.
-  string conflict_encoding = 5;
+  // the table, and how it buckets refs and partitions. Absent until a record
+  // sets one (SetConflictEncoding), and then replay judges by the Lamport
+  // clock, "lamport". A reader that does not know the encoding or its hash
+  // refuses the checkpoint.
+  ConflictEncoding conflict_encoding = 5;
 
   // How the catalog pages its inline tables' old snapshots
   // (docs/SNAPSHOT_PAGING.md): absent until a record sets it
@@ -163,15 +164,16 @@ message Table {
   //      than properties; under the others properties, schema, partition
   //      specs, sort orders, the table itself, snapshot removal;
   //   2. under all but lamport-minus-properties, for each kind of change
-  //      to a ref (advanced, reset, dropped manifests), each of 16 ref
-  //      buckets' (a ref's name hashed);
+  //      to a ref (advanced, reset, dropped manifests), each of its
+  //      ConflictEncoding.ref_buckets' (a ref's name hashed);
   //   3. for each kind of change to the files of a partition it keeps
   //      (delete files added under blind-append and partition-vector, then
   //      data files added and data files removed under partition-vector),
-  //      each of 64 partition buckets' (a partition's spec and values
-  //      hashed).
-  // That is 1 stamp under lamport-minus-properties, 54 under concern-vector
-  // and manifest-window, 118 under blind-append, 246 under partition-vector.
+  //      each of its ConflictEncoding.partition_buckets' (a partition's spec
+  //      and values hashed).
+  // At the default 16 ref and 64 partition buckets that is 1 stamp under
+  // lamport-minus-properties, 54 under concern-vector and manifest-window,
+  // 118 under blind-append, 246 under partition-vector.
   bytes conflict_state = 6;
 }
 
@@ -492,13 +494,43 @@ message RenameView {
   string new_name = 5;
 }
 
-// Sets the catalog's conflict encoding: the first record of a catalog
-// carries it (LogCatalog.initialize). It applies only to a catalog with no
-// encoding that has never had a table, so a record judged under one
-// encoding is never judged under another (S2). A reader that does not know
-// the encoding fails the read.
+// Sets the catalog's conflict encoding (Checkpoint.conflict_encoding): the
+// first record of a catalog carries it (LogCatalog.initialize), from the
+// creating writer's properties (fileio.catalog.conflict.encoding,
+// .ref.buckets, .partition.buckets, .bucket.hash). It applies only to a
+// catalog with no encoding that has never had a table, so a record judged
+// under one encoding is never judged under another (S2), and only to a
+// configuration of its encoding: each kind it buckets (refs under all but
+// lamport and lamport-minus-properties; partitions under blind-append and
+// partition-vector) in 1 to 4,096 buckets with a hash, 0 buckets of a kind
+// it does not, and BUCKET_HASH_NONE if it buckets nothing ("encoding:
+// malformed"). A reader that does not know the encoding or the hash fails
+// the read: its replay could differ.
 message SetConflictEncoding {
-  string name = 1;
+  ConflictEncoding encoding = 1;
+}
+
+// A catalog's conflict encoding by name, and how it buckets refs and
+// partitions (ConflictEncodings.Config): 0 buckets of a kind it does not
+// bucket, BUCKET_HASH_NONE if it buckets nothing.
+message ConflictEncoding {
+  string     name              = 1;
+  BucketHash bucket_hash       = 2;
+  uint32     ref_buckets       = 3;
+  uint32     partition_buckets = 4;
+}
+
+// How a conflict encoding hashes a ref's name or a partition into a bucket
+// of n: (hash & 0x7fffffff) % n. MURMUR3_X86_32 is Iceberg's bucket hash,
+// Murmur3 x86 32-bit with seed 0 (the table spec's Appendix B, BucketUtil),
+// over a ref's name in UTF-8 (Iceberg's bucket[n] of the name as a string),
+// or over a partition's spec id (4 bytes, little-endian) followed by, for
+// each value, its length (4 bytes, little-endian) and its single-value
+// serialization; an unpartitioned spec's data files hash the spec id alone.
+// A later hash is a new value.
+enum BucketHash {
+  BUCKET_HASH_NONE = 0;  // an encoding that buckets nothing
+  MURMUR3_X86_32   = 1;
 }
 
 // Sets the catalog's snapshot paging (Checkpoint.snapshot_paging). Applies

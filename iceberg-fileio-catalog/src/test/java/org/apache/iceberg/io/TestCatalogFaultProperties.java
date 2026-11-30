@@ -614,13 +614,16 @@ class TestCatalogFaultProperties {
     /** Partitions a table by identity, bucket[4] or truncate[10] of its id, as {@code b} picks. */
     ADD_PARTITION_FIELD,
     REMOVE_PARTITION_FIELD,
-    /** Tags the current snapshot as t0 or t1, as {@code b} picks. */
+    /**
+     * Tags the current snapshot as t4 or t5, as {@code b} picks (TableScript.Runner's tags, in ref
+     * buckets apart from each other's, main's and the branches').
+     */
     CREATE_TAG,
-    /** Branches b0 or b1 from the current snapshot, as {@code b} picks. */
+    /** Branches b2 or b3 from the current snapshot, as {@code b} picks (TableScript.Runner's). */
     CREATE_BRANCH,
-    /** Appends a file to branch b0 or b1, which creates the branch from main if there is none. */
+    /** Appends a file to branch b2 or b3, which creates the branch from main if there is none. */
     BRANCH_APPEND,
-    /** Fast-forwards main to branch b0 or b1. */
+    /** Fast-forwards main to branch b2 or b3. */
     FAST_FORWARD,
     /**
      * Moves main, of a table the last check found with sealed blocks if any has them, to one of
@@ -631,7 +634,7 @@ class TestCatalogFaultProperties {
      */
     ROLLBACK,
     /**
-     * Tags a snapshot as {@link #ROLLBACK} picks one, as t0 or t1, as {@code c} picks: a tag the
+     * Tags a snapshot as {@link #ROLLBACK} picks one, as t4 or t5, as {@code c} picks: a tag the
      * handle's table has is replaced.
      */
     TAG_OLD,
@@ -706,7 +709,7 @@ class TestCatalogFaultProperties {
     TXN_APPEND,
     /**
      * Loads a table in the open catalog transaction and reads it, as {@code c % 4} picks: a scan
-     * of main, of b0 or of t0 (main if the table has no such ref), or a declared read.
+     * of main, of b2 or of t4 (main if the table has no such ref), or a declared read.
      */
     TXN_READ,
     /** Drops a table in the open catalog transaction, purging it when {@code b} is odd. */
@@ -2628,7 +2631,9 @@ class TestCatalogFaultProperties {
         case CREATE_TAG:
         case CREATE_BRANCH:
           boolean tag = cmd.kind == Kind.CREATE_TAG;
-          String refName = (tag ? "t" : "b") + cmd.b % 2;
+          // in ref buckets apart from each other's and main's (TableScript.Runner.ref)
+          String refName =
+              tag ? TableScript.Runner.tag(cmd.b) : TableScript.Runner.ref(cmd.b);
           // What the ref holds is observed: it names the current snapshot of the writer's handle
           // when the operation runs, which may be stale. A tag's content must never change after.
           // The snapshot is the one the operation read (A2)
@@ -2671,7 +2676,7 @@ class TestCatalogFaultProperties {
                 }
               });
         case BRANCH_APPEND:
-          String branch = "b" + cmd.b % 2;
+          String branch = TableScript.Runner.ref(cmd.b);
           DataFile branchFile = newFile();
           return new Op(
               "branchAppend(" + id + ", " + branch + ", " + branchFile.location() + ")",
@@ -2687,7 +2692,7 @@ class TestCatalogFaultProperties {
                     .add(branchFile.location());
               });
         case FAST_FORWARD:
-          String ffTarget = "b" + cmd.b % 2;
+          String ffTarget = TableScript.Runner.ref(cmd.b);
           return new Op(
               "fastForward(" + id + ", main to " + ffTarget + ")",
               () -> {
@@ -2766,7 +2771,7 @@ class TestCatalogFaultProperties {
                 state.deletes.putAll(now.deletes);
               });
         case TAG_OLD:
-          String oldTag = "t" + cmd.c % 2;
+          String oldTag = TableScript.Runner.tag(cmd.c);
           long[] tagged = {-1};
           boolean[] tagReplaced = {false};
           return new Op(
@@ -3253,7 +3258,9 @@ class TestCatalogFaultProperties {
           if (w.txn == null) {
             return null;
           }
-          String readRef = new String[] {SnapshotRef.MAIN_BRANCH, "b0", "t0", null}[cmd.c % 4];
+          String readRef = new String[] {
+              SnapshotRef.MAIN_BRANCH, TableScript.Runner.ref(0), TableScript.Runner.tag(0), null
+          }[cmd.c % 4];
           return staging(w, "txn.read(" + id + (readRef == null ? ", declared" : ", " + readRef)
               + ")", () -> {
                 Table[] table = {null};

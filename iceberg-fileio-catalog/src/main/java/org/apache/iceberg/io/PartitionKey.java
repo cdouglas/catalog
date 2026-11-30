@@ -42,7 +42,8 @@ import org.apache.iceberg.types.Types;
 /**
  * The partition bucket of a manifest's files, from its partition summaries: one bucket if every
  * file is in one partition of its spec (each field's bounds equal, and no nulls), hashed with the
- * spec; {@link #ALL} if the files may span partitions, or for delete files of an unpartitioned
+ * spec ({@link BucketHash#bucket(int, List, int)}: an unpartitioned spec's data files hash its id
+ * alone); {@link #ALL} if the files may span partitions, or for delete files of an unpartitioned
  * spec, which apply to every partition. A partition's bucket is the same hash of its spec and
  * values, so a scope of partitions, or of a filter on partition columns, reads the buckets its
  * files are stamped in.
@@ -54,18 +55,19 @@ final class PartitionKey {
 
   private PartitionKey() {}
 
-  /** The bucket, of {@code buckets}, of {@code manifest}'s files; {@link #ALL} for any. */
-  static int bucket(ManifestFile manifest, int buckets) {
+  /**
+   * The bucket, of {@code buckets} by {@code hash}, of {@code manifest}'s files; {@link #ALL} for
+   * any.
+   */
+  static int bucket(ManifestFile manifest, BucketHash hash, int buckets) {
     List<ManifestFile.PartitionFieldSummary> fields = manifest.partitions();
     if (fields == null || buckets <= 0) {
       return ALL;
     }
-    if (fields.isEmpty()) {
-      return manifest.content() == ManifestContent.DELETES
-          ? ALL
-          : Math.floorMod(Integer.hashCode(manifest.partitionSpecId()), buckets);
+    if (fields.isEmpty() && manifest.content() == ManifestContent.DELETES) {
+      return ALL;
     }
-    int hash = Integer.hashCode(manifest.partitionSpecId());
+    List<ByteBuffer> values = new ArrayList<>(fields.size());
     for (ManifestFile.PartitionFieldSummary field : fields) {
       ByteBuffer lower = field.lowerBound();
       ByteBuffer upper = field.upperBound();
@@ -73,39 +75,42 @@ final class PartitionKey {
           || Boolean.TRUE.equals(field.containsNaN())) {
         return ALL;
       }
-      hash = 31 * hash + lower.hashCode();
+      values.add(lower);
     }
-    return Math.floorMod(hash, buckets);
+    return hash.bucket(manifest.partitionSpecId(), values, buckets);
   }
 
-  /** The bucket of {@code partition}; {@link #ALL} if a value is null. */
-  static int bucket(Footprint.Partition partition, int buckets) {
-    int hash = Integer.hashCode(partition.specId);
+  /**
+   * The bucket, of {@code buckets} by {@code hash}, of {@code partition}; {@link #ALL} if a value
+   * is null.
+   */
+  static int bucket(Footprint.Partition partition, BucketHash hash, int buckets) {
     for (ByteBuffer value : partition.values) {
       if (value == null) {
         return ALL;
       }
-      hash = 31 * hash + value.hashCode();
     }
-    return Math.floorMod(hash, buckets);
+    return hash.bucket(partition.specId, partition.values, buckets);
   }
 
   /** The most partitions a filter's scope is enumerated to before it reads every bucket. */
   static final int MAX_PARTITIONS = 64;
 
   /**
-   * The buckets of {@code buckets} a scope's files may be in, on {@code table}: {@link #ALL} for
-   * every file, each partition's for partitions, and for a filter, those of the partitions of each
-   * of the table's specs that the filter's inclusive projection names by equality (on every
-   * partition field, at most {@link #MAX_PARTITIONS}), or {@link #ALL} where it does not.
+   * The buckets of {@code buckets} by {@code hash} a scope's files may be in, on {@code table}:
+   * {@link #ALL} for every file, each partition's for partitions, and for a filter, those of the
+   * partitions of each of the table's specs that the filter's inclusive projection names by
+   * equality (on every partition field, at most {@link #MAX_PARTITIONS}), or {@link #ALL} where it
+   * does not.
    */
-  static Set<Integer> buckets(Footprint.Scope scope, MetadataView table, int buckets) {
+  static Set<Integer> buckets(
+      Footprint.Scope scope, MetadataView table, BucketHash hash, int buckets) {
     Set<Integer> read = new HashSet<>();
     if (scope.isEverything()) {
       read.add(ALL);
     } else if (scope.partitions != null) {
       for (Footprint.Partition partition : scope.partitions) {
-        read.add(bucket(partition, buckets));
+        read.add(bucket(partition, hash, buckets));
       }
     } else {
       try {
@@ -116,7 +121,7 @@ final class PartitionKey {
             return Set.of(ALL);
           }
           for (Footprint.Partition partition : partitions) {
-            read.add(bucket(partition, buckets));
+            read.add(bucket(partition, hash, buckets));
           }
         }
       } catch (RuntimeException e) {

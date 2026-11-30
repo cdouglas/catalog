@@ -52,21 +52,17 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
 
   static final String NAME = "blind-append";
 
-  static final BlindAppendEncoding INSTANCE = new BlindAppendEncoding();
-
-  /** The partition buckets: a partition's stamps are its bucket's. */
-  static final int PARTITION_BUCKETS = 64;
-
-  private BlindAppendEncoding() {
-    this(EnumSet.of(ConcernStamps.Partition.DELETES_ADDED));
+  /** The encoding of {@code config}: a partition's stamps are its bucket's. */
+  BlindAppendEncoding(ConflictEncodings.Config config) {
+    this(config, EnumSet.of(ConcernStamps.Partition.DELETES_ADDED));
   }
 
   /**
-   * An encoding that keeps, for each of {@link #PARTITION_BUCKETS} partition buckets, the stamps
-   * of {@code partitions}: those its witnesses read (here, delete files added).
+   * An encoding of {@code config} that keeps, for each of its partition buckets, the stamps of
+   * {@code partitions}: those its witnesses read (here, delete files added).
    */
-  BlindAppendEncoding(Set<ConcernStamps.Partition> partitions) {
-    super(partitions, PARTITION_BUCKETS);
+  BlindAppendEncoding(ConflictEncodings.Config config, Set<ConcernStamps.Partition> partitions) {
+    super(config, partitions);
   }
 
   @Override
@@ -87,8 +83,8 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
     if (landing.table().formatVersion() >= 3) {
       for (ManifestFile manifest : change.written) {
         if (manifest.content() == ManifestContent.DATA) {
-          witness.partition(
-              ConcernStamps.Partition.DELETES_ADDED, PartitionKey.bucket(manifest, buckets()));
+          witness.partition(ConcernStamps.Partition.DELETES_ADDED,
+              PartitionKey.bucket(manifest, hash(), buckets()));
         }
       }
     }
@@ -110,7 +106,12 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
 
   /** The partition buckets. */
   int buckets() {
-    return PARTITION_BUCKETS;
+    return layout().partitionBuckets();
+  }
+
+  /** The hash of its buckets. */
+  BucketHash hash() {
+    return layout().hash();
   }
 
   /**
@@ -133,7 +134,7 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
       }
     }
     for (ManifestFile manifest : change.written) {
-      int bucket = PartitionKey.bucket(manifest, buckets());
+      int bucket = PartitionKey.bucket(manifest, hash(), buckets());
       if (manifest.content() == ManifestContent.DELETES) {
         if (manifest.hasAddedFiles()) {
           stamps.stampPartition(ConcernStamps.Partition.DELETES_ADDED, bucket, version);

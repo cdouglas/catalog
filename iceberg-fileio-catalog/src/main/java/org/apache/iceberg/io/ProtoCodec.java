@@ -359,8 +359,12 @@ public class ProtoCodec {
   private static final int RENAME_VIEW_NEW_NAME = 5;
   private static final int RENAME_VIEW_NEW_NS_REMOVALS = 6;
 
-  // SetConflictEncoding field numbers
-  private static final int SET_CONFLICT_ENCODING_NAME = 1;
+  // SetConflictEncoding and ConflictEncoding (Checkpoint.conflict_encoding) field numbers
+  private static final int SET_CONFLICT_ENCODING_ENCODING = 1;
+  private static final int CONFLICT_ENCODING_NAME = 1;
+  private static final int CONFLICT_ENCODING_BUCKET_HASH = 2;
+  private static final int CONFLICT_ENCODING_REF_BUCKETS = 3;
+  private static final int CONFLICT_ENCODING_PARTITION_BUCKETS = 4;
 
   // SnapshotPaging and SetSnapshotPaging field numbers
   private static final int SNAPSHOT_PAGING_BLOCK = 1;
@@ -405,8 +409,9 @@ public class ProtoCodec {
       if (original.nextViewId() > 1) {
         writeVarint(out, CHECKPOINT_NEXT_VIEW_ID, original.nextViewId());
       }
-      if (original.conflictEncodingName() != null) {
-        writeString(out, CHECKPOINT_CONFLICT_ENCODING, original.conflictEncodingName());
+      if (original.conflictEncodingConfig() != null) {
+        writeLengthDelimited(out, CHECKPOINT_CONFLICT_ENCODING,
+            encodeConflictEncoding(original.conflictEncodingConfig()));
       }
       if (original.snapshotBlock() > 0) {
         writeLengthDelimited(out, CHECKPOINT_SNAPSHOT_PAGING,
@@ -543,7 +548,7 @@ public class ProtoCodec {
             builder.setNextViewId(readVarint(in));
             break;
           case CHECKPOINT_CONFLICT_ENCODING:
-            builder.setConflictEncoding(readString(in));
+            builder.setConflictEncoding(decodeConflictEncoding(readLengthDelimitedBytes(in)));
             break;
           case CHECKPOINT_SNAPSHOT_PAGING: {
             int[] paging = decodeSnapshotPaging(readLengthDelimitedBytes(in));
@@ -1450,7 +1455,8 @@ public class ProtoCodec {
       writeLengthDelimited(out, ACTION_RENAME_TABLE, inner.toByteArray());
     } else if (action instanceof SetConflictEncodingAction) {
       ByteArrayOutputStream inner = new BytesOut();
-      writeString(inner, SET_CONFLICT_ENCODING_NAME, ((SetConflictEncodingAction) action).name);
+      writeLengthDelimited(inner, SET_CONFLICT_ENCODING_ENCODING,
+          encodeConflictEncoding(((SetConflictEncodingAction) action).config));
       writeLengthDelimited(out, ACTION_SET_CONFLICT_ENCODING, inner.toByteArray());
     } else if (action instanceof SetSnapshotPagingAction) {
       SetSnapshotPagingAction a = (SetSnapshotPagingAction) action;
@@ -1501,6 +1507,51 @@ public class ProtoCodec {
       writeLengthDelimited(out, ACTION_RENAME_VIEW, inner.toByteArray());
     }
     return out.toByteArray();
+  }
+
+  /** A ConflictEncoding message: every field, zeros included. */
+  private static byte[] encodeConflictEncoding(ConflictEncodings.Config config)
+      throws IOException {
+    ByteArrayOutputStream out = new BytesOut();
+    writeString(out, CONFLICT_ENCODING_NAME, config.name());
+    writeVarint(out, CONFLICT_ENCODING_BUCKET_HASH, config.hash().number());
+    writeVarint(out, CONFLICT_ENCODING_REF_BUCKETS, config.refBuckets());
+    writeVarint(out, CONFLICT_ENCODING_PARTITION_BUCKETS, config.partitionBuckets());
+    return out.toByteArray();
+  }
+
+  /**
+   * A ConflictEncoding message's configuration.
+   *
+   * @throws IllegalStateException for a hash this build does not know: its buckets would differ
+   */
+  private static ConflictEncodings.Config decodeConflictEncoding(byte[] bytes)
+      throws IOException {
+    ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+    String name = "";
+    BucketHash hash = BucketHash.NONE;
+    int refBuckets = 0;
+    int partitionBuckets = 0;
+    while (in.available() > 0) {
+      int tag = readVarint(in);
+      switch (tag >>> 3) {
+        case CONFLICT_ENCODING_NAME:
+          name = readString(in);
+          break;
+        case CONFLICT_ENCODING_BUCKET_HASH:
+          hash = BucketHash.of(readVarint(in));
+          break;
+        case CONFLICT_ENCODING_REF_BUCKETS:
+          refBuckets = readVarint(in);
+          break;
+        case CONFLICT_ENCODING_PARTITION_BUCKETS:
+          partitionBuckets = readVarint(in);
+          break;
+        default:
+          skipField(in, tag & 0x7);
+      }
+    }
+    return new ConflictEncodings.Config(name, hash, refBuckets, partitionBuckets);
   }
 
   private static byte[] encodeSnapshotPaging(int block, int window) throws IOException {
@@ -2113,16 +2164,17 @@ public class ProtoCodec {
   private static SetConflictEncodingAction decodeSetConflictEncoding(byte[] bytes)
       throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    String name = "";
+    // none: an encoding of no name, which no build knows
+    ConflictEncodings.Config config = new ConflictEncodings.Config("", BucketHash.NONE, 0, 0);
     while (in.available() > 0) {
       int tag = readVarint(in);
-      if (tag >>> 3 == SET_CONFLICT_ENCODING_NAME) {
-        name = readString(in);
+      if (tag >>> 3 == SET_CONFLICT_ENCODING_ENCODING) {
+        config = decodeConflictEncoding(readLengthDelimitedBytes(in));
       } else {
         skipField(in, tag & 0x7);
       }
     }
-    return new SetConflictEncodingAction(name);
+    return new SetConflictEncodingAction(config);
   }
 
   private static RenameTableAction decodeRenameTable(byte[] bytes) throws IOException {
@@ -4137,16 +4189,23 @@ public class ProtoCodec {
   }
 
   /**
-   * Sets the catalog's conflict encoding ({@link ConflictEncoding}): the first record of a catalog
-   * carries it, which replay judges every later table action by. It applies only to a catalog that
-   * has no encoding and has never had a table, so a record that lost a race to a table action is
-   * never judged under another encoding later (S2).
+   * Sets the catalog's conflict encoding ({@link ConflictEncoding}) and how it buckets refs and
+   * partitions ({@link ConflictEncodings.Config}): the first record of a catalog carries it, which
+   * replay judges every later table action by. It applies only to a catalog that has no encoding
+   * and has never had a table, so a record that lost a race to a table action is never judged
+   * under another encoding later (S2), and only to a configuration of its encoding ({@link
+   * ConflictEncodings#malformed}).
    */
   public static class SetConflictEncodingAction implements Action {
-    final String name;
+    final ConflictEncodings.Config config;
 
+    /** Sets the encoding {@code name}, bucketing by the catalog properties' defaults. */
     public SetConflictEncodingAction(String name) {
-      this.name = name;
+      this(ConflictEncodings.defaults(name));
+    }
+
+    SetConflictEncodingAction(ConflictEncodings.Config config) {
+      this.config = config;
     }
 
     @Override
@@ -4155,19 +4214,20 @@ public class ProtoCodec {
         return false;
       }
       // Fails the read for an encoding this build does not know: its replay would differ.
-      ConflictEncodings.byName(name);
-      return true;
+      ConflictEncodings.checkKnown(config.name());
+      return ConflictEncodings.malformed(config) == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return builder.conflictEncodingName() != null ? "encoding: already set"
+      return ConflictEncodings.malformed(config) != null ? "encoding: malformed"
+          : builder.conflictEncodingName() != null ? "encoding: already set"
           : builder.nextTableId() != 1 ? "encoding: the catalog has had tables" : null;
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
-      builder.setConflictEncoding(name);
+      builder.setConflictEncoding(config);
     }
   }
 

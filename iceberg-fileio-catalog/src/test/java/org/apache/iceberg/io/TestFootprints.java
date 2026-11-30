@@ -61,6 +61,8 @@ class TestFootprints {
 
   private static final int BUCKETS = 64;
 
+  private static final BucketHash HASH = BucketHash.MURMUR3_X86_32;
+
   private static ByteBuffer cat(int value) {
     return Conversions.toByteBuffer(Types.IntegerType.get(), value);
   }
@@ -191,20 +193,63 @@ class TestFootprints {
             .withRecordCount(1)
             .withPartitionPath("cat=5")
             .build();
-    int bucket = PartitionKey.bucket(Footprint.Partition.of(BY_CAT, file.partition()), BUCKETS);
+    int bucket =
+        PartitionKey.bucket(Footprint.Partition.of(BY_CAT, file.partition()), HASH, BUCKETS);
     assertThat(bucket).isNotEqualTo(PartitionKey.ALL);
-    assertThat(PartitionKey.bucket(data(0, 5, 5, false), BUCKETS)).isEqualTo(bucket);
-    assertThat(PartitionKey.buckets(filter(Expressions.equal("cat", 5)), table, BUCKETS))
+    assertThat(PartitionKey.bucket(data(0, 5, 5, false), HASH, BUCKETS)).isEqualTo(bucket);
+    assertThat(PartitionKey.buckets(filter(Expressions.equal("cat", 5)), table, HASH, BUCKETS))
         .containsExactly(bucket);
-    assertThat(PartitionKey.bucket(data(0, 5, 6, false), BUCKETS)).isEqualTo(PartitionKey.ALL);
-    assertThat(PartitionKey.buckets(filter(Expressions.greaterThan("cat", 5)), table, BUCKETS))
+    assertThat(PartitionKey.bucket(data(0, 5, 6, false), HASH, BUCKETS))
+        .isEqualTo(PartitionKey.ALL);
+    assertThat(PartitionKey.buckets(
+            filter(Expressions.greaterThan("cat", 5)), table, HASH, BUCKETS))
         .containsExactly(PartitionKey.ALL);
-    assertThat(PartitionKey.buckets(Footprint.Scope.EVERYTHING, table, BUCKETS))
+    assertThat(PartitionKey.buckets(Footprint.Scope.EVERYTHING, table, HASH, BUCKETS))
         .containsExactly(PartitionKey.ALL);
-    assertThat(PartitionKey.buckets(Footprint.Scope.partitions(List.of()), table, BUCKETS))
+    assertThat(PartitionKey.buckets(Footprint.Scope.partitions(List.of()), table, HASH, BUCKETS))
         .isEmpty();
-    assertThat(PartitionKey.buckets(partitions(0, (ByteBuffer) null), table, BUCKETS))
+    assertThat(PartitionKey.buckets(partitions(0, (ByteBuffer) null), table, HASH, BUCKETS))
         .containsExactly(PartitionKey.ALL);
+  }
+
+  /**
+   * A partition's bucket is Iceberg's bucket hash (Murmur3 x86 32-bit, seed 0) of its spec id (4
+   * bytes, little-endian) and each value's single-value serialization after its length (4 bytes,
+   * little-endian), whether from a footprint's partition or a manifest's summaries; an
+   * unpartitioned spec's data files hash its id alone, and its delete files, every partition's,
+   * are in every bucket. The vectors are an independent implementation's.
+   */
+  @Test
+  void aPartitionsBucketHashesItsSpecAndValues() {
+    // spec 0, cat = 5: 00000000 04000000 05000000
+    assertThat(PartitionKey.bucket(new Footprint.Partition(0, List.of(cat(5))), HASH, BUCKETS))
+        .isEqualTo((-1654173487 & Integer.MAX_VALUE) % BUCKETS)
+        .isEqualTo(17);
+    assertThat(PartitionKey.bucket(data(0, 5, 5, false), HASH, BUCKETS)).isEqualTo(17);
+    // spec 1, (2, "x"): 01000000 04000000 02000000 01000000 78
+    ByteBuffer x = Conversions.toByteBuffer(Types.StringType.get(), "x");
+    Footprint.Partition two = new Footprint.Partition(1, List.of(cat(2), x));
+    assertThat(PartitionKey.bucket(two, HASH, BUCKETS)).isEqualTo(18);
+    ManifestFile twoFields = new ProtoCodec.DecodedManifestFile(
+        "/m-2-x.avro", 6_144L, 1, 0, 1L, 1L, 1L, 1, 0, 0, 1L, 0L, 0L,
+        List.of(new GenericPartitionFieldSummary(false, false, cat(2), cat(2)),
+            new GenericPartitionFieldSummary(false, false, x, x)), null, null);
+    assertThat(PartitionKey.bucket(twoFields, HASH, BUCKETS)).isEqualTo(18);
+    // an unpartitioned spec 3's data files: 03000000
+    ManifestFile unpartitioned = new ProtoCodec.DecodedManifestFile(
+        "/m-u.avro", 6_144L, 3, 0, 1L, 1L, 1L, 1, 0, 0, 1L, 0L, 0L, List.of(), null, null);
+    assertThat(PartitionKey.bucket(unpartitioned, HASH, BUCKETS)).isEqualTo(49);
+    assertThat(PartitionKey.bucket(new Footprint.Partition(3, List.of()), HASH, BUCKETS))
+        .isEqualTo(49);
+    ManifestFile globalDeletes = new ProtoCodec.DecodedManifestFile(
+        "/m-d.avro", 6_144L, 3, 1, 1L, 1L, 1L, 1, 0, 0, 1L, 0L, 0L, List.of(), null, null);
+    assertThat(PartitionKey.bucket(globalDeletes, HASH, BUCKETS)).isEqualTo(PartitionKey.ALL);
+    // a value read from its position on is hashed from there; the buffer is left as it was
+    ByteBuffer shifted = ByteBuffer.allocate(8).putInt(7).putInt(Integer.reverseBytes(5));
+    shifted.position(4);
+    assertThat(PartitionKey.bucket(new Footprint.Partition(0, List.of(shifted)), HASH, BUCKETS))
+        .isEqualTo(17);
+    assertThat(shifted.position()).isEqualTo(4);
   }
 
   /** Manifest-window reads a scope against a manifest's partition summaries. */

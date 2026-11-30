@@ -702,7 +702,8 @@ public final class CheckpointRoundTrip {
                                 sealed.block, sealed.version, hex(ByteBuffer.wrap(sealed.digest)),
                                 hex(ByteBuffer.wrap(sealed.merkleRoot)), sealed.leaves,
                                 java.util.Arrays.toString(sealed.liveIds)))));
-    items.put("conflict encoding", String.valueOf(file.conflictEncodingName()));
+    // the encoding, its hash and its bucket counts
+    items.put("conflict encoding", String.valueOf(file.conflictEncodingConfig()));
     EncodingState.Codec codec = file.conflictEncoding().stateCodec();
     file.conflictStates()
         .forEach(

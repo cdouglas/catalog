@@ -953,8 +953,10 @@ public class FormatExplorerFixtures {
           ProtoCodec.encodeTransaction(new ProtoCodec.Transaction(txn(seq),
               List.of(new ProtoCodec.SetConflictEncodingAction("manifest-window")))),
           "SetConflictEncoding: the catalog's first record fixes how replay judges a table update "
-              + "on a version other than the one its writer read. manifest-window merges one "
-              + "where Iceberg's retry would commit it the same.");
+              + "on a version other than the one its writer read, and how it buckets refs and "
+              + "partitions: Iceberg's bucket hash (MURMUR3_X86_32), 16 ref buckets, and no "
+              + "partition buckets, which manifest-window does not keep. manifest-window merges "
+              + "one where Iceberg's retry would commit it the same.");
       log.append(txn(seq + 1), mut -> mut.createNamespace(WAREHOUSE), null);
       log.append(txn(seq + 2),
           mut -> mut.createTableInline(clicks, metadata, InlineMetadataCodecs.TAG_JSON_GZIP), null);

@@ -41,7 +41,7 @@ final class LamportMinusPropertiesEncoding extends ConcernEncoding {
   private LamportMinusPropertiesEncoding() {
     // no ref or partition stamps: no witness of its reads one
     super(new ConcernStamps.Layout(new int[] {REST}, EnumSet.noneOf(ConcernStamps.Ref.class), 0,
-        EnumSet.noneOf(ConcernStamps.Partition.class), 0));
+        EnumSet.noneOf(ConcernStamps.Partition.class), 0, BucketHash.NONE));
   }
 
   @Override

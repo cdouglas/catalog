@@ -114,17 +114,20 @@ public final class CatalogLog {
 
   /**
    * Creates the catalog's log, holding no namespaces or tables and judging table updates by
-   * {@code conflictEncoding} ({@link ConflictEncoding}), unless it exists.
+   * {@code conflictEncoding} ({@link ConflictEncoding}), bucketing by the catalog properties'
+   * defaults, unless it exists.
    */
   public void bootstrap(String conflictEncoding) {
-    bootstrap(conflictEncoding, 0, 0);
+    bootstrap(ConflictEncodings.defaults(conflictEncoding), 0, 0);
   }
 
   /**
-   * As {@link #bootstrap(String)}, paging its inline tables' snapshots in blocks of {@code
-   * snapshotBlock} sequence numbers sealed {@code snapshotWindow} behind a table's last (0: none).
+   * Creates the catalog's log, unless it exists, judging table updates by {@code conflictEncoding}
+   * with its buckets, and paging its inline tables' snapshots in blocks of {@code snapshotBlock}
+   * sequence numbers sealed {@code snapshotWindow} behind a table's last (0: none).
    */
-  public void bootstrap(String conflictEncoding, int snapshotBlock, int snapshotWindow) {
+  void bootstrap(ConflictEncodings.Config conflictEncoding, int snapshotBlock,
+      int snapshotWindow) {
     List<ProtoCodec.Action> actions = new java.util.ArrayList<>();
     actions.add(new ProtoCodec.SetConflictEncodingAction(conflictEncoding));
     if (snapshotBlock > 0) {

@@ -26,9 +26,10 @@ import org.apache.iceberg.ManifestFile;
  * retry would check ({@link Footprint.Kind#VALIDATED}: an overwrite, a row delta, a rewrite, a
  * delete, a dynamic partition overwrite) depends on no version of its branch, only on its checks.
  * Each check is that no commit since added data files, added delete files, or removed data files in
- * a scope; the encoding keeps, for each of 64 partition buckets (a partition's spec and values
- * hashed), the version at which each of those last happened there, and admits the record if none
- * did, in the buckets each check's scope covers, since its writer read the table:
+ * a scope; the encoding keeps, for each of the catalog's partition buckets (64 by default; a
+ * partition's spec and values hashed, {@link BucketHash}), the version at which each of those last
+ * happened there, and admits the record if none did, in the buckets each check's scope covers,
+ * since its writer read the table:
  *
  * <ul>
  *   <li>every bucket, for a scope of every file;
@@ -54,10 +55,9 @@ final class PartitionVectorEncoding extends BlindAppendEncoding {
 
   static final String NAME = "partition-vector";
 
-  static final PartitionVectorEncoding INSTANCE = new PartitionVectorEncoding();
-
-  private PartitionVectorEncoding() {
-    super(java.util.EnumSet.allOf(ConcernStamps.Partition.class));
+  /** The encoding of {@code config}. */
+  PartitionVectorEncoding(ConflictEncodings.Config config) {
+    super(config, java.util.EnumSet.allOf(ConcernStamps.Partition.class));
   }
 
   @Override
@@ -73,7 +73,7 @@ final class PartitionVectorEncoding extends BlindAppendEncoding {
     Witness witness = guards(base, change).concern(TableChange.Concern.SCHEMA);
     for (Footprint.Check check : change.checks) {
       ConcernStamps.Partition kind = kind(check.kind);
-      for (int bucket : PartitionKey.buckets(check.scope, landing.table(), buckets())) {
+      for (int bucket : PartitionKey.buckets(check.scope, landing.table(), hash(), buckets())) {
         witness.partition(kind, bucket);
       }
     }
@@ -81,8 +81,8 @@ final class PartitionVectorEncoding extends BlindAppendEncoding {
       for (ManifestFile manifest : change.written) {
         if (manifest.content() == ManifestContent.DATA
             && (manifest.hasAddedFiles() || manifest.hasDeletedFiles())) {
-          witness.partition(
-              ConcernStamps.Partition.DELETES_ADDED, PartitionKey.bucket(manifest, buckets()));
+          witness.partition(ConcernStamps.Partition.DELETES_ADDED,
+              PartitionKey.bucket(manifest, hash(), buckets()));
         }
       }
     }

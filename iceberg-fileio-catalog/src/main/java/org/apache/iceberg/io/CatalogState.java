@@ -94,7 +94,7 @@ public class CatalogState {
 
   // The catalog's conflict encoding, null until its first record sets one (then Lamport), and
   // the encoding's state of each table that has one: tblId -> state.
-  private final String conflictEncoding;
+  private final ConflictEncodings.Config conflictEncoding;
   // Snapshot paging (SetSnapshotPaging): block 0 pages nothing
   private final int snapshotBlock;
   private final int snapshotWindow;
@@ -614,6 +614,14 @@ public class CatalogState {
    * judges by the Lamport clock ({@link ConflictEncoding}).
    */
   public String conflictEncodingName() {
+    return conflictEncoding != null ? conflictEncoding.name() : null;
+  }
+
+  /**
+   * The catalog's conflict encoding as its first record named it, with its buckets; null if no
+   * record has set one.
+   */
+  ConflictEncodings.Config conflictEncodingConfig() {
     return conflictEncoding;
   }
 
@@ -632,7 +640,8 @@ public class CatalogState {
 
   /** The catalog's conflict encoding. */
   ConflictEncoding<Object> conflictEncoding() {
-    return ConflictEncodings.byName(conflictEncoding != null ? conflictEncoding : LamportEncoding.NAME);
+    return ConflictEncodings.of(
+        conflictEncoding != null ? conflictEncoding : ConflictEncodings.LAMPORT);
   }
 
   /** The encoding's state of each table that has one, for checkpoint encoding. */
@@ -801,7 +810,7 @@ public class CatalogState {
     private final SharedMap<Integer, java.util.SortedMap<Long, SnapshotPages.SealedBlock>>
         sealedBlocks = new SharedMap<>();
     private final List<DroppedPage> droppedPages = new ArrayList<>();
-    private String conflictEncoding;
+    private ConflictEncodings.Config conflictEncoding;
     private int snapshotBlock;
     private int snapshotWindow;
     // A table's encoding state: shared with the state this builder continues until the encoding
@@ -1686,20 +1695,24 @@ public class CatalogState {
       return snapshotWindow;
     }
 
-    /** Sets the catalog's conflict encoding ({@link CatalogState#conflictEncodingName}). */
-    public Builder setConflictEncoding(String name) {
-      this.conflictEncoding = name;
+    /** Sets the catalog's conflict encoding ({@link CatalogState#conflictEncodingConfig}). */
+    Builder setConflictEncoding(ConflictEncodings.Config config) {
+      this.conflictEncoding = config;
       return this;
     }
 
     public String conflictEncodingName() {
+      return conflictEncoding != null ? conflictEncoding.name() : null;
+    }
+
+    ConflictEncodings.Config conflictEncodingConfig() {
       return conflictEncoding;
     }
 
     /** The catalog's conflict encoding: the one its records set, else the Lamport clock. */
     ConflictEncoding<Object> conflictEncoding() {
-      return ConflictEncodings.byName(
-          conflictEncoding != null ? conflictEncoding : LamportEncoding.NAME);
+      return ConflictEncodings.of(
+          conflictEncoding != null ? conflictEncoding : ConflictEncodings.LAMPORT);
     }
 
     /**

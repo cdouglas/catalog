@@ -15,8 +15,8 @@ none of them. `TestIcebergCoreIssues` asserts each is absent; on stock Iceberg
 1.12.0 C2-C36 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
-Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D26, D29, D31, D32, T1, T2,
-T4, T5, T7, T8, U2, U3, U7, U8, U9
+Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D26, D29, D30, D31,
+D32, T1, T2, T4, T5, T7, T8, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -408,34 +408,6 @@ bytes against 161; a replace's record of 29 against 145).
 
 **Trigger to revisit:** checkpoint bytes of a pointer catalog with many tables
 or views mattering in a measured workload.
-
-### D30. Conflict buckets are Java's hash codes
-
-The conflict encodings bucket refs and partitions with Java's own hashes
-(SPEC.md "Conflict Encodings"). A ref's bucket of 16 is
-`floorMod(String.hashCode(name), 16)`, over the name's UTF-16 code units
-(`ConcernStamps.bucket`). A partition's bucket of 64 folds `h = 31·h + b` from
-`Integer.hashCode(spec_id)` over each value's `ByteBuffer.hashCode`, itself
-`b = 31·b + byte` from the last byte to the first, bytes signed
-(`PartitionKey.bucket`). A bucket decides whether a record is admitted, so
-every implementation of replay must compute these bit for bit (S1): a port
-(to Rust, say) must transcode a ref's name to UTF-16 and reproduce
-`ByteBuffer`'s order and sign. The format's other hashes are standard: CRC32
-(`manifest_prefix_digest`), CRC32C (frame trailers), SHA-256 (committed-set
-and snapshot pages).
-
-The proposal: Iceberg's own bucket hash, Murmur3 x86 32-bit with seed 0 (the
-table spec's Appendix B; `BucketUtil`, and iceberg-rust's bucket transform).
-A ref's bucket is `(murmur3(utf8(name)) & 0x7fffffff) % 16`, which is Iceberg's
-`bucket[16]` of the name as a string. A partition's bucket is the same over
-the spec id (4 bytes, little-endian) followed by each value's single-value
-serialization, each prefixed by its length. The catalog's first record would
-name the hash and the bucket counts next to the encoding (`SetConflictEncoding`,
-about 6 bytes once), so a reader takes them from the log rather than from its
-code, and a later hash is a new name. Stamps' sizes are unchanged; only which
-refs and partitions share a bucket changes.
-
-**Trigger to revisit:** a second implementation of replay.
 
 ### D8. Typed-protobuf encoding for Iceberg structural types (skip JSON serde)
 
