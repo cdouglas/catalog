@@ -54,7 +54,7 @@
 # (rounded up), named <job>.<k> (logs <job>.<k>.log): a round takes its longest shard's time, not
 # its longest job's (p15-r1's azure job: 13.6 h on one core). The default, from p16g-r0's times
 # (43 JVMs on a host loaded to ~100), brings each to about an hour and a quarter: azure=12 race=6
-# rebase=8 faultA2=6 mw=4 faultB2=4 diff=4 faultA1=3 faultB1=2 proto=2 contract=2, 53 JVMs (an
+# rebase=11 faultA2=6 mw=4 faultB2=4 diff=6 faultA1=3 faultB1=2 proto=2 contract=2, 58 JVMs (an
 # unsharded job there, proto or contract, took twice its p15-r1 time). jqwik sizes generation by
 # a property's tries, so a
 # shard's (at least a calibration's, for every job) are what a shrink or a replay of its seed
