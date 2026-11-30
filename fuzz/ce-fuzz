@@ -44,7 +44,7 @@
 #              300,000 ran in 1,334 s)
 #   rebase     TestRebaseProperties, 3,000 each but two, ten times the first failing try of a
 #              mutant only it catches: aMergedAppendAfterAnUpgradeIsWhatItsRetryWouldCommit (#3)
-#              6,000 (phase4.sh's noparentlist, 498) and
+#              7,000 (phase4.sh's noparentlist, 674) and
 #              aCommitRacingItsGuardsIsWhatItsRetryWouldCommit (#6) 20,000 (phase4.sh's opaqueok,
 #              1,641; phase3.sh's blindnoreset, 1,741) (REBASE_TRIES: each in turn)
 #   contract   the ConflictEncodingContract subclasses, 2,000 each
@@ -264,7 +264,7 @@ setup() {
     azure) tries $2/intentlog-fileio/src/test/java/org/intentlog/fileio/TestSegmentedCommitProtocol.java 1000000 ;;
     rebase)
       # shellcheck disable=SC2206
-      local r=(${REBASE_TRIES:-3000 3000 6000 3000 3000 20000 3000 3000 3000 3000 3000 3000})
+      local r=(${REBASE_TRIES:-3000 3000 7000 3000 3000 20000 3000 3000 3000 3000 3000 3000})
       [ ${#r[@]} = 1 ] && r=(each "${r[0]}")
       tries $2/$T/TestRebaseProperties.java "${r[@]}" ;;
     contract) tries $2/$T/ConflictEncodingContract.java each 2000 ;;
