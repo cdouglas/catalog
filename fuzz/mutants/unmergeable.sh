@@ -19,9 +19,19 @@
 # each): listfile at 44-223, stagedmoved 6-177, removednothead 2-158; moresnapshots not caught at
 # 300, hence 2,000 for the transaction property. The contracts' steering seldom fires: their
 # records are rejected as "merge:" in about one try of 300.
-MUTANTS="moresnapshots listfile stagedmoved removednothead"
+#
+# Beside them, the reset that keeps a fresh history from the merge (freshadvance): a parentless
+# snapshot moved onto a ref the table has where it lands is a reset there (TableChange; Bug 73
+# (replace merged as append)), commit once. A replace's record restates its schema, spec and sort
+# order (Bug 81 (replace merged over schema change)), commit once by those, so the fuzzers'
+# replaces never need the reset; a record that does not restate them, Bug 73's hand-made one
+# (TestCatalogRegressions' ReplaceIsNotAnAppend), does: without the reset it merges as an append.
+# Without it TestConflictMatrix's first append to main racing another's merges too (as its retry
+# would commit it, but the matrix says it conflicts). Locally (2026-11-30): ReplaceIsNotAnAppend
+# fails under each of its five encodings, and the matrix's row.
+MUTANTS="moresnapshots listfile stagedmoved removednothead freshadvance"
 EQUIVALENT=""
-ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestConcernVectorEncoding
+ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestConcernVectorEncoding,TestConflictMatrix,TestCatalogRegressions
 
 prepare() {
   # anAdmittedTransactionIsWhatItsRetryWouldCommit (#10) is the one property that reaches
@@ -42,5 +52,7 @@ mutant() { # name main-dir test-dir
     stagedmoved) mutate $M/Landing.java "      if (!chained.contains(add.snapshotId)) {" "      if (false) {" ;;
     # a manifest it removes need not be in its branch's head
     removednothead) mutate $M/Landing.java "            if (headList.stream().noneMatch(path -> path.endsWith(suffix))) {" "            if (false) {" ;;
+    # a ref the table has, moved to a snapshot that starts a fresh history, is an advance
+    freshadvance) mutate $M/TableChange.java "        boolean fresh = current != null && startsAfresh(ref.snapshotId, added, parents);" "        boolean fresh = false;" ;;
   esac
 }
