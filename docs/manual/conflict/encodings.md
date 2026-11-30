@@ -91,7 +91,9 @@ commits only once (a schema or spec update, a ref reset or retention change).
 
 ## `lamport-minus-properties`
 
-**The pieces:** two concerns, a table's properties and everything else.
+**The pieces:** one concern, everything but a table's properties. A record that touches
+properties reads the version, so no witness reads when properties last changed, and the encoding
+keeps no stamp of it.
 
 **What a record reads:** a record that touches properties reads the version, as under `lamport`.
 Any other record reads "everything else", so it lands after changes to properties alone:
@@ -101,8 +103,8 @@ Any other record reads "everything else", so it lands after changes to propertie
 `append` under `lamport-minus-properties`, after a property set: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props other
-concerns          ●     ○
+                  other
+concerns          ○
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
@@ -118,8 +120,8 @@ branch:
 `append` under `lamport-minus-properties`, after an append to branch `b` in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props other
-concerns          ·     ✗
+                  other
+concerns          ✗
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✗ rejected: concern: other than properties
@@ -131,7 +133,7 @@ It is the smallest separation, for measuring what one concern buys.
 
 ## `concern-vector`
 
-**The pieces:** seven concerns, and a table's refs, hashed by name into 16 buckets. Each bucket
+**The pieces:** six concerns, and a table's refs, hashed by name into 16 buckets. Each bucket
 has three stamps, one per kind of change to a ref in it:
 
 | Stamp | Moves when |
@@ -143,13 +145,16 @@ has three stamps, one per kind of change to a ref in it:
 **What a record reads** (the full list is in [What each record reads](README.md#what-each-record-reads)):
 
 - a data commit reads the table, the schema, the specs and snapshot removal, and `ADVANCE`,
-  `RESET` and `DROP` of each branch it advances. It does not read properties, statistics, sort
-  orders or other refs;
+  `RESET` and `DROP` of each branch it advances. It does not read properties, sort orders or
+  other refs;
 - a property change reads properties; a sort-order change reads sort orders and the schema;
 - an expiry reads the table, the schema, the specs, snapshot removal, and `RESET` of every ref
   bucket: it lands after commits that only add snapshots, and removes what it chose on the table
   it read;
-- a read witness reads the schema and `ADVANCE` and `RESET` of each ref it read.
+- a read witness reads the schema and `ADVANCE` and `RESET` of each ref it read;
+- a statistics change reads the version, as does any record that changes something the
+  encoding does not separate, so no witness reads statistics and the encoding keeps no stamp of
+  them.
 
 So an append to main lands after an append to another branch:
 
@@ -158,15 +163,15 @@ So an append to main lands after an append to another branch:
 `append` under `concern-vector`, after an append to branch `b` in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ··●······○······
-  RESET           ·········○······
-  DROP            ·········○······
-                  main 9, b 2
+  ADVANCE         ○··●············
+  RESET           ○···············
+  DROP            ○···············
+                  main 0, b 3
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
@@ -181,15 +186,15 @@ but not after another append to main, which advanced main's bucket:
 `append` under `concern-vector`, after an append to main in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ·········✗······
-  RESET           ·········○······
-  DROP            ·········○······
-                  main 9, b 2
+  ADVANCE         ✗···············
+  RESET           ○···············
+  DROP            ○···············
+                  main 0, b 3
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✗ rejected: ref: advanced
@@ -202,8 +207,8 @@ A column rename fails the append too, since a data commit reads the schema.
 ## `blind-append`
 
 **The pieces:** `concern-vector`'s, and a table's partitions, hashed by spec and values into 64
-buckets. Each bucket has three stamps, for the files a commit's manifests changed there:
-`DELETES_ADDED`, `DATA_ADDED`, `DATA_REMOVED`. Every commit stamps them, on any branch.
+buckets. Each bucket has one stamp, `DELETES_ADDED`: the version at which a commit, on any
+branch, last added delete files there.
 
 **What a record reads:** a blind commit, one whose every new snapshot's producer checks nothing
 on retry (an append), reads no version of its branch. It reads only what would make its retry
@@ -218,22 +223,20 @@ may apply to them. So concurrent appends to one branch all land, each merged ont
 `append` under `blind-append`, after an append to main in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ·      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ·      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ·········●······
-  RESET           ·········○······
+  ADVANCE         ●···············
+  RESET           ○···············
   DROP            ················
-                  main 9, b 2
+                  main 0, b 3
 
                   0         1         2         3         4         5         6
 partition bucket  0123456789012345678901234567890123456789012345678901234567890123
   DELETES_ADDED   ································································
-  DATA_ADDED      ·········●······················································
-  DATA_REMOVED    ································································
-                  books 9, music 4, poetry 44
+                  books 58, music 2, poetry 23
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
@@ -241,17 +244,19 @@ partition bucket  01234567890123456789012345678901234567890123456789012345678901
 
 <!-- end generated -->
 
-The other append advanced main (bucket 9) and added data files in `books` (partition bucket 9).
-The record reads neither. Its snapshot takes the other's as its parent where it lands, as
-Iceberg's retry would commit it. A blind commit reads no schema either, so it lands after a
-column rename, as Iceberg's retry would.
+The other append advanced main (bucket 0), which the record does not read, and added data files
+in `books`, of which `blind-append` keeps no stamp: none of its witnesses reads one. Its
+snapshot takes the other's as its parent where it lands, as Iceberg's retry would commit it. A
+blind commit reads no schema either, so it lands after a column rename, as Iceberg's retry
+would.
 
 Any other record is judged as under `concern-vector`: the `overwrite` of `books` still fails after
 an append to main in `music` (`ref: advanced`, in the second table above).
 
 ## `partition-vector`
 
-**The pieces:** `blind-append`'s.
+**The pieces:** `blind-append`'s, and two more stamps in each partition bucket, for the data
+files a commit's manifests changed there: `DATA_ADDED` and `DATA_REMOVED`.
 
 **What a record reads:** a validated commit, one whose producers say what their retry would check
 (an overwrite, a delete, a row delta, a rewrite, a dynamic overwrite), reads no version of its
@@ -272,22 +277,22 @@ files removed in `books`'s bucket, lands after an append in `music`:
 `overwrite` under `partition-vector`, after an append to main in `music`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ·········●······
-  RESET           ·········○······
+  ADVANCE         ●···············
+  RESET           ○···············
   DROP            ················
-                  main 9, b 2
+                  main 0, b 3
 
                   0         1         2         3         4         5         6
 partition bucket  0123456789012345678901234567890123456789012345678901234567890123
-  DELETES_ADDED   ·········○······················································
-  DATA_ADDED      ····●····○······················································
-  DATA_REMOVED    ·········○······················································
-                  books 9, music 4, poetry 44
+  DELETES_ADDED   ··························································○·····
+  DATA_ADDED      ··●·······················································○·····
+  DATA_REMOVED    ··························································○·····
+                  books 58, music 2, poetry 23
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
@@ -302,22 +307,22 @@ and fails after one in `books`, a real conflict, which Iceberg's retry would fai
 `overwrite` under `partition-vector`, after an append to main in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ·········●······
-  RESET           ·········○······
+  ADVANCE         ●···············
+  RESET           ○···············
   DROP            ················
-                  main 9, b 2
+                  main 0, b 3
 
                   0         1         2         3         4         5         6
 partition bucket  0123456789012345678901234567890123456789012345678901234567890123
-  DELETES_ADDED   ·········○······················································
-  DATA_ADDED      ·········✗······················································
-  DATA_REMOVED    ·········○······················································
-                  books 9, music 4, poetry 44
+  DELETES_ADDED   ··························································○·····
+  DATA_ADDED      ··························································✗·····
+  DATA_REMOVED    ··························································○·····
+                  books 58, music 2, poetry 23
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✗ rejected: partition: data files added
@@ -333,22 +338,22 @@ Two limits show in the tables above. A range filter names no partitions, so the
 `range-overwrite` under `partition-vector`, after an append to main in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ·········●······
-  RESET           ·········○······
+  ADVANCE         ●···············
+  RESET           ○···············
   DROP            ················
-                  main 9, b 2
+                  main 0, b 3
 
                   0         1         2         3         4         5         6
 partition bucket  0123456789012345678901234567890123456789012345678901234567890123
   DELETES_ADDED   ○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○
-  DATA_ADDED      ○○○○○○○○○✗○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○
+  DATA_ADDED      ○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○✗○○○○○
   DATA_REMOVED    ○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○○
-                  books 9, music 4, poetry 44
+                  books 58, music 2, poetry 23
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✗ rejected: partition: data files added (any)
@@ -379,15 +384,15 @@ commit since wrote in its range:
 `range-overwrite` under `manifest-window`, after an append to main in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ·········●······
-  RESET           ·········○······
+  ADVANCE         ●···············
+  RESET           ○···············
   DROP            ················
-                  main 9, b 2
+                  main 0, b 3
 
 window            ○  its checks pass on the manifests written since its parent
 
@@ -404,15 +409,15 @@ and fails one where a commit did:
 `range-overwrite` under `manifest-window`, after an append to main in `music`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ·········●······
-  RESET           ·········○······
+  ADVANCE         ●···············
+  RESET           ○···············
   DROP            ················
-                  main 9, b 2
+                  main 0, b 3
 
 window            ✗  data files added in its checks' scope
 

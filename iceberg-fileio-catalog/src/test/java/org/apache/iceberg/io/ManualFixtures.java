@@ -652,82 +652,176 @@ class ManualFixtures {
   // The conflict encodings' stamps
   // ============================================================
 
-  /** The number of stamps of each kind an encoding's state holds, from its codec. */
+  /**
+   * The stamps an encoding's state keeps, in the order its codec writes them, from its layout
+   * ({@link ConcernStamps.Layout}) and checked against its codec.
+   */
   static final class Dimensions {
-    final int concerns;
+    /** The kept concerns, by {@link TableChange.Concern} index, in slot order. */
+    final List<Integer> concerns = new ArrayList<>();
+    /** The kept kinds of change to a ref, in slot order. */
+    final List<ConcernStamps.Ref> refs = new ArrayList<>();
+    /** The kept kinds of change to a partition's files, in slot order. */
+    final List<ConcernStamps.Partition> partitions = new ArrayList<>();
     final int refBuckets;
     final int partitionBuckets;
+    private final ConcernEncoding encoding;
 
-    Dimensions(String encoding) {
-      EncodingState.Codec codec = ConflictEncodings.byName(encoding).stateCodec();
-      EncodingState empty = codec.empty();
-      if (!(empty instanceof ConcernStamps)) {
-        concerns = 0;
+    Dimensions(String name) {
+      Object made = ConflictEncodings.byName(name);
+      if (!(made instanceof ConcernEncoding)) {
+        encoding = null;
         refBuckets = 0;
         partitionBuckets = 0;
         return;
       }
-      ConcernStamps stamps = (ConcernStamps) empty;
-      stamps.stampAll(1);
-      byte[] bytes = codec.encode(stamps);
-      int total = bytes.length / 2; // each stamp of 1: tag 0x08, then 0x01
-      refBuckets = stamps.refBuckets();
-      partitionBuckets = stamps.partitionBuckets();
-      concerns = total - ConcernStamps.Ref.values().length * refBuckets
-          - ConcernStamps.Partition.values().length * partitionBuckets;
+      encoding = (ConcernEncoding) made;
+      ConcernStamps.Layout layout = encoding.layout();
+      for (int c = 0; c < TableChange.Concern.values().length; c++) {
+        if (layout.keepsConcern(c)) {
+          concerns.add(c);
+        }
+      }
+      for (ConcernStamps.Ref kind : ConcernStamps.Ref.values()) {
+        if (layout.keepsRef(kind)) {
+          refs.add(kind);
+        }
+      }
+      for (ConcernStamps.Partition kind : ConcernStamps.Partition.values()) {
+        if (layout.keepsPartition(kind)) {
+          partitions.add(kind);
+        }
+      }
+      refBuckets = layout.refBuckets();
+      partitionBuckets = layout.partitionBuckets();
+      EncodingState.Codec codec = encoding.stateCodec();
+      ConcernStamps all = (ConcernStamps) codec.empty();
+      all.stampAll(1);
+      if (total() != layout.size() || stampValues(codec.encode(all)).size() != total()) {
+        throw new IllegalStateException("The manual's layout of " + name + " is not its codec's");
+      }
+      for (int slot = 0; slot < concerns.size(); slot++) {
+        ConcernStamps one = (ConcernStamps) codec.empty();
+        one.stampConcern(concerns.get(slot), 1);
+        if (stampValues(codec.encode(one)).get(slot) != 1) {
+          throw new IllegalStateException("The manual's concern order of " + name
+              + " is not its codec's");
+        }
+      }
     }
 
     int total() {
-      return concerns + ConcernStamps.Ref.values().length * refBuckets
-          + ConcernStamps.Partition.values().length * partitionBuckets;
+      return concerns.size() + refs.size() * refBuckets + partitions.size() * partitionBuckets;
     }
 
-    /** The name of stamp {@code index} of {@code encoding}'s state. */
-    String name(String encoding, int index) {
-      if (index < concerns) {
-        return ((ConcernEncoding) (Object) ConflictEncodings.byName(encoding)).concernName(index);
+    /** The name of stamp {@code index}. */
+    String name(int index) {
+      if (index < concerns.size()) {
+        return encoding.concernName(concerns.get(index));
       }
-      int at = index - concerns;
-      int refStamps = ConcernStamps.Ref.values().length * refBuckets;
-      if (at < refStamps) {
-        return "ref " + ConcernStamps.Ref.values()[at / refBuckets] + ", bucket "
-            + at % refBuckets;
+      int at = index - concerns.size();
+      if (at < refs.size() * refBuckets) {
+        return "ref " + refs.get(at / refBuckets) + ", bucket " + at % refBuckets;
       }
-      at -= refStamps;
-      return "partition " + ConcernStamps.Partition.values()[at / partitionBuckets] + ", bucket "
+      at -= refs.size() * refBuckets;
+      return "partition " + partitions.get(at / partitionBuckets) + ", bucket "
           + at % partitionBuckets;
     }
+
+    /** The bytes of its state with every stamp at most {@code bytesPerStamp} bytes long. */
+    int bytes(int bytesPerStamp) {
+      int payload = total() * bytesPerStamp;
+      return total() == 0 ? 0 : 1 + varintSize(payload) + payload;
+    }
+  }
+
+  private static int varintSize(int value) {
+    int size = 1;
+    while ((value >>>= 7) != 0) {
+      size++;
+    }
+    return size;
+  }
+
+  /** The stamps of a conflict_state: one packed field 1. */
+  private static List<Long> stampValues(byte[] bytes) {
+    List<Long> values = new ArrayList<>();
+    if (bytes.length == 0) {
+      return values;
+    }
+    int[] at = {0};
+    if (varint(bytes, at) != ((1 << 3) | 2)) {
+      throw new IllegalStateException("A conflict_state not one packed field 1");
+    }
+    int end = (int) varint(bytes, at) + at[0];
+    while (at[0] < end) {
+      values.add(varint(bytes, at));
+    }
+    if (end != bytes.length) {
+      throw new IllegalStateException("A conflict_state not one packed field 1");
+    }
+    return values;
   }
 
   static String layout() {
     List<List<String>> rows = new ArrayList<>();
+    Dimensions widest = null;
     for (String encoding : LocalCatalogMode.ENCODINGS) {
       Dimensions d = new Dimensions(encoding);
+      if (widest == null || d.total() > widest.total()) {
+        widest = d;
+      }
       rows.add(List.of("`" + encoding + "`", Integer.toString(d.total()),
-          Integer.toString(d.concerns),
-          d.refBuckets == 0 ? "none" : ConcernStamps.Ref.values().length + " × " + d.refBuckets,
-          d.partitionBuckets == 0 ? "none"
-              : ConcernStamps.Partition.values().length + " × " + d.partitionBuckets,
-          Integer.toString(2 * d.total()), Integer.toString(3 * d.total())));
+          Integer.toString(d.concerns.size()),
+          d.refs.isEmpty() ? "none" : d.refs.size() + " × " + d.refBuckets,
+          d.partitions.isEmpty() ? "none" : d.partitions.size() + " × " + d.partitionBuckets,
+          Integer.toString(d.bytes(1)), Integer.toString(d.bytes(2))));
     }
     StringBuilder out = new StringBuilder(table("lrrllrr", List.of("Encoding", "Stamps",
         "Concerns", "Ref kinds × buckets", "Partition kinds × buckets",
         "Bytes, every stamp below 128", "Bytes, below 16,384"), rows));
-    Dimensions widest = new Dimensions(BlindAppendEncoding.NAME);
-    out.append("\nThe order of the stamps, `").append(BlindAppendEncoding.NAME)
-        .append("`'s (the others keep a prefix of it, but `lamport-minus-properties`, "
-            + "whose two concerns are its own):\n\n```\n");
+    String widestName = null;
+    Map<Integer, List<String>> prefixes = new LinkedHashMap<>();
+    List<String> own = new ArrayList<>();
+    for (String encoding : LocalCatalogMode.ENCODINGS) {
+      Dimensions d = new Dimensions(encoding);
+      if (d.total() == widest.total()) {
+        widestName = widestName == null ? encoding : widestName;
+        continue;
+      }
+      if (d.total() == 0) {
+        continue;
+      }
+      boolean prefix = true;
+      List<String> names = new ArrayList<>();
+      for (int i = 0; i < d.total(); i++) {
+        prefix &= d.name(i).equals(widest.name(i));
+        names.add(d.name(i));
+      }
+      if (prefix) {
+        prefixes.computeIfAbsent(d.total(), n -> new ArrayList<>()).add("`" + encoding + "`");
+      } else {
+        own.add("`" + encoding + "` keeps " + d.total() + (d.total() == 1 ? " stamp" : " stamps")
+            + " of its own (" + String.join(", ", names) + ")");
+      }
+    }
+    out.append("\nThe order of the stamps, `").append(widestName).append("`'s. ")
+        .append(prefixes.entrySet().stream()
+            .map(e -> String.join(" and ", e.getValue())
+                + (e.getValue().size() == 1 ? " keeps" : " keep") + " its first " + e.getKey())
+            .collect(Collectors.joining(", ")))
+        .append(own.isEmpty() ? "" : "; " + String.join("; ", own))
+        .append(".\n\n```\n");
     int at = 0;
-    out.append(range(at, widest.concerns, "concerns: "
-        + java.util.Arrays.stream(TableChange.Concern.values())
-            .map(c -> c.label).collect(Collectors.joining(", "))));
-    at += widest.concerns;
-    for (ConcernStamps.Ref kind : ConcernStamps.Ref.values()) {
+    out.append(range(at, widest.concerns.size(), "concerns: " + widest.concerns.stream()
+        .map(c -> TableChange.Concern.values()[c].label).collect(Collectors.joining(", "))));
+    at += widest.concerns.size();
+    for (ConcernStamps.Ref kind : widest.refs) {
       out.append(range(at, widest.refBuckets, "ref " + kind + " (" + kind.label + "), buckets 0-"
           + (widest.refBuckets - 1)));
       at += widest.refBuckets;
     }
-    for (ConcernStamps.Partition kind : ConcernStamps.Partition.values()) {
+    for (ConcernStamps.Partition kind : widest.partitions) {
       out.append(range(at, widest.partitionBuckets, "partition " + kind + " (" + kind.label
           + "), buckets 0-" + (widest.partitionBuckets - 1)));
       at += widest.partitionBuckets;
@@ -741,47 +835,74 @@ class ManualFixtures {
   }
 
   static String buckets() {
-    ConcernStamps refs = (ConcernStamps) ConflictEncodings.byName(ConcernVectorEncoding.NAME)
-        .stateCodec().empty();
+    ConcernStamps.Layout refs =
+        ((ConcernEncoding) (Object) ConflictEncodings.byName(ConcernVectorEncoding.NAME)).layout();
+    org.apache.iceberg.transforms.Transform<CharSequence, Integer> transform =
+        org.apache.iceberg.transforms.Transforms.bucket(refs.refBuckets());
+    java.util.function.Function<CharSequence, Integer> icebergBucket =
+        transform.bind(Types.StringType.get());
     List<List<String>> refRows = new ArrayList<>();
-    for (String ref : List.of("main", "b", "audit", "wap", "release-2026.11", "été")) {
-      refRows.add(List.of("`" + ref + "`", Integer.toString(ref.hashCode()),
-          Integer.toString(refs.bucket(ref))));
+    for (String ref : List.of("iceberg", "main", "b", "audit", "wap", "release-2026.11", "été")) {
+      byte[] utf8 = ref.getBytes(StandardCharsets.UTF_8);
+      int hash = org.apache.iceberg.util.BucketUtil.hash(ref);
+      int bucket = refs.bucket(ref);
+      if (bucket != (hash & Integer.MAX_VALUE) % refs.refBuckets()
+          || bucket != icebergBucket.apply(ref)) {
+        throw new IllegalStateException("The manual's ref bucket of " + ref + " is not the "
+            + "layout's or Iceberg's bucket transform's");
+      }
+      refRows.add(List.of("`" + ref + "`", "`" + hex(utf8, 0, utf8.length, " ") + "`",
+          Integer.toString(hash), Integer.toString(bucket)));
     }
-    int buckets = BlindAppendEncoding.PARTITION_BUCKETS;
+    ConcernStamps.Layout partitions =
+        ((ConcernEncoding) (Object) ConflictEncodings.byName(BlindAppendEncoding.NAME)).layout();
+    int buckets = partitions.partitionBuckets();
+    BucketHash hash = partitions.hash();
     List<List<String>> rows = new ArrayList<>();
-    partition(rows, "unpartitioned", 0, List.of(), buckets);
+    partition(rows, "unpartitioned", 0, List.of(), hash, buckets);
     partition(rows, "`category = 'books'`", 1,
-        List.of(Conversions.toByteBuffer(Types.StringType.get(), "books")), buckets);
+        List.of(Conversions.toByteBuffer(Types.StringType.get(), "books")), hash, buckets);
     partition(rows, "`id_bucket = 7`", 2,
-        List.of(Conversions.toByteBuffer(Types.IntegerType.get(), 7)), buckets);
+        List.of(Conversions.toByteBuffer(Types.IntegerType.get(), 7)), hash, buckets);
     partition(rows, "`ts_day = 2026-01-01`", 3,
-        List.of(Conversions.toByteBuffer(Types.DateType.get(), 20454)), buckets);
+        List.of(Conversions.toByteBuffer(Types.DateType.get(), 20454)), hash, buckets);
     partition(rows, "`category = 'books'`, `id_bucket = 7`", 4,
         List.of(Conversions.toByteBuffer(Types.StringType.get(), "books"),
-            Conversions.toByteBuffer(Types.IntegerType.get(), 7)), buckets);
-    return table("lrr", List.of("Ref", "`String.hashCode`", "Bucket of " + refs.refBuckets()),
-        refRows) + "\n" + table("lrlrr", List.of("Partition", "Spec id", "Values, serialized",
-            "Hash", "Bucket of " + buckets), rows);
+            Conversions.toByteBuffer(Types.IntegerType.get(), 7)), hash, buckets);
+    return table("llrr", List.of("Ref", "Bytes hashed (UTF-8)", "Murmur3",
+        "Bucket of " + refs.refBuckets()), refRows) + "\n"
+        + table("lrlrr", List.of("Partition", "Spec id", "Bytes hashed", "Murmur3",
+            "Bucket of " + buckets), rows);
   }
 
+  /**
+   * A row of the partition buckets' table: the bytes the manual says are hashed (the spec id, then
+   * each value's length and bytes, little-endian), checked against {@link PartitionKey}'s bucket.
+   */
   private static void partition(List<List<String>> rows, String name, int specId,
-      List<ByteBuffer> values, int buckets) {
-    int hash = Integer.hashCode(specId);
-    List<String> serialized = new ArrayList<>();
+      List<ByteBuffer> values, BucketHash bucketHash, int buckets) {
+    java.io.ByteArrayOutputStream hashed = new java.io.ByteArrayOutputStream();
+    littleEndian(hashed, specId);
     for (ByteBuffer value : values) {
-      hash = 31 * hash + value.hashCode();
       byte[] b = new byte[value.remaining()];
       value.duplicate().get(b);
-      serialized.add("`" + hex(b, 0, b.length, " ") + "`");
+      littleEndian(hashed, b.length);
+      hashed.write(b, 0, b.length);
     }
-    int bucket = PartitionKey.bucket(new Footprint.Partition(specId, values), buckets);
-    if (bucket != Math.floorMod(hash, buckets)) {
+    byte[] bytes = hashed.toByteArray();
+    int hash = org.apache.iceberg.util.BucketUtil.hash(ByteBuffer.wrap(bytes));
+    int bucket = PartitionKey.bucket(new Footprint.Partition(specId, values), bucketHash, buckets);
+    if (bucket != (hash & Integer.MAX_VALUE) % buckets) {
       throw new IllegalStateException("The manual's partition hash is not PartitionKey's");
     }
-    rows.add(List.of(name, Integer.toString(specId),
-        serialized.isEmpty() ? "none" : String.join(", ", serialized), Integer.toString(hash),
-        Integer.toString(bucket)));
+    rows.add(List.of(name, Integer.toString(specId), "`" + hex(bytes, 0, bytes.length, " ") + "`",
+        Integer.toString(hash), Integer.toString(bucket)));
+  }
+
+  private static void littleEndian(java.io.ByteArrayOutputStream out, int value) {
+    for (int i = 0; i < 4; i++) {
+      out.write((value >>> (8 * i)) & 0xff);
+    }
   }
 
   /** The stamps of {@link #tableSetup}'s table under {@code encoding}, and their bytes. */
@@ -798,12 +919,11 @@ class ManualFixtures {
         .append(encoding).append("`: ").append(bytes.length).append(" bytes, ")
         .append(d.total()).append(" stamps, these not 0:\n\n");
     List<List<String>> rows = new ArrayList<>();
-    int[] at = {0};
-    for (int index = 0; at[0] < bytes.length; index++) {
-      varint(bytes, at); // the tag, 0x08
-      long version = varint(bytes, at);
-      if (version != 0) {
-        rows.add(List.of(Integer.toString(index), d.name(encoding, index), Long.toString(version)));
+    List<Long> values = stampValues(bytes);
+    for (int index = 0; index < values.size(); index++) {
+      if (values.get(index) != 0) {
+        rows.add(List.of(Integer.toString(index), d.name(index),
+            Long.toString(values.get(index))));
       }
     }
     return out.append(table("rlr", List.of("Stamp", "What", "Version"), rows)).toString();
@@ -860,10 +980,10 @@ class ManualFixtures {
       ReplayView view, ConcernStamps stamps) {
     int base = witness.base;
     ConcernEncoding encoding = (ConcernEncoding) (Object) ConflictEncodings.byName(name);
-    int concerns = new Dimensions(name).concerns;
+    Dimensions d = new Dimensions(name);
     StringBuilder labels = new StringBuilder(pad(""));
     StringBuilder marks = new StringBuilder(pad("concerns"));
-    for (int c = 0; c < concerns; c++) {
+    for (int c : d.concerns) {
       String label = shortName(encoding.concernName(c));
       marks.append(" ".repeat(labels.length() - marks.length()))
           .append(mark(witness.concerns.get(c), stamps.concern(c) > base));
@@ -872,7 +992,7 @@ class ManualFixtures {
     out.append(labels.toString().stripTrailing()).append('\n').append(marks).append('\n');
     if (stamps.refBuckets() > 0) {
       out.append('\n').append(header(stamps.refBuckets(), "ref bucket"));
-      for (ConcernStamps.Ref kind : ConcernStamps.Ref.values()) {
+      for (ConcernStamps.Ref kind : d.refs) {
         out.append(pad("  " + kind));
         for (int bucket = 0; bucket < stamps.refBuckets(); bucket++) {
           boolean read = witness.anyRef.contains(kind);
@@ -892,7 +1012,7 @@ class ManualFixtures {
     int buckets = stamps.partitionBuckets();
     if (buckets > 0) {
       out.append('\n').append(header(buckets, "partition bucket"));
-      for (ConcernStamps.Partition kind : ConcernStamps.Partition.values()) {
+      for (ConcernStamps.Partition kind : d.partitions) {
         Set<Integer> read = witness.partitions.getOrDefault(kind, Set.of());
         out.append(pad("  " + kind));
         for (int bucket = 0; bucket < buckets; bucket++) {
@@ -904,7 +1024,7 @@ class ManualFixtures {
       out.append(pad("")).append(CATEGORIES.stream()
           .map(category -> category + " " + PartitionKey.bucket(new Footprint.Partition(
               SPEC.specId(), List.of(Conversions.toByteBuffer(Types.StringType.get(), category))),
-              buckets))
+              stamps.layout().hash(), buckets))
           .collect(Collectors.joining(", "))).append('\n');
     }
     if (witness.window != null) {

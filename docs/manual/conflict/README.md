@@ -1,8 +1,8 @@
 # Conflict encodings
 
-**Catalog-wide** · chosen by `SetConflictEncoding` (Action 12) in the catalog's first record and
-kept as `Checkpoint.conflict_encoding` in [catalog.proto][proto] · default `manifest-window`
-(`fileio.catalog.conflict.encoding`)
+**Catalog-wide** · chosen, with its bucket counts and hash, by `SetConflictEncoding` (Action 12)
+in the catalog's first record and kept as `Checkpoint.conflict_encoding` in [catalog.proto][proto]
+· default `manifest-window` (`fileio.catalog.conflict.encoding`)
 
 How replay decides whether a table's record still applies when another writer's record landed
 first. This page explains the idea, where a record's witness comes from, and how to read the
@@ -59,16 +59,19 @@ So the six encodings are six ways of partitioning a table's state and versioning
 | Encoding | The pieces | Admits beyond the encoding above it |
 |---|---|---|
 | `lamport` | the table, whose version is its only stamp | nothing: any change conflicts |
-| `lamport-minus-properties` | properties, and everything else | a record that leaves properties alone, after property changes |
-| `concern-vector` | 7 concerns (properties, schema, partition specs, sort orders, the table, statistics, snapshot removal), and for each of 16 ref buckets, 3 kinds of change to its refs (advanced, reset, dropped manifests) | a data commit after changes to properties, sort orders or other branches; an expiry after data commits |
-| `blind-append` | `concern-vector`'s, and for each of 64 partition buckets, 3 kinds of change to its files | an append after other appends to its branch |
-| `partition-vector` | `blind-append`'s | an overwrite, delete, row delta or rewrite after commits in other partitions |
+| `lamport-minus-properties` | everything but properties (a record that touches properties reads the version) | a record that leaves properties alone, after property changes |
+| `concern-vector` | 6 concerns (properties, schema, partition specs, sort orders, the table, snapshot removal), and for each of 16 ref buckets, 3 kinds of change to its refs (advanced, reset, dropped manifests) | a data commit after changes to properties, sort orders or other branches; an expiry after data commits |
+| `blind-append` | `concern-vector`'s, and for each of 64 partition buckets, delete files added there | an append after other appends to its branch |
+| `partition-vector` | `blind-append`'s, and for each partition bucket, data files added and data files removed there | an overwrite, delete, row delta or rewrite after commits in other partitions |
 | `manifest-window` | `concern-vector`'s; a data commit also reads the manifests its branch's newer snapshots wrote | what `partition-vector` admits, and also a commit by a range filter, and one after commits on other branches |
 
-A ref's stamps are its bucket's, shared by every ref whose name hashes to that bucket, and a
-partition's are its bucket's likewise ([buckets](stamps.md#buckets)). Sharing makes conflicts
-coarser, never missed: a commit to one ref moves the stamps a witness of another ref in its
-bucket reads.
+Each encoding keeps only the pieces its witnesses read. No witness reads statistics, for one (a
+statistics change itself reads the version, or everything but properties under
+`lamport-minus-properties`), so no encoding keeps a statistics stamp. A ref's stamps are its
+bucket's, shared by every ref whose name hashes to that bucket, and a partition's are its bucket's
+likewise ([buckets](stamps.md#buckets): Iceberg's bucket hash, Murmur3, into 16 and 64 buckets by
+default; the first record names the counts and the hash). Sharing makes conflicts coarser, never
+missed: a commit to one ref moves the stamps a witness of another ref in its bucket reads.
 
 Three things follow from a stamp being a table version:
 
@@ -146,15 +149,15 @@ that lands first is an append to branch `b`:
 `append` under `concern-vector`, after an append to branch `b` in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ○     ·    ○     ·     ○
+                  props schema specs sort table removal
+concerns          ·     ○      ○     ·    ○     ○
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ··●······○······
-  RESET           ·········○······
-  DROP            ·········○······
-                  main 9, b 2
+  ADVANCE         ○··●············
+  RESET           ○···············
+  DROP            ○···············
+                  main 0, b 3
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
@@ -165,11 +168,12 @@ ref bucket        0123456789012345
 A row is a kind of stamp, a column one stamp. `○` marks a stamp the witness reads that has not
 moved since version 4, `●` a stamp that moved but that the witness does not read, and `✗` one
 that both moved and is read: a conflict. The append reads the table, the schema, the specs and
-snapshot removal, and three kinds of change to main's bucket, 9. The append to `b` moved
-`ADVANCE` in `b`'s bucket, 2, which the record does not read, so replay admits it and merges it
-onto version 5. Had the change been an append to main, `ADVANCE` of bucket 9 would read `✗`. A
+snapshot removal, and three kinds of change to main's bucket, 0. The append to `b` moved
+`ADVANCE` in `b`'s bucket, 3, which the record does not read, so replay admits it and merges it
+onto version 5. Had the change been an append to main, `ADVANCE` of bucket 0 would read `✗`. A
 witness that is the version alone (`lamport`'s, or a record an encoding cannot see into) has one
-cell. Encodings with partition stamps add three rows of 64 buckets, and `manifest-window` adds a
+cell. Encodings with partition stamps add a row of 64 buckets for each kind they keep (one under
+`blind-append`, three under `partition-vector`), and `manifest-window` adds a
 line for its window.
 
 ## Reference

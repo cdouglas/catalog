@@ -16,44 +16,50 @@ replays.
 | | |
 |---|---|
 | Kept by | every encoding but `lamport`, per table, in the checkpoint; replay rebuilds it from the log |
-| Bytes | a sequence of varints, field 1, repeated and not packed, in the order below; nothing for a table the encoding has not observed (every stamp 0) |
+| Bytes | one packed field 1 (tag `0a`, the length, then each stamp a varint), in the order below; nothing while every stamp is 0. A decode fails unless the field holds as many stamps as the layout keeps |
 | A stamp | a table version; 0 is "never changed since the table was created" |
 | Written | when a change applies: the stamps of what it changed, at the table's new version; a change the encoding cannot see into (a metadata location, a rename, full metadata that changes more than properties and statistics) stamps every one |
 | Read | by a witness, where its record lands on a version later than its writer read |
 
 ## Layout
 
+Each encoding keeps only the stamps its witnesses read, at the catalog's bucket counts (the
+default 16 ref and 64 partition buckets here; [Buckets](#buckets)):
+
 <!-- generated: layout -->
 
 | Encoding                   | Stamps | Concerns | Ref kinds × buckets | Partition kinds × buckets | Bytes, every stamp below 128 | Bytes, below 16,384 |
 | -------------------------- | -----: | -------: | ------------------- | ------------------------- | ---------------------------: | ------------------: |
 | `lamport`                  |      0 |        0 | none                | none                      |                            0 |                   0 |
-| `lamport-minus-properties` |      2 |        2 | none                | none                      |                            4 |                   6 |
-| `concern-vector`           |     55 |        7 | 3 × 16              | none                      |                          110 |                 165 |
-| `blind-append`             |    247 |        7 | 3 × 16              | 3 × 64                    |                          494 |                 741 |
-| `partition-vector`         |    247 |        7 | 3 × 16              | 3 × 64                    |                          494 |                 741 |
-| `manifest-window`          |     55 |        7 | 3 × 16              | none                      |                          110 |                 165 |
+| `lamport-minus-properties` |      1 |        1 | none                | none                      |                            3 |                   4 |
+| `concern-vector`           |     54 |        6 | 3 × 16              | none                      |                           56 |                 110 |
+| `blind-append`             |    118 |        6 | 3 × 16              | 1 × 64                    |                          120 |                 239 |
+| `partition-vector`         |    246 |        6 | 3 × 16              | 3 × 64                    |                          249 |                 495 |
+| `manifest-window`          |     54 |        6 | 3 × 16              | none                      |                           56 |                 110 |
 
-The order of the stamps, `blind-append`'s (the others keep a prefix of it, but `lamport-minus-properties`, whose two concerns are its own):
+The order of the stamps, `partition-vector`'s. `concern-vector` and `manifest-window` keep its first 54, `blind-append` keeps its first 118; `lamport-minus-properties` keeps 1 stamp of its own (other than properties).
 
 ```
-  0-6    concerns: properties, schema, partition specs, sort orders, the table, statistics, snapshot removal
-  7-22   ref ADVANCE (advanced), buckets 0-15
- 23-38   ref RESET (reset), buckets 0-15
- 39-54   ref DROP (dropped manifests), buckets 0-15
- 55-118  partition DELETES_ADDED (delete files added), buckets 0-63
-119-182  partition DATA_ADDED (data files added), buckets 0-63
-183-246  partition DATA_REMOVED (data files removed), buckets 0-63
+  0-5    concerns: properties, schema, partition specs, sort orders, the table, snapshot removal
+  6-21   ref ADVANCE (advanced), buckets 0-15
+ 22-37   ref RESET (reset), buckets 0-15
+ 38-53   ref DROP (dropped manifests), buckets 0-15
+ 54-117  partition DELETES_ADDED (delete files added), buckets 0-63
+118-181  partition DATA_ADDED (data files added), buckets 0-63
+182-245  partition DATA_REMOVED (data files removed), buckets 0-63
 ```
 
 <!-- end generated -->
 
-`lamport-minus-properties` keeps two concerns of its own (properties, and everything else) and
-no ref buckets. Some stamps are written and never read: `lamport-minus-properties`' properties
-stamp (a record that touches properties is judged by the version), every other encoding's
-statistics concern, and under `blind-append` the `DATA_ADDED` and `DATA_REMOVED` partition stamps,
-which only `partition-vector`'s witnesses read ([errata][errata] D31 (unread, unpacked stamps), with the
-bytes a layout of only the read stamps, packed, would save).
+What each leaves out is what none of its witnesses reads. `lamport-minus-properties` keeps when
+anything but properties last changed: a record that touches properties reads the version. No
+encoding keeps a statistics stamp, since no witness reads one: a statistics change itself reads
+the version (everything but properties under `lamport-minus-properties`). `blind-append` keeps
+`DELETES_ADDED`, which a blind commit to a v3 table reads in the partitions it adds files to, and
+not `DATA_ADDED` or `DATA_REMOVED`, which only `partition-vector`'s validated commits read.
+Stamping what a layout does not keep changes nothing; reading it is a programming error
+(`IllegalStateException`), and the encodings' contract test checks that every witness it draws
+reads only stamps its encoding keeps.
 
 ## Buckets
 
@@ -61,40 +67,51 @@ A ref's stamps are its bucket's, and a bucket's stamps are shared by every ref w
 in it. Sharing makes conflicts coarser, never missed: a commit to one ref moves the stamps a
 witness of another ref in its bucket reads.
 
-Both bucket functions are Java's own hash codes, which another implementation of replay must
-reproduce bit for bit; [errata][errata] D30 (conflict buckets are Java hashes) proposes Iceberg's
-Murmur3 bucket hash, named in the catalog's first record.
+The catalog's first record names the hash and the bucket counts (`SetConflictEncoding`'s
+`ConflictEncoding`: `bucket_hash`, `ref_buckets`, `partition_buckets`), from its writer's
+properties `fileio.catalog.conflict.bucket.hash` (default `murmur3_x86_32`),
+`fileio.catalog.conflict.ref.buckets` (default 16) and
+`fileio.catalog.conflict.partition.buckets` (default 64); every checkpoint keeps them. Each kind
+an encoding buckets has 1 to 4,096 buckets, and a kind it does not has 0; a reader that does not
+know the hash refuses the catalog, as it refuses an encoding it does not know.
 
-**A ref's bucket** is `floorMod(h, 16)`, where `h` is Java's `String.hashCode` of the name: over
-its UTF-16 code units `c[0..n)`, `h = 0; h = 31·h + c[i]` for each `i`, in 32-bit two's
-complement arithmetic.
+The one hash, `MURMUR3_X86_32`, is Iceberg's bucket hash: Murmur3 x86 32-bit with seed 0, as the
+table spec's Appendix B gives it (Iceberg's `BucketUtil`). A bucket of `n` is
+`(murmur3(bytes) & 0x7fffffff) % n`.
 
-**A partition's bucket** is `floorMod(h, 64)`, where `h = spec_id; h = 31·h + b(v)` for each of
-the partition's values `v` in field order, and `b(v)` is Java's `ByteBuffer.hashCode` of the
-value in Iceberg's single-value serialization (the bytes a manifest's partition summaries
-bound): `b = 1; b = 31·b + byte[i]` for each byte from the last to the first, each byte signed.
-A partition with a null value, and a manifest whose files may span partitions (its summaries'
-bounds differ, or include a null or NaN) are in every bucket; so are the delete files of an
-unpartitioned spec. An unpartitioned spec's data files are in the bucket of its spec id.
+**A ref's bucket** hashes the name in UTF-8: exactly Iceberg's `bucket[n]` transform of the name
+as a string.
+
+**A partition's bucket** hashes its spec id (4 bytes, little-endian), then, for each of its
+values in field order, the value's length (4 bytes, little-endian) and the value in Iceberg's
+single-value serialization (the bytes a manifest's partition summaries bound). A partition with
+a null value, and a manifest whose files may span partitions (its summaries' bounds differ, or
+include a null or NaN) are in every bucket; so are the delete files of an unpartitioned spec. An
+unpartitioned spec's data files hash its spec id alone.
+
+The spec's own example, `iceberg`, is the first row; the rest are checked against
+[`BucketHash`][BucketHash], [`PartitionKey`][PartitionKey] and Iceberg's bucket transform as the
+manual is generated:
 
 <!-- generated: buckets -->
 
-| Ref               | `String.hashCode` | Bucket of 16 |
-| ----------------- | ----------------: | -----------: |
-| `main`            |           3343801 |            9 |
-| `b`               |                98 |            2 |
-| `audit`           |          93166555 |           11 |
-| `wap`             |            117478 |            6 |
-| `release-2026.11` |        1535580870 |            6 |
-| `été`             |            227742 |           14 |
+| Ref               | Bytes hashed (UTF-8)                           |     Murmur3 | Bucket of 16 |
+| ----------------- | ---------------------------------------------- | ----------: | -----------: |
+| `iceberg`         | `69 63 65 62 65 72 67`                         |  1210000089 |            9 |
+| `main`            | `6d 61 69 6e`                                  | -1384061680 |            0 |
+| `b`               | `62`                                           | -1780580861 |            3 |
+| `audit`           | `61 75 64 69 74`                               |  -470546771 |           13 |
+| `wap`             | `77 61 70`                                     |  -815177821 |            3 |
+| `release-2026.11` | `72 65 6c 65 61 73 65 2d 32 30 32 36 2e 31 31` |  1224834817 |            1 |
+| `été`             | `c3 a9 74 c3 a9`                               |   865297935 |           15 |
 
-| Partition                             | Spec id | Values, serialized              |      Hash | Bucket of 64 |
-| ------------------------------------- | ------: | ------------------------------- | --------: | -----------: |
-| unpartitioned                         |       0 | none                            |         0 |            0 |
-| `category = 'books'`                  |       1 | `62 6f 6f 6b 73`                | 138131944 |           40 |
-| `id_bucket = 7`                       |       2 | `07 00 00 00`                   |    923590 |            6 |
-| `ts_day = 2026-01-01`                 |       3 | `e6 4f 00 00`                   |    926037 |           21 |
-| `category = 'books'`, `id_bucket = 7` |       4 | `62 6f 6f 6b 73`, `07 00 00 00` | -11950621 |           35 |
+| Partition                             | Spec id | Bytes hashed                                                     |    Murmur3 | Bucket of 64 |
+| ------------------------------------- | ------: | ---------------------------------------------------------------- | ---------: | -----------: |
+| unpartitioned                         |       0 | `00 00 00 00`                                                    |  593689054 |           30 |
+| `category = 'books'`                  |       1 | `01 00 00 00 05 00 00 00 62 6f 6f 6b 73`                         | 1071486081 |            1 |
+| `id_bucket = 7`                       |       2 | `02 00 00 00 04 00 00 00 07 00 00 00`                            | -977079065 |           39 |
+| `ts_day = 2026-01-01`                 |       3 | `03 00 00 00 04 00 00 00 e6 4f 00 00`                            | 2065461525 |           21 |
+| `category = 'books'`, `id_bucket = 7` |       4 | `04 00 00 00 05 00 00 00 62 6f 6f 6b 73 04 00 00 00 07 00 00 00` |  930212283 |           59 |
 
 <!-- end generated -->
 
@@ -105,33 +122,30 @@ Table `ns.t`, partitioned by `category`, after its create (version 1), an append
 
 <!-- generated: stamps concern-vector -->
 
-`ns.t` at version 4 under `concern-vector`: 110 bytes, 55 stamps, these not 0:
+`ns.t` at version 4 under `concern-vector`: 56 bytes, 54 stamps, these not 0:
 
 | Stamp | What                  | Version |
 | ----: | --------------------- | ------: |
-|    16 | ref ADVANCE, bucket 9 |       3 |
-|    25 | ref RESET, bucket 2   |       4 |
+|     6 | ref ADVANCE, bucket 0 |       3 |
+|    25 | ref RESET, bucket 3   |       4 |
 
 <!-- end generated -->
 
 <!-- generated: stamps blind-append -->
 
-`ns.t` at version 4 under `blind-append`: 494 bytes, 247 stamps, these not 0:
+`ns.t` at version 4 under `blind-append`: 120 bytes, 118 stamps, these not 0:
 
-| Stamp | What                           | Version |
-| ----: | ------------------------------ | ------: |
-|    16 | ref ADVANCE, bucket 9          |       3 |
-|    25 | ref RESET, bucket 2            |       4 |
-|   123 | partition DATA_ADDED, bucket 4 |       3 |
-|   128 | partition DATA_ADDED, bucket 9 |       2 |
+| Stamp | What                  | Version |
+| ----: | --------------------- | ------: |
+|     6 | ref ADVANCE, bucket 0 |       3 |
+|    25 | ref RESET, bucket 3   |       4 |
 
 <!-- end generated -->
 
-The appends advanced `main` (bucket 9) at 2 and 3, and a stamp keeps the latest; creating `b`
-reset bucket 2 at 4. Under `blind-append` the appends' data files were added in `books`
-(partition bucket 9) at 2 and in `music` (bucket 4) at 3, stamps no `blind-append` witness reads
-(D31). A read witness of `main` at version 4
-reads stamps 1 (the schema), 16 (`ADVANCE` of bucket 9) and 32 (`RESET` of bucket 9): all at or
+The appends advanced `main` (bucket 0) at 2 and 3, and a stamp keeps the latest; creating `b`
+reset bucket 3 at 4. The appends added data files, of which `blind-append` keeps no stamp, and no
+delete files, so its partition stamps are all 0. A read witness of `main` at version 4 reads
+stamps 1 (the schema), 6 (`ADVANCE` of bucket 0) and 22 (`RESET` of bucket 0): all at or
 below 4, so it holds.
 
 ## Code
@@ -139,15 +153,20 @@ below 4, so it holds.
 | | |
 |---|---|
 | The stamps and their codec | [`ConcernStamps`][ConcernStamps], [`ConcernStamps.Codec`][ConcernStamps] |
-| Dimensions | [`ConcernEncoding`][ConcernEncoding], [`ConcernVectorEncoding#BUCKETS`][ConcernVectorEncoding], [`BlindAppendEncoding#PARTITION_BUCKETS`][BlindAppendEncoding], [`TableChange.Concern`][TableChange] |
-| Buckets | [`ConcernStamps#bucket`][ConcernStamps], [`PartitionKey#bucket`][PartitionKey] |
+| Layouts | [`ConcernStamps.Layout`][ConcernStamps], each encoding's constructor ([`ConcernVectorEncoding`][ConcernVectorEncoding], [`BlindAppendEncoding`][BlindAppendEncoding]), [`TableChange.Concern`][TableChange] |
+| Buckets | [`ConflictEncodings.Config`][ConflictEncodings], [`BucketHash`][BucketHash], [`ConcernStamps.Layout#bucket`][ConcernStamps], [`PartitionKey#bucket`][PartitionKey] |
+| Tests | [`TestConflictBuckets`][TestConflictBuckets], [`TestFootprints`][TestFootprints], [`ConflictEncodingContract`][ConflictEncodingContract] |
 | Written, read | [`ConcernEncoding#observe`][ConcernEncoding], [`ConcernEncoding#admits`][ConcernEncoding] |
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
-[errata]: ../../errata.md
 [ConcernStamps]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConcernStamps.java
 [ConcernEncoding]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConcernEncoding.java
 [ConcernVectorEncoding]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConcernVectorEncoding.java
 [BlindAppendEncoding]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/BlindAppendEncoding.java
 [TableChange]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/TableChange.java
 [PartitionKey]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/PartitionKey.java
+[BucketHash]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/BucketHash.java
+[ConflictEncodings]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConflictEncodings.java
+[TestConflictBuckets]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestConflictBuckets.java
+[TestFootprints]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestFootprints.java
+[ConflictEncodingContract]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/ConflictEncodingContract.java

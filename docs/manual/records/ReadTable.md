@@ -162,15 +162,15 @@ figure](../conflict/README.md#reading-the-figures)):
 `read-witness` under `concern-vector`, after an append to branch `b` in `books`: the record read `ns.t` at version 4 and lands on version 5.
 
 ```
-                  props schema specs sort table stats removal
-concerns          ·     ○      ·     ·    ·     ·     ·
+                  props schema specs sort table removal
+concerns          ·     ○      ·     ·    ·     ·
 
                   0         1
 ref bucket        0123456789012345
-  ADVANCE         ··●······○······
-  RESET           ·········○······
+  ADVANCE         ○··●············
+  RESET           ○···············
   DROP            ················
-                  main 9, b 2
+                  main 0, b 3
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
