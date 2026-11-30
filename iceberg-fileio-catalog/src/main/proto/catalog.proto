@@ -577,7 +577,7 @@ message UpdateTableInline {
   InlineMetadataCodec full_metadata_codec = 6;
   // Optional, with full_metadata only: manifest updates for the lists of
   // the inline-ML snapshots the commit adds, and of any inline snapshot the
-  // table holds no list for (Bug 62), so they land with the metadata.
+  // table holds no list for, so they land with the metadata.
   TableMetadataDelta ml_delta = 7;
   // With full_metadata on an inline table: full_metadata holds the table's
   // head with only the snapshots the version it read lacks, and the ones its

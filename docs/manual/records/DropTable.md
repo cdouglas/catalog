@@ -71,13 +71,13 @@ offset  bytes                      field                              value
 
 ### Code
 
-| | |
-|---|---|
-| Encode, decode | [`ProtoCodec#encodeAction`][ProtoCodec], [`ProtoCodec#decodeDropTable`][ProtoCodec] |
-| Verify, apply | [`ProtoCodec.DropTableAction#verify`][ProtoCodec], [`ProtoCodec.DropTableAction#explain`][ProtoCodec], [`ProtoCodec.DropTableAction#apply`][ProtoCodec], [`CatalogState.Builder#removeTable`][CatalogState] |
-| Staged by | [`CatalogMutation#dropTable`][CatalogMutation], from [`LogCatalog#dropTable`][LogCatalog] |
-| Before and after | [`LogCatalog#keptVersion`][LogCatalog], [`LogCatalog#purgedVersion`][LogCatalog], [`LogCatalog#purge`][LogCatalog] |
-| Tests | [`TestProtoActions.DropTableTests`][TestProtoActions], [`TestCatalogRegressions.DropRacingACommit`][TestCatalogRegressions], [`TestCatalogRegressions.DropWithPurge`][TestCatalogRegressions], [`TestCatalogRegressions.DropKeepingItsFiles`][TestCatalogRegressions], [`TestCatalogRegressions.ADropKeepingFilesItCannotWrite`][TestCatalogRegressions], [`TestCatalogRegressions.ADropOfANameARenameTook`][TestCatalogRegressions] |
+|                  |                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Encode, decode   | [`ProtoCodec#encodeAction`][ProtoCodec], [`ProtoCodec#decodeDropTable`][ProtoCodec]                                                                                                                                                                                                                                                                                                                                                  |
+| Verify, apply    | [`ProtoCodec.DropTableAction#verify`][ProtoCodec], [`ProtoCodec.DropTableAction#explain`][ProtoCodec], [`ProtoCodec.DropTableAction#apply`][ProtoCodec], [`CatalogState.Builder#removeTable`][CatalogState]                                                                                                                                                                                                                          |
+| Staged by        | [`CatalogMutation#dropTable`][CatalogMutation], from [`LogCatalog#dropTable`][LogCatalog]                                                                                                                                                                                                                                                                                                                                            |
+| Before and after | [`LogCatalog#keptVersion`][LogCatalog], [`LogCatalog#purgedVersion`][LogCatalog], [`LogCatalog#purge`][LogCatalog]                                                                                                                                                                                                                                                                                                                   |
+| Tests            | [`TestProtoActions.DropTableTests`][TestProtoActions], [`TestCatalogRegressions.DropRacingACommit`][TestCatalogRegressions], [`TestCatalogRegressions.DropWithPurge`][TestCatalogRegressions], [`TestCatalogRegressions.DropKeepingItsFiles`][TestCatalogRegressions], [`TestCatalogRegressions.ADropKeepingFilesItCannotWrite`][TestCatalogRegressions], [`TestCatalogRegressions.ADropOfANameARenameTook`][TestCatalogRegressions] |
 
 ## Full description
 
@@ -117,10 +117,10 @@ try wrote are deleted. A read that finds the table gone returns false.
 
 ### Purge, or keep the files
 
-| | Before the record | After it lands |
-|---|---|---|
-| Purge | loads the version it drops, with its sealed history (Bug 94 (purge leaks a paged table)); if a file of it is lost, the drop goes on without purging | deletes the files the version and its history reach, as Iceberg's `CatalogUtil.dropTableData` does: manifests, lists, metadata and statistics files, and data and delete files where `gc.enabled` |
-| Keep the files | an inline table: writes the version to the table's metadata directory as a pointer table's is, lists first, then a metadata file (`fileio.catalog.drop.materialize`, default true); a pointer table: nothing | logs the metadata file to register |
+|                | Before the record                                                                                                                                                                                                           | After it lands                                                                                                                                                                                    |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Purge          | loads the version it drops, with its sealed history, while the catalog still names that history's pages ([SNAPSHOT_PAGING.md](../../SNAPSHOT_PAGING.md#page-gc)); if a file of it is lost, the drop goes on without purging | deletes the files the version and its history reach, as Iceberg's `CatalogUtil.dropTableData` does: manifests, lists, metadata and statistics files, and data and delete files where `gc.enabled` |
+| Keep the files | an inline table: writes the version to the table's metadata directory as a pointer table's is, lists first, then a metadata file (`fileio.catalog.drop.materialize`, default true); a pointer table: nothing                | logs the metadata file to register                                                                                                                                                                |
 
 If an inline table's version cannot be written (storage gone or read-only), the drop fails,
 unless `fileio.catalog.drop.force` is set: then the table is dropped anyway and its files stay,
@@ -136,8 +136,8 @@ with no metadata file to register.
   drops`. A transaction may drop a namespace's tables and then the namespace
   ([DropNamespace](DropNamespace.md#in-a-catalog-transaction)).
 - **A renamed table.** A transaction drops a table by its name in the transaction's read. It
-  cannot drop a name that one of its own renames took (Bug 126 (second drop missed renamed
-  table)).
+  cannot drop a name that one of its own renames took
+  ([CATALOG_TRANSACTIONS.md](../../CATALOG_TRANSACTIONS.md#semantics)).
 - **Its name.** The drop adds one to its namespace's `removals`, which rejects any create by name
   in that namespace staged on a read from before the drop: `name: a name freed since`
   ([CreateNamespace](CreateNamespace.md#two-conditions)).

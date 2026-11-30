@@ -92,6 +92,12 @@ it read it. Other changes bump the version too: a property set or removed, or a 
 dropped or renamed out. Those fail the drop although the namespace would still be empty, a false
 conflict that the writer resolves by reading again.
 
+The drop holds the namespace to its version, not to the `removals` count by which creates by
+name commute ([CreateNamespace](CreateNamespace.md#two-conditions)). Removals move only when a
+name in the namespace is freed, so a create there leaves them as they were although the namespace
+is no longer empty; and whatever moves them bumps the version too. The namespace's own removals
+play no part in its drop. The drop moves its parent's ([Its name](#edge-cases)).
+
 What replay decides when another writer's change lands first (each cell a real replay, run under
 every conflict encoding, which must agree):
 
@@ -117,7 +123,7 @@ namespace gone, it returns false.
 ### In a catalog transaction
 
 A transaction may empty a namespace and then drop it: drop its tables and views or rename them
-out, drop its children, then drop it (Bug 108 (txn can't drop table and namespace)). Its record
+out, drop its children, then drop it. Its record
 puts the namespace drops last, children before parents, each giving the version the transaction
 read. Replay verifies every action of a record on the state before the record, where the
 namespace is still at that version, and then applies them in order. So the drops of the
