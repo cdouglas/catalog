@@ -42,6 +42,8 @@ import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.CatalogTransaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -85,6 +87,12 @@ class ManualFixtures {
   private static final TableIdentifier T = TableIdentifier.of("ns", "t");
   /** The table a catalog transaction example reads ({@link #transactionSetup}). */
   private static final TableIdentifier S = TableIdentifier.of("ns", "s");
+  /** The name the create examples bind. */
+  private static final TableIdentifier U = TableIdentifier.of("ns", "u");
+  /** The metadata file a pointer writer's create of {@link #U} names. */
+  private static final String U_LOCATION = "mem:///w/ns/u/metadata/00000-u.metadata.json";
+  /** The name the rename examples move {@link #T} to. */
+  private static final TableIdentifier V = TableIdentifier.of("ns", "v");
   private static final Schema SCHEMA =
       new Schema(
           Types.NestedField.required(1, "id", Types.IntegerType.get()),
@@ -347,9 +355,15 @@ class ManualFixtures {
         m -> m.updateTableInlineDelta(T,
             CatalogTestSupport.propertyDelta("retention", "7d", DELTA_MILLIS)),
         ProtoCodec.UpdateTableInlineAction.class));
-    EXAMPLES.put("namespace-by-name", encoding -> stageNamespace(CatalogMutation.CreateCondition.NAME));
-    EXAMPLES.put("namespace-by-version",
-        encoding -> stageNamespace(CatalogMutation.CreateCondition.NAMESPACE));
+    // Records that bind a name, each under either create condition ({@link #byCondition})
+    byCondition("namespace", m -> m.createNamespace(Namespace.of("ns", "new")),
+        ProtoCodec.CreateNamespaceAction.class);
+    byCondition("create-table", m -> m.createTable(U, U_LOCATION),
+        ProtoCodec.CreateTableAction.class);
+    byCondition("create-table-inline",
+        m -> m.createTableInline(U, newTableMetadata(), InlineMetadataCodecs.STRUCTURAL.tag()),
+        ProtoCodec.CreateTableInlineAction.class);
+    byCondition("rename-table", m -> m.renameTable(T, V), ProtoCodec.RenameTableAction.class);
     // Records judged by an entry's version: each holds what it changes to the version read
     EXAMPLES.put("drop-namespace", encoding -> stage(encoding, m -> m.dropNamespace(OLD),
         ProtoCodec.DropNamespaceAction.class));
@@ -463,14 +477,39 @@ class ManualFixtures {
         ProtoCodec.UpdateTableInlineAction.class));
   }
 
-  private static Staged stageNamespace(CatalogMutation.CreateCondition condition) {
+  /**
+   * Registers the record {@code change} stages on {@link #tableSetup} under each create condition,
+   * as {@code <name>-by-name} and {@code <name>-by-version}, which {@code judge <name>} compares.
+   */
+  private static void byCondition(String name, Consumer<CatalogMutation> change,
+      Class<? extends ProtoCodec.Action> kind) {
+    EXAMPLES.put(name + "-by-name",
+        encoding -> stage(encoding, CatalogMutation.CreateCondition.NAME, change, kind));
+    EXAMPLES.put(name + "-by-version",
+        encoding -> stage(encoding, CatalogMutation.CreateCondition.NAMESPACE, change, kind));
+  }
+
+  /** A record staged by {@code change} on {@link #tableSetup} under create condition {@code condition}. */
+  private static Staged stage(String encoding, CatalogMutation.CreateCondition condition,
+      Consumer<CatalogMutation> change, Class<? extends ProtoCodec.Action> kind) {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
-    LogCatalog a = tableSetup(io, ManifestWindowEncoding.NAME);
+    LogCatalog a = tableSetup(io, encoding);
     Replica<CatalogState> read = a.log().read();
-    CatalogMutation mutation = new CatalogMutation(read, condition)
-        .createNamespace(Namespace.of("ns", "new"));
-    return new Staged(io, only(mutation.intention().actions(),
-        ProtoCodec.CreateNamespaceAction.class));
+    CatalogMutation mutation = new CatalogMutation(read, condition);
+    change.accept(mutation);
+    return new Staged(io, only(mutation.intention().actions(), kind));
+  }
+
+  /**
+   * The inline metadata an inline writer sends for a new {@link #U}, in the catalog's default codec
+   * (structural): Iceberg's new table, with a fixed uuid and creation time so its bytes repeat.
+   */
+  private static byte[] newTableMetadata() {
+    TableMetadata created = TableMetadata.newTableMetadata(SCHEMA, SPEC, "mem:///w/ns/u", Map.of());
+    String json = TableMetadataParser.toJson(created)
+        .replace(created.uuid(), "6d1c2b8e-4f3a-4c1e-9b7d-2a5e8f0c3d41")
+        .replace(Long.toString(created.lastUpdatedMillis()), Long.toString(DELTA_MILLIS));
+    return InlineMetadataCodecs.STRUCTURAL.encode(TableMetadataParser.fromJson(json));
   }
 
   private static ProtoCodec.Action only(
@@ -922,6 +961,8 @@ class ManualFixtures {
     // Of table ns.t as an entry of its namespace
     named("t-append", "an append to `ns.t`", c ->
         c.loadTable(T).newFastAppend().appendFile(file("g", "books")).commit());
+    named("t-property", "a property of `ns.t` set", c ->
+        c.loadTable(T).updateProperties().set("owner", "etl").commit());
     named("t-dropped", "`ns.t` dropped", c -> c.dropTable(T, false));
     named("t-renamed", "`ns.t` renamed to `ns.v`", c ->
         c.renameTable(T, TableIdentifier.of("ns", "v")));
@@ -934,6 +975,11 @@ class ManualFixtures {
     named("ns-table", "table `ns.u` created", c ->
         c.createTable(TableIdentifier.of("ns", "u"), SCHEMA));
     named("ns-new", "`ns.new` created", c -> c.createNamespace(Namespace.of("ns", "new")));
+    named("ns-x", "table `ns.x` created", c ->
+        c.createTable(TableIdentifier.of("ns", "x"), SCHEMA));
+    named("ns-u-view", "view `ns.u` created", c -> c.buildView(U).withSchema(SCHEMA)
+        .withDefaultNamespace(NS).withQuery("spark", "select 1").create());
+    named("ns-v", "table `ns.v` created", c -> c.createTable(V, SCHEMA));
     // Of namespace ns.old
     named("old-dropped", "`ns.old` dropped", c -> c.dropNamespace(OLD));
     named("old-property", "a property of `ns.old` set", c ->
@@ -951,26 +997,26 @@ class ManualFixtures {
   /**
    * Replay's verdict on {@code example} after each change another writer lands first: those
    * {@code names} names, or, unnamed, every change but those {@link Change#onlyNamed} (for {@code
-   * namespace}, {@link #NAMESPACE_CHANGES}). The columns are what the verdict may depend on: for
-   * {@code namespace}, a namespace's create under each create condition; for a record the conflict
-   * encoding judges, each encoding; for any other, judged by an entry's version, one column, which
-   * must be the same verdict under every encoding.
+   * namespace}, {@link #NAMESPACE_CHANGES}). The columns are what the verdict may depend on: for a
+   * record that binds a name ({@link #byCondition}), each create condition; for a record the
+   * conflict encoding judges, each encoding; for any other, judged by an entry's version, one
+   * column. A column that is not an encoding's must be the same verdict under every encoding.
    */
   static String judge(String example, List<String> names) {
-    boolean namespace = example.equals("namespace");
     for (String name : names) {
       if (!CHANGES.containsKey(name)) {
         throw new IllegalArgumentException("No change " + name + ": " + CHANGES.keySet());
       }
     }
     List<String> changes = !names.isEmpty() ? names
-        : namespace ? NAMESPACE_CHANGES
+        : example.equals("namespace") ? NAMESPACE_CHANGES
         : CHANGES.keySet().stream().filter(name -> !CHANGES.get(name).onlyNamed)
             .collect(Collectors.toList());
-    boolean byEncoding = !namespace
+    boolean byCondition = EXAMPLES.containsKey(example + "-by-name");
+    boolean byEncoding = !byCondition
         && judgedByEncoding(EXAMPLES.get(example).apply(LocalCatalogMode.ENCODINGS.get(0)));
     List<String> header = new ArrayList<>(List.of("Lands first"));
-    if (namespace) {
+    if (byCondition) {
       header.addAll(List.of("`name`", "`namespace`"));
     } else if (byEncoding) {
       LocalCatalogMode.ENCODINGS.forEach(encoding -> header.add("`" + encoding + "`"));
@@ -981,28 +1027,32 @@ class ManualFixtures {
     for (String name : changes) {
       Change change = CHANGES.get(name);
       List<String> row = new ArrayList<>(List.of(change.text));
-      if (namespace) {
-        for (String condition : List.of("namespace-by-name", "namespace-by-version")) {
-          row.add(verdict(condition, ManifestWindowEncoding.NAME, change));
-        }
+      if (byCondition) {
+        row.add(underEveryEncoding(example + "-by-name", change));
+        row.add(underEveryEncoding(example + "-by-version", change));
       } else if (byEncoding) {
         for (String encoding : LocalCatalogMode.ENCODINGS) {
           row.add(verdict(example, encoding, change));
         }
       } else {
-        Map<String, String> verdicts = new LinkedHashMap<>();
-        for (String encoding : LocalCatalogMode.ENCODINGS) {
-          verdicts.put(encoding, verdict(example, encoding, change));
-        }
-        if (new java.util.HashSet<>(verdicts.values()).size() != 1) {
-          throw new IllegalStateException("`" + example + "` after " + change.text
-              + " depends on the encoding: " + verdicts);
-        }
-        row.add(verdicts.values().iterator().next());
+        row.add(underEveryEncoding(example, change));
       }
       rows.add(row);
     }
     return table("l".repeat(header.size()), header, rows);
+  }
+
+  /** Replay's verdict on {@code example} after a change, which must not depend on the encoding. */
+  private static String underEveryEncoding(String example, Change change) {
+    Map<String, String> verdicts = new LinkedHashMap<>();
+    for (String encoding : LocalCatalogMode.ENCODINGS) {
+      verdicts.put(encoding, verdict(example, encoding, change));
+    }
+    if (new java.util.HashSet<>(verdicts.values()).size() != 1) {
+      throw new IllegalStateException("`" + example + "` after " + change.text
+          + " depends on the encoding: " + verdicts);
+    }
+    return verdicts.values().iterator().next();
   }
 
   /** Replay's verdict, as a cell, on {@code example} under {@code encoding} after a change. */
