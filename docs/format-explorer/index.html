@@ -529,6 +529,7 @@
       <span class="build-only">
         <label for="build-type">Message:</label>
         <select id="build-type"></select>
+        <button id="build-random" title="Fill the form with a random example of this message">Random example</button>
       </span>
     </div>
     <div class="actions">
@@ -4004,6 +4005,385 @@
       return model;
     }
 
+    // ---- Random examples ----
+    // A message of `type` as the form holds one, drawn from `seed`: each
+    // scalar present nine times in ten, each oneof one of its members, nested
+    // messages and lists less often the deeper they are, values of each
+    // field's type as a writer might write them by the field's name (names,
+    // paths, refs, times, snapshot ids, counts), and every bytes field the
+    // page decodes well formed: a conflict_state's stamps (as many as an
+    // encoding's layout keeps), gzip-wrapped JSON (inline metadata with its
+    // codec CODEC_JSON_GZIP), a committed block's entries under its node, a
+    // UUIDv7 where a record's id is one. A seed draws the same message again.
+    // A message whose bytes pass RANDOM_MAX_BYTES is drawn again, from the
+    // next seed.
+    var RANDOM_TIME = 1767225600000;   // 2026-01-01T00:00:00Z
+    var RANDOM_DAY = 86400000;
+    var RANDOM_MAX_BYTES = 4096;
+    var RANDOM_WORDS = ['sales', 'orders', 'events', 'clicks', 'users', 'daily', 'staging',
+      'raw', 'audit', 'inventory'];
+    var RANDOM_KEYS = ['owner', 'comment', 'write.format.default', 'commit.retry.num-retries',
+      'history.expire.max-snapshot-age-ms', 'write.metadata.previous-versions-max'];
+    var RANDOM_VALUES = ['etl', 'nightly load', 'parquet', '4', '432000000', '3'];
+    var RANDOM_SUMMARY_KEYS = ['engine-name', 'engine-version', 'spark.app.id', 'iceberg-version'];
+    var RANDOM_FILTERS = [
+      '{"type":"eq","term":"category","value":"books"}',
+      '{"type":"gt-eq","term":"category","value":"m"}',
+      '{"type":"and","left":{"type":"eq","term":"region","value":"eu"},'
+        + '"right":{"type":"lt","term":"day","value":"2026-01-02"}}',
+      'true'
+    ];
+    // Bytes fields a random example leaves out: a structural snapshot block
+    // it does not build.
+    var RANDOM_SKIP = { 'SnapshotPage.snapshots': true };
+    // A message's codec field, set to CODEC_JSON_GZIP (0) where its metadata is.
+    var RANDOM_CODECS = {
+      'InlineTable.metadata': 'metadata_codec',
+      'CreateTableInline.metadata': 'metadata_codec',
+      'UpdateTableInline.full_metadata': 'full_metadata_codec',
+      'View.inline_metadata': 'codec',
+      'CreateView.inline_metadata': 'codec',
+      'UpdateView.inline_metadata': 'codec'
+    };
+
+    function RandomDraws(seed) {
+      var a = seed >>> 0;
+      this.next = function () {
+        a = (a + 0x6D2B79F5) >>> 0;
+        var t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    RandomDraws.prototype.int = function (lo, hi) {
+      return lo + Math.floor(this.next() * (hi - lo + 1));
+    };
+    RandomDraws.prototype.chance = function (p) { return this.next() < p; };
+    RandomDraws.prototype.pick = function (xs) { return xs[Math.floor(this.next() * xs.length)]; };
+    RandomDraws.prototype.bytes = function (n) {
+      var out = [];
+      for (var i = 0; i < n; i++) out.push(this.int(0, 255));
+      return out;
+    };
+    // A non-negative integer below 2^bits, as a BigInt.
+    RandomDraws.prototype.big = function (bits) {
+      var v = 0n;
+      for (var i = 0; i < bits; i += 16) v = (v << 16n) | BigInt(this.int(0, 65535));
+      return v & ((1n << BigInt(bits)) - 1n);
+    };
+    // A count: small most often, up to a million.
+    RandomDraws.prototype.count = function () {
+      return Math.floor(Math.pow(10, this.next() * 6));
+    };
+
+    function randomModel(type, seed) {
+      for (var attempt = 0; ; attempt++) {
+        var model = randomMessage(type, new RandomDraws((seed >>> 0) + attempt), 0);
+        if (attempt >= 8 || encodeModel(type, model, type).length <= RANDOM_MAX_BYTES) {
+          return model;
+        }
+      }
+    }
+
+    function randomMessage(type, d, depth) {
+      var def = msgDef(type);
+      var model = emptyModel(type);
+      var oneofs = {};
+      for (var i = 0; i < def.fields.length; i++) {
+        var f = def.fields[i];
+        if (RANDOM_SKIP[type + '.' + f.name]) continue;
+        if (f.oneof) {
+          (oneofs[f.oneof] = oneofs[f.oneof] || []).push(f);
+          continue;
+        }
+        var nested = fieldClass(f) === 'message';
+        if (f.repeated) {
+          var n = !nested ? d.int(0, 3) : d.int(0, depth < 2 ? 3 : depth < 4 ? 1 : 0);
+          for (var k = 0; k < n; k++) {
+            model.fields[f.name].items.push(randomValue(type, f, d, depth));
+          }
+        } else if (nested ? depth < 5 && d.chance(depth < 2 ? 0.7 : 0.4) : d.chance(0.9)) {
+          model.fields[f.name] = { present: true, value: randomValue(type, f, d, depth) };
+        }
+      }
+      for (var name in oneofs) {
+        if (depth > 8) continue;
+        var member = d.pick(oneofs[name]);
+        model.fields[name] = { choice: member.name, value: randomValue(type, member, d, depth) };
+      }
+      randomFix(type, model, d);
+      return model;
+    }
+
+    // One value of field `f` of message `type`, as the form holds it.
+    function randomValue(type, f, d, depth) {
+      var c = fieldClass(f);
+      if (c === 'message') return randomMessage(f.type, d, depth + 1);
+      if (c === 'enum') {
+        var values = state.schema.enums[f.type].filter(function (v) { return v.number !== 0; });
+        return String(d.pick(values.length ? values : state.schema.enums[f.type]).number);
+      }
+      if (f.type === 'bool') return d.chance(0.5) ? 'true' : 'false';
+      if (f.type === 'string') return randomString(type, f, d);
+      if (f.type === 'bytes') return bytesToHex(Uint8Array.from(randomBytes(type, f, d)));
+      return randomInteger(f, d).toString();
+    }
+
+    function randomUuid(d) {
+      var h = bytesToHex(Uint8Array.from(d.bytes(16)));
+      return h.slice(0, 8) + '-' + h.slice(8, 12) + '-4' + h.slice(13, 16) + '-a' + h.slice(17, 20)
+        + '-' + h.slice(20, 32);
+    }
+
+    function randomString(type, f, d) {
+      var n = f.name;
+      var table = 's3://warehouse/' + d.pick(RANDOM_WORDS) + '/' + d.pick(RANDOM_WORDS);
+      if (type === 'ConflictEncoding' && n === 'name') return d.pick(Object.keys(STAMP_LAYOUTS));
+      if (n === 'ref_name') return d.pick(['main', 'b', 'audit', 'v1.2']);
+      if (n === 'ref_type') return d.pick(['branch', 'tag']);
+      if (n === 'filter') return d.pick(RANDOM_FILTERS);
+      if (n === 'key') return d.pick(type.indexOf('map<') === 0 && d.chance(0.5)
+        ? RANDOM_SUMMARY_KEYS : RANDOM_KEYS);
+      if (n === 'value') return d.pick(RANDOM_VALUES);
+      if (n === 'removed') return d.pick(RANDOM_KEYS);
+      if (n === 'dropped_extra') return d.pick(RANDOM_SUMMARY_KEYS);
+      if (n === 'key_id') return 'key-' + d.int(1, 9);
+      if (n === 'table_uuid') return randomUuid(d);
+      if (n === 'metadata_location') {
+        return table + '/metadata/' + String(d.int(1, 99)).padStart(5, '0') + '-' + randomUuid(d)
+          + '.metadata.json';
+      }
+      if (n === 'manifest_list') {
+        return d.chance(0.5) ? '' : table + '/metadata/snap-' + d.big(62) + '-1-' + randomUuid(d)
+          + '.avro';
+      }
+      if (n === 'manifest_path') return table + '/metadata/' + randomUuid(d) + '-m0.avro';
+      if (n === 'manifest_prefix') return table + '/metadata/';
+      if (n === 'manifest_path_suffix') return randomUuid(d) + '-m' + d.int(0, 9) + '.avro';
+      if (n === 'segment_prefix') {
+        return 'https://acct.blob.core.windows.net/warehouse/catalog.segments';
+      }
+      if (n === 'name' && /Segment$/.test(type)) {
+        return 'seg-' + d.int(0, 40) + '-' + bytesToHex(Uint8Array.from(d.bytes(4)));
+      }
+      if (n === 'location') {
+        return /Segment$/.test(type)
+          ? 'https://acct.blob.core.windows.net/warehouse/catalog.segments/seg-' + d.int(0, 40)
+          : table;
+      }
+      if (n === 'name' || n === 'new_name') {
+        return d.pick(RANDOM_WORDS) + (d.chance(0.3) ? '_' + d.int(2, 9) : '');
+      }
+      return d.pick(RANDOM_WORDS);
+    }
+
+    function randomInteger(f, d) {
+      var n = f.name;
+      var t = f.type;
+      if (t === 'bool') return d.chance(0.5);
+      if (/age_ms$/.test(n)) return BigInt(d.pick([1, 5, 7, 30]) * RANDOM_DAY);
+      if (n === 'timestamp_delta_ms') return BigInt(d.int(0, 3000));
+      if (/_ms$/.test(n)) return BigInt(RANDOM_TIME + d.int(0, 30 * RANDOM_DAY));
+      if (/snapshot_ids?$|^live_ids$/.test(n)) return d.big(62) + 1n;
+      if (t === 'fixed32') return d.big(32);
+      if (/^(schema_id|spec_id|order_id|partition_spec_id|schema_ids|spec_ids)$/.test(n)) {
+        return BigInt(d.int(0, 4));
+      }
+      if (n === 'last_partition_id') return BigInt(d.int(999, 1004));
+      if (/^(source_id|last_column_id)$/.test(n)) return BigInt(d.int(1, 12));
+      if (/^next_\w+_id$/.test(n)) return BigInt(d.int(2, 50));
+      if (n === 'min_reader_version') return BigInt(d.int(1, 2));
+      if (/version$/.test(n)) return BigInt(d.int(1, 60));
+      if (/(^|_)id$/.test(n)) return BigInt(d.int(1, 40));
+      if (/removals$/.test(n)) return BigInt(d.int(0, 5));
+      if (n === 'content') return BigInt(d.int(0, 1));
+      if (/sequence_number$/.test(n)) return BigInt(d.int(1, 200));
+      if (n === 'manifest_length') return BigInt(d.int(4000, 60000));
+      if (n === 'manifest_number') return BigInt(d.int(0, 30));
+      if (n === 'level') return BigInt(d.int(10, 16));
+      if (n === 'limit') return BigInt(d.pick([1000, 50000]));
+      if (/^(block|window)$/.test(n)) return BigInt(d.pick([256, 1024, 4, 8]));
+      if (/^(index|ordinal|position|leaves|next_ordinal|base|transform_param)$/.test(n)
+          || /ordinals$|indices$|^(removed|added)$/.test(n)) {
+        return BigInt(d.int(0, 20));
+      }
+      if (n === 'min_snapshots_to_keep') return BigInt(d.int(1, 10));
+      return BigInt(d.count());
+    }
+
+    function randomBytes(type, f, d) {
+      var path = type + '.' + f.name;
+      var n = f.name;
+      if (STAMP_FIELDS[path]) {
+        var names = Object.keys(STAMP_LAYOUTS).filter(function (e) { return STAMP_LAYOUTS[e]; });
+        var count = stampCount(stampLayout(d.pick(names), DEFAULT_BUCKETS));
+        var stamps = [];
+        for (var i = 0; i < count; i++) pushVarint(stamps, BigInt(d.chance(0.7) ? 0 : d.int(1, 30)));
+        stamps[0] = stamps[0] || 1;   // not every stamp 0, which ProtoCodec leaves out
+        var out = [0x0a];
+        pushLengthDelimited(out, stamps);
+        return out;
+      }
+      if (GZIP_JSON_BYTES_FIELDS[path] || RANDOM_CODECS[path]) {
+        return gzipStored(utf8Encode(randomJson(path, d)));
+      }
+      if (UUID_BYTES_FIELDS[path]) {
+        var u = d.bytes(16);
+        var ms = BigInt(RANDOM_TIME + d.int(0, 30 * RANDOM_DAY));
+        for (var b = 5; b >= 0; b--) { u[b] = Number(ms & 0xFFn); ms >>= 8n; }
+        u[6] = 0x70 | (u[6] & 0x0F);
+        u[8] = 0x80 | (u[8] & 0x3F);
+        return u;
+      }
+      if (/digest$|^merkle_root$|^proof$|^leaf$/.test(n)) return d.bytes(16);
+      if (/through$|^end$/.test(n)) {
+        var position = [];
+        pushBigEndian(position, BigInt(d.int(1, 5000)), 8);
+        return position;
+      }
+      if (/^(value|lower_bound|upper_bound)$/.test(n)) {
+        if (d.chance(0.5)) return utf8Encode(d.pick(['books', 'music', 'poetry', 'eu']));
+        var day = [];
+        pushLittle(day, BigInt(20454 + d.int(0, 30)), 4);   // days since 1970: 2026
+        return day;
+      }
+      return d.bytes(d.int(4, 12));
+    }
+
+    function pushBigEndian(out, v, n) {
+      for (var i = n - 1; i >= 0; i--) out.push(Number((v >> BigInt(8 * i)) & 0xFFn));
+    }
+
+    // JSON for a gzip-JSON or inline metadata field: the smallest Iceberg
+    // writes of its kind.
+    function randomJson(path, d) {
+      var schema = '{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,'
+        + '"type":"long"},{"id":2,"name":"category","required":false,"type":"string"}]}';
+      var time = RANDOM_TIME + d.int(0, 30 * RANDOM_DAY);
+      var label = GZIP_JSON_BYTES_FIELDS[path] || 'TableMetadata JSON';
+      if (label === 'Schema JSON') return schema;
+      if (label === 'PartitionSpec JSON') {
+        return '{"spec-id":' + d.int(0, 3) + ',"fields":[{"name":"category","transform":"identity",'
+          + '"source-id":2,"field-id":1000}]}';
+      }
+      if (label === 'StatisticsFile JSON') {
+        return '{"snapshot-id":' + (d.big(62) + 1n) + ',"statistics-path":"s3://warehouse/ns/t/'
+          + 'metadata/stats-' + randomUuid(d) + '.puffin","file-size-in-bytes":' + d.int(400, 9000)
+          + ',"file-footer-size-in-bytes":' + d.int(100, 400) + ',"blob-metadata":[]}';
+      }
+      if (label === 'PartitionStatisticsFile JSON') {
+        return '{"snapshot-id":' + (d.big(62) + 1n) + ',"statistics-path":"s3://warehouse/ns/t/'
+          + 'metadata/partition-stats-' + randomUuid(d) + '.parquet","file-size-in-bytes":'
+          + d.int(400, 9000) + '}';
+      }
+      if (label === 'ViewMetadata JSON') {
+        return '{"view-uuid":"' + randomUuid(d) + '","format-version":1,"location":'
+          + '"s3://warehouse/ns/v","current-version-id":1,"versions":[{"version-id":1,'
+          + '"timestamp-ms":' + time + ',"schema-id":0,"summary":{"engine-name":"spark"},'
+          + '"representations":[{"type":"sql","sql":"SELECT id, category FROM ns.t",'
+          + '"dialect":"spark"}],"default-namespace":["ns"]}],"version-log":[{"version-id":1,'
+          + '"timestamp-ms":' + time + '}],"schemas":[' + schema + '],"properties":{}}';
+      }
+      return '{"format-version":2,"table-uuid":"' + randomUuid(d) + '","location":'
+        + '"s3://warehouse/ns/t","last-sequence-number":0,"last-updated-ms":' + time + ','
+        + '"last-column-id":2,"current-schema-id":0,"schemas":[' + schema + '],'
+        + '"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],'
+        + '"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,'
+        + '"fields":[]}],"properties":{},"current-snapshot-id":-1,"refs":{},"snapshots":[],'
+        + '"statistics":[],"partition-statistics":[],"snapshot-log":[],"metadata-log":[]}';
+    }
+
+    // gzip of `data` in stored (uncompressed) deflate blocks: any gunzip reads it.
+    function gzipStored(data) {
+      var out = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+      var at = 0;
+      do {
+        var len = Math.min(65535, data.length - at);
+        var last = at + len >= data.length;
+        out.push(last ? 1 : 0, len & 0xFF, len >> 8, ~len & 0xFF, (~len >> 8) & 0xFF);
+        for (var i = 0; i < len; i++) out.push(data[at + i]);
+        at += len;
+      } while (at < data.length);
+      pushLittle(out, BigInt(crc32Ieee(data)), 4);
+      pushLittle(out, BigInt(data.length >>> 0), 4);
+      return out;
+    }
+
+    var CRC32_TABLE = null;
+    function crc32Ieee(data) {
+      if (!CRC32_TABLE) {
+        CRC32_TABLE = [];
+        for (var n = 0; n < 256; n++) {
+          var c = n;
+          for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+          CRC32_TABLE.push(c >>> 0);
+        }
+      }
+      var crc = 0xFFFFFFFF;
+      for (var i = 0; i < data.length; i++) crc = CRC32_TABLE[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
+      return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    // What a message's fields must agree on, set after they are drawn.
+    function randomFix(type, model, d) {
+      var fields = model.fields;
+      for (var path in RANDOM_CODECS) {
+        var dot = path.indexOf('.');
+        if (path.slice(0, dot) !== type) continue;
+        var holder = fields[path.slice(dot + 1)];
+        var present = holder && (holder.present || holder.choice === path.slice(dot + 1));
+        if (present) fields[RANDOM_CODECS[path]] = { present: true, value: '0' };
+      }
+      if (type === 'ConflictEncoding') {
+        var name = fields.name.present ? fields.name.value : 'manifest-window';
+        fields.name = { present: true, value: name };
+        var layout = STAMP_LAYOUTS[name];
+        fields.ref_buckets = { present: true,
+          value: layout && layout.refKinds.length ? String(d.pick([16, 8, 64])) : '0' };
+        fields.partition_buckets = { present: true,
+          value: layout && layout.partitionKinds.length ? String(d.pick([64, 16, 128])) : '0' };
+        fields.bucket_hash = { present: true, value: '1' };
+      }
+      if ((type === 'Table' || type === 'InlineTable') && fields.conflict_state.present) {
+        // a stamp is a version the table had
+        var stamps = decodeStamps(hexToBytes(fields.conflict_state.value), 0,
+          fields.conflict_state.value.length / 2).stamps;
+        var newest = 0;
+        for (var s = 0; s < stamps.length; s++) newest = Math.max(newest, Number(stamps[s].value));
+        fields.version = { present: true, value: String(newest + d.int(0, 10)) };
+      }
+      if (type === 'CommittedBlock' || type === 'CommittedPage') {
+        // entries newest first under the node's top, (index + 1) * 2^level - 1
+        var level = d.int(10, 16);
+        var index = Math.floor((RANDOM_TIME + d.int(0, 30 * RANDOM_DAY)) / Math.pow(2, level));
+        var entries = [];
+        var room = Math.pow(2, level) - 1;
+        var count = d.int(1, 4);
+        for (var e = 0; e < count; e++) {
+          var gap = d.int(0, Math.floor(room / (count + 1)));
+          pushVarint(entries, BigInt(gap));
+          var random = d.bytes(10);
+          random[9] &= 0xC0;   // 6 bits of padding
+          for (var r = 0; r < 10; r++) entries.push(random[r]);
+        }
+        fields.level = { present: true, value: String(level) };
+        fields.index = { present: true, value: String(index) };
+        fields.packed_entries = { present: true, value: bytesToHex(Uint8Array.from(entries)) };
+        if (type === 'CommittedPage') fields.count = { present: true, value: String(count) };
+      }
+      if (type === 'CommittedPageRef' || type === 'PageOut') {
+        var lv = d.int(10, 16);
+        var top = (Math.floor((RANDOM_TIME + d.int(0, 30 * RANDOM_DAY)) / Math.pow(2, lv)) + 1)
+          * Math.pow(2, lv) - 1;
+        fields.level = { present: true, value: String(lv) };
+        fields.index = { present: true, value: String((top + 1) / Math.pow(2, lv) - 1) };
+        if (type === 'CommittedPageRef') {
+          fields.max_timestamp_ms = { present: true, value: String(top - d.int(0, 1000)) };
+        }
+      }
+    }
+
     // A value the form cannot encode, at the field path `path`.
     function BuildError(path, message) {
       this.path = path;
@@ -4818,6 +5198,15 @@
         if (state.build.active) leaveBuildMode();
         else enterBuildMode(state.build.type || BUILD_DEFAULT_TYPE, null, null);
       });
+      document.getElementById('build-random').addEventListener('click', function () {
+        var b = state.build;
+        b.model = randomModel(b.type, Math.floor(Math.random() * 4294967296));
+        b.linkError = null;
+        b.linkNotes = [];
+        b.linkDiffers = false;
+        renderBuildForm();
+        encodeBuild();
+      });
       var form = document.getElementById('form');
       function handle(ev) {
         var el = ev.target && ev.target.closest ? ev.target.closest('[data-b]') : null;
@@ -4868,13 +5257,14 @@
       },
       structuralView: function (inner) { return buildStructuralViewFromInner(inner, inner, ''); },
       // Build mode, headless (build-check.mjs): one message's tree, the form's
-      // defaults, a model read from bytes with its notes, a model's bytes, a
-      // link, and the form's HTML and edits.
+      // defaults, a random example, a model read from bytes with its notes, a
+      // model's bytes, a link, and the form's HTML and edits.
       decodeMessage: function (type, bytes) {
         state.bytes = bytes;
         return { tree: decodeOneMessage(bytes, type), nodes: state.nodes };
       },
       defaultForm: function (type) { return defaultModel(type, 0); },
+      randomForm: function (type, seed) { return randomModel(type, seed); },
       formFromBytes: function (type, bytes) {
         var notes = [];
         return { model: modelFromBytes(type, bytes, 0, bytes.length, notes, type), notes: notes };

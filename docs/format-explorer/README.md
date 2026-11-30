@@ -61,6 +61,18 @@ bytes, decoded from offset 0 as one message of that type. The form is generated 
 A new form has every scalar outside a oneof present, each oneof's first member chosen, every
 nested message absent and every repeated field empty.
 
+**Random example** fills the form with a random message of the chosen type, a new one each
+click: each scalar present nine times in ten, each oneof one of its members (so an `Action` is
+any record's action), nested messages and lists less often the deeper they are, and values a
+writer might write, by each field's name (names, paths, refs, times, snapshot ids, counts). Every
+bytes field the page decodes is well formed: a `conflict_state` holds as many stamps as an
+encoding's layout keeps, schema, spec, statistics, view and inline table metadata are gzipped
+JSON (inline metadata with its codec `CODEC_JSON_GZIP`), a committed block's entries fall under
+its node, and a record's id is a UUIDv7. Only `SnapshotPage.snapshots`, a structural snapshot
+block, is left out. A random message is well formed bytes, not a record any writer would send:
+its ids, versions and names need not agree with a catalog's. Its link holds its bytes, so it
+opens again as drawn.
+
 The form writes fields in the order the .proto declares them (a oneof's chosen member in its
 slot), with the codecs' conventions
 ([SPEC.md, "Wire Format Details"](../SPEC.md#wire-format-details)):
@@ -237,8 +249,11 @@ lists each difference by message and field, with an example and the form's note 
 
 A difference inside a nested message is listed at that message, not again at the messages that
 hold it. It also checks that every message's new form encodes, reads back to the same bytes and
-decodes without drift, and that the link in [Links to a message](#links-to-a-message) reads as
-it says. It exits 1 on any difference.
+decodes without drift; that forty random examples of every message (seeds 1 to 40) do too, decode
+in the panes with no quirk and nothing malformed, hold gzip that unzips to JSON and stamps as
+many as an encoding's layout keeps, and encode the same when drawn again from their seed; and
+that the link in [Links to a message](#links-to-a-message) reads as it says. It exits 1 on any
+difference.
 
 ```bash
 node docs/format-explorer/build-check.mjs                      # the embedded scenarios

@@ -9,7 +9,10 @@
 // at its parents.
 //
 // It also checks that every message's default form encodes, reads back to the
-// same bytes and decodes without drift, that every #build= link in the README
+// same bytes and decodes without drift; that random examples of every message
+// (RANDOM_SEEDS seeds each) do too, decode in the panes with no quirk, hold
+// gzip that unzips to JSON, stamps as many as an encoding keeps and committed
+// blocks the page reads, and come again from their seed; that every #build= link in the README
 // reads into the form with no note and encodes back to its bytes (and the
 // first one as the README says), and the README's ref buckets.
 //
@@ -22,6 +25,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { gunzipSync } from 'node:zlib';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const html = readFileSync(join(here, 'index.html'), 'utf8');
@@ -228,6 +232,67 @@ for (const type of Object.keys(schema.messages)) {
   }
   explorer.formHtml(type, model);
 }
+
+// Random examples of every message: each encodes, reads back to the same bytes
+// with no note, decodes in the panes with no quirk or drift and nothing
+// malformed, holds gzip that unzips to JSON and stamps as many as an
+// encoding's layout keeps, renders its form, and is drawn again from its seed.
+const RANDOM_SEEDS = 40;
+const STAMP_COUNTS = new Set(['lamport-minus-properties', 'concern-vector', 'blind-append',
+  'partition-vector'].map((e) => explorer.stamps(new Uint8Array(), e).count));
+let randomCount = 0;
+let randomBytes = 0;
+let randomMax = 0;
+for (const type of Object.keys(schema.messages)) {
+  for (let seed = 1; seed <= RANDOM_SEEDS; seed++) {
+    const where = `${type} random seed ${seed}`;
+    let bytes;
+    try {
+      bytes = explorer.encodeForm(type, explorer.randomForm(type, seed));
+    } catch (e) {
+      failures.push(`${where}: does not encode: ${e.message}`);
+      continue;
+    }
+    randomCount++;
+    randomBytes += bytes.length;
+    randomMax = Math.max(randomMax, bytes.length);
+    if (!equal(bytes, explorer.encodeForm(type, explorer.randomForm(type, seed)))) {
+      failures.push(`${where}: another draw from the seed encodes otherwise`);
+    }
+    const { model, notes } = explorer.formFromBytes(type, bytes);
+    const again = explorer.encodeForm(type, model);
+    if (!equal(bytes, again) || notes.length) {
+      failures.push(`${where}: ${hex(bytes)} reads back as ${hex(again)}`
+        + `${notes.length ? `; notes: ${notes.join('; ')}` : ''}`);
+    }
+    explorer.formHtml(type, model);
+    for (const n of explorer.decodeMessage(type, bytes).nodes) {
+      const at = `${where}: ${n.schemaPath || n.label}`;
+      if (n.quirk || n.drift) failures.push(`${at}: ${n.quirkNote || 'drift'} (${hex(bytes)})`);
+      if (typeof n.decodedValue === 'string' && n.decodedValue.includes('<malformed')) {
+        failures.push(`${at}: ${n.decodedValue}`);
+      }
+      if (n.kind !== 'bytes' || n.byteEnd <= n.byteStart) continue;
+      const value = bytes.slice(n.byteStart, n.byteEnd);
+      if (value.length > 1 && value[0] === 0x1f && value[1] === 0x8b) {
+        try {
+          JSON.parse(gunzipSync(value).toString('utf8'));
+        } catch (e) {
+          failures.push(`${at}: gzip that is not gzipped JSON: ${e.message}`);
+        }
+      }
+      if (/\.conflict_state$/.test(n.schemaPath || '')) {
+        const s = explorer.stamps(value, null);
+        if (s.error || s.other.length || !STAMP_COUNTS.has(s.stamps.length)) {
+          failures.push(`${at}: ${s.stamps.length} stamps${s.error ? `, ${s.error}` : ''}`);
+        }
+      }
+    }
+  }
+}
+console.log(`${randomCount} random examples of ${Object.keys(schema.messages).length} message `
+  + `types (${RANDOM_SEEDS} seeds each): ${Math.round(randomBytes / Math.max(1, randomCount))} `
+  + `bytes on average, ${randomMax} at most`);
 
 // Every link in the README: the form holds its bytes as they are.
 for (const [hash] of readme.matchAll(/#build=[A-Za-z]+:[0-9a-f]*/g)) {
