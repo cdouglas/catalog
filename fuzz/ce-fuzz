@@ -42,12 +42,11 @@
 #   proto      TestMemoryCommitProtocol 300,000, TestAtomicFileCommitProtocol 1,000,000 (ten times
 #              its slowest mutants' first failures: compactnocopy at 60,437, notrailer at 57,493;
 #              300,000 ran in 1,334 s)
-#   rebase     TestRebaseProperties, 3,000 each but three, ten times the first failing try of a
+#   rebase     TestRebaseProperties, 3,000 each but two, ten times the first failing try of a
 #              mutant only it catches: aMergedAppendAfterAnUpgradeIsWhatItsRetryWouldCommit (#3)
-#              6,000 (phase4.sh's noparentlist, 498), aValidatedCommitIsWhatItsRetryWouldCommit
-#              (#5) 20,000 (phase3.sh's blindnoreset, 1,605) and
+#              6,000 (phase4.sh's noparentlist, 498) and
 #              aCommitRacingItsGuardsIsWhatItsRetryWouldCommit (#6) 20,000 (phase4.sh's opaqueok,
-#              1,641) (REBASE_TRIES: each in turn)
+#              1,641; phase3.sh's blindnoreset, 1,741) (REBASE_TRIES: each in turn)
 #   contract   the ConflictEncodingContract subclasses, 2,000 each
 #
 # A job runs as SHARDS says ("<job>=<n> ...", a bare <n> for every job it doesn't name; 1: none),
@@ -265,7 +264,7 @@ setup() {
     azure) tries $2/intentlog-fileio/src/test/java/org/intentlog/fileio/TestSegmentedCommitProtocol.java 1000000 ;;
     rebase)
       # shellcheck disable=SC2206
-      local r=(${REBASE_TRIES:-3000 3000 6000 3000 20000 20000 3000 3000 3000 3000 3000 3000})
+      local r=(${REBASE_TRIES:-3000 3000 6000 3000 3000 20000 3000 3000 3000 3000 3000 3000})
       [ ${#r[@]} = 1 ] && r=(each "${r[0]}")
       tries $2/$T/TestRebaseProperties.java "${r[@]}" ;;
     contract) tries $2/$T/ConflictEncodingContract.java each 2000 ;;
