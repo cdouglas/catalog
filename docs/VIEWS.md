@@ -105,7 +105,8 @@ operations and E7's tree (M2), not yet run.
 
 **V4. One inline codec.** The inline form is Iceberg's `ViewMetadataParser` JSON, gzipped at
 the default level (a view is encoded once, by its writer: [Sizes](#sizes)), tagged
-`CODEC_JSON_GZIP`. The structural codec is a table codec, and a view refuses it.
+`CODEC_JSON_GZIP`. The structural codec is a table codec: a view's record or checkpoint row in
+any other codec fails the read.
 
 **V5. Pointers are full strings.** That is how pointer tables store theirs. Compact pointers,
 for tables and views alike, are errata D28 (pointer locations are full strings).

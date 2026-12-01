@@ -1067,14 +1067,16 @@ by its id (`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay").
 | CreateTableInline        | the name binds in the namespace (below)                   |
 | UpdateTableInline        | it carries a delta or full metadata; the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches |
 | RenameTable              | table version matches; the new name binds in the destination namespace (below) |
-| CreateView               | well-formed metadata; the name binds in the namespace (below) |
-| UpdateView               | well-formed metadata; view version matches (every encoding) |
+| CreateView               | the name binds in the namespace (below)                   |
+| UpdateView               | view version matches (every encoding)                     |
 | DropView                 | view version matches                                      |
 | RenameView               | view version matches; the new name binds in the destination namespace (below) |
 | SetConflictEncoding      | the catalog has no encoding and has never had a table; a configuration of its encoding ([Conflict Encodings](#conflict-encodings)) |
 
 A version that must match is one its writer read, 0 or more: a negative one
 fails the read ([Pointer-Mode Action Messages](#pointer-mode-action-messages)).
+So does a view's metadata that is missing, or inline in a codec other than
+`CODEC_JSON_GZIP` (VIEWS.md V4).
 
 A name binds in a namespace by the condition the record names
 (`ProtoCodec.bindingProblem`):

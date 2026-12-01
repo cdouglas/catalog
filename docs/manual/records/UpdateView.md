@@ -14,9 +14,9 @@ conflict encoding.
 | | |
 |---|---|
 | Written by | a commit to a view through Iceberg's API (`replaceVersion`, `updateProperties`, `updateLocation`; [`LogViewOperations#doCommit`][LogViewOperations]), and a catalog transaction's view replace or property change ([`CatalogMutation#updateView`][CatalogMutation]) |
-| Applies where | the metadata is well formed, and the view is at `version` |
+| Applies where | the view is at `version` |
 | Changes | sets the view's metadata; its version becomes `version` + 1 |
-| Rejections | `view: malformed metadata`, `view: version`, `view: gone`; a version below 0 fails the read |
+| Rejections | `view: version`, `view: gone`; a version below 0, or metadata that is missing or inline in a codec other than `CODEC_JSON_GZIP`, fails the read |
 
 ### Fields
 
@@ -42,7 +42,7 @@ verify(u, S)                          u: the UpdateView, S: the state where its 
   if u.version < 0:                    fail the read                 no writer reads one
   if u has neither inline_metadata nor metadata_location,
      or inline_metadata in a codec other than CODEC_JSON_GZIP:
-                                       reject "view: malformed metadata"
+                                       fail the read                 no writer sends one
   v := S.views[u.id].version           -1 if it is gone
   if v ≠ u.version:
     if v < 0:                          reject "view: gone"

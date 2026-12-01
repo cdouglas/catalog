@@ -720,14 +720,39 @@ public class ProtoCodec {
   /**
    * A view's metadata as decoded: inline bytes require their codec, as an inline table's do. With
    * both cases of the oneof present, the last one read is the field's (protobuf's rule).
+   *
+   * @throws UndefinedValueException for metadata a view cannot hold ({@link #checkViewMetadata})
    */
   private static CatalogState.ViewMetadataRef viewMetadata(
-      byte[] inline, String location, Byte codec, String what) {
+      byte[] inline, String location, Integer codec, String what) {
     if (inline != null) {
       Preconditions.checkState(codec != null, "%s missing required codec tag", what);
-      return CatalogState.ViewMetadataRef.inline(inline, codec);
+      if (codec != InlineMetadataCodecs.TAG_JSON_GZIP) {
+        throw new UndefinedValueException(
+            what + ": view metadata in codec " + codec + ", which a view does not take");
+      }
+      return CatalogState.ViewMetadataRef.inline(inline, InlineMetadataCodecs.TAG_JSON_GZIP);
+    }
+    if (location == null) {
+      throw new UndefinedValueException(what + ": no metadata");
     }
     return new CatalogState.ViewMetadataRef(location, null, InlineMetadataCodecs.TAG_JSON_GZIP);
+  }
+
+  /**
+   * Checks that a view can hold {@code metadata} ({@link CatalogState.ViewMetadataRef#wellFormed}):
+   * a location, or inline metadata in the JSON codec. No writer sends other metadata, and a
+   * reader that rejected it would part from one that took it, a newer one knowing another codec,
+   * say, whose state would hold the view's name and versions (Bug 146 (malformed view metadata
+   * rejected)).
+   *
+   * @throws UndefinedValueException for metadata a view cannot hold
+   */
+  static void checkViewMetadata(CatalogState.ViewMetadataRef metadata) {
+    if (!metadata.wellFormed()) {
+      throw new UndefinedValueException("view: no metadata, or inline metadata in codec "
+          + metadata.codec() + ", which a view does not take");
+    }
   }
 
   private static void decodeView(byte[] bytes, CatalogState.Builder builder) throws IOException {
@@ -736,7 +761,7 @@ public class ProtoCodec {
     String name = "";
     byte[] inline = null;
     String location = null;
-    Byte codec = null;
+    Integer codec = null;
     while (in.available() > 0) {
       int tag = readVarint(in);
       switch (tag >>> 3) {
@@ -761,16 +786,13 @@ public class ProtoCodec {
           inline = null;
           break;
         case VIEW_CODEC:
-          codec = (byte) readVarint(in);
+          codec = readVarint(in);
           break;
         default:
           skipField(in, tag & 0x7);
       }
     }
     CatalogState.ViewMetadataRef metadata = viewMetadata(inline, location, codec, "View " + id);
-    Preconditions.checkState(
-        metadata.wellFormed(), "View %s has no metadata, or inline metadata of codec %s", id,
-        metadata.codec());
     builder.addView(id, nsId, name, version, metadata);
   }
 
@@ -1649,7 +1671,7 @@ public class ProtoCodec {
     String name = "";
     byte[] inline = null;
     String location = null;
-    Byte codec = null;
+    Integer codec = null;
     while (in.available() > 0) {
       int tag = readVarint(in);
       switch (tag >>> 3) {
@@ -1679,7 +1701,7 @@ public class ProtoCodec {
           inline = null;
           break;
         case CREATE_VIEW_CODEC:
-          codec = (byte) readVarint(in);
+          codec = readVarint(in);
           break;
         default:
           skipField(in, tag & 0x7);
@@ -1694,7 +1716,7 @@ public class ProtoCodec {
     int id = 0, version = 0;
     byte[] inline = null;
     String location = null;
-    Byte codec = null;
+    Integer codec = null;
     while (in.available() > 0) {
       int tag = readVarint(in);
       switch (tag >>> 3) {
@@ -1713,7 +1735,7 @@ public class ProtoCodec {
           inline = null;
           break;
         case UPDATE_VIEW_CODEC:
-          codec = (byte) readVarint(in);
+          codec = readVarint(in);
           break;
         default:
           skipField(in, tag & 0x7);
@@ -4084,15 +4106,13 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      return metadata.wellFormed()
-          && bindingProblem(builder, namespaceId, byName, namespaceRead, Binds.VIEW, name) == null;
+      checkViewMetadata(metadata);
+      return bindingProblem(builder, namespaceId, byName, namespaceRead, Binds.VIEW, name) == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      if (!metadata.wellFormed()) {
-        return "view: malformed metadata";
-      }
+      checkViewMetadata(metadata);
       return bindingProblem(builder, namespaceId, byName, namespaceRead, Binds.VIEW, name);
     }
 
@@ -4130,14 +4150,15 @@ public class ProtoCodec {
     @Override
     public boolean verify(CatalogState.Builder builder) {
       checkRead("view", version);
-      return metadata.wellFormed() && builder.viewVersion(id) == version;
+      checkViewMetadata(metadata);
+      return builder.viewVersion(id) == version;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
       checkRead("view", version);
-      return !metadata.wellFormed() ? "view: malformed metadata"
-          : versionProblem("view", builder.viewVersion(id), version);
+      checkViewMetadata(metadata);
+      return versionProblem("view", builder.viewVersion(id), version);
     }
 
     @Override

@@ -9729,4 +9729,65 @@ public class TestCatalogRegressions {
       unreadable(file, both.toByteArray());
     }
   }
+
+  /**
+   * Bug 146 (malformed view metadata rejected): a CreateView or UpdateView with no metadata, or
+   * with inline metadata in a codec other than the JSON one, was rejected as {@code view:
+   * malformed metadata}. No writer sends one, and a reader that knew another view codec would
+   * apply the record: its state would then hold the view's name, its namespace's version and the
+   * view's version where this one's did not. A codec past a byte was cut to one, so 256 read as
+   * the JSON codec. Replay now fails the read on any of these, in a record (naming it) or in a
+   * checkpoint's view. Found reviewing the manual's view pages.
+   */
+  @Nested
+  class ViewMetadataNoWriterSends {
+    // db (namespace 1) at version 2, holding view v (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .view(1, 1, "v", 3, TestViewActions.pointer("s3://bucket/v/v3.metadata.json"))
+        .build();
+
+    private final byte[] json = new byte[] {0x1f, (byte) 0x8b};
+
+    @Test
+    void inAnotherCodec() {
+      CatalogState.ViewMetadataRef structural =
+          CatalogState.ViewMetadataRef.inline(json, InlineMetadataCodecs.TAG_STRUCTURAL);
+      unreadable(file, intentionOf(new ProtoCodec.CreateViewAction(-1, 1, true, 0, "w", structural)));
+      unreadable(file, intentionOf(new ProtoCodec.UpdateViewAction(1, 3, structural)));
+      CatalogState.ViewMetadataRef unknown = CatalogState.ViewMetadataRef.inline(json, (byte) 7);
+      unreadable(file, intentionOf(new ProtoCodec.UpdateViewAction(1, 3, unknown)));
+    }
+
+    @Test
+    void none() throws java.io.IOException {
+      // an UpdateView of view 1 at version 3, and nothing more
+      ByteArrayOutputStream body = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeVarint(body, 1, 1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 2, 3);
+      unreadable(file, intentionOf(15, body.toByteArray()));
+    }
+
+    @Test
+    void aCodecPastAByte() throws java.io.IOException {
+      // an UpdateView of view 1 at version 3, inline, in codec 256: a byte's 0 (JSON) past 255
+      ByteArrayOutputStream body = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeVarint(body, 1, 1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 2, 3);
+      org.intentlog.wire.ProtoWire.writeBytes(body, 3, json);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 5, 256);
+      unreadable(file, intentionOf(15, body.toByteArray()));
+    }
+
+    @Test
+    void inACheckpoint() {
+      byte[] structural = TestProtoActions.catalog()
+          .ns(1, 0, "db", 2)
+          .view(1, 1, "v", 3,
+              CatalogState.ViewMetadataRef.inline(json, InlineMetadataCodecs.TAG_STRUCTURAL))
+          .build();
+      assertThatThrownBy(() -> CatalogTestSupport.replay(structural))
+          .hasStackTraceContaining("which a view does not take");
+    }
+  }
 }

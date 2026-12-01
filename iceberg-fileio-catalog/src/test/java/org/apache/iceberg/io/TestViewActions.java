@@ -38,6 +38,7 @@ import org.apache.iceberg.view.ImmutableViewVersion;
 import org.apache.iceberg.view.ViewMetadata;
 import org.apache.iceberg.view.ViewMetadataParser;
 import org.intentlog.Replica;
+import org.intentlog.UnreadableRecordException;
 import org.intentlog.wire.UuidV7;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -167,18 +168,20 @@ public class TestViewActions {
     }
 
     @Test
-    void aViewRefusesTheStructuralCodecAndMalformedMetadata() {
+    void aViewInTheStructuralCodecOrWithNoMetadataFailsTheRead() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       ViewMetadataRef structural =
           ViewMetadataRef.inline(inline("SELECT 1").inline(), InlineMetadataCodecs.TAG_STRUCTURAL);
       ProtoCodec.Transaction a = txn(createView(-1, 1, 0, "v", structural));
       ProtoCodec.Transaction b =
           txn(createView(-1, 1, 0, "v", new ViewMetadataRef(null, null, (byte) 0)));
-      Replica<CatalogState> result = apply(file, a, b);
 
-      assertThat(landed(result, a)).isFalse();
-      assertThat(landed(result, b)).isFalse();
-      assertThat(result.state().containsView(V)).isFalse();
+      assertThatThrownBy(() -> apply(file, a))
+          .isInstanceOf(UnreadableRecordException.class)
+          .hasStackTraceContaining("which a view does not take");
+      assertThatThrownBy(() -> apply(file, b))
+          .isInstanceOf(UnreadableRecordException.class)
+          .hasStackTraceContaining("no metadata");
     }
 
     @Test

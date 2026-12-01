@@ -13,9 +13,9 @@ which replay binds to the catalog's next view id, and binds the name as a
 | | |
 |---|---|
 | Written by | Iceberg's view builder through the catalog (`buildView(…).create()`, [`LogViewOperations`][LogViewOperations]), `registerView` (always a metadata file's location), and a catalog transaction's view create ([`CatalogMutation#createView`][CatalogMutation]); the condition by `fileio.catalog.create.condition` |
-| Applies where | the metadata is well formed, and the name binds: by name, the namespace exists, has freed no name since the read, and no table or view there has the name; by version, the namespace is at the version read |
+| Applies where | the name binds: by name, the namespace exists, has freed no name since the read, and no table or view there has the name; by version, the namespace is at the version read |
 | Changes | adds the view at version 1 with its metadata; bumps the namespace's version (not its removals) |
-| Rejections | `view: malformed metadata`; by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. Metadata that is missing or inline in another codec, a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
@@ -36,8 +36,8 @@ which replay binds to the catalog's next view id, and binds the name as a
 
 ProtoCodec writes `id`, `namespace_id`, the condition and `name` always, zeros included, then the
 metadata, whole: `inline_metadata` and its `codec`, which must be `CODEC_JSON_GZIP` (the structural
-codec is a table codec, and a view refuses it), or `metadata_location`. Inline metadata without its
-codec does not decode, and fails the read.
+codec is a table codec), or `metadata_location`. Inline metadata without its codec, or in another,
+fails the read, as does a record with no metadata.
 
 ### Verify
 
@@ -45,7 +45,7 @@ codec does not decode, and fails the read.
 verify(c, S)                          c: the CreateView, S: the state where its record lands
   if c has neither inline_metadata nor metadata_location,
      or inline_metadata in a codec other than CODEC_JSON_GZIP:
-                                       reject "view: malformed metadata"
+                                       fail the read                 no writer sends one
   the name binds in c.namespace_id as a CreateTable's (CreateTable, Verify), its name checked
   against the namespace's tables and views alike
   admit
@@ -89,7 +89,7 @@ offset  bytes                      field                              value
 | | |
 |---|---|
 | Encode, decode | [`ProtoCodec#encodeAction`][ProtoCodec], [`ProtoCodec#decodeCreateView`][ProtoCodec] |
-| Verify, bind, apply | [`ProtoCodec.CreateViewAction#verify`][ProtoCodec], [`ProtoCodec#bindingProblem`][ProtoCodec], [`ProtoCodec.CreateViewAction#bind`][ProtoCodec], [`ProtoCodec.CreateViewAction#apply`][ProtoCodec], [`CatalogState.ViewMetadataRef#wellFormed`][CatalogState] |
+| Verify, bind, apply | [`ProtoCodec.CreateViewAction#verify`][ProtoCodec], [`ProtoCodec#checkViewMetadata`][ProtoCodec], [`ProtoCodec#bindingProblem`][ProtoCodec], [`ProtoCodec.CreateViewAction#bind`][ProtoCodec], [`ProtoCodec.CreateViewAction#apply`][ProtoCodec], [`CatalogState.ViewMetadataRef#wellFormed`][CatalogState] |
 | Staged by | [`CatalogMutation#createView`][CatalogMutation], from [`LogViewOperations#doCommit`][LogViewOperations] |
 | Tests | [`TestViewActions.Creates`][TestViewActions], [`TestViewActions.SharedNames`][TestViewActions], [`TestLocalViewCatalog`][TestLocalViewCatalog] |
 
