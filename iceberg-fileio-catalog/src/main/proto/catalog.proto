@@ -633,6 +633,7 @@ message TableMetadataDelta {
   fixed32 manifest_prefix_digest = 5;
 }
 
+// An update of a type the reader does not know fails the read.
 message TableMetadataUpdate {
   oneof update {
     AddSnapshot             add_snapshot              = 1;

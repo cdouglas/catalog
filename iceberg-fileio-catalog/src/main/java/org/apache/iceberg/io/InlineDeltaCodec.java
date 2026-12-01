@@ -2579,8 +2579,10 @@ public class InlineDeltaCodec {
       case UPDATE_REMOVE_MANIFEST:
         return decodeRemoveManifest(updateBytes, only);
       default:
-        // Forward compatibility: skip unknown update types
-        return builder -> {};
+        // A reader that knows the type would apply it: one that skipped it, applying the rest of
+        // the delta, would hold another table (Bug 153 (unknown table update passed))
+        throw new ProtoCodec.UndefinedValueException(
+            "delta: update type " + updateType + ", which this reader does not know");
     }
   }
 

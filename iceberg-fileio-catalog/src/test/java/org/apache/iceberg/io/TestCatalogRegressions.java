@@ -10056,4 +10056,44 @@ public class TestCatalogRegressions {
       unknown(patched(validated, from, to), "a check of kind 9");
     }
   }
+
+  /**
+   * Bug 153 (unknown table update passed): a TableMetadataUpdate of a type this reader does not
+   * know decoded as an update that changes nothing, so the rest of its delta applied without it; a
+   * reader that knows the type would apply it, and the two would part. No writer sends one. Replay
+   * now fails the read on it, naming the record. Found writing the manual's message pages.
+   */
+  @Nested
+  class ATableUpdateOfATypeTheReaderDoesNotKnow {
+    // db (namespace 1) at version 2, holding inline table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .inlineTbl(1, 1, "t", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/t"),
+            CatalogTestSupport.inlineTableCodec(), "s3://bucket/db/t/metadata/")
+        .build();
+
+    /** A TableMetadataUpdate (a delta's field 1) whose one field, 99, is empty. */
+    private final byte[] unknown = {0x0a, 0x03, (byte) 0x9a, 0x06, 0x00};
+
+    private byte[] update(byte[] delta) {
+      return intentionOf(new ProtoCodec.UpdateTableInlineAction(1, 3, delta, null,
+          InlineMetadataCodecs.TAG_JSON_GZIP));
+    }
+
+    @Test
+    void alone() throws java.io.IOException {
+      ByteArrayOutputStream delta = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeVarint64(delta, 2, 1_767_225_600_000L); // last_updated_ms
+      delta.write(unknown);
+      unreadable(file, update(delta.toByteArray()));
+    }
+
+    @Test
+    void besideOnesItKnows() throws java.io.IOException {
+      ByteArrayOutputStream delta = new ByteArrayOutputStream();
+      delta.write(CatalogTestSupport.propertyDelta("k", "v", 1_767_225_600_000L));
+      delta.write(unknown);
+      unreadable(file, update(delta.toByteArray()));
+    }
+  }
 }

@@ -1139,7 +1139,8 @@ unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in `CreateNamespace`,
   read.
 - An action type the reader does not know fails the read: an engine that
   knows it would apply it, so one that rejected the record, or applied the
-  rest of it, would hold another state.
+  rest of it, would hold another state. So does a table metadata update type
+  in a delta (`TableMetadataUpdate`).
 - A reader refuses a checkpoint or record that names a conflict encoding it
   does not know (`ConflictEncodings.byName`).
 - `Checkpoint.min_reader_version` gates changes a reader cannot skip safely:
