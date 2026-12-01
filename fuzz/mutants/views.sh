@@ -64,8 +64,10 @@ mutant() { # name main-dir test-dir
       builder.bumpNamespaceVersion(namespaceId);
 " "" ;;
     # a view's update applies on any version of the view
-    viewstale) mutate $M/ProtoCodec.java "      return metadata.wellFormed() && builder.viewVersion(id) == version;" \
-      "      return metadata.wellFormed() && builder.viewVersion(id) >= 0;" ;;
+    viewstale) mutate $M/ProtoCodec.java "      checkViewMetadata(metadata);
+      return versionProblem(\"view\", builder.viewVersion(id), version);" \
+      "      checkViewMetadata(metadata);
+      return builder.viewVersion(id) >= 0 ? null : \"view: gone\";" ;;
     # a drop deletes a pointer view's metadata file before its record lands
     viewdeletefirst) mutate $M/LogCatalog.java "      ViewMetadata dropped = entry.isInline() ? null : droppedMetadata(identifier, entry);
 " "      ViewMetadata dropped = entry.isInline() ? null : droppedMetadata(identifier, entry);

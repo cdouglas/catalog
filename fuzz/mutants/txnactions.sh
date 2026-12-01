@@ -18,12 +18,12 @@ mutant() { # name main-dir test-dir
   local M=$2
   case $1 in
     # an intention verifies by its first action only
-    firstactiononly) mutate $M/ProtoCodec.java "      if (!selfConsistent(bound)) {
-        return false;
-      }
-      for (Action action : actions) {" "      if (!selfConsistent(bound)) {
-        return false;
-      }
-      for (Action action : actions.subList(0, Math.min(1, actions.size()))) {" ;;
+    firstactiononly) mutate $M/ProtoCodec.java "      checkWellFormed(builder);
+      for (Action action : actions) {
+        if (!action.verify(builder)) {
+          return false;" "      checkWellFormed(builder);
+      for (Action action : actions.subList(0, Math.min(1, actions.size()))) {
+        if (!action.verify(builder)) {
+          return false;" ;;
   esac
 }

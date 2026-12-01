@@ -59,6 +59,7 @@ mutant() { # name main-dir test-dir
       if (needed != null) {
         return needed;
       }
+      checkResolved(builder);
       String why = ConflictEncodings.rejection(table(), builder);
       if (why != null) {
         return why;
@@ -69,7 +70,8 @@ mutant() { # name main-dir test-dir
       String needed = sealedSnapshotNeeded(builder);
       if (needed != null) {
         return needed;
-      }" ;;
+      }
+      checkResolved(builder);" ;;
     # a merged record keeps its writer's time where the landing table's is later (C5)
     writertime) mutate $M/Landing.java "  long timestamp(long writer) {
     return stale ? Math.max(writer, table.lastUpdatedMillis()) : writer;" "  long timestamp(long writer) {

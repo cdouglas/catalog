@@ -34,7 +34,9 @@ mutant() { # name main-dir test-dir
   local M=$2
   case $1 in
     # a create by name holds whatever names were freed since its read
-    absentonly) mutate $M/ProtoCodec.java "    if (builder.namespaceRemovals(nsId) != read) {
+    absentonly) mutate $M/ProtoCodec.java "    int removals = builder.namespaceRemovals(nsId);
+    if (removals != read) {
+      checkNotAhead(\"name\", \"removals\", removals, read);
       return \"name: a name freed since\";
     }" "" ;;
     # a create by name holds whether or not its name is taken
