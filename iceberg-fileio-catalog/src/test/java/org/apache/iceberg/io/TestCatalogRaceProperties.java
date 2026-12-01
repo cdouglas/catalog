@@ -284,9 +284,9 @@ class TestCatalogRaceProperties {
       }
     }
     LocalCatalogMode[] contentModes = {modeA, modeB, modeC, modeD, base};
-    Statistics.label("catalogs inlining manifests").collect(
-        java.util.stream.IntStream.range(0, 5)
-            .filter(k -> contentModes[k].inlineML && (contentWriters >> k & 1) == 1).count());
+    long inlining = java.util.stream.IntStream.range(0, 5)
+        .filter(k -> contentModes[k].inlineML && (contentWriters >> k & 1) == 1).count();
+    Statistics.label("catalogs inlining manifests").collect(inlining);
     String[] results = new String[racers.size()];
     int[] writes = {0};
     boolean[] nested = {false};
@@ -459,11 +459,25 @@ class TestCatalogRaceProperties {
       results[k] = racers.get(k).run(writers.get(k), name(k));
     }
     String raceState = state(io);
+    if (inlining > 0) {
+      List<LogCatalog> catalogs = new java.util.ArrayList<>(writers);
+      catalogs.add(writerA);
+      catalogs.add(writerD);
+      // Most of the race's operations commit no manifests: a floor at about a third of 2026-12-01's
+      InlineManifestReach.collect(
+          catalogs, Map.of(InlineManifests.Counts.INLINED, 2.0));
+    }
     if (catalogLog == LocalCatalogMode.Log.AZURE) {
       long evicted = writerA.log().counts().evicted() + writerD.log().counts().evicted();
+      long holding = writerA.log().counts().evictedHoldingContent()
+          + writerD.log().counts().evictedHoldingContent();
       for (LogCatalog w : writers) {
         evicted += w.log().counts().evicted();
+        holding += w.log().counts().evictedHoldingContent();
       }
+      // errata D34
+      Statistics.label("evictions holding manifests' content").collect(
+          holding == 0 ? "none" : holding < 3 ? "1-2" : "3 or more");
       Statistics.label("updates evicted for their records to fit").collect(
           (blockBytes > 0 ? blockBytes + " B blocks: " : "the service's blocks: ")
               + (evicted == 0 ? "none" : evicted < 3 ? "1-2" : "3 or more"));

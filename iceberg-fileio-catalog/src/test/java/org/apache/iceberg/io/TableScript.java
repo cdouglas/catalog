@@ -301,6 +301,10 @@ final class TableScript {
     private int nextFile = 0;
     // The names a rejected step takes, whatever it wrote (run)
     private static final int REJECTED_STEP_NAMES = 100;
+    // The ranges of file numbers rejected steps took, [from, to): their files were never committed
+    private final List<int[]> rejectedNames = new ArrayList<>();
+    private static final java.util.regex.Pattern FILE_NUMBER =
+        java.util.regex.Pattern.compile("(\\d+)\\.[a-z]+$");
     private int nextValue = 0;
     // A transaction's members leave the metadata log's bound alone (ICEBERG_ISSUES.md A6)
     private boolean inTransaction = false;
@@ -417,8 +421,29 @@ final class TableScript {
           throw new AssertionError("a rejected step named " + (nextFile - start) + " files");
         }
         nextFile = start + REJECTED_STEP_NAMES;
+        rejectedNames.add(new int[] {start, nextFile});
       }
       return rejected;
+    }
+
+    /**
+     * Whether {@code location} names a file a rejected step of this runner may have written: one
+     * no commit took, which stays where the step wrote it, or was never written where the step
+     * was rejected before it wrote (a stale read in one catalog, a validation in another).
+     */
+    boolean writtenByARejectedStep(String location) {
+      java.util.regex.Matcher number =
+          FILE_NUMBER.matcher(location.substring(location.lastIndexOf('/') + 1));
+      if (!number.find()) {
+        return false;
+      }
+      int n = Integer.parseInt(number.group(1));
+      for (int[] range : rejectedNames) {
+        if (n >= range[0] && n < range[1]) {
+          return true;
+        }
+      }
+      return false;
     }
 
     private RuntimeException runStep(List<Cmd> step) {

@@ -114,10 +114,26 @@ whatever its own setting.
   `TestLocalCatalog`, `TestLocalCatalogTransaction`, and the differential and rebase properties
   run with them; a fuzz round sets it with `MANIFEST_CONTENT=true`.
 - **The fuzzers draw it per writer.** The fault fuzzer has each writer with inline lists inline
-  manifests or not, with the default body limit or one of 200 B that sends most of its manifests
-  to files; its small update limits and small Append Blob blocks move manifests between content
-  and files (MD3) and evict tables (MD7). The race fuzzer draws it for each of its writers and
-  the setup's.
+  manifests or not, at the default body limit or one drawn from 32 to 256 B, around its
+  manifests' sizes, which sends some to their files; its small update limits and small Append
+  Blob blocks move manifests between content and files (MD3) and evict tables (MD7). The race
+  fuzzer draws it for each of its writers and the setup's.
+- **Schedules reach the rare paths.** A quarter of the fault fuzzer's schedules hold a table's
+  turnover, each command with its own faults and preemption: one writer appends, adds a column,
+  appends, deletes a file, rewrites the manifests and expires all but the last snapshot, cleaning
+  up schemas (MD9) and, half the time, files, which its cleanup reads from the pool it dropped. A
+  quarter of the differential property's hold the first four of those and the expiry. By chance,
+  no run of 200 reached either path.
+- **Reach, with floors.** A catalog counts what it does with manifests' content
+  (`InlineManifests.Counts`: inlined, written through, shed, written out and why, served and from
+  where), and the fault, race and differential properties report, for the runs in which a writer
+  inlines, the share that took each path (`InlineManifestReach`). A floor fails the property when
+  a path's share falls below about a third of what it reached when measured, judged once the
+  floor expects 3 runs (at least 100): the fault fuzzer's inlining, the pool, writing through, a
+  pointer table, a buffer, a removed schema, a dropped pool and, at paging, a page; the race
+  fuzzer's inlining; the differential's inlining, the pool, a pointer table, a list file, a
+  removed schema and a dropped pool. Serving from an entry's own content is never reached:
+  Iceberg passes copies without it.
 - **Unit and end-to-end.** `TestInlineManifests`: Iceberg's writer's manifests at format
   versions 1 to 3, data and deletes, gzip, snappy and uncompressed, regenerate byte for byte, and
   not from another schema; content no writer sends fails the read. `TestInlineManifestContent`:
@@ -130,13 +146,17 @@ whatever its own setting.
   regenerates each pooled content whose schema its table has to the length its entry records
   (MI3); on the newest, also to the bytes of the manifest's file where the store has one, and
   finds a file for each content whose schema the table lacks (MI2). The fault fuzzer reads every
-  file a snapshot reaches (MI2).
+  file a snapshot reaches (MI2). The differential property compares, after every step, the data
+  files each catalog's storage still holds but those of rejected steps: a cleanup that keeps what
+  the pointer catalog's deletes is a leak (errata D35's failure), one that deletes what it keeps a
+  loss.
 - **Calibration** (`fuzz/mutants/manifests.sh`, at `MANIFEST_CONTENT=true` and paging 2/1): a load
   that forgets unlanded producers' manifests (MD5), content taken out of a record without its file
   written (MD3), an eviction or a list file that writes no held manifest (MD7), a schema removal
   that writes none (MD9), page content not kept (MD6), headers from the table's newest schema
-  (MI3), and the dropped pools not kept (errata D35). Not calibrated: a pooled path taking new
-  content (MI1), which no writer reaches, since a manifest's path names its producer's commit.
+  (MI3), and the dropped pools not kept (errata D35: the differential's files held catch it). Not
+  calibrated: a pooled path taking new content (MI1), which no writer reaches, since a manifest's
+  path names its producer's commit.
 
 ### The benchmark
 

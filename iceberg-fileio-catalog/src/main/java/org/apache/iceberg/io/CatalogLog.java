@@ -218,8 +218,24 @@ public final class CatalogLog {
     if (bound <= 0) {
       return;
     }
-    while (runtime.recordBytes(mutation.intention()) > bound && mutation.evictLargest()) {
+    while (runtime.recordBytes(mutation.intention()) > bound) {
+      boolean holding = mutation.holdsInlineContent();
+      boolean evicted;
+      try {
+        evicted = mutation.evictLargest();
+      } catch (CommitFailedException e) {
+        if (holding) {
+          counts.evictedHoldingContent.increment();
+        }
+        throw e;
+      }
+      if (!evicted) {
+        break;
+      }
       counts.evicted.increment();
+      if (holding) {
+        counts.evictedHoldingContent.increment();
+      }
     }
   }
 
@@ -306,6 +322,7 @@ public final class CatalogLog {
     private final LongAdder rejected = new LongAdder();
     private final LongAdder unknown = new LongAdder();
     private final LongAdder evicted = new LongAdder();
+    private final LongAdder evictedHoldingContent = new LongAdder();
 
     public long committed() {
       return committed.sum();
@@ -329,6 +346,16 @@ public final class CatalogLog {
      */
     public long evicted() {
       return evicted.sum();
+    }
+
+    /**
+     * The evictions of {@link #evicted} (and the transactions failed for one they could not make)
+     * while an inline update or create of the record still held manifests' content
+     * (INLINE_MANIFESTS.md, errata D34): writing a manifest or two to their files may have made
+     * the record fit with no table leaving inline storage.
+     */
+    public long evictedHoldingContent() {
+      return evictedHoldingContent.sum();
     }
 
     /** Conflicts by their reason, in its order. */

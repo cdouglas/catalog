@@ -175,6 +175,62 @@ final class InlineManifests {
   }
 
   /**
+   * What a catalog did with manifests' content, by what: how many manifests it inlined, wrote to
+   * their files and why, and served and from where. For its tests' reach statistics, and for
+   * measurements.
+   */
+  static final class Counts {
+    /** A commit staged a manifest with its content. */
+    static final String INLINED = "inlined";
+    /** A producer's manifest went to its file as written: too large, or not one a writer inlines. */
+    static final String WRITTEN_THROUGH = "written through";
+    /** A record past the update size wrote a manifest to its file instead of inlining it (MD3). */
+    static final String SHED = "shed for the update size";
+    /** A table written out as a pointer table's (an eviction, a non-purge drop) wrote it (MD7). */
+    static final String EXPORTED_POINTER = "written for a pointer table";
+    /** A commit whose new snapshot has a list file wrote it (MD7). */
+    static final String EXPORTED_LIST_FILE = "written for a list file";
+    /** A commit removing the schema it was written with wrote it (MD9). */
+    static final String EXPORTED_SCHEMA = "written for a removed schema";
+    /** A read was served from a producer's buffer, before its commit landed. */
+    static final String SERVED_BUFFER = "served from a buffer";
+    /** A read was served from content its entry carries (a page's entry, a writer's). */
+    static final String SERVED_ENTRY = "served from its entry";
+    /** A read was served from the pool of the table's last load. */
+    static final String SERVED_POOL = "served from the pool";
+    /** A read was served from what pages the catalog read hold (MD6). */
+    static final String SERVED_PAGE = "served from a page";
+    /** A read was served from a pool a load dropped lately (an expiry's cleanup: MD1). */
+    static final String SERVED_DROPPED = "served from a dropped pool";
+
+    private final java.util.concurrent.ConcurrentMap<String, java.util.concurrent.atomic.LongAdder>
+        counts = new java.util.concurrent.ConcurrentHashMap<>();
+
+    void add(String what, long n) {
+      if (n > 0) {
+        counts.computeIfAbsent(what, k -> new java.util.concurrent.atomic.LongAdder()).add(n);
+      }
+    }
+
+    void add(String what) {
+      add(what, 1);
+    }
+
+    /** How many manifests {@code what} counts. */
+    long get(String what) {
+      java.util.concurrent.atomic.LongAdder count = counts.get(what);
+      return count != null ? count.sum() : 0;
+    }
+
+    /** Every count, by what. */
+    Map<String, Long> all() {
+      Map<String, Long> all = new java.util.TreeMap<>();
+      counts.forEach((what, count) -> all.put(what, count.sum()));
+      return all;
+    }
+  }
+
+  /**
    * The manifests a catalog's snapshot producers wrote that are not files yet, by path
    * (INLINE_MANIFESTS.md MD5): each until its commit lands with its content or Iceberg deletes
    * it (a producer's cleanup), or it goes to its file, which it does as it is written if its body
@@ -182,11 +238,13 @@ final class InlineManifests {
    */
   static final class Buffers {
     private final int maxBytes;
+    private final Counts counts;
     private final java.util.concurrent.ConcurrentMap<String, byte[]> files =
         new java.util.concurrent.ConcurrentHashMap<>();
 
-    Buffers(int maxBytes) {
+    Buffers(int maxBytes, Counts counts) {
       this.maxBytes = maxBytes;
+      this.counts = counts;
     }
 
     /** The largest body a commit inlines. */
@@ -207,6 +265,7 @@ final class InlineManifests {
       Content content = content(file);
       if (content == null || content.body().length > maxBytes) {
         write(path, file, io);
+        counts.add(Counts.WRITTEN_THROUGH);
       } else {
         files.put(path, file);
       }

@@ -417,14 +417,15 @@ class TestCatalogFaultProperties {
    */
   /**
    * The largest manifest body a writer that inlines manifests holds in the catalog: the default,
-   * or one below most of the fuzzer's one-commit manifests, which then go to their files as
-   * their producers close them (INLINE_MANIFESTS.md MD3).
+   * or one among the sizes of the fuzzer's manifests (a commit's few entries, gzipped: under 200
+   * B), some of which then go to their files as their producers close them (INLINE_MANIFESTS.md
+   * MD3).
    */
   @Provide
   Arbitrary<Integer> contentLimits() {
     return Arbitraries.frequencyOf(
         Tuple.of(3, Arbitraries.just(LogCatalog.DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES)),
-        Tuple.of(1, Arbitraries.just(200)));
+        Tuple.of(1, Arbitraries.integers().between(32, 256)));
   }
 
   @Provide
@@ -515,7 +516,7 @@ class TestCatalogFaultProperties {
     Arbitrary<int[]> readAndPlain = Combinators.combine(
             small, Arbitraries.integers().between(0, 63), Arbitraries.integers().between(0, 7))
         .as((read, plain, page) -> new int[] {read, plain, page});
-    return Combinators.combine(
+    Arbitrary<Cmd> command = Combinators.combine(
             kinds,
             Arbitraries.integers().between(0, 2),
             small,
@@ -525,11 +526,54 @@ class TestCatalogFaultProperties {
             Arbitraries.integers().between(0, 143),
             readAndPlain)
         .as((kind, writer, a, bc, fresh, pre, writeFaults, rp) ->
-            new Cmd(kind, writer, a, bc[0], bc[1], fresh, pre, writeFaults, rp[0], rp[1], rp[2]))
-        .list()
+            new Cmd(kind, writer, a, bc[0], bc[1], fresh, pre, writeFaults, rp[0], rp[1], rp[2]));
+    Arbitrary<List<Cmd>> plain = command.list()
         .ofMinSize(1)
         .ofMaxSize(40)
         .withSizeDistribution(RandomDistribution.uniform());
+    // A quarter of the schedules with a table's turnover spliced in, each of its commands with
+    // the faults and preemption drawn for it (turnover)
+    return Arbitraries.frequencyOf(
+        Tuple.of(3, plain),
+        Tuple.of(1, Combinators.combine(
+                plain, command.list().ofSize(TURNOVER.size()), Arbitraries.integers().between(0, 40),
+                Arbitraries.of(1, 3))
+            .as((schedule, turnover, at, expiry) -> {
+              List<Cmd> spliced = new ArrayList<>(schedule);
+              spliced.addAll(Math.min(at, schedule.size()), turnover(turnover, expiry));
+              return spliced;
+            })));
+  }
+
+  /** The kinds of a table's turnover ({@link #turnover}), in order. */
+  private static final List<Kind> TURNOVER = List.of(
+      Kind.FAST_APPEND, Kind.ADD_COLUMN, Kind.FAST_APPEND, Kind.DELETE_FILE,
+      Kind.REWRITE_MANIFESTS, Kind.EXPIRE_SNAPSHOTS);
+
+  /**
+   * A table's turnover: one writer appends to one table, adds a column, appends again, deletes a
+   * file, rewrites the table's manifests into one, and expires every snapshot but the last,
+   * removing the schemas no snapshot it keeps names ({@code b} 1: cleaning up the expired
+   * snapshots' files too; 3: keeping them). The first append's manifest outlives the schema it was
+   * written with, which a writer that inlined it writes to its file first (INLINE_MANIFESTS.md
+   * MD9), unless the rewrite replaced it; the delete and the rewrite leave manifests only expired
+   * snapshots name, which the expiry's cleanup reads from the pool its load dropped (MD1). Few
+   * schedules hold this sequence by chance (2026-12-01: none of 200). The writer, table and
+   * operands are the first command's; each keeps the faults and preemption drawn for it.
+   */
+  private static List<Cmd> turnover(List<Cmd> drawn, int expiry) {
+    List<Cmd> turnover = new ArrayList<>();
+    Cmd first = drawn.get(0);
+    for (int i = 0; i < TURNOVER.size(); i++) {
+      Cmd x = drawn.get(i);
+      boolean expires = TURNOVER.get(i) == Kind.EXPIRE_SNAPSHOTS;
+      // the expiry: older than now, keeping the last one (Expiry.OLDER_THAN_NOW, operand 0); the
+      // delete: one of the table's files (b % 4 != 3)
+      turnover.add(new Cmd(TURNOVER.get(i), first.writer, first.a, expires ? expiry : first.b % 3,
+          expires ? 0 : first.c, x.fresh, x.preempt, x.writeFaults, x.readFault, x.plainFault,
+          x.pageFault));
+    }
+    return turnover;
   }
 
   /**
@@ -1495,6 +1539,8 @@ class TestCatalogFaultProperties {
     private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     private final Writer[] writers;
     private final LogCatalog checker;
+    // Whether a writer holds its manifests in the catalog (INLINE_MANIFESTS.md)
+    private final boolean inlining;
     private final Map<String, String> readerProperties;
     // The conflict encoding and snapshot paging (block, window) the creating writer's properties
     // name, which the catalog's first record sets: every writer judges and pages by them, whatever
@@ -1618,8 +1664,11 @@ class TestCatalogFaultProperties {
       Statistics.label("segment limit").collect(segmentLimit);
       long inliningWriters = java.util.stream.IntStream.range(0, modes.size())
           .filter(i -> modes.get(i).inlineML && (contentWriters >> i & 1) == 1).count();
+      this.inlining = inliningWriters > 0;
       Statistics.label("writers inlining manifests").collect(
-          inliningWriters + (inliningWriters > 0 ? " (bodies to " + contentLimit + " B)" : ""));
+          inliningWriters + (inliningWriters == 0 ? ""
+              : contentLimit == LogCatalog.DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES
+                  ? " (bodies to the default)" : " (bodies to 32-256 B)"));
       Map<String, String> properties = new HashMap<>(PROPERTIES);
       properties.put(FileIOCatalog.INLINE_MAX_UPDATE_SIZE, String.valueOf(maxUpdateSize));
       // The checker and drainers write no manifests; each writer draws (below)
@@ -1859,11 +1908,38 @@ class TestCatalogFaultProperties {
         Statistics.label("seal frames").collect(
             limit + ": " + (seals == 0 ? "none" : seals < 3 ? "1-2" : "3 or more"));
         long evicted = 0;
+        long holding = 0;
         for (Writer w : writers) {
           evicted += w.catalog.log().counts().evicted();
+          holding += w.catalog.log().counts().evictedHoldingContent();
         }
         Statistics.label("updates evicted for their records to fit").collect(
             evicted == 0 ? "none" : evicted < 3 ? "1-2" : "3 or more");
+        // A record's eviction while it held manifests' content, which writing a manifest or two to
+        // their files might have made fit (errata D34)
+        Statistics.label("evictions holding manifests' content").collect(
+            holding == 0 ? "none" : holding < 3 ? "1-2" : "3 or more");
+      }
+      if (inlining) {
+        List<LogCatalog> catalogs = new ArrayList<>();
+        for (Writer w : writers) {
+          catalogs.add(w.catalog);
+        }
+        catalogs.add(checker);
+        // Floors at about a third of what 2026-12-01's runs reached (about 180 inlining runs of
+        // 600 per property, at blocks of 2); a page only where blocks seal
+        Map<String, Double> floors = new HashMap<>(Map.of(
+            InlineManifests.Counts.INLINED, 20.0,
+            InlineManifests.Counts.SERVED_POOL, 18.0,
+            InlineManifests.Counts.WRITTEN_THROUGH, 2.0,
+            InlineManifests.Counts.EXPORTED_POINTER, 2.0,
+            InlineManifests.Counts.SERVED_BUFFER, 2.0,
+            InlineManifests.Counts.EXPORTED_SCHEMA, 1.0,
+            InlineManifests.Counts.SERVED_DROPPED, 1.0));
+        if (SEALING_FLOOR > 0) {
+          floors.put(InlineManifests.Counts.SERVED_PAGE, 1.0);
+        }
+        InlineManifestReach.collect(catalogs, floors);
       }
       // Conflicts by their reason's kind (ConflictEncodings.rejection: whole, concern, ref, ...)
       for (Writer w : writers) {

@@ -142,6 +142,8 @@ public class CatalogMutation {
   private final Map<TableIdentifier, Integer> deltaBases;
   // How each inline update or create staged here goes to a metadata file instead (evict)
   private final Map<TableIdentifier, Eviction> evictions;
+  // The bytes of manifests' content each staged inline update or create holds (INLINE_MANIFESTS.md)
+  private final Map<TableIdentifier, Long> inlineContent = Maps.newHashMap();
   // The files the evictions so far wrote, each with the eviction that deletes them
   private final List<Map.Entry<Eviction, List<String>>> evicted;
   // Views created, updated (each with its whole metadata), dropped and renamed (docs/VIEWS.md).
@@ -803,6 +805,25 @@ public class CatalogMutation {
   CatalogMutation evictable(TableIdentifier table, Eviction eviction) {
     evictions.put(table, eviction);
     return this;
+  }
+
+  /**
+   * Records that the inline update or create of {@code table} staged on this transaction holds
+   * {@code bytes} of manifests' content (INLINE_MANIFESTS.md).
+   */
+  CatalogMutation holdingContent(TableIdentifier table, long bytes) {
+    if (bytes > 0) {
+      inlineContent.put(table, bytes);
+    } else {
+      inlineContent.remove(table);
+    }
+    return this;
+  }
+
+  /** Whether an inline update or create staged on this transaction holds manifests' content. */
+  boolean holdsInlineContent() {
+    inlineContent.keySet().removeIf(table -> !stagedInline(table));
+    return !inlineContent.isEmpty();
   }
 
   /**

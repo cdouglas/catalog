@@ -674,7 +674,10 @@ to files would have brought the record under the bound, it costs:
 
 One update alone rarely meets the bound, since the update size is set below
 it. A record meets it with several tables' updates (a catalog transaction), or
-views beside a large update.
+views beside a large update. The fuzzers count such evictions
+(`CommitCounts.evictedHoldingContent`, statistic "evictions holding manifests'
+content"): 4 of about 350 race-fuzzer runs on the Append Blob log, on 256 and
+512 B blocks; none in the fault fuzzer's.
 
 Fix, not built: each table's operations register with the mutation how to
 restage their update without its largest inline manifest, and the commit's fit
@@ -695,7 +698,9 @@ the 4,096 most recently dropped manifests (`LogCatalog.InlineSnapshots`'
 expiry that removes more, or other tables' loads in the same catalog pushing
 them out first) cannot read them: Iceberg logs the failure and deletes nothing
 they reach. The data files stay, named by no snapshot, for a GC by listing.
-Nothing a snapshot names is lost.
+Nothing a snapshot names is lost. The differential property's comparison of the
+files each catalog holds catches the leak (it catches the set left out
+entirely), but no fuzz schedule drops 4,096 manifests, so none overflows it.
 
 Fix, not built: the table's operations hold the content of the base an expiry
 committed on until its cleanup ends, instead of a bounded catalog-wide set

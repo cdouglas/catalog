@@ -85,11 +85,11 @@ class TestInlineDifferentialProperties {
         new TableScript.Runner(pointer,
             LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", Map.of()),
             formatVersion, partitioned, new StringBuilder());
+    LogCatalog inlineOther =
+        otherMode.catalog(inlineIo, WAREHOUSE, "c", properties(maxUpdateSize, otherGzip));
     TableScript.Runner i =
-        new TableScript.Runner(inline,
-            otherMode.catalog(inlineIo, WAREHOUSE, "c", properties(maxUpdateSize, otherGzip)),
-            formatVersion, partitioned, trace);
-    compare(pointerIo, inlineIo, POINTER, trace, clockStepped(clock, trace));
+        new TableScript.Runner(inline, inlineOther, formatVersion, partitioned, trace);
+    compare(pointerIo, inlineIo, POINTER, trace, clockStepped(clock, trace), rejected(p, i));
     for (List<TableScript.Cmd> step : TableScript.steps(schedule)) {
       RuntimeException pointerRejected = p.run(step);
       clock.stepped();
@@ -108,13 +108,46 @@ class TestInlineDifferentialProperties {
       }
       Statistics.label("step")
           .collect(step.get(0).kind + (pointerRejected == null ? "" : " rejected"));
-      compare(pointerIo, inlineIo, POINTER, trace, clockStepped(clock, trace));
+      compare(pointerIo, inlineIo, POINTER, trace, clockStepped(clock, trace), rejected(p, i));
     }
     Statistics.label("wall clock")
         .collect(clock.stepped() ? "stepped: clock-ordered columns not compared" : "steady");
+    if (LocalCatalogMode.MANIFEST_CONTENT && mode.inlineML) {
+      // Floors at about a third of what 2026-12-01's runs reached (the dropped pools: an expiry's
+      // cleanup, which the files held compare)
+      InlineManifestReach.collect(List.of(inline, inlineOther), Map.of(
+          InlineManifests.Counts.EXPORTED_SCHEMA, 3.0,
+          InlineManifests.Counts.INLINED, 25.0,
+          InlineManifests.Counts.SERVED_POOL, 12.0,
+          InlineManifests.Counts.EXPORTED_POINTER, 4.0,
+          InlineManifests.Counts.EXPORTED_LIST_FILE, 4.0,
+          InlineManifests.Counts.SERVED_DROPPED, 2.0));
+    }
     // Every catalog file either catalog wrote conforms to catalog.proto and survives a checkpoint.
     CheckpointRoundTrip.assertEveryWrite(pointerIo);
     CheckpointRoundTrip.assertEveryWrite(inlineIo);
+  }
+
+  /**
+   * The files under {@code mem:///data/} that {@code io} holds, those the steps wrote, but for the
+   * {@code rejected} steps': no commit took them, and how far a rejected step got before it was
+   * rejected differs between catalogs (a stale handle's read in one, a validation in the other).
+   */
+  private static String dataFiles(
+      InMemoryAtomicFileIO io, java.util.function.Predicate<String> rejected) {
+    java.util.Set<String> held = new java.util.TreeSet<>();
+    for (org.apache.iceberg.io.FileInfo file : io.listPrefix("mem:///data/")) {
+      if (!rejected.test(file.location())) {
+        held.add(file.location());
+      }
+    }
+    return held.toString();
+  }
+
+  /** The files a rejected step of either runner may have written. */
+  private static java.util.function.Predicate<String> rejected(
+      TableScript.Runner a, TableScript.Runner b) {
+    return path -> a.writtenByARejectedStep(path) || b.writtenByARejectedStep(path);
   }
 
   /** The arms of {@link #inlineCatalogReadsLikeAPointerCatalog}, as {@link #compare} names them. */
@@ -178,7 +211,7 @@ class TestInlineDifferentialProperties {
         reference, referenceOther, formatVersion, partitioned, new StringBuilder());
     TableScript.Runner p =
         new TableScript.Runner(paged, pagedOther, formatVersion, partitioned, trace);
-    compare(referenceIo, pagedIo, PAGED, trace, clockStepped(clock, trace));
+    compare(referenceIo, pagedIo, PAGED, trace, clockStepped(clock, trace), rejected(r, p));
     int sealed = 0;
     for (List<TableScript.Cmd> step : TableScript.steps(schedule)) {
       RuntimeException referenceRejected = r.run(step);
@@ -195,7 +228,7 @@ class TestInlineDifferentialProperties {
             trace));
       }
       sealed = Math.max(sealed, sealedBlocks(pagedIo));
-      compare(referenceIo, pagedIo, PAGED, trace, clockStepped(clock, trace));
+      compare(referenceIo, pagedIo, PAGED, trace, clockStepped(clock, trace), rejected(r, p));
     }
     Statistics.label("paging").collect("block " + block + ", window " + window);
     Statistics.label("most sealed blocks of a table").collect(Math.min(sealed, 4));
@@ -279,7 +312,31 @@ class TestInlineDifferentialProperties {
 
   @Provide
   Arbitrary<List<TableScript.Cmd>> schedules() {
-    return TableScript.schedules();
+    Arbitrary<List<TableScript.Cmd>> plain = TableScript.schedules();
+    return Arbitraries.frequencyOf(
+        net.jqwik.api.Tuple.of(3, plain),
+        net.jqwik.api.Tuple.of(1, net.jqwik.api.Combinators.combine(
+                plain, Arbitraries.integers().between(0, 30), Arbitraries.of(0, 2))
+            .as(TestInlineDifferentialProperties::withTurnover)));
+  }
+
+  /**
+   * {@code schedule} with a schema's turnover spliced in at {@code at}: an append, a column added,
+   * another append, then an expiry that keeps one snapshot and removes the schemas no snapshot it
+   * keeps names, cleaning up the expired snapshots' files too if {@code c} is 2. The first append's
+   * manifest outlives the schema it was written with, which a catalog holding its content writes
+   * to its file first (INLINE_MANIFESTS.md MD9); and the expiry's cleanup reads the manifests the
+   * pool dropped. A schedule picks this sequence rarely by chance (2026-12-01: in no run of 200).
+   */
+  private static List<TableScript.Cmd> withTurnover(
+      List<TableScript.Cmd> schedule, int at, int c) {
+    List<TableScript.Cmd> spliced = new ArrayList<>(schedule);
+    spliced.addAll(Math.min(at, schedule.size()), List.of(
+        new TableScript.Cmd(TableScript.Kind.FAST_APPEND, 1, 1, 1),
+        new TableScript.Cmd(TableScript.Kind.ADD_COLUMN, 0, 0, 0),
+        new TableScript.Cmd(TableScript.Kind.FAST_APPEND, 1, 1, 1),
+        new TableScript.Cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 0, 0, c)));
+    return spliced;
   }
 
   /** Whether the wall clock has stepped in this try; notes the first step in the trace. */
@@ -311,7 +368,22 @@ class TestInlineDifferentialProperties {
    */
   private static void compare(
       InMemoryAtomicFileIO pointerIo, InMemoryAtomicFileIO inlineIo, String[] arms,
-      StringBuilder trace, boolean clockStepped) {
+      StringBuilder trace, boolean clockStepped,
+      java.util.function.Predicate<String> rejected) {
+    try {
+      compareTables(pointerIo, inlineIo, arms, trace, clockStepped, rejected);
+    } catch (RuntimeException e) {
+      // A table that cannot be read (a manifest neither inline nor a file: INLINE_MANIFESTS.md
+      // MI2) fails the run with the steps that led to it
+      throw new AssertionError(
+          "reading the tables failed: " + e + String.format("%ntrace:%n%s", trace), e);
+    }
+  }
+
+  private static void compareTables(
+      InMemoryAtomicFileIO pointerIo, InMemoryAtomicFileIO inlineIo, String[] arms,
+      StringBuilder trace, boolean clockStepped,
+      java.util.function.Predicate<String> rejected) {
     LogCatalog pointerReader =
         LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", Map.of());
     LogCatalog inlineReader =
@@ -351,6 +423,12 @@ class TestInlineDifferentialProperties {
       logsOnceEitherWritten(
           expected, actual, TableScript.OTHER.name() + ": ", referenceOther, inlineOther);
     }
+    // The data, delete and statistics files each arm's storage still holds: a cleanup that keeps
+    // in one what the other's deletes is a leak (an expiry's cleanup that cannot read the
+    // manifests of the snapshots it removed: INLINE_MANIFESTS.md, errata D35), one that deletes
+    // what the other keeps a loss
+    expected.put("data files held", dataFiles(pointerIo, rejected));
+    actual.put("data files held", dataFiles(inlineIo, rejected));
     java.util.Set<String> keys = new java.util.TreeSet<>(expected.keySet());
     keys.addAll(actual.keySet());
     for (String key : keys) {

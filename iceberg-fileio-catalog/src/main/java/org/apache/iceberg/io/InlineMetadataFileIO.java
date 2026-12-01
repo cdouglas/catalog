@@ -351,6 +351,14 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     this.retired = content;
   }
 
+  // The catalog's counts of what it served, or null (a copy serialized to a worker counts none)
+  private transient volatile InlineManifests.Counts counts = null;
+
+  /** Counts each manifest read this serves, by where its content came from, in {@code counts}. */
+  void counts(InlineManifests.Counts counted) {
+    this.counts = counted;
+  }
+
   /** The content held for the manifest at {@code path}, beyond its own: pooled, or else held. */
   private Held heldAt(String path) {
     Held content = served.manifests.get(path);
@@ -490,9 +498,29 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   private InputFile manifest(String path, Held held) {
     InlineManifests.Buffers producers = buffers;
     byte[] file = producers != null ? producers.get(path) : null;
+    String source = InlineManifests.Counts.SERVED_BUFFER;
     if (file == null) {
-      Held content = held != null ? held : heldAt(path);
+      Held content = held;
+      source = InlineManifests.Counts.SERVED_ENTRY;
+      if (content == null) {
+        content = served.manifests.get(path);
+        source = InlineManifests.Counts.SERVED_POOL;
+      }
+      if (content == null) {
+        Map<String, Held> pages = paged;
+        content = pages != null ? pages.get(path) : null;
+        source = InlineManifests.Counts.SERVED_PAGE;
+      }
+      if (content == null) {
+        java.util.function.Function<String, Held> dropped = retired;
+        content = dropped != null ? dropped.apply(path) : null;
+        source = InlineManifests.Counts.SERVED_DROPPED;
+      }
       file = content != null ? served.regenerate(content) : null;
+    }
+    InlineManifests.Counts counted = counts;
+    if (file != null && counted != null) {
+      counted.add(source);
     }
     return file != null ? new InMemoryInputFile(path, file) : null;
   }

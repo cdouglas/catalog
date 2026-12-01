@@ -1,6 +1,6 @@
 # Calibration of inline manifests (docs/INLINE_MANIFESTS.md; anchors as of branch inline-manifests,
-# 2026-12-01): each mutant breaks MI2 (every manifest a retained snapshot names resolves) or MI3 (a
-# regenerated manifest is its writer's file), and must fail an oracle. Run it with
+# 2026-12-01, with its counts): each mutant breaks MI2 (every manifest a retained snapshot names
+# resolves) or MI3 (a regenerated manifest is its writer's file), and must fail an oracle. Run it with
 # MANIFEST_CONTENT=true, so the differential property's inline catalogs hold content too (the fault
 # and race fuzzers draw it per writer), and at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1, so sealed pages
 # carry content (mfpaged needs them).
@@ -40,7 +40,8 @@ mutant() { # name main-dir test-dir
     mfflushlate) mutate $M/LogCatalog.java \
       "      inline.manifestContent.flush(manifest.path(), tableIO.delegate());" "" ;;
     # a pointer table's lists name manifests whose content stays in the catalog
-    mfnoexport) mutate $M/LogCatalog.java "      writeHeldManifests(inlineSnapshots);" "" ;;
+    mfnoexport) mutate $M/LogCatalog.java \
+      "      writeHeldManifests(inlineSnapshots, InlineManifests.Counts.EXPORTED_POINTER);" "" ;;
     # a list file names held manifests
     mflistfiles) mutate $M/LogCatalog.java "    private void writeManifestsOfListFiles(SnapshotChange change) {
       if (!tableIO.servesContent()) {" "    private void writeManifestsOfListFiles(SnapshotChange change) {

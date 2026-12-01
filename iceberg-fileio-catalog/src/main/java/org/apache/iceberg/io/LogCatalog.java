@@ -985,12 +985,20 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             catalogProperties.getOrDefault(
                 INLINE_MAX_UPDATE_SIZE, String.valueOf(InlineDeltaCodec.APPEND_LIMIT))),
         Boolean.parseBoolean(catalogProperties.getOrDefault(LOAD_LAZY, "true")),
-        manifestBuffers());
+        manifestBuffers(),
+        manifestCounts);
   }
 
   // The manifests this catalog's producers wrote, held until their commits: one set for all its
   // tables' operations, since a catalog transaction commits through operations of its own
   private InlineManifests.Buffers manifestBuffers = null;
+  // What it did with manifests' content, whether or not it inlines manifests itself
+  private final InlineManifests.Counts manifestCounts = new InlineManifests.Counts();
+
+  /** What this catalog did with manifests' content: inlined, written out, served (tests). */
+  InlineManifests.Counts inlineManifestCounts() {
+    return manifestCounts;
+  }
 
   /** This catalog's held manifests, if it has made them (tests). */
   synchronized InlineManifests.Buffers inlineManifestBuffers() {
@@ -1009,7 +1017,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           String.valueOf(DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES)));
       Preconditions.checkArgument(
           maxBytes >= 0, "Invalid %s: %s", INLINE_MANIFEST_CONTENT_MAX_BYTES, maxBytes);
-      manifestBuffers = new InlineManifests.Buffers(maxBytes);
+      manifestBuffers = new InlineManifests.Buffers(maxBytes, manifestCounts);
     }
     return manifestBuffers;
   }
@@ -1063,6 +1071,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * ({@code fileio.catalog.inline.manifest.content}); else null.
      */
     final InlineManifests.Buffers manifestContent;
+    /** What the catalog did with manifests' content, whether or not it inlines manifests. */
+    final InlineManifests.Counts manifestCounts;
 
     InlineSettings(
         boolean metadata,
@@ -1070,7 +1080,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         boolean strict,
         InlineMetadataCodec codec,
         int maxUpdateSize) {
-      this(metadata, manifests, strict, codec, maxUpdateSize, true, null);
+      this(metadata, manifests, strict, codec, maxUpdateSize, true, null,
+          new InlineManifests.Counts());
     }
 
     InlineSettings(
@@ -1080,7 +1091,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         InlineMetadataCodec codec,
         int maxUpdateSize,
         boolean lazyLoads,
-        InlineManifests.Buffers manifestContent) {
+        InlineManifests.Buffers manifestContent,
+        InlineManifests.Counts manifestCounts) {
       Preconditions.checkArgument(
           !manifests || metadata,
           "fileio.catalog.inline.manifests=true requires fileio.catalog.inline=true");
@@ -1096,6 +1108,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       this.maxUpdateSize = maxUpdateSize;
       this.lazyLoads = lazyLoads;
       this.manifestContent = manifestContent;
+      this.manifestCounts = manifestCounts;
     }
   }
 
@@ -1322,6 +1335,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         CommitCleanup cleanup) {
       this.tableIO = InlineMetadataFileIO.of(io);
       this.tableIO.buffers(inline.manifestContent);
+      this.tableIO.counts(inline.manifestCounts);
       if (inlineSnapshots != null) {
         this.tableIO.retired(inlineSnapshots.retiredContent::get);
       }
@@ -1404,9 +1418,26 @@ public class LogCatalog extends BaseMetastoreViewCatalog
               : null;
       if (content == null) {
         producers.flush(manifest.path(), tableIO.delegate());
+        inline.manifestCounts.add(InlineManifests.Counts.WRITTEN_THROUGH);
         return manifest;
       }
+      inline.manifestCounts.add(InlineManifests.Counts.INLINED);
       return new InlineManifests.WithContent(manifest, content);
+    }
+
+    /** The bytes of manifests' content {@code updates} inline (none for null). */
+    private static long contentBytes(List<InlineDeltaCodec.DeltaUpdate> updates) {
+      long bytes = 0;
+      if (updates != null) {
+        for (InlineDeltaCodec.DeltaUpdate update : updates) {
+          if (update instanceof InlineDeltaCodec.AddManifestUpdate) {
+            InlineManifests.Content content =
+                InlineManifests.contentOf(((InlineDeltaCodec.AddManifestUpdate) update).manifest);
+            bytes += content != null ? content.size() : 0;
+          }
+        }
+      }
+      return bytes;
     }
 
     /**
@@ -1434,6 +1465,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           (InlineDeltaCodec.AddManifestUpdate) updates.get(largest);
       InlineManifests.WithContent manifest = (InlineManifests.WithContent) add.manifest;
       inline.manifestContent.flush(manifest.path(), tableIO.delegate());
+      inline.manifestCounts.add(InlineManifests.Counts.SHED);
       updates.set(largest, new InlineDeltaCodec.AddManifestUpdate(
           add.snapshotId, manifest.manifest(), add.pathPrefix, add.position));
       return true;
@@ -1444,18 +1476,21 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * or the table's) to its file, which a metadata file must name (INLINE_MANIFESTS.md MD7). A
      * manifest already a file is left as it is.
      */
-    private void writeHeldManifests(Iterable<Snapshot> snapshots) {
+    private void writeHeldManifests(Iterable<Snapshot> snapshots, String why) {
       Map<String, ManifestFile> named = new java.util.LinkedHashMap<>();
       for (Snapshot snapshot : snapshots) {
         for (ManifestFile manifest : snapshot.allManifests(io())) {
           named.putIfAbsent(manifest.path(), manifest);
         }
       }
-      writeHeldManifests(named.values());
+      writeHeldManifests(named.values(), why);
     }
 
-    /** Writes each of {@code manifests} whose content is held to its file. */
-    private void writeHeldManifests(java.util.Collection<ManifestFile> manifests) {
+    /**
+     * Writes each of {@code manifests} whose content is held to its file, counting it as {@code
+     * why} ({@link InlineManifests.Counts}).
+     */
+    private void writeHeldManifests(java.util.Collection<ManifestFile> manifests, String why) {
       org.apache.iceberg.util.Tasks.foreach(manifests)
           .stopOnFailure()
           .throwFailureWhenFinished()
@@ -1465,6 +1500,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             byte[] file = tableIO.held(manifest);
             if (file != null) {
               InlineManifests.Buffers.write(manifest.path(), file, tableIO.delegate());
+              inline.manifestCounts.add(why);
               if (inline.manifestContent != null) {
                 inline.manifestContent.remove(manifest.path());
               }
@@ -1492,7 +1528,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
       }
       if (!listFiles.isEmpty()) {
-        writeHeldManifests(listFiles);
+        writeHeldManifests(listFiles, InlineManifests.Counts.EXPORTED_LIST_FILE);
       }
     }
 
@@ -1524,7 +1560,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           }
         }
       }
-      writeHeldManifests(written.values());
+      writeHeldManifests(written.values(), InlineManifests.Counts.EXPORTED_SCHEMA);
     }
 
     /** This table's inline metadata in {@code state}, its location and stored length, or null. */
@@ -1818,7 +1854,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (inlineSnapshots.isEmpty()) {
         return metadata;
       }
-      writeHeldManifests(inlineSnapshots);
+      writeHeldManifests(inlineSnapshots, InlineManifests.Counts.EXPORTED_POINTER);
       Map<Long, Snapshot> replacements = new java.util.concurrent.ConcurrentHashMap<>();
       org.apache.iceberg.util.Tasks.foreach(inlineSnapshots)
           .stopOnFailure()
@@ -2116,9 +2152,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             && !restatesAManifest(null, null, metadata, true, all)) {
           if (manifestBytes != null) {
             byte[] sent = manifestBytes;
+            long content = contentBytes(manifests);
             return mut -> mut.createTableInlineWithManifests(
                     tableId, metadataBytes, inline.codec.tag(), sent)
-                .evictable(tableId, eviction(true, metadata));
+                .evictable(tableId, eviction(true, metadata))
+                .holdingContent(tableId, content);
           }
           return mut -> mut.createTableInline(tableId, metadataBytes, inline.codec.tag())
               .evictable(tableId, eviction(true, metadata));
@@ -2202,6 +2240,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
               }
               mut.updateTableInlineDelta(tableId, deltaBytes);
               mut.bringingBack(tableId, back);
+              mut.holdingContent(tableId, contentBytes(delta));
               evictable(mut, metadata, orFile);
               return true;
             }
@@ -2273,6 +2312,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           if (imported != null) {
             mut.importingBlocks(tableId, imported.put(log.pages(), tblId));
           }
+          mut.holdingContent(tableId, contentBytes(manifests));
           evictable(mut, metadata, orFile);
           return true;
         }
