@@ -156,8 +156,8 @@ of the table's metadata. A handle to the old name cannot commit to the renamed t
   name in the read, with no rename.
 - **Views.** Tables and views share one set of names: a rename into a view's name is refused as
   it is staged, and fails at replay as `name: taken` by name or `namespace: version` by version,
-  the view's create having moved the namespace. A view moves by its own RenameView
-  ([Records](../README.md#records)).
+  the view's create having moved the namespace. A view moves by its own
+  [RenameView](RenameView.md).
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

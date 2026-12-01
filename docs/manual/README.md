@@ -7,9 +7,9 @@ stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md
 looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
 the build, so they say what the code does today.
 
-It holds thirteen of the records so far; the [conflict encodings](conflict/README.md), how they
-decide, with [each encoding](conflict/encodings.md) in real replays; and one piece of shared
-state, [conflict_state](conflict/stamps.md).
+It holds every record; the [conflict encodings](conflict/README.md), how they decide, with
+[each encoding](conflict/encodings.md) in real replays; and one piece of shared state,
+[conflict_state](conflict/stamps.md).
 
 ## Records
 
@@ -28,7 +28,10 @@ state, [conflict_state](conflict/stamps.md).
 | 11 | `RenameTable` | the table's version and its new namespace's condition | [RenameTable](records/RenameTable.md) |
 | 12 | `SetConflictEncoding` | an empty catalog | [SetConflictEncoding](records/SetConflictEncoding.md) |
 | 13 | `SetSnapshotPaging` | an empty catalog | [SetSnapshotPaging](records/SetSnapshotPaging.md) |
-| 14-17 | `CreateView`, `UpdateView`, `DropView`, `RenameView` | as their table counterparts | |
+| 14 | `CreateView` | its namespace's condition | [CreateView](records/CreateView.md) |
+| 15 | `UpdateView` | the view's version | [UpdateView](records/UpdateView.md) |
+| 16 | `DropView` | the view's version | [DropView](records/DropView.md) |
+| 17 | `RenameView` | the view's version and its new namespace's condition | [RenameView](records/RenameView.md) |
 
 To come: the messages inside them (`TableMetadataDelta` and its updates, `AddSnapshot`,
 `CommitFootprint`), the checkpoint's entities (`Namespace`, `Table`, `InlineTable`, `View`), and
