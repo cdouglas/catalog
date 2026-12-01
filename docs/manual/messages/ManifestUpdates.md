@@ -16,8 +16,8 @@ nothing, so an append's list costs one entry however many manifests the table ha
 |---|---|
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], after the table updates, for each inline-ML snapshot the commit adds; also in `UpdateTableInline.ml_delta` and `CreateTableInline.delta`, beside metadata sent whole |
 | Applies | a new snapshot's list starts as its parent's inline list (empty for none); each `AddManifestDelta` pools its manifest and inserts it in the list; each `RemoveManifestDelta` takes manifests out |
-| Its record's rejections | `pool: restates a pooled manifest`; on its base, `unresolved: …` (its prefix, or the parent list it removes by index, is not the table's); past its base, `merge: …` |
-| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode |
+| Its record's rejections | `pool: restates a pooled manifest`; past its base, `merge: …` (its prefix, or the parent list it removes by index, is not the table's, among others) |
+| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode; on the version its writer read, names under a prefix not the table's, or a removal by index from a parent list the table lacks or past its end |
 
 ### Fields
 
@@ -165,7 +165,7 @@ offset  bytes                      field                                   value
 |---|---|
 | Encode, decode | [`ProtoCodec#encodeManifestFileEntry`][ProtoCodec], [`ProtoCodec#decodeManifestFileEntry`][ProtoCodec], [`InlineDeltaCodec#decodeAddManifest`][InlineDeltaCodec], [`InlineDeltaCodec#decodeRemoveManifest`][InlineDeltaCodec] |
 | Apply | [`NativeDelta#apply`][NativeDelta], [`InlineDeltaCodec#resolve`][InlineDeltaCodec] |
-| Judge | [`Landing#unresolved`][Landing], [`Landing#unmergeable`][Landing] |
+| Judge | [`ProtoCodec.UpdateTableInlineAction#checkResolved`][ProtoCodec], [`Landing#unresolved`][Landing], [`Landing#unmergeable`][Landing] |
 | Tests | [`TestPooledManifests`][TestPooledManifests], [`TestInlineManifestEndToEnd`][TestInlineManifestEndToEnd], [`TestInlineDelta`][TestInlineDelta] |
 
 ## Full description
@@ -177,8 +177,10 @@ metadata directory. An entry under the table's manifest prefix is written as the
 and N, which replay resolves under the prefix of the table where the record lands. That prefix is
 the writer's unless the table left inline storage and came back, so a delta that names a manifest
 this way carries the prefix's CRC-32 (`TableMetadataDelta.manifest_prefix_digest`), and replay
-resolves the names only under a prefix with that digest: otherwise its record is rejected
-(`unresolved: its manifests' names are under another prefix than the table's`).
+resolves the names only under a prefix with that digest. On a later version, its record is
+rejected otherwise (`merge: its manifests' names are under another prefix than the table's`); on
+the version its writer read, the prefix is the writer's, and a record whose digest is another
+fails the read.
 
 ### The pool
 
@@ -197,7 +199,8 @@ snapshot the new one's `AddSnapshot` names as parent, which the writer read inli
 list never changes, so the paths there are the writer's wherever the parent is. On a later
 version an expiry may have dropped the parent's list: the record does not merge there (`merge:
 the parent's list whose manifests it removes by index is gone`), and its writer's retry reads
-again.
+again. On the version its writer read, the list is there: a record whose indices name one it
+lacks, or an index past its end, fails the read.
 
 ### Past its base
 

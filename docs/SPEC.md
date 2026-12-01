@@ -804,8 +804,9 @@ metadata`, `a pointer table`, ...); the first stamp it reads that moved
 (`concern: <concern>`, `ref: <advanced | reset | dropped manifests>`,
 `ref: reset (any ref)` for an expiry, `partition: <kind>`);
 `window: <why>` for `manifest-window`'s
-walk; or `merge: <Landing's reason>` / `unresolved: <reason>` for a record the
-encoding admitted that cannot merge or name its parents. Other actions say
+walk; or `merge: <Landing's reason>` for a record the encoding admitted that
+cannot merge where it lands (a delta on its base that names what the table
+lacks there fails the read instead). Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
 version they read moved), `namespace: gone`, `table: gone`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
 gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `view: gone`, `encoding:
@@ -1067,7 +1068,7 @@ no writer sends, checked against the record alone:
 | UpdateTableLocation      | the conflict encoding admits it: the table version matches |
 | ReadTable                | the conflict encoding admits it: a read pin's table version matches; a read witness's refs and the table's schema are unchanged since its version |
 | CreateTableInline        | the name binds in the namespace (below)                   |
-| UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches |
+| UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches; a delta on the version it read that names what the table lacks there (a parent, a parent's list, its manifests' prefix) fails the read |
 | RenameTable              | table version matches; the new name binds in the destination namespace (below) |
 | CreateView               | the name binds in the namespace (below)                   |
 | UpdateView               | view version matches (every encoding)                     |

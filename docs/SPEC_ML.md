@@ -177,9 +177,10 @@ inline list (empty for none). On apply:
   the snapshot its `AddSnapshot` names as parent, which the writer read
   inline, before the delta. A snapshot's list never changes, so the paths
   there are the writer's wherever the parent is; a record whose parent the
-  table no longer has a list for does not apply (`Landing.unresolved`),
-  which on its base cannot happen, and on a later version, where a
-  merge would need that list anyway (Bug 79), refuses the merge.
+  table has no list for does not apply (`Landing.unresolved`): on a later
+  version, where a merge would need that list anyway (Bug 79), it refuses
+  the merge; on its base, where its writer read the list, it is one no
+  writer sends, and fails the read, as do indices past the list's end.
 - A manifest one of the delta's snapshots wrote takes, where a conflict
   encoding admits the delta on a later version of the table, the sequence
   numbers and (v3) first row id that snapshot gets there, as does a

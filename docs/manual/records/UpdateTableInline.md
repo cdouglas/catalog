@@ -9,13 +9,13 @@ the catalog. Every commit to an inline table through Iceberg's API is one of the
 
 ## At a glance
 
-|               |                                                                                                                                                                                                                                                         |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Written by    | a commit to an inline table through Iceberg's API ([`LogCatalog.FileIOTableOperations`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#updateTableInline`][CatalogMutation]) |
-| Payload       | one of `delta` (a [TableMetadataDelta][SPEC_TM]) or `full_metadata` (encoded by `full_metadata_codec`); none fails the read. A table moving to a metadata file (an eviction) is an `UpdateTableLocation` (Action 7)                              |
-| Applies where | the table exists, and is at `version`; or a later version where the encoding admits the record's witness and its delta merges there (an unpinned delta only)                                                                                            |
-| Changes       | the table's metadata, its manifest lists, its sealed blocks; its version becomes the version where the record lands, plus one; the encoding's [stamps](../conflict/stamps.md) at that version                                                           |
-| Rejections    | `table: gone`, `sealed: …`, the encoding's (`whole: …`, `concern: …`, `ref: …`, `partition: …`, `window: …`), `merge: …`, `unresolved: …`, `pool: restates a pooled manifest`, `import: …`; a head-only update of a pointer table fails the read |
+|               |                                                                                                                                                                                                                                                                                                         |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Written by    | a commit to an inline table through Iceberg's API ([`LogCatalog.FileIOTableOperations`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#updateTableInline`][CatalogMutation])                                                 |
+| Payload       | one of `delta` (a [TableMetadataDelta][SPEC_TM]) or `full_metadata` (encoded by `full_metadata_codec`); none fails the read. A table moving to a metadata file (an eviction) is an `UpdateTableLocation` (Action 7)                                                                                     |
+| Applies where | the table exists, and is at `version`; or a later version where the encoding admits the record's witness and its delta merges there (an unpinned delta only)                                                                                                                                            |
+| Changes       | the table's metadata, its manifest lists, its sealed blocks; its version becomes the version where the record lands, plus one; the encoding's [stamps](../conflict/stamps.md) at that version                                                                                                           |
+| Rejections    | `table: gone`, `sealed: …`, the encoding's (`whole: …`, `concern: …`, `ref: …`, `partition: …`, `window: …`), `merge: …`, `pool: restates a pooled manifest`, `import: …`; a head-only update of a pointer table, and a delta naming what the table lacks on the version its writer read, fail the read |
 
 ### Fields
 
@@ -52,15 +52,14 @@ verify(u, S)                          u: the UpdateTableInline, S: the state whe
   if t is none:                         reject "table: gone"
   if u needs a sealed snapshot it does not bring back:
                                         reject "sealed: …"
+  if u.delta, t is inline and t.version = u.version:   t is as its writer read it
+    if u.delta names what t lacks:      fail the read                 a writer names what it read
   W := witness(u, t)                        by payload and encoding (Conflict)
   if W fails on t:                      reject its reason     "whole: …", "concern: …", "ref: …", …
   if t.version ≠ u.version:                 it lands past the version its writer read
     if u.pinned:                        reject "merge: pinned"
     if t is a pointer table:            reject "merge: a pointer table"
     if u.delta cannot merge onto t:     reject "merge: " + why
-  else if u.delta and t is inline:
-    if a parent u.delta names is not in t:
-                                        reject "unresolved: " + why
   if u.head_only and t is a pointer table:
                                         fail the read                 no writer sends one
   if u's manifest updates restate a pooled manifest:
@@ -112,13 +111,13 @@ offset  bytes                      field                              value
 
 ### Code
 
-|                 |                                                                                                                                                                                                                                              |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Encode, decode  | [`ProtoCodec#encodeAction`][ProtoCodec], [`ProtoCodec#decodeUpdateTableInline`][ProtoCodec], the delta: [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec]                                                                                  |
-| Verify, explain | [`ProtoCodec.UpdateTableInlineAction#verify`][ProtoCodec], [`ProtoCodec.UpdateTableInlineAction#explain`][ProtoCodec], [`ConflictEncodings#rejection`][ConflictEncodings], [`Landing#unmergeable`][Landing], [`Landing#unresolved`][Landing] |
-| Apply           | [`ProtoCodec.UpdateTableInlineAction#apply`][ProtoCodec], [`NativeDelta#apply`][NativeDelta], [`ConflictEncodings#observe`][ConflictEncodings]                                                                                               |
-| Staged by       | [`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#pin`][CatalogMutation]                                                                                                                                        |
-| Tests           | [`TestRebaseProperties`][TestRebaseProperties], [`TestConflictMatrix`][TestConflictMatrix], [`TestInlineDeltaProperties`][TestInlineDeltaProperties], [`TestConflictAttribution`][TestConflictAttribution]                                   |
+|                 |                                                                                                                                                                                                                                                                                                                |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Encode, decode  | [`ProtoCodec#encodeAction`][ProtoCodec], [`ProtoCodec#decodeUpdateTableInline`][ProtoCodec], the delta: [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec]                                                                                                                                                    |
+| Verify, explain | [`ProtoCodec.UpdateTableInlineAction#verify`][ProtoCodec], [`ProtoCodec.UpdateTableInlineAction#explain`][ProtoCodec], [`ProtoCodec.UpdateTableInlineAction#checkResolved`][ProtoCodec], [`Landing#unresolved`][Landing], [`ConflictEncodings#rejection`][ConflictEncodings], [`Landing#unmergeable`][Landing] |
+| Apply           | [`ProtoCodec.UpdateTableInlineAction#apply`][ProtoCodec], [`NativeDelta#apply`][NativeDelta], [`ConflictEncodings#observe`][ConflictEncodings]                                                                                                                                                                 |
+| Staged by       | [`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#pin`][CatalogMutation]                                                                                                                                                                                                          |
+| Tests           | [`TestRebaseProperties`][TestRebaseProperties], [`TestConflictMatrix`][TestConflictMatrix], [`TestInlineDeltaProperties`][TestInlineDeltaProperties], [`TestConflictAttribution`][TestConflictAttribution]                                                                                                     |
 
 ## Full description
 

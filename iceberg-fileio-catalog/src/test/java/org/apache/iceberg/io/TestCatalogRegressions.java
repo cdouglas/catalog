@@ -10096,4 +10096,137 @@ public class TestCatalogRegressions {
       unreadable(file, update(delta.toByteArray()));
     }
   }
+
+  /**
+   * Bug 154 (unresolved delta on base rejected): a table's delta that names, on the version its
+   * writer read, what the table lacks there (manifests by name under another prefix than the
+   * table's, the parent whose summary entries a snapshot takes, a manifest of its parent's list by
+   * an index past the list's end) was rejected ({@code unresolved: ...}). Sealing keeps a table's
+   * version, so the table there is as its writer read it, and a writer names only what it read: no
+   * writer sends such a delta, and a reader that rejected it could part from one that gave it a
+   * meaning. Replay now fails the read on it. Past its base, the same names are a merge the delta
+   * cannot make ({@code merge: ...}). Found writing the manual's message pages.
+   */
+  @Nested
+  class ADeltaNamingWhatItsBaseLacks {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final TableIdentifier id = TableIdentifier.of("db", "t");
+
+    /** The catalog file before an update, and the update. */
+    private record Commit(byte[] before, ProtoCodec.UpdateTableInlineAction update) {}
+
+    /**
+     * Makes inline-ML table db.t, runs {@code setup} on it, then {@code last}: the file before
+     * {@code last}'s commit, and its record's update.
+     */
+    private Commit commit(
+        java.util.function.Consumer<Table> setup, java.util.function.Consumer<Table> last) {
+      LogCatalog catalog = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of());
+      catalog.createNamespace(id.namespace());
+      Table table = catalog.createTable(id, SCHEMA);
+      setup.accept(table);
+      byte[] before = io.bytes(CATALOG);
+      last.accept(table);
+      List<ProtoCodec.Transaction> records = CatalogTestSupport.decodeRecords(io.bytes(CATALOG));
+      List<ProtoCodec.Action> actions = records.get(records.size() - 1).actions();
+      assertThat(actions).singleElement().isInstanceOf(ProtoCodec.UpdateTableInlineAction.class);
+      ProtoCodec.UpdateTableInlineAction update = (ProtoCodec.UpdateTableInlineAction) actions.get(0);
+      assertThat(update.deltaBytes).as("a delta").isNotNull();
+      return new Commit(before, update);
+    }
+
+    /** An intention of {@code update} with the bytes {@code from} of its delta made {@code to}. */
+    private byte[] patched(ProtoCodec.UpdateTableInlineAction update, byte[] from, byte[] to) {
+      byte[] delta = update.deltaBytes.clone();
+      int at = -1;
+      for (int i = 0; i + from.length <= delta.length; i++) {
+        if (Arrays.equals(delta, i, i + from.length, from, 0, from.length)) {
+          assertThat(at).as("one place in the delta holds the bytes").isEqualTo(-1);
+          at = i;
+        }
+      }
+      assertThat(at).as("the delta holds the bytes").isNotEqualTo(-1);
+      System.arraycopy(to, 0, delta, at, to.length);
+      return intentionOf(ProtoCodec.UpdateTableInlineAction.delta(update.id, update.version, delta));
+    }
+
+    /**
+     * The read of {@code before} with a record of {@code intention} fails, naming the record
+     * ({@link TestCatalogRegressions#unreadable}), and says why.
+     */
+    private void unreadable(byte[] before, byte[] intention, String why) {
+      TestCatalogRegressions.unreadable(before, intention);
+      org.intentlog.LogView view = AtomicFileLog.decode(before);
+      List<byte[]> records = new ArrayList<>(view.records());
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(UuidV7.newUuidV7(), intention));
+      byte[] file = AtomicFileLog.encode(view.checkpoint().orElseThrow(), records);
+      assertThatThrownBy(() -> CatalogTestSupport.replay(file)).hasStackTraceContaining(why);
+    }
+
+    private byte[] fixed(int tag, long value, int bytes) {
+      byte[] out = new byte[1 + bytes];
+      out[0] = (byte) tag;
+      for (int i = 0; i < bytes; i++) {
+        out[1 + i] = (byte) (value >>> (8 * i));
+      }
+      return out;
+    }
+
+    private void append(Table table, String name) {
+      table.newFastAppend()
+          .appendFile(file(name))
+          .set("app-id", "application-0001-of-a-long-running-engine")
+          .commit();
+    }
+
+    @Test
+    void itsManifestsNamedUnderAnotherPrefix() {
+      Commit commit = commit(t -> append(t, "a"), t -> append(t, "b"));
+      InlineDeltaCodec.DecodedDelta delta = InlineDeltaCodec.decodeDelta(commit.update().deltaBytes);
+      assertThat(delta.manifestPrefixDigest).as("it names its manifests by name").isNotNull();
+      int digest = delta.manifestPrefixDigest;
+      // manifest_prefix_digest, field 5, fixed32
+      unreadable(commit.before(),
+          patched(commit.update(), fixed(0x2d, digest, 4), fixed(0x2d, digest ^ 1, 4)),
+          "its manifests' names are under another prefix than the table's");
+    }
+
+    @Test
+    void theParentWhoseSummaryEntriesItTakesGone() {
+      Commit commit = commit(t -> append(t, "a"), t -> append(t, "b"));
+      InlineDeltaCodec.AddSnapshotUpdate add = InlineDeltaCodec.decodeDelta(
+              commit.update().deltaBytes).updates.stream()
+          .filter(InlineDeltaCodec.AddSnapshotUpdate.class::isInstance)
+          .map(InlineDeltaCodec.AddSnapshotUpdate.class::cast)
+          .findFirst().orElseThrow();
+      assertThat(add.inheritsParentExtra).as("it takes its parent's extra entries").isTrue();
+      long parent = add.parentSnapshotId;
+      // parent_snapshot_id, field 7, fixed64
+      unreadable(commit.before(),
+          patched(commit.update(), fixed(0x39, parent, 8), fixed(0x39, parent ^ 1, 8)),
+          "the parent whose summary entries its snapshot takes is gone");
+    }
+
+    @Test
+    void aManifestOfItsParentsListByAnIndexPastItsEnd() {
+      Commit commit = commit(
+          t -> {
+            append(t, "a");
+            append(t, "b");
+          },
+          t -> t.newDelete().deleteFile(file("a")).commit());
+      InlineDeltaCodec.RemoveManifestUpdate remove = InlineDeltaCodec.decodeDelta(
+              commit.update().deltaBytes).updates.stream()
+          .filter(InlineDeltaCodec.RemoveManifestUpdate.class::isInstance)
+          .map(InlineDeltaCodec.RemoveManifestUpdate.class::cast)
+          .findFirst().orElseThrow();
+      assertThat(remove.parentIndices).as("it removes by index").isNotNull().hasSize(1);
+      assertThat(remove.parentIndices[0]).isLessThan(0x7f);
+      // parent_indices, field 3, packed: one index, made 127
+      unreadable(commit.before(), patched(commit.update(),
+          new byte[] {0x1a, 0x01, (byte) remove.parentIndices[0]},
+          new byte[] {0x1a, 0x01, 0x7f}),
+          "the parent's list whose manifests it removes by index is gone");
+    }
+  }
 }

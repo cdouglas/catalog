@@ -73,9 +73,10 @@ checkpoint copies. A manifest `SnapshotProducer` named under it
 (`ManifestFileEntry.manifest_uuid`, `manifest_number`), in the table's pool
 and in its deltas; any other path is written whole (`manifest_path`). A
 delta that names a manifest so states the digest of the prefix it is under
-(`TableMetadataDelta.manifest_prefix_digest`), and does not apply where the
+(`TableMetadataDelta.manifest_prefix_digest`), and does not merge where the
 table's prefix differs: a table that left inline storage and returned under
-another location. A manifest list's path (`AddSnapshot.manifest_list`) is
+another location. On the version its writer read the prefix is the writer's,
+and a delta whose digest is another fails the read. A manifest list's path (`AddSnapshot.manifest_list`) is
 written whole.
 
 ### Inline-TM codecs
@@ -410,12 +411,13 @@ operation is always stated. A writer inherits where that is shorter.
 Replay takes the parent's entries where the record lands, in key order, so
 every replica builds the same map. A snapshot's summary never changes, so the
 parent's entries are the writer's wherever the parent is. A record whose
-parent the table no longer has does not apply: on its base the writer's
-parent is there, so a writer's record always resolves; on a later version an
-expiry may have removed it, and the merge is refused (`Landing.unresolved`, a
-false positive the writer's retry repairs). A record on its base that names a
-parent the table lacks is malformed and refused too, rather than throwing in
-replay.
+parent the table no longer has does not apply: on a later version an expiry
+may have removed it, and the merge is refused (`merge: ...`,
+`Landing.unresolved`, a false positive the writer's retry repairs). On its
+base the writer's parent is there (sealing keeps a table's version, so the
+table there is as its writer read it), so a writer's record always resolves:
+one on its base that names a parent the table lacks is one no writer sends,
+and fails the read (`UpdateTableInlineAction.checkResolved`).
 
 ### Other Updates
 

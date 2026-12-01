@@ -3632,23 +3632,11 @@ public class ProtoCodec {
     @Override
     public boolean verify(CatalogState.Builder builder) {
       // The table's version must be the one the update read, unless the catalog's conflict
-      // encoding admits a delta on a version that changed since, finalized where it lands; and
-      // its manifest updates must leave every pooled entry as it is.
-      checkPayload();
-      if (!ConflictEncodings.admits(table(), builder)) {
-        return false;
-      }
-      checkHeadOnly(builder);
-      return !restatesPooledManifest(builder) && sealed(builder) == null;
-    }
-
-    /**
-     * Why snapshot paging keeps the update from applying, or null: its import blocks ({@link
-     * #imports}), or a sealed snapshot it needs ({@link #sealedSnapshotNeeded}).
-     */
-    private String sealed(CatalogState.Builder builder) {
-      String imports = imports(builder);
-      return imports != null ? imports : sealedSnapshotNeeded(builder);
+      // encoding admits a delta on a version that changed since, finalized where it lands; its
+      // manifest updates must leave every pooled entry as it is; and snapshot paging must leave
+      // it what it needs. Explain's checks, in its order, so a record fails the read in both or
+      // in neither.
+      return explain(builder) == null;
     }
 
     /**
@@ -3694,6 +3682,34 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks that a delta on the version its writer read names only what the table holds there
+     * ({@link Landing#unresolved}): the prefix its manifests' names are under, the parent whose
+     * summary entries a snapshot takes, the parent list whose manifests it removes by index.
+     * Sealing keeps a table's version, so the table there is as its writer read it (a sealed
+     * snapshot the delta needs is {@link #sealedSnapshotNeeded}'s), and a writer names only what
+     * it read: no writer sends a delta that names what its base lacks (Bug 154 (unresolved delta
+     * on base rejected)). Past its base, the same names are a merge it cannot make ({@link
+     * Landing#unmergeable}).
+     *
+     * @throws UndefinedValueException for a delta on its base that names what the table lacks
+     */
+    private void checkResolved(CatalogState.Builder builder) {
+      if (deltaBytes == null) {
+        return;
+      }
+      ReplayView landing = ReplayView.of(builder, id);
+      if (!landing.exists() || !landing.inline() || landing.version() != version) {
+        return;
+      }
+      String unresolved =
+          Landing.unresolved(table().delta(), landing.table(), builder, id, broughtBack);
+      if (unresolved != null) {
+        throw new UndefinedValueException(
+            "delta: on version " + version + " of table " + id + ", which it read, " + unresolved);
+      }
+    }
+
+    /**
      * Checks that the update carries a delta or full metadata. No writer sends neither, and a newer
      * writer's payload in a field this reader does not know would decode as neither, where a reader
      * knowing the field would apply it (Bug 147 (empty update rejected)).
@@ -3736,8 +3752,9 @@ public class ProtoCodec {
      * Why the update does not apply. A sealed snapshot it needed comes first (Bug 129 (sealed
      * rejections misattributed)): where one is, what an encoding's judgment or the merge read
      * of the table lacked it, and its reason (a merge's parent "gone", a window's parent "not an
-     * ancestor") would count a record paging rejected as a conflict. Import blocks the table
-     * where it lands cannot take come last, as the rest of {@link #sealed}.
+     * ancestor") would count a record paging rejected as a conflict. Then a delta on its base
+     * that names what the table lacks fails the read ({@link #checkResolved}). Import blocks the
+     * table where it lands cannot take ({@link #imports}) come last.
      */
     @Override
     public String explain(CatalogState.Builder builder) {
@@ -3746,6 +3763,7 @@ public class ProtoCodec {
       if (needed != null) {
         return needed;
       }
+      checkResolved(builder);
       String why = ConflictEncodings.rejection(table(), builder);
       if (why != null) {
         return why;

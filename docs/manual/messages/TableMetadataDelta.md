@@ -19,8 +19,8 @@ the table's metadata instead ([UpdateTableInline](../records/UpdateTableInline.m
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], from the metadata the writer read and the metadata it commits |
 | Applies where | its record applies ([UpdateTableInline](../records/UpdateTableInline.md#verify)): on its base, or on a later version its table's conflict encoding admits and where its late-bound fields can be finalized |
 | Changes | the table, update by update; its new snapshots' manifest lists and the table's manifest pool; then the record makes the table one version later |
-| Its record's rejections | on its base, `unresolved: …` (it names what the table lacks); on a later version, `merge: …` (it cannot be finalized there); and `pool: restates a pooled manifest` |
-| Fails the read | `last_updated_ms` absent; an update of a type the reader does not know, or one that does not decode; a manifest update for a snapshot neither the table nor an earlier update holds |
+| Its record's rejections | on a later version, `merge: …` (it cannot be finalized there); and `pool: restates a pooled manifest` |
+| Fails the read | `last_updated_ms` absent; an update of a type the reader does not know, or one that does not decode; a manifest update for a snapshot neither the table nor an earlier update holds; on the version its writer read, a delta that names what the table lacks there |
 
 ### Fields
 
@@ -181,7 +181,7 @@ bytes repeat ([how](../README.md#generated-blocks)).
 | | |
 |---|---|
 | Encode, decode | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], [`InlineDeltaCodec#encodeDelta`][InlineDeltaCodec], [`InlineDeltaCodec#decodeDelta`][InlineDeltaCodec] |
-| Judge | [`ConflictEncodings#rejection`][ConflictEncodings], [`Landing#unresolved`][Landing], [`Landing#unmergeable`][Landing] |
+| Judge | [`ConflictEncodings#rejection`][ConflictEncodings], [`ProtoCodec.UpdateTableInlineAction#checkResolved`][ProtoCodec], [`Landing#unresolved`][Landing], [`Landing#unmergeable`][Landing] |
 | Apply | [`InlineDeltaCodec#applyDeltaWithManifests`][InlineDeltaCodec], [`NativeDelta#apply`][NativeDelta], [`Landing#of`][Landing] (late-bound fields) |
 | Tests | [`TestInlineDelta`][TestInlineDelta], [`TestInlineDeltaProperties`][TestInlineDeltaProperties], [`TestRebaseProperties`][TestRebaseProperties] |
 
@@ -247,8 +247,10 @@ not what makes a merge correct, which is the encoding's to judge:
 And on any version, its base included, a delta must find what it names by reference: its
 manifests' prefix (`manifest_prefix_digest`), the parent whose extra summary entries a snapshot
 takes ([AddSnapshot](AddSnapshot.md#summaries)), and the parent list whose manifests it removes by
-index ([ManifestUpdates](ManifestUpdates.md#removing-a-manifest)). On its base it always does,
-since its writer read them there: a record that does not is rejected as `unresolved: <why>`.
+index ([ManifestUpdates](ManifestUpdates.md#removing-a-manifest)). Past its base, a record that
+does not is rejected as `merge: <why>`. On its base it always does: sealing keeps a table's
+version, so the table there is as its writer read it, and a writer names only what it read. A
+record that does not is one no writer sends, and fails the read.
 
 ### Sent whole instead
 
@@ -265,6 +267,7 @@ replaces that gave one id to different sort orders ([SPEC_TM.md][SPEC_TM] "Deliv
 [InlineDeltaCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/InlineDeltaCodec.java
 [NativeDelta]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/NativeDelta.java
 [Landing]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/Landing.java
+[ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java
 [ConflictEncodings]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ConflictEncodings.java
 [TestInlineDelta]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestInlineDelta.java
 [TestInlineDeltaProperties]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestInlineDeltaProperties.java

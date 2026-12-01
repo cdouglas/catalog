@@ -15,8 +15,8 @@ carries the producer's [footprint](CommitFootprint.md), which the conflict encod
 |---|---|
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], for each snapshot the commit's metadata has that its base lacks, in the metadata's order |
 | Applies | as Iceberg's builder adds a snapshot: the table gains it, with its derived fields; a ref moves to it only by a `SetSnapshotRef` |
-| Its record's rejections | `unresolved: the parent whose summary entries its snapshot takes is gone`; past its base, `merge: its snapshot id is in the table already`, `merge: its snapshot's schema is gone` |
-| Fails the read | a summary, footprint or field that does not decode; a footprint or check of a kind the reader does not know |
+| Its record's rejections | past its base, `merge: the parent whose summary entries its snapshot takes is gone`, `merge: its snapshot id is in the table already`, `merge: its snapshot's schema is gone` |
+| Fails the read | a summary, footprint or field that does not decode; a footprint or check of a kind the reader does not know; on the version its writer read, `inherits_parent_extra` with a parent the table lacks |
 
 ### Fields
 
@@ -193,7 +193,8 @@ Replay takes the parent's entries where the record lands, in key order, so every
 the same map. A snapshot's summary never changes, so they are the writer's wherever the parent
 is. On a later version an expiry may have removed the parent: the record does not merge there
 (`merge: the parent whose summary entries its snapshot takes is gone`), and its writer's retry
-reads again.
+reads again. On the version its writer read, the parent is there: a record whose parent is not
+fails the read.
 
 ### Row lineage
 

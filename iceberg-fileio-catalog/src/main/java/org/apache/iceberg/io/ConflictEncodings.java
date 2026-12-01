@@ -198,8 +198,8 @@ final class ConflictEncodings {
    * verify of a table action. The table must exist; the catalog's encoding must admit the action;
    * an action on a version of the table other than its base must be an unpinned delta whose
    * late-bound fields can be finalized there ({@link Landing#unmergeable}), so that apply, which
-   * must never throw, can merge it; and a delta on its base must find there the parents it names
-   * by reference ({@link Landing#unresolved}), which a writer's always does.
+   * must never throw, can merge it. A delta on its base that names what the table lacks there
+   * fails the read instead (ProtoCodec.UpdateTableInlineAction's checkResolved).
    */
   static boolean admits(TableAction action, CatalogState.Builder builder) {
     return rejection(action, builder) == null;
@@ -237,14 +237,6 @@ final class ConflictEncodings {
               action.delta(), landing.table(), builder, action.tableId(), action.broughtBack());
       if (unmergeable != null) {
         return "merge: " + unmergeable;
-      }
-    } else if (action.kind() == TableAction.Kind.DELTA && landing.inline()) {
-      // its base must hold what it names by reference (a writer names only what it read there)
-      String unresolved =
-          Landing.unresolved(
-              action.delta(), landing.table(), builder, action.tableId(), action.broughtBack());
-      if (unresolved != null) {
-        return "unresolved: " + unresolved;
       }
     }
     return null;
