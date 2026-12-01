@@ -127,7 +127,7 @@ offset  bytes                      field                              value
 - **`delta`**: what the commit changed, against the version its writer read: snapshots added and
   removed, refs moved, schemas, specs, sort orders, properties, statistics, and each new
   snapshot's manifest list as changes to its parent's
-  ([TableMetadataDelta][SPEC_TM], with its own pages to come). A writer sends a delta whenever
+  ([TableMetadataDelta](../messages/TableMetadataDelta.md)). A writer sends a delta whenever
   the change fits the update size (`fileio.catalog.inline.max.update.size`).
 - **`full_metadata`**: the table's metadata, in the codec `full_metadata_codec` names. On an
   inline table it is the head only (`head_only`): the snapshots the version read lacks, and those

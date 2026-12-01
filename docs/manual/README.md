@@ -7,9 +7,9 @@ stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md
 looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
 the build, so they say what the code does today.
 
-It holds every record; the [conflict encodings](conflict/README.md), how they decide, with
-[each encoding](conflict/encodings.md) in real replays; and one piece of shared state,
-[conflict_state](conflict/stamps.md).
+It holds every record, and the messages inside a table's commits; the [conflict
+encodings](conflict/README.md), how they decide, with [each encoding](conflict/encodings.md) in
+real replays; and one piece of shared state, [conflict_state](conflict/stamps.md).
 
 ## Records
 
@@ -33,9 +33,21 @@ It holds every record; the [conflict encodings](conflict/README.md), how they de
 | 16 | `DropView` | the view's version | [DropView](records/DropView.md) |
 | 17 | `RenameView` | the view's version and its new namespace's condition | [RenameView](records/RenameView.md) |
 
-To come: the messages inside them (`TableMetadataDelta` and its updates, `AddSnapshot`,
-`CommitFootprint`), the checkpoint's entities (`Namespace`, `Table`, `InlineTable`, `View`), and
-the log's envelope (`LogCheckpoint`, `LogRecord`, the committed set, `PageOut`).
+## Messages inside records
+
+A commit to an inline table carries what it changed as a delta of updates, each one of Iceberg's
+metadata updates:
+
+| Message | In | Page |
+|---|---|---|
+| `TableMetadataDelta`, `TableMetadataUpdate` | `UpdateTableInline.delta`, `.ml_delta`; `CreateTableInline.delta` | [TableMetadataDelta](messages/TableMetadataDelta.md) |
+| `AddSnapshot`, `CompactSummary` | update 1 | [AddSnapshot](messages/AddSnapshot.md) |
+| `CommitFootprint`, `FootprintCheck`, `PartitionScope`, `PartitionTuple`, `PartitionValue` | `AddSnapshot.footprint` | [CommitFootprint](messages/CommitFootprint.md) |
+| `AddManifestDelta`, `RemoveManifestDelta`, `ManifestFileEntry`, `PartitionFieldSummaryEntry` | updates 12, 13 | [Manifest updates](messages/ManifestUpdates.md) |
+| `SetSnapshotRef`, `RemoveSnapshots`, schemas, specs, sort orders, properties, location, statistics | updates 2-11, 14-19 | [Table updates](messages/TableUpdates.md) |
+
+To come: the checkpoint's entities (`Namespace`, `Table`, `InlineTable`, `View`), and the log's
+envelope (`LogCheckpoint`, `LogRecord`, the committed set, `PageOut`).
 
 ## How a page reads
 
@@ -56,8 +68,11 @@ judges it, and what it changes. Then a paragraph says what it is for, and the pa
 **Full description** is the explanation: why the record has the form it has, what replay decides
 for it after other writers' changes (each verdict a real replay, generated), and its edge cases.
 
-A page of shared state (the stamps a conflict encoding keeps, a namespace's removals) has the
-same parts, with its layout in place of fields, and says which records read and write it.
+A message's page has the same parts, its card saying which records carry the message, how
+replay applies it, and which of its values fail the read; it has no verdicts of its own, since
+replay judges the record. A page of shared state (the stamps a conflict encoding keeps, a
+namespace's removals) has the same parts, with its layout in place of fields, and says which
+records read and write it.
 
 ## Notation
 
@@ -111,8 +126,9 @@ A page marks what the code computes, each marker at the start of its line:
   <!-- end generated -->
 ```
 
-The kinds are `fields <message>` (from catalog.proto), `dump <example>` (a record a writer
-stages, encoded by `ProtoCodec`), `judge <example> [<change>…]` (replay's verdicts after other
+The kinds are `fields <message>` (from catalog.proto), `dump <example> [<message> [<n>]]` (a
+record a writer stages, encoded by `ProtoCodec`; or the nth message of a type it holds, alone),
+`judge <example> [<change>…]` (replay's verdicts after other
 writers' changes, every one or those named: a column for each conflict encoding; for a record that
 binds a name, one for each create condition; for a record judged by an entry's version, one
 column; a column that is not an encoding's must be the same under every encoding; and for a
@@ -120,7 +136,10 @@ catalog's first record, one column of verdicts on a catalog that has no log yet)
 <example> <encoding> <change>` (the stamps the record's witness reads after one change), and
 `layout`, `buckets` and `stamps <encoding>` (the conflict encodings' state). An example is a record staged by a `CatalogMutation`, or committed
 through Iceberg and the catalog object put back to the version it was staged on, so another
-writer's change lands first.
+writer's change lands first. Iceberg draws snapshot ids and commit UUIDs at random and stamps
+commits with the clock, so the examples' writers take snapshot ids from a seeded sequence, and a
+dump pins a delta's time to 2026-01-01, its snapshots' times to the delta's, and its commit UUIDs
+to fixed ones, each in place: a dump repeats on every run.
 [`ManualFixtures`][ManualFixtures] computes them, and [`TestManual`][TestManual], in every
 `mvn test`, fails when a block is stale, a code reference names a class or member its file does
 not declare, or a link names a file that does not exist. A block's tables come column-aligned, as
