@@ -237,12 +237,16 @@ class ManualFixtures {
     CatalogProto.Schema schema = CatalogProto.schema();
     CatalogProto.Message message = schema.messages.get(messageName);
     if (message == null) {
-      throw new IllegalArgumentException("catalog.proto declares no message " + messageName);
+      throw new IllegalArgumentException("No proto declares message " + messageName);
     }
+    String proto = logMessages().contains(messageName) ? "log.proto" : "catalog.proto";
     List<List<String>> rows = new ArrayList<>();
     for (CatalogProto.Field field : message.fields) {
-      String type = (field.repeated && !field.type.startsWith("map<") ? "repeated " : "")
-          + field.type + (packed(schema, field) ? " (packed)" : "");
+      String payload = CatalogProto.PAYLOADS.get(messageName + "." + field.name);
+      String type = payload != null
+          ? "bytes (catalog.proto's " + payload + ")"
+          : (field.repeated && !field.type.startsWith("map<") ? "repeated " : "")
+              + field.type + (packed(schema, field) ? " (packed)" : "");
       if (field.oneof != null) {
         type = type + ", oneof `" + field.oneof + "`";
       }
@@ -250,7 +254,22 @@ class ManualFixtures {
       rows.add(List.of(Integer.toString(field.number), "`" + field.name + "`", type,
           comment.replace("|", "\\|")));
     }
-    return table("rlll", List.of("#", "Field", "Type", "catalog.proto says"), rows);
+    return table("rlll", List.of("#", "Field", "Type", proto + " says"), rows);
+  }
+
+  private static Set<String> logMessages;
+
+  /** The messages log.proto declares, the envelope's. */
+  private static synchronized Set<String> logMessages() {
+    if (logMessages == null) {
+      try {
+        logMessages = Set.copyOf(CatalogProto.parse(
+            Files.readString(CatalogProto.LOG_PROTO_FILE)).messages.keySet());
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
+    return logMessages;
   }
 
   private static final java.util.Set<String> NUMERIC = java.util.Set.of("int32", "int64",
@@ -717,7 +736,7 @@ class ManualFixtures {
    * The example catalog, its state and the record a second writer of it commits: see {@link
    * #exampleCatalog}.
    */
-  record ExampleCatalog(CatalogState state, byte[] bringBack) {}
+  record ExampleCatalog(CatalogState state, byte[] bringBack, List<byte[]> records) {}
 
   /** Dumps of the example catalog, by name, beside the record {@link #EXAMPLES}. */
   private static final Map<String, java.util.function.Supplier<Source>> SOURCES = Map.of(
@@ -726,7 +745,12 @@ class ManualFixtures {
       "page", () -> new Source("SnapshotPage", examplePage(1)),
       "bring-back", () -> new Source("Action", actionBytes(only(
           ProtoCodec.decodeIntention(exampleCatalog().bringBack()).actions(),
-          ProtoCodec.UpdateTableInlineAction.class))));
+          ProtoCodec.UpdateTableInlineAction.class))),
+      "log-checkpoint", () -> new Source("LogCheckpoint", exampleLog().checkpoint()),
+      "log-record", () -> new Source("LogRecord", exampleLog().records().get(0)),
+      "page-out", () -> new Source("LogRecord", exampleLog().pageOut()),
+      "committed-page", () -> new Source("CommittedPage", exampleLog().page()),
+      "advance-horizon", () -> new Source("LogRecord", exampleLog().advanceHorizon()));
 
   private static ExampleCatalog exampleCatalog;
 
@@ -785,8 +809,61 @@ class ManualFixtures {
         org.intentlog.fileio.AtomicFileLog.decode(second.bytes(CATALOG)).records();
     byte[] rollback = pinnedRecord(after.get(after.size() - 1), uuids);
     exampleCatalog = new ExampleCatalog(
-        state, org.intentlog.wire.LogEnvelope.decodeRecord(rollback).intention());
+        state, org.intentlog.wire.LogEnvelope.decodeRecord(rollback).intention(), records);
     return exampleCatalog;
+  }
+
+  /** The example log's id, a UUIDv7 fixed so its bytes repeat. */
+  static final UUID LOG_ID = UUID.fromString("019b7a18-c800-7a3c-9e51-6b2f0d4c8a17");
+
+  /**
+   * The example log ({@link #exampleLog}): its checkpoint, its records, a PageOut record, the page
+   * that record's writer put, and a GC record.
+   */
+  record ExampleLog(byte[] checkpoint, List<byte[]> records, byte[] pageOut, byte[] page,
+      byte[] advanceHorizon) {}
+
+  private static ExampleLog exampleLog;
+
+  /**
+   * The example catalog's intentions ({@link #exampleCatalog}) as a log of id {@link #LOG_ID}, each
+   * with a UUIDv7 of its own, a second after the one before from {@link #DELTA_MILLIS} and of
+   * seeded randomness, so its bytes repeat. Its checkpoint is the replay of them, after a
+   * compaction that paged out the committed set's oldest block: the PageOut record, and the page
+   * its writer put. And a GC record that drops that page with the ids it holds.
+   */
+  static synchronized ExampleLog exampleLog() {
+    if (exampleLog != null) {
+      return exampleLog;
+    }
+    Random random = new Random(SNAPSHOT_SEED);
+    List<byte[]> records = new ArrayList<>();
+    for (byte[] record : exampleCatalog().records()) {
+      org.intentlog.wire.LogEnvelope.Record decoded =
+          org.intentlog.wire.LogEnvelope.decodeRecord(record);
+      if (!decoded.isIntention()) {
+        continue; // the GC its first replace wrote, by its writer's clock
+      }
+      UUID id = org.intentlog.wire.UuidV7.newUuidV7(
+          DELTA_MILLIS + 1_000L * records.size(), random);
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(id, decoded.intention()));
+    }
+    org.intentlog.Replay.Result<CatalogState.Builder> replayed = org.intentlog.Replay.replay(
+        CatalogStateMachine.INSTANCE, null, records, null);
+    org.intentlog.CommittedSet committed = replayed.committed().build();
+    org.intentlog.CommittedSet.Seal seal = committed.sealable(Long.MAX_VALUE);
+    if (seal == null) {
+      throw new IllegalStateException("The example log's committed set has one block");
+    }
+    org.intentlog.CommittedSet paged = committed.toBuilder().pageOut(seal.record()).build();
+    byte[] state = ProtoCodec.encodeCheckpointState(replayed.builder().build());
+    exampleLog = new ExampleLog(
+        org.intentlog.wire.LogEnvelope.encodeCheckpoint(LOG_ID, paged.bytes(), state),
+        records,
+        org.intentlog.wire.LogEnvelope.encodePageOut(seal.record()),
+        seal.page(LOG_ID),
+        org.intentlog.wire.LogEnvelope.encodeAdvanceHorizon(seal.ref().top()));
+    return exampleLog;
   }
 
   /** {@code record} (log.proto's) with its intention {@link #pinned}, by {@code uuids} so far. */
