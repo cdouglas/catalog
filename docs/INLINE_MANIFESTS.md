@@ -112,24 +112,21 @@ whatever its own setting.
 - **A catalog mode.** `-Dfileio.catalog.test.manifest.content=true` in the test JVM inlines
   manifests in every inline-ML `LocalCatalogMode` (with `.max.bytes` for the body limit), so
   `TestLocalCatalog` and `TestLocalCatalogTransaction`, the fault and race fuzzers, and the
-  differential and rebase properties all run with them. A small per-record and per-table budget
-  in tests moves manifests between content and files, as small update limits move tables in and
-  out of inline storage.
+  differential and rebase properties all run with them. The fault fuzzer's small update limits
+  move manifests between content and files (MD3).
 - **Unit and end-to-end.** `TestInlineManifests`: Iceberg's writer's manifests at format
   versions 1 to 3, data and deletes, gzip, snappy and uncompressed, regenerate byte for byte, and
-  not from another schema. `TestInlineManifestContent`: appends and merges inline, a manifest past
-  the body limit or the update size is a file, a pointer writer writes every inline manifest to
-  its file as served, a schema removal writes its manifests first, a fresh catalog reads
-  every snapshot of a paged table, sealed ones through their pages, and purges its data files,
-  and an expiry's cleanup deletes a data file only manifests its pool dropped reach.
-- **Checks.** `CheckpointRoundTrip` checks that every pooled content regenerates to the entries
-  its manifest holds (MI3), and the fault fuzzer checks that every manifest a snapshot names
-  resolves (MI2).
-- **Calibration** (`fuzz/mutants/manifests.sh`):
-  - `mfrestate`: a pooled path takes new content (MI1);
-  - `mfdropcontent`: the compactor drops content without writing the file (MI2);
-  - `mfflushlate`: the record lands before an oversized manifest's file is written (MI2);
-  - `mfheader`: regeneration uses the table's current schema instead of the manifest's (MI3).
+  not from another schema; content no writer sends fails the read. `TestInlineManifestContent`:
+  appends and merges inline, a manifest past the body limit or the update size is a file, a
+  pointer writer writes every inline manifest to its file as served, a schema removal writes its
+  manifests first, a fresh catalog reads every snapshot of a paged table, sealed ones through their
+  pages, and purges its data files, and an expiry's cleanup deletes a data file only manifests its
+  pool dropped reach.
+- **Still to build** (errata T10): the fuzzers drawing content per writer; `CheckpointRoundTrip`
+  checking that every pooled content regenerates (MI3); and a calibration set
+  (`fuzz/mutants/manifests.sh`) of mutants that break MI1 to MI3: a pooled path taking new content,
+  a record landing before an oversized manifest's file is written, an eviction or schema removal
+  that writes no content out, regeneration from the table's current schema.
 
 ### The benchmark
 
@@ -145,7 +142,7 @@ latency, requests and bytes per operation, and the checkpoint's size.
 | Stage | Work | Done when |
 |---|---|---|
 | 1. Write and serve | MD1, MD2, MD3, MD5, MD6, MD9; MD7 as far as the suites needed (drops, evictions, list files) | the local suites and the differential property green with inline manifests (`-Dfileio.catalog.test.manifest.content=true`) |
-| 2. Bound and page | MD4; MD3 at the log's record bound, where an eviction now writes all of a table's content rather than the largest manifests first; an expiry's cleanup holding its own base's content, not a bounded catalog-wide set (an expiry dropping more than it keeps orphans data files) | the fault and race fuzzers green; MI2 mutants caught |
+| 2. Bound and page | MD4 (errata D37); MD3 at the log's record bound, where an eviction now writes all of a table's content rather than the largest manifests first (D34); an expiry's cleanup holding its own base's content, not a bounded catalog-wide set (D35); page content kept within a bound, not for the catalog's life (D36); the fuzzers' draws, the MI3 check and the calibration set (T10) | the fault and race fuzzers green; MI1 to MI3 mutants caught |
 | 3. Measure | sut-fileio's flag; a campaign at `manifests: store` | numbers for the paper |
 | 4. Transcode | records encoded against the checkpoint's context; real data (TPC-DS from DuckDB, metrics from Iceberg) | bytes against the first version's |
 

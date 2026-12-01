@@ -648,6 +648,93 @@ without either noticing.
 **Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
 a mixed fleet of engines, or a format change that older readers must survive.
 
+### D34. A record over the log's bound evicts an inline-manifest table whole
+
+Two bounds shrink an inline update, and only one of them keeps the table
+inline. An update larger than `fileio.catalog.inline.max.update.size`
+(4,190,208 B) writes the new manifests it inlines to their files, largest
+first, until it fits, and the table stays inline
+([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) MD3; `LogCatalog`'s
+`dropLargestContent`). A record larger than its log stores (only the segmented
+log on Append Blobs bounds one, at about 4 MiB: `CatalogLog.commit`) sends its
+largest inline update to a metadata file (`CatalogMutation.evictLargest`), as
+it did before inline manifests. That eviction writes the table out as a
+pointer table's (MD7): every manifest whose content the table holds, for
+every retained inline snapshot, sealed ones included, then a list file per
+inline-ML snapshot, then the metadata file. So where writing a manifest or two
+to files would have brought the record under the bound, it costs:
+
+- a PUT per held manifest of the table's history, besides the list files and
+  metadata file any eviction writes;
+- the table's held content: its next commit through an inline writer
+  re-inlines it, but its old manifests stay files;
+- for a catalog transaction whose delta was built on a version of its table
+  older than its read, the commit: such an update cannot go to a metadata
+  file, so the transaction fails as a conflict.
+
+One update alone rarely meets the bound, since the update size is set below
+it. A record meets it with several tables' updates (a catalog transaction), or
+views beside a large update.
+
+Fix, not built: each table's operations register with the mutation how to
+restage their update without its largest inline manifest, and the commit's fit
+loop sheds the record's largest manifest, across its tables, before it evicts
+any (INLINE_MANIFESTS.md Plan, stage 2).
+
+**Trigger to revisit:** stage 2, or catalog transactions on the segmented log
+with inline manifests.
+
+### D35. An expiry that drops more than 4,096 inline manifests may leave data files
+
+Iceberg's expiry cleans up after its commit: it reads the manifests of the
+snapshots it removed, through the table's FileIO, for the data files only they
+reach (`RemoveSnapshots`). Their content left the table's pool when the commit
+landed, so a catalog keeps the content its loads drop from pools, catalog-wide,
+the 4,096 most recently dropped manifests (`LogCatalog.InlineSnapshots`'
+`retiredContent`, MD1). A cleanup whose manifests are gone from that set (an
+expiry that removes more, or other tables' loads in the same catalog pushing
+them out first) cannot read them: Iceberg logs the failure and deletes nothing
+they reach. The data files stay, named by no snapshot, for a GC by listing.
+Nothing a snapshot names is lost.
+
+Fix, not built: the table's operations hold the content of the base an expiry
+committed on until its cleanup ends, instead of a bounded catalog-wide set
+(Plan, stage 2).
+
+**Trigger to revisit:** stage 2, or expiries of more than a few thousand
+manifests at once with inline manifests.
+
+### D36. A catalog keeps every page's manifest content it reads, and ships it
+
+A sealed page's pool carries its manifests' content (MD6). Iceberg holds
+copies of the entries, without it, so the catalog keeps what the pages it
+read hold, by table and path (`InlineSnapshots.pagedContent`), for the life of
+the catalog: nothing drops it, not a page GC, not a drop of the table. Every
+copy of the table's FileIO holds the same map, so a table shipped to a worker
+(`SerializableTable`) carries all of it, however little the worker reads. A
+long-lived catalog that reads deep history (time travel, expiries) grows by
+the content of every page it read; the page cache beside it is bounded (256
+pages).
+
+Fix, not built: bound the map as the page cache is, reading a page again on
+a miss, and ship only what the copy's snapshots name.
+
+**Trigger to revisit:** stage 2, or a long-lived catalog (a REST server, a
+Spark driver) over paged tables with inline manifests.
+
+### D37. An inline table's manifest content has no per-table bound
+
+The checkpoint holds the content of every manifest a retained inline snapshot
+names that is not sealed in a page, and every load reads it. A fast-append
+table never merges, so its head list names every manifest it has (D18), and
+the root holds each one's content: 0.6 to 15 KB a manifest in
+[the measured shapes](INLINE_MANIFESTS.md#measurements), against about 60 B
+for its list entry alone. MD4 (`fileio.catalog.inline.manifest.content.table.bytes`,
+provisionally 256 KiB: the compactor writes a table's oldest content to its
+files before its checkpoint) is not built.
+
+**Trigger to revisit:** stage 2, or fast-append tables with inline manifests.
+
 ### D8. Typed-protobuf encoding for Iceberg structural types (skip JSON serde)
 
 `AddSortOrderUpdate` is encoded structurally (see SPEC_TM.md §"Other
@@ -815,6 +902,18 @@ rebalances; the workers' writers, which write data files through the
 catalog's FileIO; tables created and evolved by several tasks at once.
 
 **Trigger to revisit:** a benchmark of the sink, or a user who runs it.
+
+### T10. The fuzzers turn inline manifests on only for every writer at once
+
+`-Dfileio.catalog.test.manifest.content=true` inlines manifests in every
+inline-ML `LocalCatalogMode`, so a fuzz run has every such writer inlining or
+none; the fault and race fuzzers do not draw it per writer, so an inlining
+writer and a non-inlining inline-ML writer on one table meet only in
+`TestInlineManifestContent`. `CheckpointRoundTrip` does not check that pooled
+content regenerates (MI3), and no calibration set exercises the invariants
+(INLINE_MANIFESTS.md "Testing").
+
+**Trigger to revisit:** before inline manifests merge to main.
 
 ## Known Unknowns
 
