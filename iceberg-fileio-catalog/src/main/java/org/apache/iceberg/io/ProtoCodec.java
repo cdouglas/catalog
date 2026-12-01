@@ -4144,7 +4144,8 @@ public class ProtoCodec {
     @Override
     public String explain(CatalogState.Builder builder) {
       checkRead("view", version);
-      return !metadata.wellFormed() ? "view: malformed metadata" : "view: version";
+      return !metadata.wellFormed() ? "view: malformed metadata"
+          : versionProblem("view", builder.viewVersion(id), version);
     }
 
     @Override
@@ -4175,8 +4176,7 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      checkRead("view", version);
-      return "view: version";
+      return versionProblem("view", builder.viewVersion(id), version);
     }
 
     @Override
@@ -4224,9 +4224,9 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      checkRead("view", version);
-      if (builder.viewVersion(id) != version) {
-        return "view: version";
+      String problem = versionProblem("view", builder.viewVersion(id), version);
+      if (problem != null) {
+        return problem;
       }
       return bindingProblem(builder, newNamespaceId, byName, newNamespaceRead, Binds.VIEW, newName);
     }

@@ -9592,4 +9592,43 @@ public class TestCatalogRegressions {
           .hasMessageContaining(LogCatalogProperties.REPLAY_SKIP);
     }
   }
+
+  /**
+   * Bug 143 (gone view explained as version): an UpdateView, DropView or RenameView whose view was
+   * dropped since its writer's read was rejected as {@code view: version}, as if another writer had
+   * changed the view, where a table's or a namespace's action says {@code gone}: conflict counts
+   * by reason took a drop for a change. Each now says {@code view: gone} for a view that is gone,
+   * and {@code view: version} for one that moved. Found as the manual's view pages were planned.
+   */
+  @Nested
+  class AGoneViewSaysGone {
+    // db (namespace 1) at version 2, holding view v (1) at version 3; view 9 is gone
+    private final CatalogState state = TestProtoActions.apply(TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .view(1, 1, "v", 3, TestViewActions.pointer("s3://bucket/v/v3.metadata.json"))
+        .build()).state();
+
+    private String explain(ProtoCodec.Action action) {
+      assertThat(action.verify(state.toBuilder())).as("fails its check").isFalse();
+      return action.explain(state.toBuilder());
+    }
+
+    @Test
+    void eachViewActionSaysGone() {
+      CatalogState.ViewMetadataRef next = TestViewActions.pointer("s3://b/w/v4.json");
+      assertThat(explain(new ProtoCodec.UpdateViewAction(9, 3, next))).isEqualTo("view: gone");
+      assertThat(explain(new ProtoCodec.DropViewAction(9, 3))).isEqualTo("view: gone");
+      assertThat(explain(new ProtoCodec.RenameViewAction(9, 3, 1, false, 2, "w")))
+          .isEqualTo("view: gone");
+    }
+
+    @Test
+    void eachViewActionSaysVersionForAViewThatMoved() {
+      CatalogState.ViewMetadataRef next = TestViewActions.pointer("s3://b/w/v4.json");
+      assertThat(explain(new ProtoCodec.UpdateViewAction(1, 2, next))).isEqualTo("view: version");
+      assertThat(explain(new ProtoCodec.DropViewAction(1, 2))).isEqualTo("view: version");
+      assertThat(explain(new ProtoCodec.RenameViewAction(1, 2, 1, false, 2, "w")))
+          .isEqualTo("view: version");
+    }
+  }
 }

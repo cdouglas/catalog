@@ -812,7 +812,7 @@ encoding admitted that cannot merge or name its parents. Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
 version they read moved), `namespace: gone`, `table: gone`, `namespace: the
 root`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
-gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `encoding:
+gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `view: gone`, `encoding:
 already set`, `encoding: malformed`, `paging: the catalog has had tables`. No code branches on a
 reason: a writer's exception comes from the state its commit lost to.
 Writers count their conflicts by reason
