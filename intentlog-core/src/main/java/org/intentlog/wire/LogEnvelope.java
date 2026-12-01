@@ -538,7 +538,7 @@ public final class LogEnvelope {
 
   /**
    * Decodes a {@code LogRecord}. Fails if it has no body, or more than one, or an intention
-   * without an id, or a segment record with one.
+   * without an id, or any other record with one.
    */
   public static Record decodeRecord(byte[] bytes) {
     try {
@@ -592,6 +592,9 @@ public final class LogEnvelope {
       }
       check(bodies > 0, "Record has no body");
       check(bodies == 1, "Record has two bodies");
+      // Only an intention carries an id: a reader that made something of one on another record
+      // could part from one that dropped it (Bug 157 (GC record id ignored))
+      check(intention != null || id == null, "A record that is not an intention carries an id");
       if (watermarkMs != null) {
         return Record.advanceHorizon(watermarkMs);
       }
@@ -599,7 +602,6 @@ public final class LogEnvelope {
         return Record.pageOut(pageOut);
       }
       if (install != null || retired != null || through != null || prefix != null) {
-        check(id == null, "A segment record carries an id");
         if (prefix != null) {
           check(!prefix.isEmpty(), "A segment prefix is empty");
           return Record.segmentPrefix(prefix);

@@ -312,7 +312,7 @@ The encoder writes `min_reader_version` first, so a reader that cannot read
 the checkpoint fails before decoding the rest. A reader fails on a
 `LogCheckpoint` whose `min_reader_version` exceeds what it supports, or that
 lacks it, the log id or the state; and on a `LogRecord` with no body, with
-two, or with an intention and no id.
+two, with an intention and no id, or with an id and any other body.
 
 **Pages.** The ids between the horizon and the floor live in pages: immutable
 objects the provider keeps apart from the log (`SharedLog.pages()`, a

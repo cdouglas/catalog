@@ -149,7 +149,8 @@ message CommittedPage {
 message LogRecord {
   // An intention's UUIDv7 (16 bytes): replay applies a record whose id the
   // committed set does not hold, and a writer learns from the set whether its
-  // record did. Required with an intention; GC and PageOut records have none.
+  // record did. Required with an intention; no other record has one, and a
+  // reader fails one that does.
   bytes id = 1;
 
   oneof body {

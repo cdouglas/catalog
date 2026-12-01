@@ -10452,4 +10452,46 @@ public class TestCatalogRegressions {
           bytes(0x08, 0x01, 0x10, 0x03, 0x18, 0x01, 0x22, 0x01, 'i')));
     }
   }
+
+  /**
+   * Bug 157 (GC record id ignored): a record that carries an intention carries its id, and one
+   * that carries a GC of the committed set (AdvanceHorizon) or a PageOut carries none (log.proto).
+   * The envelope's decoder failed a segmented log's entry that carried an id, but took a GC or a
+   * PageOut with one and dropped the id. No writer sends one, and a reader that made something of
+   * the id (an intention it dedups, say) could part from one that dropped it. The read now fails
+   * on it. Found writing the manual's log pages.
+   */
+  @Nested
+  class ARuntimeRecordWithAnId {
+    private final byte[] file = TestProtoActions.catalog().ns(1, 0, "db", 2).build();
+
+    /** {@code body}, a LogRecord without an id, with one before it. */
+    private byte[] withId(byte[] body) throws java.io.IOException {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeLengthDelimited(
+          out, 1, org.intentlog.wire.ProtoWire.uuidToBytes(UuidV7.newUuidV7()));
+      out.write(body);
+      return out.toByteArray();
+    }
+
+    private void unreadable(byte[] record) {
+      org.intentlog.LogView view = AtomicFileLog.decode(file);
+      List<byte[]> records = new ArrayList<>(view.records());
+      records.add(record);
+      byte[] patched = AtomicFileLog.encode(view.checkpoint().orElseThrow(), records);
+      assertThatThrownBy(() -> CatalogTestSupport.replay(patched))
+          .hasStackTraceContaining("carries an id");
+    }
+
+    @Test
+    void aGcRecord() throws java.io.IOException {
+      unreadable(withId(org.intentlog.wire.LogEnvelope.encodeAdvanceHorizon(1L)));
+    }
+
+    @Test
+    void aPageOutRecord() throws java.io.IOException {
+      unreadable(withId(org.intentlog.wire.LogEnvelope.encodePageOut(
+          new org.intentlog.wire.PageOut(0, 1_767_225_600_000L, 1, new byte[16]))));
+    }
+  }
 }
