@@ -47,7 +47,7 @@ mutant() { # name main-dir test-dir
       if (true) {" ;;
     # a schema removal leaves its manifests unregenerable
     mfnoschema) mutate $M/LogCatalog.java "    private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
-      if (base == null || !inline.manifests) {" "    private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
+      if (base == null) {" "    private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
       if (true) {" ;;
     # pages' content is dropped as read
     mfpaged) mutate $M/LogCatalog.java "                paged.putIfAbsent(manifest.path(), content);" "" ;;

@@ -44,6 +44,8 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Manifests whose content the catalog holds (docs/INLINE_MANIFESTS.md, stage 1): a small commit's
@@ -223,6 +225,35 @@ class TestInlineManifestContent {
     assertThat(manifestFiles()).hasSize(1);
     LogCatalog reader = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of());
     assertThat(scanned(reader.loadTable(id))).hasSize(2);
+  }
+
+  /**
+   * A writer that holds no manifest's content itself (one that keeps lists in files, one with
+   * inline lists that does not inline manifests, a pointer writer) commits a schema removal on a
+   * table whose pool holds content written with that schema: it writes those manifests to their
+   * files first, as a writer that inlines does (MD9). Found by the differential property on
+   * 2026-12-01: an inline-TM catalog's stale handle expired the snapshots of the schema, and the
+   * table named a manifest with neither content it could regenerate nor a file.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"APPEND_TM", "APPEND_ML", "APPEND"})
+  void aSchemaRemovalByAnyWriterWritesItsManifestsFirst(String remover) throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of());
+    table.newFastAppend().appendFile(file(0)).commit();
+    table.updateSchema().addColumn("amount", Types.DoubleType.get()).commit();
+    table.newFastAppend().appendFile(file(1)).commit();
+    assertThat(manifestFiles()).isEmpty();
+
+    LogCatalog other = LocalCatalogMode.valueOf(remover).catalog(io, WAREHOUSE, "c",
+        Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "false"));
+    other.loadTable(id).expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+        .cleanExpiredMetadata(true).commit();
+
+    LogCatalog reader = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of());
+    Table read = reader.loadTable(id);
+    assertThat(read.schemas()).doesNotContainKey(0);
+    assertThat(scanned(read)).hasSize(2);
   }
 
   @Test

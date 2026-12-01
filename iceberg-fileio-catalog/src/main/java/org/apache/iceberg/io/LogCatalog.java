@@ -1500,10 +1500,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * Writes to its file each manifest whose content {@code base} holds that was written with a
      * schema {@code metadata} removes: its content no longer regenerates from the table once the
      * record lands, so the file serves it (INLINE_MANIFESTS.md MI2). A commit that removes schemas
-     * is one Iceberg commits once, so the table where it lands is {@code base}.
+     * is one Iceberg commits once, so the table where it lands is {@code base}. Whatever this
+     * writer's own settings: one that keeps lists in files, or inlines no manifest, removes a
+     * schema from a table holding content all the same.
      */
     private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
-      if (base == null || !inline.manifests) {
+      if (base == null) {
         return;
       }
       Set<Integer> removed = new HashSet<>(base.schemasById().keySet());
