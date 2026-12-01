@@ -74,6 +74,18 @@ public final class LogCatalogProperties {
   public static final String CHECKPOINT_MEMOIZE = "fileio.catalog.checkpoint.memoize";
 
   /**
+   * Records replay skips unread, by id: a comma-separated list of record ids (UUIDs), none by
+   * default. A record this build cannot replay (its bytes do not decode, or judging or applying it
+   * throws) fails every read of the log, naming its id ({@code
+   * org.intentlog.UnreadableRecordException}): replay never guesses what another engine makes of
+   * it. An operator who knows no engine can apply the record may name it here, and replay then
+   * rejects it, as {@code log: skipped by the operator}. Every engine that reads the log must skip
+   * the same records, or their states may part; once a checkpoint past the record has landed
+   * (any compaction by an engine that skips it), readers that start from it no longer meet it.
+   */
+  public static final String REPLAY_SKIP = "fileio.catalog.replay.skip";
+
+  /**
    * Whether a catalog reads only the log's tail after a replica it holds (docs/TAIL_READS.md):
    * its loads and refreshes, and its commit loop's reads after a lost race, an ambiguous write or
    * a conflict, read the records after the replica's tail when the log still continues it (one
@@ -230,6 +242,26 @@ public final class LogCatalogProperties {
     Preconditions.checkArgument(val.equals("true") || val.equals("false"),
         "%s must be true or false, got %s", CHECKPOINT_MEMOIZE, val);
     return Boolean.parseBoolean(val);
+  }
+
+  /** The record ids {@code properties} have replay skip ({@link #REPLAY_SKIP}). */
+  public static java.util.Set<java.util.UUID> skippedRecords(Map<String, String> properties) {
+    String val = properties == null ? null : properties.get(REPLAY_SKIP);
+    if (val == null || val.isBlank()) {
+      return java.util.Set.of();
+    }
+    java.util.Set<java.util.UUID> ids = new java.util.HashSet<>();
+    for (String id : val.split(",")) {
+      if (!id.isBlank()) {
+        try {
+          ids.add(java.util.UUID.fromString(id.trim()));
+        } catch (IllegalArgumentException e) {
+          throw new IllegalArgumentException(
+              String.format("%s must list record ids (UUIDs), got %s", REPLAY_SKIP, id.trim()), e);
+        }
+      }
+    }
+    return java.util.Set.copyOf(ids);
   }
 
   /** The size basis {@code properties} name ({@link #MAX_APPEND_SIZE_BASIS}). */

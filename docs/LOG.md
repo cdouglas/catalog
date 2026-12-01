@@ -383,8 +383,10 @@ function replay(machine, checkpoint, records, watch):
         seen |= (r.id == watch)
         if not set.mayApply(r.id):
             continue                          # a copy of one applied, or at or below the floor
+        if machine.skips(r.id):               # an operator's override: rejected unread
+            continue
         i = isV7(r.id) ? machine.decodeIntention(r.intention) : none
-        if i and i.verify(b):
+        if i and i.verify(b):                 # a throw here or in apply fails the read
             i.apply(b)
             set.add(r.id)
             if r.id == watch and outcome == NOT_SEEN: outcome = APPLIED
@@ -399,6 +401,20 @@ lands second has no effect. `watch` is a committing writer's own id:
 `outcome` is what replay did with the first record of it that it judged, and
 `seen` says whether any record of it was among the records replayed. A writer
 learns its outcome from these (see [The commit loop](#the-commit-loop)).
+
+A record replay cannot replay is not rejected: if its intention does not
+decode, or judging or applying it throws, replay fails the read, naming the
+record (`UnreadableRecordException`). Its frame checks, so its bytes are
+what a writer wrote, and another engine (a newer build, or one without this
+one's fault) may apply it; a reader that rejected it could hold another
+state than one that applied it. A length below zero or past the end of the
+bytes is refused as it is read, never allocated. An operator who knows that
+no engine can apply the record may name it to the state machine
+(`StateMachine.skips`; the catalog's `fileio.catalog.replay.skip`), and
+replay then rejects it unread (`log: skipped by the operator`). Every engine
+that reads the log must skip the same records. Once a checkpoint past the
+record lands (a compaction by an engine that skips it), a reader that starts
+from that checkpoint no longer meets it.
 
 Where replay rejects the watched record, it asks the intention why
 (`Intention.explain`, on the state it was judged on), and the result's

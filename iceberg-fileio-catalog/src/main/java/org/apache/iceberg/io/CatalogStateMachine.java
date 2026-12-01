@@ -18,6 +18,8 @@
  */
 package org.apache.iceberg.io;
 
+import java.util.Set;
+import java.util.UUID;
 import org.intentlog.StateMachine;
 
 /**
@@ -30,13 +32,16 @@ final class CatalogStateMachine
     implements StateMachine<CatalogState, CatalogState.Builder, ProtoCodec.CatalogIntention> {
 
   /** The state machine without a memo: every checkpoint encodes every table. */
-  static final CatalogStateMachine INSTANCE = new CatalogStateMachine(null);
+  static final CatalogStateMachine INSTANCE = new CatalogStateMachine(null, Set.of());
 
   // The encodings of inline tables a checkpoint may write again, or null (CheckpointMemo)
   private final CheckpointMemo memo;
+  // The records replay skips unread (LogCatalogProperties.REPLAY_SKIP)
+  private final Set<UUID> skipped;
 
-  private CatalogStateMachine(CheckpointMemo memo) {
+  private CatalogStateMachine(CheckpointMemo memo, Set<UUID> skipped) {
     this.memo = memo;
+    this.skipped = skipped;
   }
 
   /**
@@ -44,7 +49,23 @@ final class CatalogStateMachine
    * {@link #INSTANCE}.
    */
   static CatalogStateMachine forCatalog(boolean memoize) {
-    return memoize ? new CatalogStateMachine(new CheckpointMemo()) : INSTANCE;
+    return forCatalog(memoize, Set.of());
+  }
+
+  /**
+   * A state machine for one catalog, with its own {@link CheckpointMemo} if {@code memoize}, whose
+   * replay skips the records {@code skipped} names ({@link LogCatalogProperties#REPLAY_SKIP}).
+   */
+  static CatalogStateMachine forCatalog(boolean memoize, Set<UUID> skipped) {
+    if (!memoize && skipped.isEmpty()) {
+      return INSTANCE;
+    }
+    return new CatalogStateMachine(memoize ? new CheckpointMemo() : null, Set.copyOf(skipped));
+  }
+
+  @Override
+  public boolean skips(UUID id) {
+    return skipped.contains(id);
   }
 
   /** This machine's memo, or null. */

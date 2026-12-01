@@ -45,7 +45,10 @@ of their own, all gzipped; or `CODEC_JSON_GZIP` (0), Iceberg's metadata JSON gzi
 ### Verify
 
 As a [CreateTable](CreateTable.md#verify)'s: the same function judges both, by the condition the
-record sent. Nothing in `metadata` or `delta` is checked.
+record sent. Nothing in `metadata` or `delta` is checked. Replay applies the metadata as it is, so
+metadata that does not decode lands, and the table it makes cannot be loaded. A `delta` that does
+not decode, or a codec this build does not know with one, fails the read as the create applies,
+naming the record ([LOG.md](../../LOG.md#replay)).
 
 ### Apply
 

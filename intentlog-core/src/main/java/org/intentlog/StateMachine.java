@@ -56,7 +56,21 @@ public interface StateMachine<S, B extends StateMachine.Builder<S>, I extends In
   /** The checkpoint payload of {@code state} (S4). */
   byte[] encodeCheckpoint(S state);
 
+  /**
+   * The intention of a record's payload. Bytes it cannot decode (not this machine's format, or a
+   * value of it this build does not know) throw, and replay fails the read, naming the record
+   * ({@link UnreadableRecordException}): it never guesses what another engine would make of them.
+   */
   I decodeIntention(byte[] intention);
+
+  /**
+   * Whether replay skips the record {@code id} unread, rejecting it ({@link Replay#SKIPPED}): an
+   * operator's override for a record no engine can replay, which every engine reading the log must
+   * be given alike. None by default.
+   */
+  default boolean skips(java.util.UUID id) {
+    return false;
+  }
 
   byte[] encodeIntention(I intention);
 

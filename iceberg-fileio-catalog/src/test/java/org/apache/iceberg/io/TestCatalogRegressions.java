@@ -9428,4 +9428,161 @@ public class TestCatalogRegressions {
       assertThat(after.state().namespaceProperties(Namespace.of("x"))).containsEntry("k", "v");
     }
   }
+
+  /**
+   * Bug 142 (undecodable record failed replay): a record whose bytes do not decode (a field cut
+   * short, a wire type protobuf does not have, a length below zero, a required codec missing, a
+   * delta that does not decode) threw out of replay as whatever its decoder threw, naming no
+   * record, and a length near 2^31 tried to allocate that much and killed the JVM. A record's frame
+   * checks, so its bytes are what its writer wrote, and another engine (a newer build) may apply
+   * it: replay must not reject it, or the engines' states could part. Replay now fails the read
+   * with an UnreadableRecordException naming the record, the length readers refuse a negative
+   * length or one past the end without allocating it, and an operator who knows no engine can
+   * apply the record may have replay skip it by its id ({@code fileio.catalog.replay.skip}). Found
+   * writing the manual's CreateTableInline page.
+   */
+  @Nested
+  class ARecordThatDoesNotDecode {
+    // db (namespace 1) at version 2, holding inline table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .inlineTbl(1, 1, "t", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/t"),
+            CatalogTestSupport.inlineTableCodec(), "s3://bucket/db/t/metadata/")
+        .build();
+
+    /**
+     * Replays {@link #file} with a record of {@code intention}, then a well-formed one: the read
+     * fails, naming the record; skipping it, replay rejects it unread and applies the next.
+     */
+    private void unreadable(byte[] intention) {
+      org.intentlog.LogView view = AtomicFileLog.decode(file);
+      List<byte[]> records = new ArrayList<>(view.records());
+      java.util.UUID bad = UuidV7.newUuidV7();
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(bad, intention));
+      ProtoCodec.Transaction after = TestProtoActions.txn(TestProtoActions.setNsProp(1, 2, "k", "v"));
+      records.add(ProtoCodec.encodeTransaction(after));
+      byte[] checkpoint = view.checkpoint().orElseThrow();
+
+      assertThatThrownBy(() -> CatalogTestSupport.replay(AtomicFileLog.encode(checkpoint, records)))
+          .isInstanceOfSatisfying(org.intentlog.UnreadableRecordException.class,
+              e -> assertThat(e.recordId()).isEqualTo(bad));
+
+      org.intentlog.Replay.Result<CatalogState.Builder> skipped = org.intentlog.Replay.replay(
+          CatalogStateMachine.forCatalog(false, java.util.Set.of(bad)), checkpoint, records, bad);
+      assertThat(skipped.outcome()).isEqualTo(org.intentlog.Replay.Outcome.REJECTED);
+      assertThat(skipped.rejection()).isEqualTo(org.intentlog.Replay.SKIPPED);
+      assertThat(skipped.committed().build().contains(bad)).isFalse();
+      assertThat(skipped.committed().build().contains(after.id())).as("the next record").isTrue();
+    }
+
+    /** An Intention of one Action whose oneof member {@code type} holds {@code body}. */
+    private byte[] intention(int type, byte[] body) throws java.io.IOException {
+      ByteArrayOutputStream action = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeLengthDelimited(action, type, body);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeLengthDelimited(out, 3, action.toByteArray());
+      return out.toByteArray();
+    }
+
+    /** The bytes of an intention of {@code action}, which decodes; its payload may not. */
+    private byte[] intention(ProtoCodec.Action action) {
+      return ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(action)));
+    }
+
+    @Test
+    void aCreateTableInlineWithoutItsCodec() throws java.io.IOException {
+      ByteArrayOutputStream body = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeVarint(body, 1, -1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 2, 1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 3, 1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 9, 0);
+      org.intentlog.wire.ProtoWire.writeString(body, 5, "u");
+      org.intentlog.wire.ProtoWire.writeBytes(body, 6,
+          CatalogTestSupport.newInlineTable("s3://bucket/db/u"));
+      unreadable(intention(10, body.toByteArray()));
+    }
+
+    @Test
+    void anActionCutShort() throws java.io.IOException {
+      byte[] whole = intention(6, new byte[] {0x08, 0x01, 0x10, 0x03});
+      unreadable(java.util.Arrays.copyOf(whole, whole.length - 2));
+    }
+
+    @Test
+    void aLengthBelowZero() {
+      // Intention.actions, length -1 as a 5-byte varint
+      unreadable(new byte[] {0x1a, (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x0f});
+    }
+
+    @Test
+    void aLengthPastTheEnd() {
+      // Intention.actions, length 2^31 - 1, with 2 bytes after it: refused, never allocated
+      unreadable(new byte[] {0x1a, (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x07, 0x08,
+          0x01});
+    }
+
+    @Test
+    void aWireTypeProtobufDoesNotHave() throws java.io.IOException {
+      // a DropTable whose body has a field of wire type 6
+      unreadable(intention(6, new byte[] {0x08, 0x01, 0x10, 0x03, 0x1e, 0x00}));
+    }
+
+    @Test
+    void anUpdateWhoseDeltaDoesNotDecode() {
+      // a delta of one update cut short, on the version the table is at
+      unreadable(intention(
+          ProtoCodec.UpdateTableInlineAction.delta(1, 3, new byte[] {0x0a, 0x7f, 0x01, 0x02})));
+    }
+
+    @Test
+    void anUpdateWhoseDeltaHasALengthBelowZeroOrPastTheEnd() {
+      unreadable(intention(ProtoCodec.UpdateTableInlineAction.delta(1, 3,
+          new byte[] {0x0a, (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x0f})));
+      unreadable(intention(ProtoCodec.UpdateTableInlineAction.delta(1, 3,
+          new byte[] {0x0a, (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x07, 0x01})));
+    }
+
+    @Test
+    void aCreateWhoseDeltaDoesNotDecode() {
+      unreadable(intention(new ProtoCodec.CreateTableInlineAction(-1, 1, 1, true, 0, "u",
+          CatalogTestSupport.newInlineTable("s3://bucket/db/u"),
+          CatalogTestSupport.inlineTableCodec(), new byte[] {0x0a, 0x7f, 0x01, 0x02})));
+    }
+
+    /**
+     * Through a catalog: one that reads the log strictly fails on the record, one given its id
+     * (fileio.catalog.replay.skip) reads and commits, and once its commit has replaced the catalog
+     * object with a checkpoint past the record, a strict reader reads again.
+     */
+    @Test
+    void anOperatorSkipsItByItsId() {
+      CasFileIO io = new CasFileIO();
+      Namespace ns = Namespace.of("ns");
+      catalog(io).createNamespace(ns); // CAS only: the object is a checkpoint
+      String object = "mem:///wh/catalog";
+      org.intentlog.LogView view = AtomicFileLog.decode(io.files.get(object));
+      List<byte[]> records = new ArrayList<>(view.records());
+      java.util.UUID bad = UuidV7.newUuidV7();
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(bad, new byte[] {0x1a, 0x7f}));
+      io.files.put(object, AtomicFileLog.encode(view.checkpoint().orElseThrow(), records));
+
+      assertThatThrownBy(() -> catalog(io).listNamespaces())
+          .hasStackTraceContaining("Cannot replay record " + bad);
+
+      FileIOCatalog skipping =
+          catalog(io, 0, Map.of(LogCatalogProperties.REPLAY_SKIP, " " + bad + " ,"));
+      assertThat(skipping.listNamespaces()).containsExactly(ns);
+      skipping.createNamespace(Namespace.of("other"));
+
+      assertThat(catalog(io).listNamespaces()).containsExactlyInAnyOrder(ns, Namespace.of("other"));
+    }
+
+    @Test
+    void theSkipListIsRecordIds() {
+      assertThatThrownBy(() -> LogCatalogProperties.skippedRecords(
+              Map.of(LogCatalogProperties.REPLAY_SKIP, "not-a-uuid")))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining(LogCatalogProperties.REPLAY_SKIP);
+    }
+  }
 }

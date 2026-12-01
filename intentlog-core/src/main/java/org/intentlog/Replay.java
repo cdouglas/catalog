@@ -61,6 +61,9 @@ public final class Replay {
   /** Why replay rejects a record whose id is not a UUIDv7. */
   public static final String NOT_V7 = "log: not a UUIDv7 record";
 
+  /** Why replay rejects a record its machine skips, unread ({@link StateMachine#skips}). */
+  public static final String SKIPPED = "log: skipped by the operator";
+
   /** The result of a replay: the builder replay folded the records into, and what it saw. */
   public static final class Result<B> {
     private final B builder;
@@ -253,11 +256,34 @@ public final class Replay {
         continue;
       }
       boolean watched = id.equals(watch) && outcome == Outcome.NOT_SEEN;
+      if (machine.skips(id)) {
+        // An operator's decision that no engine can apply it: rejected unread, so its bytes
+        // cannot fail the read
+        if (watched) {
+          outcome = Outcome.REJECTED;
+          rejection = SKIPPED;
+        }
+        if (rejections != null) {
+          rejections.rejected(id, SKIPPED);
+        }
+        continue;
+      }
       // The committed set holds only UUIDv7s (its encoding drops the version bits), so a record
       // with another id cannot apply: reject it, don't fail the read.
-      I intention = UuidV7.isV7(id) ? machine.decodeIntention(record.intention()) : null;
-      if (intention != null && intention.verify(builder)) {
-        intention.apply(builder);
+      I intention;
+      boolean applies;
+      try {
+        intention = UuidV7.isV7(id) ? machine.decodeIntention(record.intention()) : null;
+        applies = intention != null && intention.verify(builder);
+        if (applies) {
+          intention.apply(builder);
+        }
+      } catch (RuntimeException e) {
+        // A record this build cannot replay fails the read, never rejected: another engine may
+        // apply it (UnreadableRecordException)
+        throw new UnreadableRecordException(id, e);
+      }
+      if (applies) {
         committed.add(id);
         if (watched) {
           outcome = Outcome.APPLIED;

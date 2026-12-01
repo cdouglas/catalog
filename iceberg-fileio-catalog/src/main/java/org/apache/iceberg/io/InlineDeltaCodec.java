@@ -3491,6 +3491,14 @@ public class InlineDeltaCodec {
 
   private static byte[] readLengthDelimitedBytes(InputStream in) throws IOException {
     int length = readVarint(in);
+    // a format error, never an allocation of that length (as ProtoWire's)
+    if (length < 0) {
+      throw new IOException("Negative length: " + length);
+    }
+    if (in instanceof ByteArrayInputStream && length > in.available()) {
+      throw new IOException(
+          "Length " + length + " past the end (" + in.available() + " bytes left)");
+    }
     byte[] bytes = new byte[length];
     int read = 0;
     while (read < length) {

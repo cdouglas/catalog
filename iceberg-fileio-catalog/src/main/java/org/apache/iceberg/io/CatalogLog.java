@@ -60,8 +60,17 @@ public final class CatalogLog {
    * they had, if {@code memoizeCheckpoints} ({@link LogCatalogProperties#CHECKPOINT_MEMOIZE}).
    */
   public CatalogLog(SharedLog log, RuntimeConfig config, boolean memoizeCheckpoints) {
+    this(log, config, memoizeCheckpoints, java.util.Set.of());
+  }
+
+  /**
+   * A catalog log as {@link #CatalogLog(SharedLog, RuntimeConfig, boolean)}, whose replay skips the
+   * records {@code skipped} names, unread ({@link LogCatalogProperties#REPLAY_SKIP}).
+   */
+  public CatalogLog(SharedLog log, RuntimeConfig config, boolean memoizeCheckpoints,
+      java.util.Set<java.util.UUID> skipped) {
     this.log = log;
-    this.machine = CatalogStateMachine.forCatalog(memoizeCheckpoints);
+    this.machine = CatalogStateMachine.forCatalog(memoizeCheckpoints, skipped);
     this.runtime = new LogRuntime<>(log, machine, config);
   }
 

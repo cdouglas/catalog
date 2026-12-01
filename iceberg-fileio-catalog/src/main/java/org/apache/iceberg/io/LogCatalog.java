@@ -280,7 +280,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       config = config.withCompaction(config.compaction().withDraws(compactionDraws));
     }
     log = new CatalogLog(sharedLog, config,
-        LogCatalogProperties.checkpointMemoize(catalogProperties));
+        LogCatalogProperties.checkpointMemoize(catalogProperties),
+        LogCatalogProperties.skippedRecords(catalogProperties));
     // Another catalog may create the log at once (two processes starting on a new warehouse):
     // either way, this one uses it.
     int[] paging = LogCatalogProperties.snapshotPaging(catalogProperties);

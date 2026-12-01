@@ -124,8 +124,19 @@ public final class ProtoWire {
     return new String(readLengthDelimitedBytes(in), StandardCharsets.UTF_8);
   }
 
+  /**
+   * Reads a length-delimited field's bytes. A length below zero, or past the end of a byte array
+   * being read, is a format error (an {@link IOException}), never an allocation of that length.
+   */
   public static byte[] readLengthDelimitedBytes(InputStream in) throws IOException {
     int length = readVarint(in);
+    if (length < 0) {
+      throw new IOException("Negative length: " + length);
+    }
+    if (in instanceof java.io.ByteArrayInputStream && length > in.available()) {
+      throw new IOException(
+          "Length " + length + " past the end (" + in.available() + " bytes left)");
+    }
     byte[] bytes = new byte[length];
     int read = 0;
     while (read < length) {

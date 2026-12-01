@@ -1279,7 +1279,12 @@ public class ProtoCodec {
     return new Transaction(id, decodeIntention(intention));
   }
 
-  /** Decodes an intention, the payload of a log record (catalog.proto Intention). */
+  /**
+   * Decodes an intention, the payload of a log record (catalog.proto Intention). Bytes that do not
+   * decode throw, and replay fails the read, naming the record ({@code UnreadableRecordException}):
+   * it never guesses what another engine makes of them (Bug 142 (undecodable record failed
+   * replay)).
+   */
   public static CatalogIntention decodeIntention(byte[] intention) {
     try {
       ByteArrayInputStream in = new ByteArrayInputStream(intention);

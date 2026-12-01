@@ -1037,7 +1037,11 @@ would lose its metadata file there.
 
 Replay applies a record only if the committed set admits its id (not in the
 set, and above its GC horizon; [LOG.md](LOG.md) §"The committed set and GC"),
-the id is a UUIDv7, and `CatalogIntention.verify` accepts it.
+the id is a UUIDv7, and `CatalogIntention.verify` accepts it. A record it
+cannot replay (its intention, or a `TableMetadataDelta` it carries, does not
+decode; a value this build does not know, such as a conflict encoding) is
+not rejected: replay fails the read, naming it, unless the reader skips it
+by its id (`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay").
 `CatalogIntention.verify` rejects a record whose:
 
 - late-bound id is referenced before (or without) its defining create,
