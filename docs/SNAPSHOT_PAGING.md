@@ -774,8 +774,11 @@ four tables). With paging set:
   a twin paged at a drawn block and window, which must end as its own
   reference does. R lands behind a window, which often seals what R built
   on. The twin may reject R's record where the subject admits it only with a
-  reason that says `sealed`; its other rejections must be the subject's, and
-  it must admit nothing the subject rejects. It found Bugs 129 and 131.
+  reason that says `sealed`; its other rejections must be the subject's (one
+  the subject's record met for its kind, no delta or a pointer table where
+  it landed, stands for one of any reason: paging may keep a table inline
+  that the subject moved to a metadata file), and it must admit nothing the
+  subject rejects. It found Bugs 129 and 131.
 
 A round's faultA2 and faultB2 run at B = 2, W = 1, which reaches sealed
 blocks and import pages (step 5); the fault fuzzer reports the most sealed

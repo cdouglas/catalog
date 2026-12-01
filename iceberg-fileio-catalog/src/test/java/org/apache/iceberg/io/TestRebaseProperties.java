@@ -396,6 +396,34 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak p33-s: a replace leaves main without a snapshot, so R's append starts main afresh, and
+   * the window gives main a head. Unpaged, the replace's full update moved the table to a metadata
+   * file, and R's record met it there ("merge: a pointer table"); in the twin paged at block 1,
+   * window 0 the table stayed inline, and the encoding refused the delta, which resets main
+   * ("whole"). Each rejected R once and committed its retry: the twin's rejection is one the
+   * subject's, for its record's kind, stands for ({@link #admission}).
+   */
+  @Example
+  void aTwinRejectsWhatTheSubjectRejectedOnAPointerTable() {
+    List<TableScript.Cmd> prefix = List.of(
+        new TableScript.Cmd(TableScript.Kind.CREATE_BRANCH, 4, 7, 8),
+        new TableScript.Cmd(TableScript.Kind.FAST_APPEND, 11, 3, 6),
+        new TableScript.Cmd(TableScript.Kind.BRANCH_APPEND, 1, 11, 5),
+        new TableScript.Cmd(TableScript.Kind.CREATE_BRANCH, 4, 0, 1),
+        new TableScript.Cmd(TableScript.Kind.UPGRADE, 0, 0, 0),
+        new TableScript.Cmd(TableScript.Kind.ADD_COLUMN, 0, 6, 1),
+        new TableScript.Cmd(TableScript.Kind.CHECKPOINT_APPEND, 7, 8, 9),
+        new TableScript.Cmd(TableScript.Kind.EQUALITY_DELETE, 0, 5, 4),
+        new TableScript.Cmd(TableScript.Kind.REPLACE, 3, 4, 9));
+    List<TableScript.Cmd> window = List.of(
+        new TableScript.Cmd(TableScript.Kind.INSERT_ROW_DELTA, 0, 10, 7),
+        new TableScript.Cmd(TableScript.Kind.ROLLBACK, 10, 3, 1),
+        new TableScript.Cmd(TableScript.Kind.BRANCH_APPEND, 1, 7, 6));
+    aMergedAppendAfterAnUpgradeIsWhatItsRetryWouldCommit(true, LocalCatalogMode.CAS_ML, prefix,
+        window, new TableScript.Cmd(TableScript.Kind.MERGE_APPEND, 1, 7, 10), false, 1);
+  }
+
+  /**
    * Round p12-r0p's rebase job, shrunk (seed -6056536446781838245): a prefix that partitions by
    * {@code day(ts)}, replaces the table with a schema without {@code ts} (the old spec stays), then
    * cherry-picks a snapshot of the old spec onto main and rewrites one of its files. The rewrite's
@@ -1000,27 +1028,37 @@ class TestRebaseProperties {
    * subject's moved to a metadata file and went back whole: "merge: pinned" there, a delta's
    * refusal here; round p22-r0), and so do an encoding's concerns ({@link #byClass}). For the same
    * reason the subject may reject for the kind of its record ({@link #byKind}) where the twin
-   * admits.
+   * admits, and each such rejection stands for one of the twin's of any class: the subject's
+   * encoding never judged a delta there, the twin's may have, on a table paging kept inline (soak
+   * p33-s: "merge: a pointer table" there, "whole" here for an append that starts main afresh,
+   * which only its base admits).
    */
   private static String admission(Run unpaged, Run paged, String trace) {
     if (!unpaged.raced || !unpaged.changed) {
       return "not raced";
     }
-    Map<String, Long> unpagedByClass = byClass(unpaged.reasons);
-    for (Map.Entry<String, Long> rejected : byClass(paged.reasons).entrySet()) {
-      if (!rejected.getKey().startsWith("sealed")
-          && unpagedByClass.getOrDefault(rejected.getKey(), 0L) < rejected.getValue()) {
-        throw new AssertionError(String.format(
-            "the paged twin rejected R's records %d time(s) as \"%s\", the unpaged subject %d:"
-                + " paging may reject only a record that needs a sealed snapshot (rejections:"
-                + " unpaged %s, paged %s)%n%s",
-            rejected.getValue(), rejected.getKey(),
-            unpagedByClass.getOrDefault(rejected.getKey(), 0L), unpaged.reasons, paged.reasons,
-            trace));
-      }
-    }
     long forTheirKind = unpaged.reasons.entrySet().stream()
         .filter(e -> byKind(e.getKey())).mapToLong(Map.Entry::getValue).sum();
+    Map<String, Long> unpagedForTheTable = new java.util.HashMap<>(unpaged.reasons);
+    unpagedForTheTable.keySet().removeIf(TestRebaseProperties::byKind);
+    Map<String, Long> unpagedByClass = byClass(unpagedForTheTable);
+    long spare = forTheirKind;
+    for (Map.Entry<String, Long> rejected : byClass(paged.reasons).entrySet()) {
+      if (rejected.getKey().startsWith("sealed")) {
+        continue;
+      }
+      long beyond = rejected.getValue() - unpagedByClass.getOrDefault(rejected.getKey(), 0L);
+      if (beyond > spare) {
+        throw new AssertionError(String.format(
+            "the paged twin rejected R's records %d time(s) as \"%s\", the unpaged subject %d,"
+                + " with %d more for its record's kind to spare: paging may reject only a record"
+                + " that needs a sealed snapshot (rejections: unpaged %s, paged %s)%n%s",
+            rejected.getValue(), rejected.getKey(),
+            unpagedByClass.getOrDefault(rejected.getKey(), 0L), spare, unpaged.reasons,
+            paged.reasons, trace));
+      }
+      spare -= Math.max(0, beyond);
+    }
     if (unpaged.conflicts - forTheirKind > paged.conflicts) {
       throw new AssertionError(String.format(
           "the unpaged subject rejected R's records %d time(s), the paged twin %d: paging admitted"
@@ -1051,7 +1089,7 @@ class TestRebaseProperties {
 
   /**
    * Whether {@code reason} rejects a record for its kind, not for what the table holds: one that
-   * is no delta (a full update, a pointer table's), which only its base admits.
+   * is no delta (a full update), or that lands on a pointer table, which only its base admits.
    */
   private static boolean byKind(String reason) {
     return reason.equals("merge: pinned") || reason.equals("merge: a pointer table");
