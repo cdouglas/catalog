@@ -1050,6 +1050,13 @@ no writer sends, checked against the record alone:
   against the state before the transaction, so such a record would pass
   and apply to a state no read could build.
 
+And checked against the state where the record lands: a version a record
+read of a namespace, table or view, or a namespace's removals it read for a
+create by name, past the entry's there (`ProtoCodec.checkNotAhead`). Both
+only rise, and a writer reads them from a state the log held before its
+record; a rejected record is not committed, so a later copy of one ahead
+could otherwise apply once the entry caught up.
+
 `CatalogIntention.verify` rejects a record whose:
 
 - action fails its own `verify()`, checked against the state before the

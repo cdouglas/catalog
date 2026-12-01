@@ -16,7 +16,7 @@ conflict encoding.
 | Written by | a commit to a view through Iceberg's API (`replaceVersion`, `updateProperties`, `updateLocation`; [`LogViewOperations#doCommit`][LogViewOperations]), and a catalog transaction's view replace or property change ([`CatalogMutation#updateView`][CatalogMutation]) |
 | Applies where | the view is at `version` |
 | Changes | sets the view's metadata; its version becomes `version` + 1 |
-| Rejections | `view: version`, `view: gone`; a version below 0, or metadata that is missing or inline in a codec other than `CODEC_JSON_GZIP`, fails the read |
+| Rejections | `view: version`, `view: gone`; a version below 0 or past the view's, or metadata that is missing or inline in a codec other than `CODEC_JSON_GZIP`, fails the read |
 
 ### Fields
 
@@ -46,6 +46,7 @@ verify(u, S)                          u: the UpdateView, S: the state where its 
   v := S.views[u.id].version           -1 if it is gone
   if v ≠ u.version:
     if v < 0:                          reject "view: gone"
+    if v < u.version:                  fail the read                 no writer reads one ahead
     else:                              reject "view: version"
   admit
 ```

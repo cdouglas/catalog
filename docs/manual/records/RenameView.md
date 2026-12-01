@@ -14,7 +14,7 @@ of the view, and binds the new name as a create's, across tables and views.
 | Written by | `renameView` ([`LogCatalog#renameView`][LogCatalog]) and a catalog transaction's view rename ([`CatalogMutation#renameView`][CatalogMutation]); the new name's condition by `fileio.catalog.create.condition` |
 | Applies where | the view is at `version`, and the new name binds in the destination: by name, the namespace exists, has freed no name since the read, and no table or view there has the name; by version, the namespace is at the version read |
 | Changes | moves the view to the new name and bumps its version; bumps the version and removals of the namespace it leaves, and the version of the one it enters if that is another |
-| Rejections | the view's: `view: version`, `view: gone` (a version below 0 fails the read); then the new name's, as a CreateTable's: by name `name: namespace gone`, `name: a name freed since`, `name: taken`; by version `namespace: version`, `namespace: gone` (a -1 that does not go with a late-bound id fails the read) |
+| Rejections | the view's: `view: version`, `view: gone` (a version below 0 or past the view's fails the read); then the new name's, as a CreateTable's: by name `name: namespace gone`, `name: a name freed since`, `name: taken`; by version `namespace: version`, `namespace: gone` (a version or removals past the namespace's, or a -1 that does not go with a late-bound id, fails the read) |
 
 ### Fields
 
@@ -42,6 +42,7 @@ verify(r, S)                          r: the RenameView, S: the state where its 
   v := S.views[r.id].version           -1 if it is gone
   if v ≠ r.version:
     if v < 0:                          reject "view: gone"
+    if v < r.version:                  fail the read                 no writer reads one ahead
     else:                              reject "view: version"
   the new name binds in r.new_namespace_id as a CreateTable's name binds (CreateTable, Verify),
   with r.new_namespace_version or r.new_namespace_removals, and r.new_name

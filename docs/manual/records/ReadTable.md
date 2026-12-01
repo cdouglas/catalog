@@ -14,7 +14,7 @@ changes. Without `refs` it is a **read pin**: the table must be at the version r
 | Written by | a catalog transaction under serializable isolation, once per table it read but did not write ([`CatalogMutation#readRef`][CatalogMutation], [`CatalogMutation#readTable`][CatalogMutation]) |
 | Applies where | the table exists and is at `version`; or, for a read witness on an inline table, nothing the witness reads has changed since `version` ([witnesses](../conflict/README.md#what-each-record-reads)) |
 | Changes | nothing: not the table, its version or its [stamps](../conflict/stamps.md) |
-| Rejections | `table: gone`, `version: behind its base`, `whole: <why>`, `concern: <concern>`, `ref: advanced`, `ref: reset` |
+| Rejections | `table: gone`, `whole: <why>`, `concern: <concern>`, `ref: advanced`, `ref: reset`; a version below 0 or past the table's fails the read |
 
 ### Fields
 
@@ -38,7 +38,7 @@ verify(r, S)                          r: the ReadTable, S: the state where its r
   t := S.tables[r.id]
   if t is none:                   reject "table: gone"
   if t.version = r.version:       admit
-  if t.version < r.version:       reject "version: behind its base"
+  if t.version < r.version:       fail the read                 no writer reads one ahead
   W := witness(r, t)                  the catalog's encoding decides (Conflict, below)
   if W is the whole version:      reject "whole: " + why
   for each stamp s that W reads:      concerns first, then refs

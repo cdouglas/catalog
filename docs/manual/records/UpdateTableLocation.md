@@ -16,7 +16,7 @@ land between.
 | Written by | a table's commit that goes to a metadata file ([`CatalogMutation#updateTable`][CatalogMutation], from [`LogCatalog.FileIOTableOperations#doCommit`][LogCatalog]): every commit in a catalog that does not inline; in one that does, a commit too large for `fileio.catalog.inline.max.update.size` or for the log's bound on a record (an eviction) |
 | Applies where | the table is at `version`, under every conflict encoding |
 | Changes | sets the table's metadata to `metadata_location` and drops its inline state (metadata, lists, sealed blocks); bumps its version, and every stamp of its encoding |
-| Rejections | `table: gone`, and the encoding's whole-version reason: `whole: lamport` under `lamport`; under every other, `whole: a metadata location`, or `version: behind its base` |
+| Rejections | `table: gone`, and the encoding's whole-version reason: `whole: lamport` under `lamport`; under every other, `whole: a metadata location`; a version below 0 or past the table's fails the read |
 
 ### Fields
 
@@ -39,9 +39,9 @@ verify(u, S)                          u: the UpdateTableLocation, S: the state w
   if u.version < 0:                    fail the read                 no writer reads one
   t := S.tables[u.id]
   if t is none:                        reject "table: gone"
+  if t.version < u.version:            fail the read                 no writer reads one ahead
   if t.version ≠ u.version:            the witness is the whole version, under every encoding
     under lamport:                     reject "whole: lamport"
-    if t.version < u.version:          reject "version: behind its base"
     else:                              reject "whole: a metadata location"
   admit
 ```

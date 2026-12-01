@@ -280,7 +280,9 @@ abstract class ConcernEncoding implements ConflictEncoding<ConcernEncoding.Witne
       return null;
     }
     if (landing.version() < witness.base) {
-      return "version: behind its base";
+      // replay fails the read on it before any encoding judges it (ConflictEncodings.rejection)
+      throw new ProtoCodec.UndefinedValueException(
+          "table: version " + witness.base + " read, past the " + landing.version() + " it is at");
     } else if (witness.whole) {
       return "whole: " + witness.why;
     }

@@ -15,7 +15,7 @@ drop that keeps the files send the same record.
 | Written by | `dropTable` ([`LogCatalog#dropTable`][LogCatalog]), purging or not, and a catalog transaction's ([`CatalogMutation#dropTable`][CatalogMutation]) |
 | Applies where | the table is at `version` |
 | Changes | removes the table: its entry, its inline metadata and manifest lists, and its conflict encoding's [stamps](../conflict/stamps.md); bumps its namespace's version and removals |
-| Rejections | `table: version`, `table: gone`; a version below 0 fails the read |
+| Rejections | `table: version`, `table: gone`; a version below 0 or past the table's fails the read |
 
 ### Fields
 
@@ -39,6 +39,7 @@ verify(d, S)                          d: the DropTable, S: the state where its r
   v := S.tables[d.id].version          -1 if it is gone
   if v ≠ d.version:
     if v < 0:                          reject "table: gone"
+    if v < d.version:                  fail the read                 no writer reads one ahead
     else:                              reject "table: version"
   admit
 ```

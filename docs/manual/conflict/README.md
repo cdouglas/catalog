@@ -242,7 +242,6 @@ A rejected record says why (`Intention.explain`), and writers count conflicts by
 | Reason | Meaning |
 |---|---|
 | `table: gone` | the table was dropped |
-| `version: behind its base` | the table is at a version older than the one the record names: a malformed record |
 | `whole: <why>` | the witness is the version, and it moved; `<why>` says why the encoding saw no more (`lamport`, `a read pin`, `a pointer table`, `full metadata`, `pinned …`, `commit once: …`, `touches properties`, …) |
 | `concern: <concern>` | a concern the witness reads changed: `schema`, `properties`, `partition specs`, … |
 | `ref: <kind>` | a ref bucket the witness reads changed: `advanced`, `reset`, `dropped manifests`; `(any ref)` for an expiry |

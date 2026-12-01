@@ -15,7 +15,7 @@ which replay binds to the catalog's next view id, and binds the name as a
 | Written by | Iceberg's view builder through the catalog (`buildView(…).create()`, [`LogViewOperations`][LogViewOperations]), `registerView` (always a metadata file's location), and a catalog transaction's view create ([`CatalogMutation#createView`][CatalogMutation]); the condition by `fileio.catalog.create.condition` |
 | Applies where | the name binds: by name, the namespace exists, has freed no name since the read, and no table or view there has the name; by version, the namespace is at the version read |
 | Changes | adds the view at version 1 with its metadata; bumps the namespace's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. Metadata that is missing or inline in another codec, a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A version or removals past the namespace's, metadata that is missing or inline in another codec, a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 

@@ -16,7 +16,7 @@ and views alike.
 | Written by | a table's create where the catalog keeps it in a file: `createTable`, a create transaction, `registerTable` and a catalog transaction's create, in a catalog that does not inline, or for metadata larger than `fileio.catalog.inline.max.update.size` ([`CatalogMutation#createTable`][CatalogMutation]); the condition by `fileio.catalog.create.condition` |
 | Applies where | by name: the namespace exists, has freed no name since the read, and no table or view there has the name; by version: the namespace is at the version read |
 | Changes | adds the table at version 1, at `metadata_location`; bumps the namespace's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A version or removals past the namespace's, a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
@@ -47,6 +47,8 @@ verify(c, S)                          c: the CreateTable, S: the state where its
       if n < 0 and c.namespace_version = -1: admit                  a namespace created in this record
       else:                            fail the read                no pairing a writer sends
     if n is gone:                      reject "namespace: gone"
+    if c.namespace_version > S.namespaces[n].version:
+                                       fail the read                 no writer reads one ahead
     if S.namespaces[n].version ≠ c.namespace_version:
                                        reject "namespace: version"
   by name (namespace_removals set):
@@ -54,6 +56,8 @@ verify(c, S)                          c: the CreateTable, S: the state where its
       if n < 0 and c.namespace_removals = -1: admit
       else:                            fail the read
     if S.namespaces[n] is none:        reject "name: namespace gone"
+    if c.namespace_removals > S.namespaces[n].removals:
+                                       fail the read                 no writer reads one ahead
     if S.namespaces[n].removals ≠ c.namespace_removals:
                                        reject "name: a name freed since"
     if a table or view of n is named c.name:

@@ -14,7 +14,7 @@ version as read (`parent_version`), or its removals as read and the name free (`
 | Written by | `createNamespace`, and a catalog transaction's ([`CatalogMutation#createNamespace`][CatalogMutation]); the writer chooses the condition by `fileio.catalog.create.condition`: `name` (the default) or `namespace` |
 | Applies where | by name: the parent exists, has freed no name since the read, and has no child of that name; by version: the parent is at the version read |
 | Changes | adds the namespace at version 1; bumps the parent's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A concrete id (the root's included), a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A version or removals past the parent's, a concrete id (the root's included), a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
@@ -45,6 +45,8 @@ verify(c, S)                          c: the CreateNamespace, S: the state where
       if p < 0 and c.parent_version = -1: admit                     a parent created in this record
       else:                            fail the read                no pairing a writer sends
     if p is gone:                      reject "namespace: gone"
+    if c.parent_version > S.namespaces[p].version:
+                                       fail the read                 no writer reads one ahead
     if S.namespaces[p].version ≠ c.parent_version:
                                        reject "namespace: version"
   by name (parent_removals set):
@@ -52,6 +54,8 @@ verify(c, S)                          c: the CreateNamespace, S: the state where
       if p < 0 and c.parent_removals = -1: admit
       else:                            fail the read
     if S.namespaces[p] is none:        reject "name: namespace gone"
+    if c.parent_removals > S.namespaces[p].removals:
+                                       fail the read                 no writer reads one ahead
     if S.namespaces[p].removals ≠ c.parent_removals:
                                        reject "name: a name freed since"
     if p has a child named c.name:     reject "name: taken"

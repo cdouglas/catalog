@@ -2987,7 +2987,9 @@ public class ProtoCodec {
     if (builder.namespaceEntry(nsId) == null) {
       return "name: namespace gone";
     }
-    if (builder.namespaceRemovals(nsId) != read) {
+    int removals = builder.namespaceRemovals(nsId);
+    if (removals != read) {
+      checkNotAhead("name", "removals", removals, read);
       return "name: a name freed since";
     }
     if (nameTaken(builder, nsId, kind, name)) {
@@ -3049,7 +3051,31 @@ public class ProtoCodec {
    */
   static String versionProblem(String kind, int current, int read) {
     checkRead(kind, read);
-    return current == read ? null : current < 0 ? kind + ": gone" : kind + ": version";
+    if (current == read) {
+      return null;
+    }
+    if (current < 0) {
+      return kind + ": gone";
+    }
+    checkNotAhead(kind, "version", current, read);
+    return kind + ": version";
+  }
+
+  /**
+   * Checks that {@code read}, what a writer read of an entry its record names (a version, or a
+   * namespace's removals), is not past {@code current}, the entry's where the record lands. Both
+   * only rise, and a writer reads them from a state the log held before its record, so no writer
+   * sends one ahead; a reader that rejected it could part from one that gave it a meaning, and a
+   * rejected record is not committed, so a later copy of it could apply once the entry caught up
+   * (Bug 155 (version ahead rejected)).
+   *
+   * @throws UndefinedValueException if {@code read} is past {@code current}
+   */
+  static void checkNotAhead(String kind, String what, int current, int read) {
+    if (read > current) {
+      throw new UndefinedValueException(
+          kind + ": " + what + " " + read + " read, past the " + current + " it is at");
+    }
   }
 
   /**
@@ -3759,6 +3785,12 @@ public class ProtoCodec {
     @Override
     public String explain(CatalogState.Builder builder) {
       checkPayload();
+      // A version no writer reads fails the read before any check of the state rejects it
+      checkRead("table", version);
+      int current = builder.tableVersion(id);
+      if (current >= 0) {
+        checkNotAhead("table", "version", current, version);
+      }
       String needed = sealedSnapshotNeeded(builder);
       if (needed != null) {
         return needed;
@@ -4240,9 +4272,7 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      checkRead("view", version);
-      checkViewMetadata(metadata);
-      return builder.viewVersion(id) == version;
+      return explain(builder) == null;
     }
 
     @Override
@@ -4274,8 +4304,7 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      checkRead("view", version);
-      return builder.viewVersion(id) == version;
+      return explain(builder) == null;
     }
 
     @Override
@@ -4320,10 +4349,7 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      checkRead("view", version);
-      return builder.viewVersion(id) == version
-          && bindingProblem(builder, newNamespaceId, byName, newNamespaceRead, Binds.VIEW, newName)
-              == null;
+      return explain(builder) == null;
     }
 
     @Override

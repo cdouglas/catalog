@@ -10229,4 +10229,93 @@ public class TestCatalogRegressions {
           "the parent's list whose manifests it removes by index is gone");
     }
   }
+
+  /**
+   * Bug 155 (version ahead rejected): a record gives what its writer read of each entry it names,
+   * a version, or a namespace's removals for a create by name, and replay rejected one past the
+   * entry's where the record lands, as it rejects one behind. Both only rise, and a writer reads
+   * them from a state the log held before its record, so no writer sends one ahead; a reader that
+   * rejected it could part from one that gave it a meaning, and a rejected record is not
+   * committed, so a later copy of it could apply once the entry caught up. Replay now fails the
+   * read on it, naming the record. Found reviewing the manual's checkpoint pages.
+   */
+  @Nested
+  class AReadAheadOfTheState {
+    // db (namespace 1) at version 2 with removals 0, holding table t (1) at version 3, inline
+    // table i (2) at version 3 and view v (1) at version 1
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .prop(1, "k", "v")
+        .tbl(1, 1, "t", 3, "s3://bucket/t/v3.metadata.json")
+        .inlineTbl(2, 1, "i", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/i"),
+            CatalogTestSupport.inlineTableCodec(), "s3://bucket/db/i/metadata/")
+        .view(1, 1, "v", 1, TestViewActions.pointer("s3://bucket/v/v1.metadata.json"))
+        .build();
+
+    @Test
+    void aNamespacesVersion() {
+      undefined(file, new ProtoCodec.DropNamespaceAction(1, 3));
+      undefined(file, new ProtoCodec.SetNamespacePropertyAction(1, 3, "k", "w"));
+      undefined(file, new ProtoCodec.RemoveNamespacePropertyAction(1, 3, "k"));
+      undefined(file, new ProtoCodec.CreateNamespaceAction(-1, 1, false, 3, "x"));
+      undefined(file, new ProtoCodec.CreateTableAction(-1, 1, false, 3, "u", "s3://bucket/u/m.json"));
+      undefined(file, new ProtoCodec.RenameTableAction(1, 3, 1, false, 3, "u"));
+    }
+
+    @Test
+    void aNamespacesRemovals() {
+      undefined(file, new ProtoCodec.CreateNamespaceAction(-1, 1, true, 1, "x"));
+      undefined(file, new ProtoCodec.CreateTableAction(-1, 1, true, 1, "u", "s3://bucket/u/m.json"));
+      undefined(file, new ProtoCodec.RenameViewAction(1, 1, 1, true, 1, "w"));
+    }
+
+    @Test
+    void aTablesVersion() {
+      undefined(file, new ProtoCodec.DropTableAction(1, 4));
+      undefined(file, new ProtoCodec.RenameTableAction(1, 4, 1, false, 2, "u"));
+      undefined(file, new ProtoCodec.UpdateTableLocationAction(1, 4, "s3://bucket/t/v4.metadata.json"));
+      undefined(file, new ProtoCodec.ReadTableAction(1, 4));
+      undefined(file, new ProtoCodec.ReadTableAction(1, 4, List.of("main")));
+      undefined(file, ProtoCodec.UpdateTableInlineAction.delta(
+          2, 4, CatalogTestSupport.propertyDelta("k", "v", 1L)));
+    }
+
+    @Test
+    void aViewsVersion() {
+      undefined(file, new ProtoCodec.DropViewAction(1, 2));
+      undefined(file, new ProtoCodec.UpdateViewAction(
+          1, 2, TestViewActions.pointer("s3://bucket/v/v2.metadata.json")));
+      undefined(file, new ProtoCodec.RenameViewAction(1, 2, 1, false, 2, "w"));
+    }
+
+    /** A table's reads and updates one version ahead, under every encoding. */
+    @Test
+    void aTablesVersionUnderEveryEncoding() {
+      TableIdentifier ident = TableIdentifier.of(Namespace.of("db"), "t");
+      for (String encoding : List.of(LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,
+          ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+          ManifestWindowEncoding.NAME)) {
+        CasFileIO io = new CasFileIO();
+        FileIOCatalog c = catalog(io, 100, Map.of(
+            LogCatalogProperties.CONFLICT_ENCODING, encoding, "fileio.catalog.inline", "true"));
+        c.createNamespace(ident.namespace());
+        c.createTable(ident, SCHEMA).newFastAppend().appendFile(file("a")).commit();
+        CatalogState state = CatalogTestSupport.log(io, "mem:///wh/catalog").read().state();
+        int id = state.tableId(ident);
+        int ahead = state.tableVersion(id) + 1;
+        for (ProtoCodec.Action action : List.of(
+            new ProtoCodec.ReadTableAction(id, ahead, List.of("main")),
+            new ProtoCodec.ReadTableAction(id, ahead),
+            new ProtoCodec.UpdateTableLocationAction(id, ahead, "mem:///wh/db/t/x.metadata.json"),
+            ProtoCodec.UpdateTableInlineAction.delta(
+                id, ahead, CatalogTestSupport.propertyDelta("k", "v", 1L)))) {
+          assertThatThrownBy(() -> action.verify(state.toBuilder())).as(encoding + " " + action)
+              .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+          assertThatThrownBy(() -> action.explain(state.toBuilder())).as(encoding + " " + action)
+              .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+        }
+      }
+    }
+  }
+
 }

@@ -208,8 +208,9 @@ final class ConflictEncodings {
   /**
    * Why {@code action} does not apply where its record lands, on {@code builder}'s state; null if
    * it applies ({@link #admits}). A reason is a constant, or one built only where the action is
-   * rejected, so admitting costs no more than it would without one. A base version below 0 fails
-   * the read instead ({@link ProtoCodec#checkRead}).
+   * rejected, so admitting costs no more than it would without one. A base version below 0, or
+   * past the table's, fails the read instead ({@link ProtoCodec#checkRead}, {@link
+   * ProtoCodec#checkNotAhead}).
    */
   static String rejection(TableAction action, CatalogState.Builder builder) {
     ProtoCodec.checkRead("table", action.baseVersion()); // a negative one fails the read
@@ -217,6 +218,9 @@ final class ConflictEncodings {
     if (!landing.exists()) {
       return "table: gone";
     }
+    // a version past the table's fails the read: no writer reads one (Bug 155 (version ahead
+    // rejected))
+    ProtoCodec.checkNotAhead("table", "version", landing.version(), action.baseVersion());
     ConflictEncoding<Object> encoding = builder.conflictEncoding();
     Object witness = encoding.witness(action, landing);
     EncodingState state = builder.conflictStateOrEmpty(action.tableId());

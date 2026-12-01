@@ -15,7 +15,7 @@ record lands.
 | Written by | `dropNamespace` ([`LogCatalog#dropNamespace`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#dropNamespace`][CatalogMutation]); each first checks on its read that the namespace is empty but for what the same transaction drops or renames out |
 | Applies where | the namespace is at `version` |
 | Changes | removes the namespace with its properties; bumps its parent's version and removals |
-| Rejections | `namespace: version`, `namespace: gone`; a version below 0, or a drop of the root, fails the read |
+| Rejections | `namespace: version`, `namespace: gone`; a version below 0 or past the namespace's, or a drop of the root, fails the read |
 
 ### Fields
 
@@ -40,6 +40,7 @@ verify(d, S)                          d: the DropNamespace, S: the state where i
   v := S.namespaces[d.id].version      -1 if it is gone
   if v ≠ d.version:
     if v < 0:                          reject "namespace: gone"
+    if v < d.version:                  fail the read                 no writer reads one ahead
     else:                              reject "namespace: version"
   admit
 ```
