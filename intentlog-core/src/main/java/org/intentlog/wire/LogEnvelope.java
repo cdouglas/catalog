@@ -676,6 +676,8 @@ public final class LogEnvelope {
       }
     }
     check(!name.isEmpty() || !location.isEmpty(), "A Retired entry names no segment");
+    // once retired, its segment's end is recorded nowhere else (LOG_SEGMENTS.md SG11)
+    check(end.length > 0, "A Retired entry carries no end");
     return new RetiredSegment(ordinal, name, location, end, retiredAtMs);
   }
 

@@ -86,7 +86,7 @@ message RetiredSegment {
   uint64 ordinal = 1;
   string name = 2;
   string location = 3;  // its Install's: the only reference to it once the Install is gone
-  bytes end = 4;              // the position after its last record
+  bytes end = 4;              // the position after its last record, in it: required (SG11)
   fixed64 retired_at_ms = 5;  // the compactor's clock when it retired it
 }
 ```
@@ -94,7 +94,10 @@ message RetiredSegment {
 A Retired entry keeps its Install's name and location because a checkpoint drops the
 Install: from then on the entry is the only thing that says where the segment is, and the one
 reference a deletion can follow without listing, while a listing of the prefix can't find a
-segment at another location at all.
+segment at another location at all. It keeps the segment's end for the same reason: with the
+Install gone a reader no longer knows the segment's K, and the segment itself may be deleted, so
+the entry is the only thing that says where the segment ended, which voids a late append there
+(SG11).
 
 `LogRecord.body` gains `InstallSegment install_segment = 5`,
 `RetiredSegment retired_segment = 6`, `bytes checkpoint_through = 7`: the position
@@ -245,7 +248,7 @@ copy, in segment `m`:
    and replay says whether it applied. Later copies change nothing.
 
 If every copy is void, throw `LogConflictException`. A copy in a retired segment is
-void if it lies past the Retired entry's `end`. Otherwise it is `TrimmedException`, as
+void if it lies past the Retired entry's `end` (SG11). Otherwise it is `TrimmedException`, as
 today.
 
 Once a reader has read a record, no later write voids it. A seal frame lands after it
@@ -404,6 +407,7 @@ pages, and the catalog above the log.
 | SG8 | Every segment can end. Before its end it holds fewer than K frames, so a seal frame fits. | K is at most the store's block limit B, checked when the log opens, and the largest frame is at most a (B − 1)th of the store's largest object less a seal frame, so K − 1 of them and a seal fit whatever K a segment's installer set (Bug 115 (segment that cannot end)). |
 | SG9 | A record applies at most once, at its first copy in the log. | The committed set skips a copy of a record that applied; S2 keeps a rejected one rejected. |
 | SG10 | Every client of a log names its segments under one prefix, which never changes: the one its catalog object records, or the default. | The creator records its prefix unless it is the default; a checkpoint restates the object's; replay takes it only right after `checkpoint_through`; a client reads it before any request of a segment, and one that derives no default for an object recording none fails (D13). |
+| SG11 | Every Retired entry carries its segment's end, a position in that segment, so a copy in a retired segment is void exactly when it lies past the entry's end. | A checkpoint retires a segment only with its end, as read or read now, and is not sent if it cannot read it; a reader fails a catalog object whose entry has no end, or one in another segment (`SegmentedLog.parse`, `LogEnvelope`; Bug 158 (retired segment lost its end)). |
 
 The mistakes, each a switch that must break a property. The model (`SegmentedLog.tla`) has
 the first twelve, and the Java has each as a mutant but `shortvoid`, which the model alone

@@ -24,7 +24,8 @@ import java.util.Arrays;
  * A segment a checkpoint covers wholly (log.proto {@code RetiredSegment}; docs/LOG_SEGMENTS.md):
  * kept named in the catalog object until its segment is deleted, by this name, once the
  * retirement TTL has passed since {@code retiredAtMs}. {@code end} is the position after its last
- * record.
+ * record, in its own segment: once retired, the entry is the only record of where the segment
+ * ended, which voids a late append there, so a reader fails an entry without it (SG11).
  */
 public record RetiredSegment(
     long ordinal, String name, String location, byte[] end, long retiredAtMs) {

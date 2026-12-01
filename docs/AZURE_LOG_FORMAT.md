@@ -61,7 +61,9 @@ Format 3's object ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)) under format number
    `c` on, each with its name (`seg-<ordinal>-<nonce>`, under the log's id), its location (if
    any) and its record limit K;
 5. `LogRecord`s with `retired_segment`: segments a checkpoint covers wholly, each with its
-   Install's name and location, its end position and when it was retired.
+   Install's name and location, its end position (required: once retired, the only record of
+   where the segment ended, which voids a late append there; LOG_SEGMENTS.md SG11) and when it
+   was retired.
 
 Installs appended later follow. Replay of the object takes `segment_prefix` only as the frame
 right after `checkpoint_through`, an Install only of the next ordinal, and ignores every other

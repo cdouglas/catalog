@@ -204,7 +204,9 @@ message RetiredSegment {
   uint64 ordinal = 1;
   string name = 2;
   string location = 3;
-  // The position after its last record (LogTail.position's encoding).
+  // The position after its last record (LogTail.position's encoding), in this segment. Required:
+  // with the Install gone, it is the only record of where the segment ended, which voids a late
+  // append there; a reader fails an entry without it.
   bytes end = 4;
   // The compactor's clock when it retired the segment; it is deleted, by its
   // name, once the retirement TTL has passed since.

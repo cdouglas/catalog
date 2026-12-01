@@ -128,6 +128,16 @@ class TestSegmentWire {
         .hasMessageContaining("empty");
   }
 
+  /** Once retired, a segment's end is recorded nowhere else: a reader fails an entry without it. */
+  @Test
+  void aRetiredEntryNeedsItsEnd() {
+    byte[] endless =
+        LogEnvelope.encodeRetiredSegment(new RetiredSegment(3, "seg-3-cd", "", null, 1L));
+    assertThatThrownBy(() -> LogEnvelope.decodeRecord(endless))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("carries no end");
+  }
+
   @Test
   void anInstallNeedsALimitAndAName() {
     assertThatThrownBy(() -> new InstallSegment(1, "s", "", 0))

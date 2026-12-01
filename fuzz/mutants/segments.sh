@@ -13,6 +13,10 @@
 # migration writes one); creationleak, a creator that lost keeping its segment 0, under a log id
 # no sweep lists (a leak); and kbound, a writer sizing its largest record by its own K, not the
 # store's block limit (Bug 115 (segment that cannot end): the fuzzer's instances share one K).
+# retireendless puts back Bug 158 (retired segment lost its end): a checkpoint that cannot learn a
+# segment's end retires it without one (SG11). The fix's other half, an end the walk passed kept
+# though the walk failed in a later segment, only saves an attempt: the checkpoint's next attempt
+# finds the end the failed walk recorded, so its mutant is equivalent and not in the set.
 # shortvoid is the model's switch of that name (the 2026-11-17 review's F3): the read through an
 # append takes a walk that read short of its copy's segment, before any end, for void; caught
 # locally (2026-11-20) by the fuzzer at try 47 of 2,000: a commit rejected EXHAUSTED, applied.
@@ -20,8 +24,9 @@
 # limit is void with no read and never in a receipt, and a receipt whose store can't say the index
 # has none for the fast path to match. Locally at 2,000 tries (2026-11-17) the other thirteen are
 # caught: dropretired, nolocation, creationleak and kbound by TestSegmentedLog, sweepothers and
-# overlimit by both, and the rest by the fuzzer.
-MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid"
+# overlimit by both, and the rest by the fuzzer. retireendless is caught by TestSegmentedLog
+# (2026-12-01, locally).
+MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid retireendless"
 EQUIVALENT="fastvoid"
 ORACLES=TestSegmentedCommitProtocol,TestSegmentedLog
 
@@ -89,6 +94,14 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
     shortvoid) mutate $SL "      if (w.at == cp.ordinal) {
         return null; // read short of the copy: read again" "      if (w.at == cp.ordinal) {
         return VOID; // read short of the copy: read again" ;;
+    # Bug 158: a checkpoint that cannot learn a segment's end retires it without one (SG11)
+    retireendless) mutate $SL "          if (end == null) {
+            endless = s;
+            break;
+          }
+          retiring.add(LogEnvelope.encodeRetiredSegment(new RetiredSegment(s.ordinal(), s.name(),
+              s.location(), end.encode(), now)));" "          retiring.add(LogEnvelope.encodeRetiredSegment(new RetiredSegment(s.ordinal(), s.name(),
+              s.location(), end == null ? null : end.encode(), now)));" ;;
     # the read through an append decides by the last copy the log holds
     lastcopy) mutate $SL "    for (Copy cp : r.copies) {" "    List<Copy> order = new ArrayList<>(r.copies);
     java.util.Collections.reverse(order);

@@ -17,7 +17,7 @@ in its catalog object, which it reads itself and leaves out of every view replay
 | In | the records after a log's checkpoint: `AtomicFileLog`'s frames, a shared log's entries, a segmented log's segments and catalog object |
 | Written by | a commit (an intention, by [`LogRuntime`][LogRuntime]); a compaction (an `AdvanceHorizon` with its checkpoint, a `PageOut` for each block it pages); the segmented log (its own entries) |
 | Read by | replay ([`Replay`][Replay]): an intention applies if its id is above the committed set's floor and not in it, and the state machine's verify passes; an `AdvanceHorizon` or a `PageOut` changes the committed set |
-| Fails the read | no body, or two; an intention without an id, or whose id is not a UUIDv7; any other record with an id; an `AdvanceHorizon` without its watermark; a `PageOut` without a 16-byte digest, of a node off the grid, or of no ids; a segment entry with an id, or in a view; an empty segment prefix; and, for an intention, whatever the state machine fails the read on |
+| Fails the read | no body, or two; an intention without an id, or whose id is not a UUIDv7; any other record with an id; an `AdvanceHorizon` without its watermark; a `PageOut` without a 16-byte digest, of a node off the grid, or of no ids; a segment entry with an id, or in a view; an empty segment prefix; a Retired entry without its segment's end, or with one in another segment; and, for an intention, whatever the state machine fails the read on |
 
 ### Fields
 
@@ -146,9 +146,10 @@ A segmented log on Azure Append Blobs ([AZURE_LOG.md](../../AZURE_LOG.md),
 [LOG_SEGMENTS.md](../../LOG_SEGMENTS.md)) keeps in its catalog object, after the checkpoint, the
 position the checkpoint covers (`checkpoint_through`), the segments' prefix when it is not the
 default (`segment_prefix`), and an `InstallSegment` for each segment it adds, each setting its own
-record limit, and a `RetiredSegment` for each a checkpoint covers until its object is deleted. The
-log reads them there and leaves them out of every view, so replay never meets one; none carries
-an id.
+record limit, and a `RetiredSegment` for each a checkpoint covers until its object is deleted,
+with where the segment ended: once its Install is gone, that is the only record of the end, which
+voids a late append there. The log reads them there and leaves them out of every view, so replay
+never meets one; none carries an id.
 
 <!-- generated: fields InstallSegment -->
 
@@ -163,13 +164,13 @@ an id.
 
 <!-- generated: fields RetiredSegment -->
 
-|   # | Field           | Type    | log.proto says                                                                                                           |
-| --: | --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------ |
-|   1 | `ordinal`       | uint64  |                                                                                                                          |
-|   2 | `name`          | string  |                                                                                                                          |
-|   3 | `location`      | string  |                                                                                                                          |
-|   4 | `end`           | bytes   | The position after its last record (LogTail.position's encoding).                                                        |
-|   5 | `retired_at_ms` | fixed64 | The compactor's clock when it retired the segment; it is deleted, by its name, once the retirement TTL has passed since. |
+|   # | Field           | Type    | log.proto says                                                                                                                                                                                                                             |
+| --: | --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+|   1 | `ordinal`       | uint64  |                                                                                                                                                                                                                                            |
+|   2 | `name`          | string  |                                                                                                                                                                                                                                            |
+|   3 | `location`      | string  |                                                                                                                                                                                                                                            |
+|   4 | `end`           | bytes   | The position after its last record (LogTail.position's encoding), in this segment. Required: with the Install gone, it is the only record of where the segment ended, which voids a late append there; a reader fails an entry without it. |
+|   5 | `retired_at_ms` | fixed64 | The compactor's clock when it retired the segment; it is deleted, by its name, once the retirement TTL has passed since.                                                                                                                   |
 
 <!-- end generated -->
 

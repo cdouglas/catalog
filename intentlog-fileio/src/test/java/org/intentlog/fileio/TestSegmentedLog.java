@@ -42,6 +42,7 @@ import org.intentlog.segments.SegmentFrames;
 import org.intentlog.segments.SegmentPosition;
 import org.intentlog.segments.SegmentStore;
 import org.intentlog.wire.LogEnvelope;
+import org.intentlog.wire.RetiredSegment;
 import org.intentlog.wire.UuidV7;
 import org.junit.jupiter.api.Test;
 
@@ -253,6 +254,36 @@ class TestSegmentedLog {
     assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).retired())
         .singleElement()
         .satisfies(r -> assertThat(r.end()).hasSize(SegmentPosition.BYTES));
+  }
+
+  /**
+   * A Retired entry's end is a position in its own segment, which no other record of the catalog
+   * object restates once it retires the segment: a catalog object whose entry has no end, or one
+   * in another segment, fails the read.
+   */
+  @Test
+  void aRetiredEntryWithoutItsEndFailsTheRead() {
+    SegmentedLog log = created(1);
+    log.readThrough(log.append(record(), null), Duration.ZERO);
+    log.readThrough(log.append(record(), null), Duration.ZERO); // in segment 1
+    LogTail through = log.read().tail();
+    log.putCheckpoint(through, checkpoint(1, through)); // retires 0
+    LogView object = AtomicFileLog.decode(io.bytes(LOCATION));
+    RetiredSegment zero = SegmentedLog.parse(object).retired().get(0);
+
+    for (byte[] end : List.of(new byte[0], new SegmentPosition(1, 1, 30).encode())) {
+      List<byte[]> records = new ArrayList<>();
+      for (byte[] r : object.records()) {
+        records.add(LogEnvelope.decodeRecord(r).retiredSegment() == null ? r
+            : LogEnvelope.encodeRetiredSegment(new RetiredSegment(zero.ordinal(), zero.name(),
+                zero.location(), end, zero.retiredAtMs())));
+      }
+      LogView patched = AtomicFileLog.decode(
+          AtomicFileLog.encode(4, 7L, object.checkpoint().orElseThrow(), records));
+      assertThatThrownBy(() -> SegmentedLog.parse(patched))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining(end.length == 0 ? "carries no end" : "ends in another");
+    }
   }
 
   /**

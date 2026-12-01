@@ -416,7 +416,13 @@ public final class SegmentedLog implements SharedLog {
               i.ordinal(), i.name(), i.location(), i.limit()));
         }
       } else if (r.retiredSegment() != null) {
-        retired.add(r.retiredSegment());
+        RetiredSegment ret = r.retiredSegment();
+        // its end, which voids a late append there, is a position in its own segment (SG11)
+        if (SegmentPosition.decode(ret.end()).ordinal() != ret.ordinal()) {
+          throw new IllegalStateException("A Retired entry of segment " + ret.ordinal()
+              + " ends in another");
+        }
+        retired.add(ret);
       }
     }
     if (segs.isEmpty()) {
@@ -928,8 +934,7 @@ public final class SegmentedLog implements SharedLog {
       if (cp.ordinal < c.ck().ordinal()
           || (cp.ordinal == c.ck().ordinal() && cp.offset < c.ck().offset())) {
         RetiredSegment ret = c.retiredAs(cp.ordinal, cp.name);
-        if (ret != null && ret.end().length == SegmentPosition.BYTES
-            && cp.offset >= SegmentPosition.decode(ret.end()).offset()) {
+        if (ret != null && cp.offset >= SegmentPosition.decode(ret.end()).offset()) {
           continue; // void: past its segment's end
         }
         throw new TrimmedException("The checkpoint of " + this + " covers " + cp);
