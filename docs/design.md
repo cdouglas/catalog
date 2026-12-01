@@ -830,7 +830,7 @@ late-bound ID, and replay binds it to a real ID:
   created in the same txn, and only then: replay rejects -1 with a
   concrete id, and a version with a late-bound one. What a drop, rename or update names is never
   late-bound, and its version, which its writer read, is 0 or more: replay
-  rejects a negative one ([SPEC.md](SPEC.md) §"Pointer-Mode Action
+  fails the read on a negative one ([SPEC.md](SPEC.md) §"Pointer-Mode Action
   Messages").
 - On replay, `CatalogIntention.apply` binds each late-bound ID, at its
   defining create, to the replaying state's next namespace / table ID

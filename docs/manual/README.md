@@ -61,6 +61,9 @@ same parts, with its layout in place of fields, and says which records read and 
 Pseudo-code reads `r` for the record, `S` for the catalog's state where the record lands, and
 `S.tables[id]`, `S.namespaces[id]` for its entries. `admit` and `reject "<reason>"` end the
 check; a reason is the string replay reports ([reasons](conflict/README.md#rejection-reasons)).
+`fail the read` stops replay, naming the record: a value no writer sends and the format gives no
+meaning, which replay never decides one way. An operator may skip the record by its id
+([LOG.md](../LOG.md#replay)).
 
 A dump lists one field per line: its offset in the record (decimal), its bytes (hex, at most
 eight, then `…`), its name and number, indented by nesting, and its value. A nested message's

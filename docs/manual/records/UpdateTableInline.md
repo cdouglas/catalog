@@ -9,13 +9,13 @@ the catalog. Every commit to an inline table through Iceberg's API is one of the
 
 ## At a glance
 
-|               |                                                                                                                                                                                                                                                                                                    |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Written by    | a commit to an inline table through Iceberg's API ([`LogCatalog.FileIOTableOperations`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#updateTableInline`][CatalogMutation])                                            |
-| Payload       | one of `delta` (a [TableMetadataDelta][SPEC_TM]) or `full_metadata` (encoded by `full_metadata_codec`); none: `update: no payload`. A table moving to a metadata file (an eviction) is an `UpdateTableLocation` (Action 7)                                                                         |
-| Applies where | the table exists, and is at `version`; or a later version where the encoding admits the record's witness and its delta merges there (an unpinned delta only)                                                                                                                                       |
-| Changes       | the table's metadata, its manifest lists, its sealed blocks; its version becomes the version where the record lands, plus one; the encoding's [stamps](../conflict/stamps.md) at that version                                                                                                      |
-| Rejections    | `update: no payload`, `table: malformed`, `table: gone`, `sealed: …`, the encoding's (`whole: …`, `concern: …`, `ref: …`, `partition: …`, `window: …`), `merge: …`, `unresolved: …`, `pool: restates a pooled manifest`, `full: head only on a pointer table`, `import: …` |
+|               |                                                                                                                                                                                                                                                         |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Written by    | a commit to an inline table through Iceberg's API ([`LogCatalog.FileIOTableOperations`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#updateTableInline`][CatalogMutation]) |
+| Payload       | one of `delta` (a [TableMetadataDelta][SPEC_TM]) or `full_metadata` (encoded by `full_metadata_codec`); none: `update: no payload`. A table moving to a metadata file (an eviction) is an `UpdateTableLocation` (Action 7)                              |
+| Applies where | the table exists, and is at `version`; or a later version where the encoding admits the record's witness and its delta merges there (an unpinned delta only)                                                                                            |
+| Changes       | the table's metadata, its manifest lists, its sealed blocks; its version becomes the version where the record lands, plus one; the encoding's [stamps](../conflict/stamps.md) at that version                                                           |
+| Rejections    | `update: no payload`, `table: gone`, `sealed: …`, the encoding's (`whole: …`, `concern: …`, `ref: …`, `partition: …`, `window: …`), `merge: …`, `unresolved: …`, `pool: restates a pooled manifest`, `full: head only on a pointer table`, `import: …`  |
 
 ### Fields
 
@@ -47,7 +47,7 @@ ProtoCodec writes `id`, `version` and the payload's field, then the payload's co
 verify(u, S)                          u: the UpdateTableInline, S: the state where its record lands
   if u has neither delta nor full_metadata:
                                         reject "update: no payload"
-  if u.version < 0:                     reject "table: malformed"     no writer reads one
+  if u.version < 0:                     fail the read                 no writer reads one
   t := S.tables[u.id]
   if t is none:                         reject "table: gone"
   if u needs a sealed snapshot it does not bring back:

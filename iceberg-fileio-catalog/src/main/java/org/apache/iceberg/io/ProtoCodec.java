@@ -2954,16 +2954,41 @@ public class ProtoCodec {
   }
 
   /**
+   * A value of a record that no writer sends and this format gives no meaning. Replay fails the
+   * read on it, naming the record ({@code org.intentlog.UnreadableRecordException}), and never
+   * rejects it: a later implementation may give the value a meaning (a "force drop" at version -1,
+   * say), and a reader that rejected the record would then part from one that applied it. An
+   * operator who knows no engine applies the record may have replay skip it by its id ({@link
+   * LogCatalogProperties#REPLAY_SKIP}).
+   */
+  static final class UndefinedValueException extends IllegalStateException {
+    UndefinedValueException(String message) {
+      super(message);
+    }
+  }
+
+  /**
+   * Checks {@code read}, the version a writer read of a {@code kind} (namespace, table, view) its
+   * action names by id: 0 or more. A negative one is no version a writer reads, and would match an
+   * entry that is gone, whose version is -1 (Bug 140 (drop of nothing applied)).
+   *
+   * @throws UndefinedValueException if {@code read} is negative
+   */
+  static void checkRead(String kind, int read) {
+    if (read < 0) {
+      throw new UndefinedValueException(kind + ": version " + read + ", which no writer reads");
+    }
+  }
+
+  /**
    * Why an entry at version {@code current} (-1: gone) fails a check that it is at {@code read},
    * the version its writer read: {@code <kind>: gone} or {@code <kind>: version}; null if it is at
-   * {@code read}. A negative {@code read} is malformed, and never holds: no writer reads one of an
-   * entry it names by id, and it would match an entry that is gone (Bug 140 (drop of nothing
-   * applied)).
+   * {@code read}.
+   *
+   * @throws UndefinedValueException if {@code read} is negative ({@link #checkRead})
    */
   static String versionProblem(String kind, int current, int read) {
-    if (read < 0) {
-      return kind + ": malformed";
-    }
+    checkRead(kind, read);
     return current == read ? null : current < 0 ? kind + ": gone" : kind + ": version";
   }
 
@@ -2982,15 +3007,6 @@ public class ProtoCodec {
       return nsId < 0 && read == -1 ? null : "namespace: malformed";
     }
     return versionProblem("namespace", builder.namespaceVersion(nsId), read);
-  }
-
-  /**
-   * Why a view action that read the view at {@code read} fails its check of the view's version:
-   * {@code view: malformed} for a negative {@code read} (as {@link #versionProblem}), else {@code
-   * view: version}, the view moved or gone.
-   */
-  static String viewProblem(int read) {
-    return read < 0 ? "view: malformed" : "view: version";
   }
 
   /** What an action binds a name for, which decides the names it may not take. */
@@ -3106,6 +3122,7 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
+      checkRead("namespace", version);
       // the root is never dropped
       return id == CatalogState.ROOT_ID ? "namespace: the root"
           : versionProblem("namespace", builder.namespaceVersion(id), version);
@@ -4105,12 +4122,14 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      return metadata.wellFormed() && version >= 0 && builder.viewVersion(id) == version;
+      checkRead("view", version);
+      return metadata.wellFormed() && builder.viewVersion(id) == version;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return !metadata.wellFormed() ? "view: malformed metadata" : viewProblem(version);
+      checkRead("view", version);
+      return !metadata.wellFormed() ? "view: malformed metadata" : "view: version";
     }
 
     @Override
@@ -4135,12 +4154,14 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      return version >= 0 && builder.viewVersion(id) == version;
+      checkRead("view", version);
+      return builder.viewVersion(id) == version;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return viewProblem(version);
+      checkRead("view", version);
+      return "view: version";
     }
 
     @Override
@@ -4180,15 +4201,17 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      return version >= 0 && builder.viewVersion(id) == version
+      checkRead("view", version);
+      return builder.viewVersion(id) == version
           && bindingProblem(builder, newNamespaceId, byName, newNamespaceRead, Binds.VIEW, newName)
               == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      if (version < 0 || builder.viewVersion(id) != version) {
-        return viewProblem(version);
+      checkRead("view", version);
+      if (builder.viewVersion(id) != version) {
+        return "view: version";
       }
       return bindingProblem(builder, newNamespaceId, byName, newNamespaceRead, Binds.VIEW, newName);
     }

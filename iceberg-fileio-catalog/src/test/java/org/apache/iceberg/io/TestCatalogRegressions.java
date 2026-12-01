@@ -9239,14 +9239,42 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * A record of {@code action} on {@code file} fails the read, naming the record, its check
+   * throwing as a value the format leaves undefined; skipped by its id, the log reads on to a
+   * well-formed record after it. (Bugs 140, 141.)
+   */
+  static void undefined(byte[] file, ProtoCodec.Action action) {
+    CatalogState before = TestProtoActions.apply(file).state();
+    assertThatThrownBy(() -> action.verify(before.toBuilder()))
+        .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+    ProtoCodec.Transaction txn = TestProtoActions.txn(action);
+    assertThatThrownBy(() -> TestProtoActions.apply(file, txn))
+        .isInstanceOfSatisfying(org.intentlog.UnreadableRecordException.class,
+            e -> assertThat(e.recordId()).isEqualTo(txn.id()));
+
+    ProtoCodec.Transaction next = TestProtoActions.txn(
+        TestProtoActions.createNs(99, 0, "next", 1, before.namespaceVersion(CatalogState.ROOT_ID)));
+    org.intentlog.LogView view = AtomicFileLog.decode(file);
+    List<byte[]> records = new ArrayList<>(view.records());
+    records.add(ProtoCodec.encodeTransaction(txn));
+    records.add(ProtoCodec.encodeTransaction(next));
+    org.intentlog.Replay.Result<CatalogState.Builder> skipped = org.intentlog.Replay.replay(
+        CatalogStateMachine.forCatalog(false, java.util.Set.of(txn.id())),
+        view.checkpoint().orElseThrow(), records, txn.id());
+    assertThat(skipped.rejection()).isEqualTo(org.intentlog.Replay.SKIPPED);
+    assertThat(skipped.committed().build().contains(next.id())).as("the next record").isTrue();
+  }
+
+  /**
    * Bug 140 (drop of nothing applied): a drop, rename or update of a namespace, table or view
    * gives the version its writer read, and replay compared it with the entry's version where the
    * record lands, which is -1 for an entry that is gone. A record that gave -1 matched an entry
    * that was not there, and applied: a drop of nothing bumped the root namespace's version and
    * removals, and a rename of nothing its destination's version too. No writer sends one (what it
-   * drops, renames or updates it read, at a version of 0 or more), so such a record is malformed,
-   * and replay now rejects it wherever it lands: {@code <kind>: malformed}. Found writing the
-   * manual's DropTable page.
+   * drops, renames or updates it read, at a version of 0 or more), and a later implementation
+   * might give one a meaning (a "force drop", say), so replay now fails the read on it, naming the
+   * record, wherever it lands, rather than decide it one way; an operator may skip it by its id.
+   * Found writing the manual's DropTable page.
    */
   @Nested
   class AVersionOfMinusOneForWhatIsGone {
@@ -9257,60 +9285,45 @@ public class TestCatalogRegressions {
         .view(1, 1, "v", 1, TestViewActions.pointer("s3://bucket/v/v1.metadata.json"))
         .build();
 
-    private void rejected(ProtoCodec.Action action, String reason) {
-      Replica<CatalogState> before = TestProtoActions.apply(file);
-      ProtoCodec.Transaction txn = TestProtoActions.txn(action);
-      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
-      assertThat(after.committed().contains(txn.id())).as("landed").isFalse();
-      for (int ns : new int[] {CatalogState.ROOT_ID, 1}) {
-        assertThat(after.state().namespaceVersion(ns)).isEqualTo(before.state().namespaceVersion(ns));
-        assertThat(after.state().namespaceRemovals(ns))
-            .isEqualTo(before.state().namespaceRemovals(ns));
-      }
-      assertThat(action.explain(before.state().toBuilder())).isEqualTo(reason);
-    }
-
     @Test
     void aDropOfANamespaceThatIsGone() {
-      rejected(new ProtoCodec.DropNamespaceAction(9, -1), "namespace: malformed");
+      undefined(file, new ProtoCodec.DropNamespaceAction(9, -1));
     }
 
     @Test
     void aDropOfATableThatIsGone() {
-      rejected(new ProtoCodec.DropTableAction(9, -1), "table: malformed");
+      undefined(file, new ProtoCodec.DropTableAction(9, -1));
     }
 
     @Test
     void aRenameOfATableThatIsGone() {
-      rejected(new ProtoCodec.RenameTableAction(9, -1, 1, 2, "u"), "table: malformed");
+      undefined(file, new ProtoCodec.RenameTableAction(9, -1, 1, 2, "u"));
     }
 
     @Test
     void aDropOfAViewThatIsGone() {
-      rejected(new ProtoCodec.DropViewAction(9, -1), "view: malformed");
+      undefined(file, new ProtoCodec.DropViewAction(9, -1));
     }
 
     @Test
     void anUpdateOfAViewThatIsGone() {
-      rejected(new ProtoCodec.UpdateViewAction(
-          9, -1, TestViewActions.pointer("s3://bucket/w/v1.metadata.json")), "view: malformed");
+      undefined(file, new ProtoCodec.UpdateViewAction(
+          9, -1, TestViewActions.pointer("s3://bucket/w/v1.metadata.json")));
     }
 
     @Test
     void aRenameOfAViewThatIsGone() {
-      rejected(new ProtoCodec.RenameViewAction(9, -1, 1, false, 2, "w"), "view: malformed");
+      undefined(file, new ProtoCodec.RenameViewAction(9, -1, 1, false, 2, "w"));
     }
 
     @Test
     void aDropOfAnEntryThatIsThere() {
-      rejected(new ProtoCodec.DropTableAction(1, -1), "table: malformed");
-      rejected(new ProtoCodec.DropNamespaceAction(1, -1), "namespace: malformed");
+      undefined(file, new ProtoCodec.DropTableAction(1, -1));
+      undefined(file, new ProtoCodec.DropNamespaceAction(1, -1));
+      undefined(file, new ProtoCodec.DropNamespaceAction(CatalogState.ROOT_ID, -1));
     }
 
-    /**
-     * A table's reads and updates at -1 were rejected already, since every stamp an encoding reads
-     * moved since -1, but by a reason that named a concern or the encoding.
-     */
+    /** A table's reads and updates at -1, under every encoding. */
     @Test
     void aReadOrUpdateOfATableThatIsThere() {
       TableIdentifier ident = TableIdentifier.of(Namespace.of("db"), "t");
@@ -9330,9 +9343,8 @@ public class TestCatalogRegressions {
             new ProtoCodec.UpdateTableLocationAction(id, -1, "mem:///wh/db/t/x.metadata.json"),
             ProtoCodec.UpdateTableInlineAction.delta(
                 id, -1, CatalogTestSupport.propertyDelta("k", "v", 1L)))) {
-          assertThat(action.verify(state.toBuilder())).as(encoding + " " + action).isFalse();
-          assertThat(action.explain(state.toBuilder())).as(encoding + " " + action)
-              .isEqualTo("table: malformed");
+          assertThatThrownBy(() -> action.verify(state.toBuilder())).as(encoding + " " + action)
+              .isInstanceOf(ProtoCodec.UndefinedValueException.class);
         }
       }
     }

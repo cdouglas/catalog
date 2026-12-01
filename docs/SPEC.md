@@ -215,9 +215,12 @@ namespace with -1, or a late-bound one with a version, never applies
 (`DropNamespace`, `DropTable`, `RenameTable`'s table, `UpdateTableLocation`,
 `ReadTable`, `UpdateTableInline`, `UpdateView`, `DropView`, `RenameView`'s
 view) is never late-bound, and its `version` is the one its writer read, 0 or
-more. A negative one would match an entry that is gone, which is at -1 where
-the record lands, so it never applies: `namespace: malformed`, `table:
-malformed`, `view: malformed`.
+more. A negative one is no version a writer reads (it would match an entry
+that is gone, which is at -1 where the record lands), and the format gives it
+no meaning: replay fails the read on it, naming the record, rather than
+decide it one way, since a later implementation could give it one (a "force
+drop", say). An operator may skip the record by its id ([LOG.md](LOG.md)
+§"Replay").
 
 An action that binds a name (`CreateNamespace`, `CreateTable`,
 `CreateTableInline`, `CreateView`, and `RenameTable`'s and `RenameView`'s new
@@ -797,8 +800,7 @@ retry drops the deletion vectors of the files it removes), as blind-append
 reads those in the partitions a record adds files to.
 
 A rejected table action explains itself (`ConflictEncodings.rejection`,
-called only on a rejection): `table: malformed` (a negative version), `table:
-gone`; `whole: <why>` where the witness
+called only on a rejection): `table: gone`; `whole: <why>` where the witness
 is the table's version (`lamport`, `removes snapshots`, `removes a snapshot a
 ref names`, `commit once: a schema change`, `pinned (a catalog transaction's
 table)`, `pinned: an expiry (fileio.catalog.expiry.merge off)`, `a read pin`, `full
@@ -810,8 +812,8 @@ walk; or `merge: <Landing's reason>` / `unresolved: <reason>` for a record the
 encoding admitted that cannot merge or name its parents. Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
 version they read moved), `namespace: gone`, `table: gone`, `namespace: the
-root`, `namespace: malformed`, `table: malformed` or `view: malformed` (a
-version no writer sends), a binding's `name: taken`, `name: a name freed since`, `name: namespace
+root`, `namespace: malformed` (a namespace's -1 without a late-bound id), a
+binding's `name: taken`, `name: a name freed since`, `name: namespace
 gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `encoding:
 already set`, `encoding: malformed`, `paging: the catalog has had tables`. No code branches on a
 reason: a writer's exception comes from the state its commit lost to.
@@ -1077,8 +1079,7 @@ by its id (`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay").
 | unknown action type      | always passes (`UnknownAction`)                           |
 
 A version that must match is one its writer read, 0 or more: a negative one
-never matches, though an entry that is gone is at -1
-([Pointer-Mode Action Messages](#pointer-mode-action-messages)).
+fails the read ([Pointer-Mode Action Messages](#pointer-mode-action-messages)).
 
 A name binds in a namespace by the condition the record names
 (`ProtoCodec.bindingProblem`):
