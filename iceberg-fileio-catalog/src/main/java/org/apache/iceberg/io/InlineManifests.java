@@ -1,0 +1,480 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.iceberg.io;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.Serializable;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import org.apache.iceberg.ManifestContent;
+import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestWriter;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.encryption.EncryptedFiles;
+import org.apache.iceberg.inmemory.InMemoryOutputFile;
+import org.apache.iceberg.util.JsonUtil;
+
+/**
+ * Manifests whose content the catalog holds in their pool entries (docs/INLINE_MANIFESTS.md). The
+ * content is the body of the Avro file the manifest's writer wrote, verbatim: every block, still
+ * compressed by the writer's codec, with its sync marker. Everything else in the file, its header,
+ * is a function of the table: the header Iceberg's {@code ManifestWriter} writes for the
+ * manifest's format version, content and spec, bound to the schema it was written with, which the
+ * content names. So a manifest regenerates byte for byte ({@link #regenerate}), and a writer
+ * inlines one only where it does ({@link #inlinable}).
+ */
+final class InlineManifests {
+  private InlineManifests() {}
+
+  /** Avro's object container magic. */
+  private static final byte[] MAGIC = {'O', 'b', 'j', 1};
+  private static final int SYNC = 16;
+  private static final String AVRO_CODEC = "avro.codec";
+  private static final String FORMAT_VERSION = "format-version";
+  private static final String SCHEMA = "schema";
+  /** The codec of Iceberg's manifests by default (gzip): content names any other. */
+  static final String DEFLATE = "deflate";
+
+  /**
+   * A manifest's content: the body of its writer's Avro file, and what its header is made of
+   * beyond the table's spec, which the pool entry names.
+   */
+  static final class Content implements Serializable {
+    private final int formatVersion;
+    private final int schemaId;
+    private final String codec;
+    private final byte[] body;
+
+    Content(int formatVersion, int schemaId, String codec, byte[] body) {
+      this.formatVersion = formatVersion;
+      this.schemaId = schemaId;
+      this.codec = codec;
+      this.body = body;
+    }
+
+    /** The table format version the manifest was written for. */
+    int formatVersion() {
+      return formatVersion;
+    }
+
+    /** The id of the schema the manifest's spec was bound to (its header's {@code schema}). */
+    int schemaId() {
+      return schemaId;
+    }
+
+    /** The Avro codec of the body's blocks. */
+    String codec() {
+      return codec;
+    }
+
+    /** The file past its header: the blocks, each ending in the file's sync marker. */
+    byte[] body() {
+      return body;
+    }
+
+    /** The bytes it adds to a pool entry, about. */
+    int size() {
+      return body.length + 8;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof Content)) {
+        return false;
+      }
+      Content that = (Content) o;
+      return formatVersion == that.formatVersion
+          && schemaId == that.schemaId
+          && codec.equals(that.codec)
+          && Arrays.equals(body, that.body);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(formatVersion, schemaId, codec, Arrays.hashCode(body));
+    }
+
+    @Override
+    public String toString() {
+      return String.format(
+          "v%d schema %d %s %d bytes", formatVersion, schemaId, codec, body.length);
+    }
+  }
+
+  /** A manifest a writer commits, with its content. */
+  static final class WithContent implements ManifestFile {
+    private final ManifestFile manifest;
+    private final Content content;
+
+    WithContent(ManifestFile manifest, Content content) {
+      this.manifest = manifest;
+      this.content = content;
+    }
+
+    Content inlineContent() {
+      return content;
+    }
+
+    ManifestFile manifest() {
+      return manifest;
+    }
+
+    @Override public String path() { return manifest.path(); }
+    @Override public long length() { return manifest.length(); }
+    @Override public int partitionSpecId() { return manifest.partitionSpecId(); }
+    @Override public ManifestContent content() { return manifest.content(); }
+    @Override public long sequenceNumber() { return manifest.sequenceNumber(); }
+    @Override public long minSequenceNumber() { return manifest.minSequenceNumber(); }
+    @Override public Long snapshotId() { return manifest.snapshotId(); }
+    @Override public Integer addedFilesCount() { return manifest.addedFilesCount(); }
+    @Override public Long addedRowsCount() { return manifest.addedRowsCount(); }
+    @Override public Integer existingFilesCount() { return manifest.existingFilesCount(); }
+    @Override public Long existingRowsCount() { return manifest.existingRowsCount(); }
+    @Override public Integer deletedFilesCount() { return manifest.deletedFilesCount(); }
+    @Override public Long deletedRowsCount() { return manifest.deletedRowsCount(); }
+    @Override public List<PartitionFieldSummary> partitions() { return manifest.partitions(); }
+    @Override public ByteBuffer keyMetadata() { return manifest.keyMetadata(); }
+    @Override public Long firstRowId() { return manifest.firstRowId(); }
+    @Override public ManifestFile copy() { return new WithContent(manifest.copy(), content); }
+  }
+
+  /**
+   * The manifests a catalog's snapshot producers wrote that are not files yet, by path
+   * (INLINE_MANIFESTS.md MD5): each until its commit lands with its content or Iceberg deletes
+   * it (a producer's cleanup), or it goes to its file, which it does as it is written if its body
+   * is larger than {@code maxBytes} or it cannot be inlined at all.
+   */
+  static final class Buffers {
+    private final int maxBytes;
+    private final java.util.concurrent.ConcurrentMap<String, byte[]> files =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    Buffers(int maxBytes) {
+      this.maxBytes = maxBytes;
+    }
+
+    /** The largest body a commit inlines. */
+    int maxBytes() {
+      return maxBytes;
+    }
+
+    /** The bytes of the manifest written at {@code path}, if it is held here; else null. */
+    byte[] get(String path) {
+      return files.get(path);
+    }
+
+    /**
+     * Takes the manifest a producer wrote at {@code path}: holds it, or writes it to its file
+     * through {@code io} if it could never be inlined.
+     */
+    void written(String path, byte[] file, FileIO io) {
+      Content content = content(file);
+      if (content == null || content.body().length > maxBytes) {
+        write(path, file, io);
+      } else {
+        files.put(path, file);
+      }
+    }
+
+    /** Whether the manifest at {@code path} was held here; it no longer is. */
+    boolean remove(String path) {
+      return files.remove(path) != null;
+    }
+
+    /**
+     * Writes the manifest held at {@code path}, if any, to its file through {@code io}: a commit
+     * names it without its content. It is a file from then on, which Iceberg's producer cleans
+     * up as any manifest it wrote.
+     */
+    void flush(String path, FileIO io) {
+      byte[] file = files.get(path);
+      if (file != null) {
+        write(path, file, io);
+        files.remove(path, file);
+      }
+    }
+
+    /** Forgets every manifest held here that {@code pooled} names: their commits landed. */
+    void landed(java.util.function.Predicate<String> pooled) {
+      if (!files.isEmpty()) {
+        files.keySet().removeIf(pooled);
+      }
+    }
+
+    /** How many manifests are held (tests). */
+    int size() {
+      return files.size();
+    }
+
+    /** The paths of the manifests held (tests). */
+    java.util.Set<String> paths() {
+      return java.util.Set.copyOf(files.keySet());
+    }
+
+    static void write(String path, byte[] file, FileIO io) {
+      try (PositionOutputStream out = io.newOutputFile(path).createOrOverwrite()) {
+        out.write(file);
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
+  }
+
+  /** The content {@code manifest} carries: a pool entry's, or a writer's; null if none. */
+  static Content contentOf(ManifestFile manifest) {
+    if (manifest instanceof ProtoCodec.DecodedManifestFile) {
+      return ((ProtoCodec.DecodedManifestFile) manifest).inlineContent();
+    }
+    if (manifest instanceof WithContent) {
+      return ((WithContent) manifest).inlineContent();
+    }
+    return null;
+  }
+
+  /** An Avro object container's header: its metadata, in order, and where its body starts. */
+  private static final class Header {
+    private final Map<String, byte[]> meta;
+    private final int length;
+
+    private Header(Map<String, byte[]> meta, int length) {
+      this.meta = meta;
+      this.length = length;
+    }
+
+    String string(String key) {
+      byte[] value = meta.get(key);
+      return value != null ? new String(value, StandardCharsets.UTF_8) : null;
+    }
+  }
+
+  /** The header of the Avro file {@code file}, or null if it is not one. */
+  private static Header header(byte[] file) {
+    if (file.length < MAGIC.length + 1 + SYNC
+        || !Arrays.equals(file, 0, MAGIC.length, MAGIC, 0, MAGIC.length)) {
+      return null;
+    }
+    int[] at = {MAGIC.length};
+    Map<String, byte[]> meta = new LinkedHashMap<>();
+    try {
+      while (true) {
+        long count = readLong(file, at);
+        if (count == 0) {
+          break;
+        }
+        if (count < 0) {
+          count = -count;
+          readLong(file, at); // the block's size in bytes
+        }
+        for (long i = 0; i < count; i++) {
+          String key = new String(readBytes(file, at), StandardCharsets.UTF_8);
+          meta.put(key, readBytes(file, at));
+        }
+      }
+    } catch (IndexOutOfBoundsException | IllegalArgumentException e) {
+      return null;
+    }
+    int end = at[0] + SYNC;
+    return end <= file.length ? new Header(meta, end) : null;
+  }
+
+  /**
+   * The content of {@code file}, a manifest as Iceberg's {@code ManifestWriter} writes one; null
+   * if it is not an Avro manifest this holds (another format, an encrypted one, one whose header
+   * does not say the schema it was written with).
+   */
+  static Content content(byte[] file) {
+    Header header = header(file);
+    if (header == null || header.length + SYNC > file.length) {
+      return null;
+    }
+    String version = header.string(FORMAT_VERSION);
+    String schema = header.string(SCHEMA);
+    if (version == null || schema == null) {
+      return null;
+    }
+    int formatVersion;
+    int schemaId;
+    try {
+      formatVersion = Integer.parseInt(version);
+      com.fasterxml.jackson.databind.JsonNode node = JsonUtil.mapper().readTree(schema);
+      com.fasterxml.jackson.databind.JsonNode id = node.get("schema-id");
+      if (id == null || !id.isInt()) {
+        return null;
+      }
+      schemaId = id.asInt();
+    } catch (IOException | NumberFormatException e) {
+      return null;
+    }
+    String codec = header.string(AVRO_CODEC);
+    byte[] body = Arrays.copyOfRange(file, header.length, file.length);
+    // The body's last sync marker is the header's, which regeneration takes from it
+    if (!Arrays.equals(
+        file, header.length - SYNC, header.length, body, body.length - SYNC, body.length)) {
+      return null;
+    }
+    return new Content(formatVersion, schemaId, codec != null ? codec : "null", body);
+  }
+
+  /**
+   * The manifest file {@code content} is the body of, for a manifest of {@code kind} written with
+   * {@code spec} (the table's, bound to any schema) bound to {@code schema}, the schema the
+   * content names: {@link #header}, the body's last sync marker, then the body.
+   */
+  static byte[] regenerate(
+      Content content, ManifestContent kind, PartitionSpec spec, Schema schema) {
+    return regenerate(content, header(content.formatVersion(), kind, spec, schema, content.codec()));
+  }
+
+  /** {@link #regenerate} with the header for {@code content}, as {@link #header} makes it. */
+  static byte[] regenerate(Content content, byte[] header) {
+    byte[] body = content.body();
+    byte[] file = Arrays.copyOf(header, header.length + SYNC + body.length);
+    System.arraycopy(body, body.length - SYNC, file, header.length, SYNC);
+    System.arraycopy(body, 0, file, header.length + SYNC, body.length);
+    return file;
+  }
+
+  /**
+   * The header Iceberg's manifest writer writes for a manifest of {@code kind} at {@code
+   * formatVersion} with {@code spec} bound to {@code schema}, with Avro codec {@code codec}, up to
+   * its sync marker: a function of its arguments, which a reader may cache.
+   */
+  static byte[] header(
+      int formatVersion, ManifestContent kind, PartitionSpec spec, Schema schema, String codec) {
+    Header empty = header(emptyManifest(formatVersion, kind, spec, schema));
+    if (empty == null) {
+      throw new IllegalStateException("Iceberg's manifest writer wrote no Avro header");
+    }
+    Map<String, byte[]> meta = new LinkedHashMap<>(empty.meta);
+    meta.put(AVRO_CODEC, codec.getBytes(StandardCharsets.UTF_8));
+    ByteArrayOutputStream out = new ByteArrayOutputStream(empty.length);
+    out.write(MAGIC, 0, MAGIC.length);
+    writeLong(out, meta.size());
+    for (Map.Entry<String, byte[]> entry : meta.entrySet()) {
+      writeBytes(out, entry.getKey().getBytes(StandardCharsets.UTF_8));
+      writeBytes(out, entry.getValue());
+    }
+    writeLong(out, 0);
+    return out.toByteArray();
+  }
+
+  /** Whether {@code path} is a name Iceberg's snapshot producers give manifests. */
+  static boolean isManifestName(String path) {
+    int slash = path.lastIndexOf('/');
+    return IcebergPaths.manifestName(path.substring(0, slash + 1), path) != null;
+  }
+
+  /**
+   * The content of {@code file} if it regenerates to {@code file} byte for byte from {@code
+   * spec} and {@code schemas} (a table's, which must hold the schema the file was written with);
+   * else null, and the manifest is a file.
+   */
+  static Content inlinable(
+      byte[] file, ManifestContent kind, PartitionSpec spec, Map<Integer, Schema> schemas) {
+    Content content = content(file);
+    if (content == null || spec == null) {
+      return null;
+    }
+    Schema schema = schemas.get(content.schemaId());
+    if (schema == null) {
+      return null;
+    }
+    try {
+      return Arrays.equals(file, regenerate(content, kind, spec, schema)) ? content : null;
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  /** The manifest Iceberg's writer writes with no entries: its header alone. */
+  private static byte[] emptyManifest(
+      int formatVersion, ManifestContent kind, PartitionSpec spec, Schema schema) {
+    PartitionSpec bound = spec.toUnbound().bind(schema, true);
+    InMemoryOutputFile out = new InMemoryOutputFile("inline-manifest-header.avro");
+    try {
+      if (kind == ManifestContent.DELETES) {
+        ManifestWriter<?> writer = ManifestFiles.writeDeleteManifest(
+            formatVersion, bound, EncryptedFiles.plainAsEncryptedOutput(out), 0L);
+        writer.close();
+      } else {
+        ManifestWriter<?> writer = ManifestFiles.write(
+            formatVersion, bound, EncryptedFiles.plainAsEncryptedOutput(out), 0L);
+        writer.close();
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    return out.toByteArray();
+  }
+
+  // Avro's binary encoding: longs zigzag varints, bytes and strings length-prefixed
+
+  private static long readLong(byte[] b, int[] at) {
+    long raw = 0;
+    int shift = 0;
+    while (true) {
+      byte next = b[at[0]++];
+      raw |= (long) (next & 0x7f) << shift;
+      if ((next & 0x80) == 0) {
+        break;
+      }
+      shift += 7;
+      if (shift > 63) {
+        throw new IllegalArgumentException("varint too long");
+      }
+    }
+    return (raw >>> 1) ^ -(raw & 1);
+  }
+
+  private static byte[] readBytes(byte[] b, int[] at) {
+    long length = readLong(b, at);
+    if (length < 0 || at[0] + length > b.length) {
+      throw new IllegalArgumentException("bad length " + length);
+    }
+    byte[] value = Arrays.copyOfRange(b, at[0], at[0] + (int) length);
+    at[0] += (int) length;
+    return value;
+  }
+
+  private static void writeLong(ByteArrayOutputStream out, long value) {
+    long raw = (value << 1) ^ (value >> 63);
+    while ((raw & ~0x7fL) != 0) {
+      out.write((int) ((raw & 0x7f) | 0x80));
+      raw >>>= 7;
+    }
+    out.write((int) raw);
+  }
+
+  private static void writeBytes(ByteArrayOutputStream out, byte[] value) {
+    writeLong(out, value.length);
+    out.write(value, 0, value.length);
+  }
+}

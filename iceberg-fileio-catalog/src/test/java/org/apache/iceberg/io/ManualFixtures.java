@@ -378,6 +378,8 @@ class ManualFixtures {
       Map<String, String> extra) {
     Map<String, String> props = new HashMap<>(extra);
     props.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+    // the manual documents the defaults; an inline manifest's bytes are its writer's, which vary
+    props.putIfAbsent(LogCatalog.INLINE_MANIFEST_CONTENT, "false");
     Random ids;
     synchronized (SNAPSHOT_IDS) {
       ids = SNAPSHOT_IDS.computeIfAbsent(io, store -> new Random(SNAPSHOT_SEED));

@@ -1196,7 +1196,16 @@
           {"number": 14, "name": "partitions", "type": "PartitionFieldSummaryEntry", "repeated": true, "packed": true, "oneof": null, "comment": ""},
           {"number": 17, "name": "no_partitions", "type": "bool", "repeated": false, "packed": false, "oneof": null, "comment": "True when the manifest has no partition summaries (null, as in a v1 manifest); absent for a list, which may be empty (an unpartitioned spec)."},
           {"number": 15, "name": "key_metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": ""},
-          {"number": 16, "name": "first_row_id", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": "Present whenever the manifest has one, 0 included (a v3 table's first data manifest); absent for a manifest whose rows have no ids yet."}
+          {"number": 16, "name": "first_row_id", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": "Present whenever the manifest has one, 0 included (a v3 table's first data manifest); absent for a manifest whose rows have no ids yet."},
+          {"number": 21, "name": "inline_manifest", "type": "InlineManifest", "repeated": false, "packed": false, "oneof": null, "comment": "The manifest's content, where the catalog holds it instead of a file at its path (docs/INLINE_MANIFESTS.md). Absent: the manifest is a file."}
+        ]
+      },
+      "InlineManifest": {
+        "fields": [
+          {"number": 1, "name": "format_version", "type": "uint32", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 2, "name": "schema_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "present, 0 included"},
+          {"number": 3, "name": "avro_codec", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": "absent: deflate"},
+          {"number": 4, "name": "body", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": ""}
         ]
       },
       "PartitionFieldSummaryEntry": {

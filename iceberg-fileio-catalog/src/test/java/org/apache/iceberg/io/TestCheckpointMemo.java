@@ -94,7 +94,9 @@ class TestCheckpointMemo {
         .isGreaterThanOrEqualTo(TABLES - 1);
 
     CheckpointRoundTrip.assertEveryWrite(io);
-    assertThat(writer.loadTable(table(0)).currentSnapshot().addedDataFiles(io))
+    // through the table's FileIO, which serves manifests whose content the catalog holds
+    org.apache.iceberg.Table loaded = writer.loadTable(table(0));
+    assertThat(loaded.currentSnapshot().addedDataFiles(loaded.io()))
         .extracting(DataFile::location)
         .containsExactly(file(0, 9).location());
   }

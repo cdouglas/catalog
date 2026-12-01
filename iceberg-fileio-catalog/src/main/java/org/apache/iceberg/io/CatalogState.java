@@ -1198,9 +1198,16 @@ public class CatalogState {
     // and lookups a builder kept that its entries would not make, fail
     private static final boolean POOL_CHECK = Boolean.getBoolean("fileio.catalog.replay.check");
 
-    /** Whether two manifest list entries agree in every field. */
+    /**
+     * Whether two manifest list entries agree in every field. Content (InlineManifests) is
+     * compared only where both carry it: an entry without it states nothing of it, as a writer
+     * naming a manifest it read from a file, or one whose content the catalog moved to its file.
+     */
     static boolean samePoolEntry(ManifestFile a, ManifestFile b) {
-      return a.path().equals(b.path())
+      InlineManifests.Content ca = InlineManifests.contentOf(a);
+      InlineManifests.Content cb = InlineManifests.contentOf(b);
+      return (ca == null || cb == null || ca.equals(cb))
+          && a.path().equals(b.path())
           && a.length() == b.length()
           && a.partitionSpecId() == b.partitionSpecId()
           && a.content() == b.content()
@@ -1260,12 +1267,12 @@ public class CatalogState {
       partitions.append(']');
       return String.format(
           "path=%s length=%d spec=%d content=%s seq=%d min-seq=%d snapshot=%s"
-              + " files=%s/%s/%s rows=%s/%s/%s partitions=%s key=%s first-row-id=%s",
+              + " files=%s/%s/%s rows=%s/%s/%s partitions=%s key=%s first-row-id=%s inline=%s",
           m.path(), m.length(), m.partitionSpecId(), m.content(), m.sequenceNumber(),
           m.minSequenceNumber(), m.snapshotId(), m.addedFilesCount(), m.existingFilesCount(),
           m.deletedFilesCount(), m.addedRowsCount(), m.existingRowsCount(),
           m.deletedRowsCount(), m.partitions() == null ? null : partitions,
-          hex(m.keyMetadata()), m.firstRowId());
+          hex(m.keyMetadata()), m.firstRowId(), InlineManifests.contentOf(m));
     }
 
     private static String hex(java.nio.ByteBuffer buffer) {

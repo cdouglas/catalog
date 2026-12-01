@@ -66,6 +66,7 @@ public class TestFormatExplorer {
     codec.put("INLINE_TBL_", "InlineTable");
     codec.put("MF_", "ManifestFileEntry");
     codec.put("PFS_", "PartitionFieldSummaryEntry");
+    codec.put("IM_", "InlineManifest");
     codec.put("SMR_", "SnapshotManifestRefs");
     codec.put("INTENTION_", "Intention");
     codec.put("ACTION_", "Action");

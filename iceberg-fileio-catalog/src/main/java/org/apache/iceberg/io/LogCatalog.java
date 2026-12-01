@@ -131,6 +131,21 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    */
   static final String INLINE_MAX_UPDATE_SIZE = "fileio.catalog.inline.max.update.size";
 
+  /**
+   * Whether the catalog holds small manifests' content in their pool entries instead of writing
+   * their files (docs/INLINE_MANIFESTS.md); it requires inline manifest lists. Default false.
+   */
+  static final String INLINE_MANIFEST_CONTENT = "fileio.catalog.inline.manifest.content";
+
+  /**
+   * The largest manifest a commit inlines, in bytes of its body (its Avro blocks); a larger one is
+   * written to its file (INLINE_MANIFESTS.md MD3). Default 64 KiB, provisional.
+   */
+  static final String INLINE_MANIFEST_CONTENT_MAX_BYTES =
+      "fileio.catalog.inline.manifest.content.max.bytes";
+
+  static final int DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES = 64 * 1024;
+
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(LogCatalog.class);
 
@@ -404,7 +419,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         return false;
       }
       CatalogMutation mut = mutation(read);
-      TableMetadata purged;
+      Purged purged;
       String kept = null;
       try {
         purged = purge ? purgedVersion(identifier, read) : null;
@@ -487,17 +502,35 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * drop such a table (apache/iceberg#5510; Bug 88). A file gone because the table changed since
    * {@code read} is that change (Bug 87).
    */
-  private TableMetadata purgedVersion(TableIdentifier identifier, Replica<CatalogState> read) {
-    return purgedVersion(identifier, () -> tableOpsAsRead(identifier, read).current());
+  private Purged purgedVersion(TableIdentifier identifier, Replica<CatalogState> read) {
+    return purgedVersion(identifier, () -> tableOpsAsRead(identifier, read));
   }
 
-  /** As {@link #purgedVersion(TableIdentifier, Replica)}, of the version {@code load} loads. */
-  private static TableMetadata purgedVersion(
-      TableIdentifier identifier, java.util.function.Supplier<TableMetadata> load) {
+  /**
+   * A version a drop with purge deletes the files of, and the FileIO its operations read it with:
+   * the table's, which serves the manifests whose content the catalog holds (INLINE_MANIFESTS.md).
+   */
+  private static final class Purged {
+    private final TableMetadata version;
+    private final FileIO io;
+
+    Purged(TableMetadata version, FileIO io) {
+      this.version = version;
+      this.io = io;
+    }
+  }
+
+  /**
+   * As {@link #purgedVersion(TableIdentifier, Replica)}, of the version the operations {@code
+   * load} makes load (which may fail as they are made: they load the table).
+   */
+  private static Purged purgedVersion(
+      TableIdentifier identifier, java.util.function.Supplier<FileIOTableOperations> load) {
     try {
-      TableMetadata version = load.get();
+      FileIOTableOperations ops = load.get();
+      TableMetadata version = ops.current();
       version.snapshots(); // now, while the catalog names their pages
-      return version;
+      return new Purged(version, ops.io());
     } catch (org.apache.iceberg.exceptions.NotFoundException | SnapshotPages.MissingPage e) {
       LOG.warn("Cannot load the metadata or history of {}: dropping it without purging its files",
           identifier, e);
@@ -511,12 +544,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * the purge cannot read or delete is left behind and logged, not reported: the drop has landed,
    * and work after a commit lands does not change its outcome (design.md I10; Bug 96).
    */
-  private void purge(TableIdentifier identifier, TableMetadata version) {
+  private void purge(TableIdentifier identifier, Purged version) {
     if (version == null) {
       return;
     }
     try {
-      CatalogUtil.dropTableData(skippingInlinePaths(io), version);
+      // through the table's FileIO: the catalog's reads no manifest the catalog holds the content
+      // of, and the purge would leave the files they name
+      CatalogUtil.dropTableData(skippingInlinePaths(version.io), version.version);
     } catch (RuntimeException e) {
       LOG.warn("Dropped table {}, but could not delete all of its files", identifier, e);
     }
@@ -949,7 +984,34 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         Integer.parseInt(
             catalogProperties.getOrDefault(
                 INLINE_MAX_UPDATE_SIZE, String.valueOf(InlineDeltaCodec.APPEND_LIMIT))),
-        Boolean.parseBoolean(catalogProperties.getOrDefault(LOAD_LAZY, "true")));
+        Boolean.parseBoolean(catalogProperties.getOrDefault(LOAD_LAZY, "true")),
+        manifestBuffers());
+  }
+
+  // The manifests this catalog's producers wrote, held until their commits: one set for all its
+  // tables' operations, since a catalog transaction commits through operations of its own
+  private InlineManifests.Buffers manifestBuffers = null;
+
+  /** This catalog's held manifests, if it has made them (tests). */
+  synchronized InlineManifests.Buffers inlineManifestBuffers() {
+    return manifestBuffers;
+  }
+
+  /** This catalog's held manifests, or null if it does not inline manifests. */
+  private synchronized InlineManifests.Buffers manifestBuffers() {
+    if (!Boolean.parseBoolean(
+        catalogProperties.getOrDefault(INLINE_MANIFEST_CONTENT, "false"))) {
+      return null;
+    }
+    if (manifestBuffers == null) {
+      int maxBytes = Integer.parseInt(catalogProperties.getOrDefault(
+          INLINE_MANIFEST_CONTENT_MAX_BYTES,
+          String.valueOf(DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES)));
+      Preconditions.checkArgument(
+          maxBytes >= 0, "Invalid %s: %s", INLINE_MANIFEST_CONTENT_MAX_BYTES, maxBytes);
+      manifestBuffers = new InlineManifests.Buffers(maxBytes);
+    }
+    return manifestBuffers;
   }
 
   /**
@@ -996,6 +1058,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     final int maxUpdateSize;
     /** A load makes what it holds as it is used ({@code fileio.catalog.load.lazy}). */
     final boolean lazyLoads;
+    /**
+     * The catalog's held manifests, if it inlines manifests' content
+     * ({@code fileio.catalog.inline.manifest.content}); else null.
+     */
+    final InlineManifests.Buffers manifestContent;
 
     InlineSettings(
         boolean metadata,
@@ -1003,7 +1070,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         boolean strict,
         InlineMetadataCodec codec,
         int maxUpdateSize) {
-      this(metadata, manifests, strict, codec, maxUpdateSize, true);
+      this(metadata, manifests, strict, codec, maxUpdateSize, true, null);
     }
 
     InlineSettings(
@@ -1012,10 +1079,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         boolean strict,
         InlineMetadataCodec codec,
         int maxUpdateSize,
-        boolean lazyLoads) {
+        boolean lazyLoads,
+        InlineManifests.Buffers manifestContent) {
       Preconditions.checkArgument(
           !manifests || metadata,
           "fileio.catalog.inline.manifests=true requires fileio.catalog.inline=true");
+      Preconditions.checkArgument(
+          manifestContent == null || manifests,
+          "%s=true requires fileio.catalog.inline.manifests=true", INLINE_MANIFEST_CONTENT);
       Preconditions.checkArgument(
           maxUpdateSize > 0, "Invalid %s: %s", INLINE_MAX_UPDATE_SIZE, maxUpdateSize);
       this.metadata = metadata;
@@ -1024,6 +1095,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       this.codec = codec;
       this.maxUpdateSize = maxUpdateSize;
       this.lazyLoads = lazyLoads;
+      this.manifestContent = manifestContent;
     }
   }
 
@@ -1249,6 +1321,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         Replica<CatalogState> read,
         CommitCleanup cleanup) {
       this.tableIO = InlineMetadataFileIO.of(io);
+      this.tableIO.buffers(inline.manifestContent);
+      if (inlineSnapshots != null) {
+        this.tableIO.retired(inlineSnapshots.retiredContent::get);
+      }
       this.log = log;
       this.tableId = tableId;
       this.inline = inline;
@@ -1265,6 +1341,188 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     @Override
     public FileIO io() {
       return tableIO;
+    }
+
+    /**
+     * Has the table's FileIO serve the manifests whose content the table's pool holds in {@code
+     * state} (INLINE_MANIFESTS.md MD1), whether or not this catalog inlines manifests itself, and
+     * forgets the held manifests the pool now names: their commits landed.
+     */
+    private void serveHeldManifests(CatalogState state, int tblId) {
+      Map<String, ManifestFile> pool = state.manifestPool(tblId);
+      InlineManifests.Buffers producers = inline.manifestContent;
+      if (producers != null) {
+        producers.landed(pool::containsKey);
+      }
+      Map<String, InlineMetadataFileIO.Held> held = new java.util.HashMap<>();
+      for (ManifestFile manifest : pool.values()) {
+        InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
+        if (content != null) {
+          held.put(manifest.path(), content);
+        }
+      }
+      // What the pool dropped since the last load stays served a while, catalog-wide
+      if (inlineSnapshots != null) {
+        tableIO.lastPooled().forEach((path, content) -> {
+          if (!held.containsKey(path)) {
+            inlineSnapshots.retiredContent.put(path, content);
+          }
+        });
+      }
+      // Its schemas and specs even with none: a sealed snapshot's manifests come from its page
+      // with their content (InlineManifests.contentOf), which they regenerate
+      TableMetadata metadata = current();
+      tableIO.served(new InlineMetadataFileIO.Served(
+          held, metadata.schemasById(), metadata.specsById()));
+      if (inlineSnapshots != null) {
+        tableIO.paged(inlineSnapshots.pagedContent(tblId));
+      }
+    }
+
+    /**
+     * {@code manifest}, which the commit of {@code metadata} adds to a list, with its content if a
+     * producer of this catalog wrote it and it regenerates from {@code metadata} byte for byte
+     * (INLINE_MANIFESTS.md MD2, MD5); else as it is, a file: one held is written to its file now,
+     * before the record that names it.
+     */
+    private ManifestFile inlined(ManifestFile manifest, TableMetadata metadata) {
+      InlineManifests.Buffers producers = inline.manifestContent;
+      if (producers == null || InlineManifests.contentOf(manifest) != null) {
+        return manifest;
+      }
+      byte[] file = producers.get(manifest.path());
+      if (file == null) {
+        return manifest;
+      }
+      InlineManifests.Content content =
+          manifest.keyMetadata() == null && manifest.length() == file.length
+              ? InlineManifests.inlinable(
+                  file,
+                  manifest.content(),
+                  metadata.specsById().get(manifest.partitionSpecId()),
+                  metadata.schemasById())
+              : null;
+      if (content == null) {
+        producers.flush(manifest.path(), tableIO.delegate());
+        return manifest;
+      }
+      return new InlineManifests.WithContent(manifest, content);
+    }
+
+    /**
+     * Takes the content out of the update in {@code updates} that inlines the largest manifest,
+     * writing the manifest to its file: a record past the update size inlines the manifests that
+     * fit, largest out first (INLINE_MANIFESTS.md MD3). False if none inlines one.
+     */
+    private boolean dropLargestContent(List<InlineDeltaCodec.DeltaUpdate> updates) {
+      int largest = -1;
+      int size = -1;
+      for (int i = 0; i < updates.size(); i++) {
+        if (updates.get(i) instanceof InlineDeltaCodec.AddManifestUpdate) {
+          ManifestFile manifest = ((InlineDeltaCodec.AddManifestUpdate) updates.get(i)).manifest;
+          if (manifest instanceof InlineManifests.WithContent
+              && ((InlineManifests.WithContent) manifest).inlineContent().size() > size) {
+            largest = i;
+            size = ((InlineManifests.WithContent) manifest).inlineContent().size();
+          }
+        }
+      }
+      if (largest < 0) {
+        return false;
+      }
+      InlineDeltaCodec.AddManifestUpdate add =
+          (InlineDeltaCodec.AddManifestUpdate) updates.get(largest);
+      InlineManifests.WithContent manifest = (InlineManifests.WithContent) add.manifest;
+      inline.manifestContent.flush(manifest.path(), tableIO.delegate());
+      updates.set(largest, new InlineDeltaCodec.AddManifestUpdate(
+          add.snapshotId, manifest.manifest(), add.pathPrefix, add.position));
+      return true;
+    }
+
+    /**
+     * Writes each manifest the lists of {@code snapshots} name whose content is held (a producer's,
+     * or the table's) to its file, which a metadata file must name (INLINE_MANIFESTS.md MD7). A
+     * manifest already a file is left as it is.
+     */
+    private void writeHeldManifests(Iterable<Snapshot> snapshots) {
+      Map<String, ManifestFile> named = new java.util.LinkedHashMap<>();
+      for (Snapshot snapshot : snapshots) {
+        for (ManifestFile manifest : snapshot.allManifests(io())) {
+          named.putIfAbsent(manifest.path(), manifest);
+        }
+      }
+      writeHeldManifests(named.values());
+    }
+
+    /** Writes each of {@code manifests} whose content is held to its file. */
+    private void writeHeldManifests(java.util.Collection<ManifestFile> manifests) {
+      org.apache.iceberg.util.Tasks.foreach(manifests)
+          .stopOnFailure()
+          .throwFailureWhenFinished()
+          .executeWith(
+              workers != null ? workers : org.apache.iceberg.util.ThreadPools.getWorkerPool())
+          .run(manifest -> {
+            byte[] file = tableIO.held(manifest);
+            if (file != null) {
+              InlineManifests.Buffers.write(manifest.path(), file, tableIO.delegate());
+              if (inline.manifestContent != null) {
+                inline.manifestContent.remove(manifest.path());
+              }
+            }
+          });
+    }
+
+    /**
+     * Writes to its file each manifest whose content the table holds that a list file of a new
+     * snapshot in {@code change} names: one Iceberg's producer wrote, as a writer that does not
+     * inline lists does, naming the manifests of the list it built on. A list file names only
+     * files (INLINE_MANIFESTS.md MI2): once the inline lists that name such a manifest are gone,
+     * nothing would hold its content. Reads those lists only where the table holds content.
+     */
+    private void writeManifestsOfListFiles(SnapshotChange change) {
+      if (!tableIO.servesContent()) {
+        return;
+      }
+      List<Snapshot> listFiles = new java.util.ArrayList<>();
+      for (Snapshot snapshot : change.added) {
+        String list = snapshot.manifestListLocation();
+        if (!(snapshot instanceof InlineSnapshot) && list != null
+            && !list.startsWith("inline://")) {
+          listFiles.add(snapshot);
+        }
+      }
+      if (!listFiles.isEmpty()) {
+        writeHeldManifests(listFiles);
+      }
+    }
+
+    /**
+     * Writes to its file each manifest whose content {@code base} holds that was written with a
+     * schema {@code metadata} removes: its content no longer regenerates from the table once the
+     * record lands, so the file serves it (INLINE_MANIFESTS.md MI2). A commit that removes schemas
+     * is one Iceberg commits once, so the table where it lands is {@code base}.
+     */
+    private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
+      if (base == null || !inline.manifests) {
+        return;
+      }
+      Set<Integer> removed = new HashSet<>(base.schemasById().keySet());
+      removed.removeAll(metadata.schemasById().keySet());
+      if (removed.isEmpty()) {
+        return;
+      }
+      Map<String, ManifestFile> written = new java.util.LinkedHashMap<>();
+      for (Snapshot snapshot : base.snapshots()) {
+        if (snapshot instanceof InlineSnapshot) {
+          for (ManifestFile manifest : snapshot.allManifests(io())) {
+            Integer schemaId = tableIO.heldSchemaId(manifest);
+            if (schemaId != null && removed.contains(schemaId)) {
+              written.putIfAbsent(manifest.path(), manifest);
+            }
+          }
+        }
+      }
+      writeHeldManifests(written.values());
     }
 
     /** This table's inline metadata in {@code state}, its location and stored length, or null. */
@@ -1302,6 +1560,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         inlineSnapshots.forgetGone(state);
       }
       tableIO.current(inlineMetadata(state));
+      tableIO.served(InlineMetadataFileIO.Served.NONE);
       String metadataFile = state.location(tableId);
       if (metadataFile != null) {
         loaded = true;
@@ -1338,6 +1597,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                     return made;
                   })
                 : inlineTable.loaded(loc, parsed -> wrapInlineManifests(parsed, state)));
+        serveHeldManifests(state, tblId);
         if (inlineSnapshots != null) {
           // A handle's first load is a use of the table; its refreshes and commits touch it
           boolean use = !usedInline;
@@ -1556,6 +1816,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (inlineSnapshots.isEmpty()) {
         return metadata;
       }
+      writeHeldManifests(inlineSnapshots);
       Map<Long, Snapshot> replacements = new java.util.concurrent.ConcurrentHashMap<>();
       org.apache.iceberg.util.Tasks.foreach(inlineSnapshots)
           .stopOnFailure()
@@ -1843,12 +2104,18 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                 ? null
                 : InlineDeltaCodec.encodeDelta(manifests, metadata.lastUpdatedMillis());
         byte[] metadataBytes = inline.codec.encode(rewriteInlineSnapshotsForFullEncode(metadata));
+        while (manifestBytes != null
+            && metadataBytes.length + manifestBytes.length > inline.maxUpdateSize
+            && dropLargestContent(manifests)) {
+          manifestBytes = InlineDeltaCodec.encodeDelta(manifests, metadata.lastUpdatedMillis());
+        }
         if (metadataBytes.length + (manifestBytes != null ? manifestBytes.length : 0)
                 <= inline.maxUpdateSize
             && !restatesAManifest(null, null, metadata, true, all)) {
           if (manifestBytes != null) {
+            byte[] sent = manifestBytes;
             return mut -> mut.createTableInlineWithManifests(
-                    tableId, metadataBytes, inline.codec.tag(), manifestBytes)
+                    tableId, metadataBytes, inline.codec.tag(), sent)
                 .evictable(tableId, eviction(true, metadata));
           }
           return mut -> mut.createTableInline(tableId, metadataBytes, inline.codec.tag())
@@ -1889,6 +2156,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     private boolean stageOn(
         CatalogMutation mut, TableMetadata base, TableMetadata metadata, boolean orFile) {
+      writeManifestsOfRemovedSchemas(base, metadata);
+      writeManifestsOfListFiles(SnapshotChange.of(base, metadata));
       if (inline.metadata) {
         CatalogState proto = mut.base().state();
         Integer tblId = proto.tableId(tableId);
@@ -1921,6 +2190,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             }
             byte[] deltaBytes =
                 InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
+            while (deltaBytes.length > inline.maxUpdateSize && dropLargestContent(delta)) {
+              deltaBytes = InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
+            }
             if (deltaBytes.length <= inline.maxUpdateSize) {
               List<SnapshotPages.BroughtBack> back = broughtBack(proto, tblId, metadata);
               if (restatesThePool(proto, tblId, back)) {
@@ -1972,6 +2244,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             manifests == null
                 ? null
                 : InlineDeltaCodec.encodeDelta(manifests, metadata.lastUpdatedMillis());
+        while (manifestBytes != null
+            && fullBytes.length + manifestBytes.length > inline.maxUpdateSize
+            && dropLargestContent(manifests)) {
+          manifestBytes = InlineDeltaCodec.encodeDelta(manifests, metadata.lastUpdatedMillis());
+        }
         if (fullBytes.length + (manifestBytes != null ? manifestBytes.length : 0)
             <= inline.maxUpdateSize) {
           List<SnapshotPages.BroughtBack> back =
@@ -2343,7 +2620,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         List<Integer> positions = new java.util.ArrayList<>();
         for (int i = 0; i < manifests.size(); i++) {
           if (!inOrder || !keptPaths.contains(manifests.get(i).path())) {
-            added.add(manifests.get(i));
+            added.add(inlined(manifests.get(i), metadata));
             positions.add(i);
           }
         }
@@ -2589,12 +2866,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       Map<Long, SnapshotPages.SealedBlock> sealed = state.sealedBlocks(tblId);
       String prefix = state.allManifestPrefixes().getOrDefault(tblId, "");
       org.intentlog.PageStore store = sealed.isEmpty() ? null : log.pages();
-      // A copy for a worker ships the inline snapshots and where the pages are, if they are files
+      // A copy for a worker ships the inline snapshots and where the pages are, if they are files,
+      // with the table's FileIO, which serves what the pages hold
       FileIO pagesIO = tableIO.delegate();
+      InlineMetadataFileIO shippedIO = tableIO;
       java.util.function.Supplier<org.apache.iceberg.util.SerializableSupplier<List<Snapshot>>>
           shipped = sealed.isEmpty() ? null
               : () -> PagedSnapshots.of(fields.uuid, tblId, prefix, List.copyOf(snapshots), lists,
-                  pool, sealed, store, pagesIO);
+                  pool, sealed, store, shippedIO);
       LazySnapshots all = new LazySnapshots(
           allSnapshots(log, tableId, pagesIO, inline, made, tblId, state.tableVersion(tblId),
               snapshots, listed, lists, pool, lazy, sealed, store, prefix),
@@ -2817,6 +3096,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     static final long SNAPSHOT_BYTES = 3072;
     /** The estimate of an entry of a decoded manifest list. */
     static final long LIST_ENTRY_BYTES = 8;
+    /** How many manifests' content left pools lately a catalog keeps. */
+    static final int RETIRED_CONTENT = 4096;
 
     private final Map<Integer, TableSnapshots> tables =
         new java.util.concurrent.ConcurrentHashMap<>();
@@ -2846,6 +3127,32 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     DecodedResidency residency() {
       return residency;
     }
+
+    // The content of the manifests the pages read so far hold (INLINE_MANIFESTS.md MD6), by
+    // table and path: every FileIO of the table serves it, as a load of a version shares the
+    // snapshots an earlier load of it made from the pages, and ships it with a copy for a worker,
+    // whose loaded snapshots hold copies of the entries without it. A manifest's content never
+    // changes
+    private final Map<Integer, Map<String, InlineMetadataFileIO.Held>> pagedContent =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** What the pages of table {@code tblId} read so far hold, by path. */
+    Map<String, InlineMetadataFileIO.Held> pagedContent(int tblId) {
+      return pagedContent.computeIfAbsent(
+          tblId, id -> new java.util.concurrent.ConcurrentHashMap<>());
+    }
+
+    // The content of the manifests a table's pool dropped lately, by path, the most recently
+    // dropped up to a bound: a commit's cleanup reads the manifests it dropped (an expiry's, the
+    // files of the snapshots it removed) after the loads of what it committed
+    final Map<String, InlineMetadataFileIO.Held> retiredContent =
+        java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(16, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(
+              Map.Entry<String, InlineMetadataFileIO.Held> eldest) {
+            return size() > RETIRED_CONTENT;
+          }
+        });
 
     /**
      * Forgets what it keeps of each table that {@code state}, the newest state its catalog has
@@ -2951,6 +3258,15 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
         if (page == null) {
           page = SnapshotPages.read(store, tblId, block, prefix);
+          Map<String, InlineMetadataFileIO.Held> paged = pagedContent(tblId);
+          for (List<ManifestFile> list : page.lists.values()) {
+            for (ManifestFile manifest : list) {
+              InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
+              if (content != null) {
+                paged.putIfAbsent(manifest.path(), content);
+              }
+            }
+          }
           synchronized (held) {
             held.pages.put(name, page);
           }
@@ -3229,7 +3545,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     final Replica<CatalogState> current = log.read();
     final CatalogMutation newCatalog = mutation(current);
     // The tables dropped with purge, each with the version it drops and its history (Bug 96)
-    Map<TableIdentifier, TableMetadata> purged = new HashMap<>();
+    Map<TableIdentifier, Purged> purged = new HashMap<>();
     // The pointer views dropped, whose metadata files go once the drop lands (VIEWS.md V9)
     Map<TableIdentifier, ViewMetadata> droppedViews = new HashMap<>();
     try {
@@ -3270,7 +3586,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       CatalogCommit commit,
       Replica<CatalogState> current,
       CatalogMutation newCatalog,
-      Map<TableIdentifier, TableMetadata> purged,
+      Map<TableIdentifier, Purged> purged,
       Map<TableIdentifier, ViewMetadata> droppedViews) {
     boolean witness = LogCatalogProperties.txnReadWitness(catalogProperties);
 
@@ -3328,7 +3644,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (change.dropped()) {
         newCatalog.dropTable(tableId);
         if (change.purge()) {
-          purged.put(tableId, purgedVersion(tableId, ops::current));
+          purged.put(tableId, purgedVersion(tableId, () -> ops));
         } else {
           keeping.add(tableId);
         }

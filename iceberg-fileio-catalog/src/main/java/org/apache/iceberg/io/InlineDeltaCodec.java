@@ -481,7 +481,8 @@ public class InlineDeltaCodec {
             ? java.nio.ByteBuffer.allocate(manifest.keyMetadata().remaining())
                 .put(manifest.keyMetadata().duplicate()).array()
             : null,
-        firstRowId);
+        firstRowId,
+        InlineManifests.contentOf(manifest));
   }
 
   /**

@@ -3403,8 +3403,9 @@ public class TestCatalogRegressions {
       catalog(io, expiring).loadTable(mixed).expireSnapshots().expireSnapshotId(first).commit();
 
       Table reloaded = ml.loadTable(mixed);
+      // through the table's FileIO, which serves a manifest whose content the catalog holds
       for (org.apache.iceberg.ManifestFile m : reloaded.currentSnapshot().allManifests(io)) {
-        assertThat(io.newInputFile(m.path()).exists()).as(m.path()).isTrue();
+        assertThat(reloaded.io().newInputFile(m).exists()).as(m.path()).isTrue();
       }
       assertThat(dataFiles(reloaded))
           .containsExactly("mem:///data/a.parquet", "mem:///data/b.parquet");
@@ -3591,7 +3592,8 @@ public class TestCatalogRegressions {
       if (!metadata.metadataFileLocation().startsWith("inline://")) {
         files.add(metadata.metadataFileLocation());
       }
-      assertThat(files).isNotEmpty().allMatch(f -> io.newInputFile(f).exists());
+      // through the table's FileIO, which serves a manifest whose content the catalog holds
+      assertThat(files).isNotEmpty().allMatch(f -> loaded.io().newInputFile(f).exists());
 
       assertThat(catalog.dropTable(mixed, true)).isTrue();
 
@@ -6315,6 +6317,28 @@ public class TestCatalogRegressions {
       LogCatalogProperties.SNAPSHOT_BLOCK, "2", LogCatalogProperties.SNAPSHOT_WINDOW, "1");
 
   /**
+   * The manifests of {@code table} whose content {@code catalog} holds (docs/INLINE_MANIFESTS.md):
+   * not files, until a write of the table to a metadata file writes them. Their names are their
+   * own, which every writer exporting them shares, so a failed attempt leaves them, as pages.
+   */
+  private static Set<String> without(Set<String> files, Set<String> held) {
+    Set<String> rest = new HashSet<>(files);
+    rest.removeAll(held);
+    return rest;
+  }
+
+  private static Set<String> heldManifests(LogCatalog catalog, TableIdentifier table) {
+    CatalogState state = catalog.log().read().state();
+    Set<String> held = new HashSet<>();
+    for (ManifestFile manifest : state.manifestPool(state.tableId(table)).values()) {
+      if (InlineManifests.contentOf(manifest) != null) {
+        held.add(manifest.path());
+      }
+    }
+    return held;
+  }
+
+  /**
    * Bug 93 (dropped table's history not found): a load holds an inline table's snapshots lazily,
    * those of its sealed blocks in pages, and once the table is dropped a compaction collects them
    * (SNAPSHOT_PAGING.md, "Page GC"). A handle loaded before the drop that then read its history
@@ -6364,7 +6388,11 @@ public class TestCatalogRegressions {
     @EnumSource(names = {"MEMLOG_TM", "MEMLOG_ML"})
     void deletesTheFilesOfItsSealedSnapshots(LocalCatalogMode mode) throws IOException {
       InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
-      LogCatalog catalog = mode.catalog(io, "mem:///warehouse", "c", PAGED);
+      // the lists' and manifests' files, which inline manifests would not have: a purge of those
+      // is TestInlineManifestContent's
+      Map<String, String> asFiles = new HashMap<>(PAGED);
+      asFiles.put(LogCatalog.INLINE_MANIFEST_CONTENT, "false");
+      LogCatalog catalog = mode.catalog(io, "mem:///warehouse", "c", asFiles);
       int tblId = pagedTable(catalog, t);
       Set<String> files = new HashSet<>();
       for (org.apache.iceberg.Snapshot snapshot : catalog.loadTable(t).snapshots()) {
@@ -6381,8 +6409,8 @@ public class TestCatalogRegressions {
 
       // A writer that has not read the table's history drops it, and another compacts just after
       // the drop lands, before the purge reads the history
-      LogCatalog dropping = mode.catalog(io, "mem:///warehouse", "c", PAGED);
-      LogCatalog other = mode.catalog(io, "mem:///warehouse", "c", PAGED);
+      LogCatalog dropping = mode.catalog(io, "mem:///warehouse", "c", asFiles);
+      LogCatalog other = mode.catalog(io, "mem:///warehouse", "c", asFiles);
       org.intentlog.memory.InMemorySharedLog log =
           LocalCatalogMode.sharedLog(io, "mem:///warehouse/catalog-c");
       boolean[] compacted = {false};
@@ -6848,6 +6876,9 @@ public class TestCatalogRegressions {
       catalog.createTable(u, intSchema);
       Set<String> before = metadataDirectory(io, table.location());
       Set<String> beforeU = metadataDirectory(io, catalog.loadTable(u).location());
+      // the drop writes the manifests whose content the catalog held to their files too, which
+      // stay (heldManifests)
+      Set<String> held = heldManifests(catalog, mixed);
       LocalCatalogMode.sharedLog(io, CATALOG).limitRecordBytes(64);
 
       CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
@@ -6856,8 +6887,9 @@ public class TestCatalogRegressions {
       assertThatThrownBy(txn::commitTransaction).isInstanceOf(RecordTooLargeException.class);
 
       assertThat(catalog.tableExists(mixed)).isTrue();
-      assertThat(metadataDirectory(io, table.location())).as("what the drop wrote, deleted")
-          .isEqualTo(before);
+      Set<String> left = new HashSet<>(metadataDirectory(io, table.location()));
+      left.removeAll(held);
+      assertThat(left).as("what the drop wrote, deleted").isEqualTo(before);
       assertThat(metadataDirectory(io, catalog.loadTable(u).location()))
           .as("what the eviction of u's update wrote, deleted")
           .isEqualTo(beforeU);
@@ -7128,7 +7160,12 @@ public class TestCatalogRegressions {
       staged.newFastAppend().appendFile(dataFile("a")).commit();
       ((org.apache.iceberg.catalog.SupportsNamespaces) txn.asCatalog())
           .setProperties(mixedNs, Map.of("k", bigValue(2 * BLOCK)));
-      Set<String> before = metadataDirectory(io, table.location());
+      Set<String> before = new HashSet<>(metadataDirectory(io, table.location()));
+      // the append's manifest, which its producer wrote: a file, or held until the commit, when
+      // the eviction writes it to its file, the producer's still
+      if (catalog.inlineManifestBuffers() != null) {
+        before.addAll(catalog.inlineManifestBuffers().paths());
+      }
 
       assertThatThrownBy(txn::commitTransaction).isInstanceOf(RecordTooLargeException.class);
 
@@ -7297,13 +7334,14 @@ public class TestCatalogRegressions {
       catalog.createNamespace(mixedNs);
       String location = threeAppends(catalog, mixed).location();
       Set<String> before = metadataDirectory(io, location);
+      Set<String> held = heldManifests(catalog, mixed);
       io.allowed.set(allowed);
 
       assertThatThrownBy(() -> catalog.dropTable(mixed, false))
           .hasStackTraceContaining("Write refused");
 
       assertThat(catalog.tableExists(mixed)).isTrue();
-      assertThat(metadataDirectory(io, location)).isEqualTo(before);
+      assertThat(without(metadataDirectory(io, location), held)).isEqualTo(before);
     }
 
     @Test
@@ -7315,6 +7353,8 @@ public class TestCatalogRegressions {
       String uLocation = threeAppends(catalog, u).location();
       Set<String> before = new HashSet<>(metadataDirectory(io, t));
       before.addAll(metadataDirectory(io, uLocation));
+      Set<String> held = new HashSet<>(heldManifests(catalog, mixed));
+      held.addAll(heldManifests(catalog, u));
       // The first table's three lists and metadata file are written; the other's are refused
       io.allowed.set(4);
 
@@ -7327,7 +7367,7 @@ public class TestCatalogRegressions {
       assertThat(catalog.tableExists(u)).isTrue();
       Set<String> after = new HashSet<>(metadataDirectory(io, t));
       after.addAll(metadataDirectory(io, uLocation));
-      assertThat(after).isEqualTo(before);
+      assertThat(without(after, held)).isEqualTo(before);
     }
   }
 
@@ -7351,12 +7391,14 @@ public class TestCatalogRegressions {
       catalog.createNamespace(mixedNs);
       String location = threeAppends(catalog, mixed).location();
       Set<String> before = metadataDirectory(io, location);
+      Set<String> held = heldManifests(catalog, mixed);
       io.allowed.set(mode.inlineML ? 1 : 0); // a list file and no more, or no metadata file
 
       assertThat(catalog.dropTable(mixed, false)).isTrue();
 
       assertThat(catalog.tableExists(mixed)).isFalse();
-      assertThat(metadataDirectory(io, location)).as("the table's files, as they were")
+      assertThat(without(metadataDirectory(io, location), held))
+          .as("the table's files, as they were")
           .isEqualTo(before);
     }
 
@@ -8523,6 +8565,8 @@ public class TestCatalogRegressions {
       LogCatalog catalog = small(io, LocalCatalogMode.APPEND_ML);
       Table table = tenAppends(catalog);
       Set<String> before = metadataDirectory(io, table.location());
+      // an eviction writes the manifests whose content the catalog held to their files too
+      Set<String> held = heldManifests(catalog, mixed);
 
       // The eviction lands, but its writer cannot read the catalog back to learn so
       boolean[] landed = {false};
@@ -8547,7 +8591,7 @@ public class TestCatalogRegressions {
       assertThat(read.properties()).containsKey("k");
       manifestLists(io, read);
       assertThat(metadataDirectory(io, table.location())).as("ten lists and a metadata file")
-          .containsAll(before).hasSize(before.size() + 11);
+          .containsAll(before).containsAll(held).hasSize(before.size() + 11 + held.size());
       assertThat(unnamed(io, read)).isEmpty();
     }
 

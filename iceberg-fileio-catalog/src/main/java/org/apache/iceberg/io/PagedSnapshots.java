@@ -115,14 +115,15 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
   }
 
   private List<Snapshot> make() {
-    List<Snapshot> every = new ArrayList<>(
-        SnapshotPages.decode(
-                SnapshotPages.pageName(tableId, 0, -1L, SnapshotPages.digest(inline)), tableId,
-                -1L, inline, prefix)
-            .loaded());
+    SnapshotPages.Page inlined = SnapshotPages.decode(
+        SnapshotPages.pageName(tableId, 0, -1L, SnapshotPages.digest(inline)), tableId, -1L,
+        inline, prefix);
+    serve(inlined);
+    List<Snapshot> every = new ArrayList<>(inlined.loaded());
     for (int i = 0; i < blocks.length; i++) {
       byte[] bytes = pending[i] != null ? pending[i] : read(locations[i]);
       SnapshotPages.Page page = SnapshotPages.decode(names[i], tableId, blocks[i], bytes, prefix);
+      serve(page);
       for (Snapshot snapshot : page.loaded()) {
         if (Arrays.binarySearch(liveIds[i], snapshot.snapshotId()) >= 0) {
           every.add(snapshot);
@@ -131,6 +132,19 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
     }
     every.sort(Comparator.comparingLong(Snapshot::sequenceNumber));
     return List.copyOf(every);
+  }
+
+  /**
+   * Has the table's FileIO serve the content of the manifests {@code page} holds: the snapshots
+   * it makes hold copies of its entries without it (INLINE_MANIFESTS.md MD6). The FileIO is the
+   * table's own where it was shipped with the table, which one serialization of both keeps.
+   */
+  private void serve(SnapshotPages.Page page) {
+    if (io instanceof InlineMetadataFileIO) {
+      for (List<ManifestFile> list : page.lists.values()) {
+        ((InlineMetadataFileIO) io).servePaged(list);
+      }
+    }
   }
 
   /** A page's bytes; a page that does not exist fails the read, never reads as empty. */

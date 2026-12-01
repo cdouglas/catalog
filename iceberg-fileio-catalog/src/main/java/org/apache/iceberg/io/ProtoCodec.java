@@ -194,6 +194,13 @@ public class ProtoCodec {
   private static final int MF_NO_ADDED_SNAPSHOT_ID = 18; // where an absent id is implied
   private static final int MF_MANIFEST_UUID = 19; // with the number: the name, under the prefix
   private static final int MF_MANIFEST_NUMBER = 20;
+  private static final int MF_INLINE_MANIFEST = 21; // its content, where the catalog holds it
+
+  // InlineManifest field numbers
+  private static final int IM_FORMAT_VERSION = 1;
+  private static final int IM_SCHEMA_ID = 2;
+  private static final int IM_AVRO_CODEC = 3;
+  private static final int IM_BODY = 4;
 
   // PartitionFieldSummaryEntry field numbers
   private static final int PFS_CONTAINS_NULL = 1;
@@ -2528,8 +2535,53 @@ public class ProtoCodec {
     if (manifest.firstRowId() != null) {
       writeVarint64(out, MF_FIRST_ROW_ID, manifest.firstRowId());
     }
+    InlineManifests.Content content = InlineManifests.contentOf(manifest);
+    if (content != null) {
+      writeLengthDelimited(out, MF_INLINE_MANIFEST, encodeInlineManifest(content));
+    }
 
     return out.toByteArray();
+  }
+
+  private static byte[] encodeInlineManifest(InlineManifests.Content content) throws IOException {
+    ByteArrayOutputStream out = new BytesOut();
+    writeVarint(out, IM_FORMAT_VERSION, content.formatVersion());
+    writeVarint(out, IM_SCHEMA_ID, content.schemaId());
+    if (!InlineManifests.DEFLATE.equals(content.codec())) {
+      writeString(out, IM_AVRO_CODEC, content.codec());
+    }
+    writeBytes(out, IM_BODY, content.body());
+    return out.toByteArray();
+  }
+
+  private static InlineManifests.Content decodeInlineManifest(byte[] bytes) throws IOException {
+    ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+    int formatVersion = 0;
+    int schemaId = 0;
+    String codec = InlineManifests.DEFLATE;
+    byte[] body = null;
+    while (in.available() > 0) {
+      int tag = readVarint(in);
+      switch (tag >>> 3) {
+        case IM_FORMAT_VERSION:
+          formatVersion = readVarint(in);
+          break;
+        case IM_SCHEMA_ID:
+          schemaId = readVarint(in);
+          break;
+        case IM_AVRO_CODEC:
+          codec = readString(in);
+          break;
+        case IM_BODY:
+          body = readLengthDelimitedBytes(in);
+          break;
+        default:
+          skipField(in, tag & 0x7);
+      }
+    }
+    Preconditions.checkState(
+        body != null && formatVersion > 0, "Malformed InlineManifest: no body or format version");
+    return new InlineManifests.Content(formatVersion, schemaId, codec, body);
   }
 
   /**
@@ -2569,6 +2621,7 @@ public class ProtoCodec {
     byte[] keyMetadata = null;
     Long firstRowId = null;
     boolean noPartitions = false;
+    InlineManifests.Content inlineContent = null;
 
     while (in.available() > 0) {
       int tag = readVarint(in);
@@ -2637,6 +2690,9 @@ public class ProtoCodec {
             snapshotId = null;
           }
           break;
+        case MF_INLINE_MANIFEST:
+          inlineContent = decodeInlineManifest(readLengthDelimitedBytes(in));
+          break;
         default:
           skipField(in, wireType);
       }
@@ -2657,7 +2713,7 @@ public class ProtoCodec {
         path, length, specId, content, seqNum, minSeqNum, snapshotId,
         addedFiles, existingFiles, deletedFiles, addedRows, existingRows, deletedRows,
         noPartitions ? null : ImmutableList.copyOf(partitions),
-        keyMetadata, firstRowId, relative);
+        keyMetadata, firstRowId, relative, inlineContent);
   }
 
   private static byte[] encodePartitionFieldSummary(PartitionFieldSummary pfs) throws IOException {
@@ -2743,6 +2799,8 @@ public class ProtoCodec {
     private final List<PartitionFieldSummary> partitions;
     private final ByteBuffer keyMetadata;
     private final Long firstRowId;
+    // The manifest's content, where the catalog holds it (InlineManifests); null for a file
+    private final InlineManifests.Content inlineContent;
 
     DecodedManifestFile(
         String path, long length, int specId, int content,
@@ -2752,7 +2810,20 @@ public class ProtoCodec {
         List<PartitionFieldSummary> partitions, byte[] keyMetadata, Long firstRowId) {
       this(path, length, specId, content, sequenceNumber, minSequenceNumber, snapshotId,
           addedFilesCount, existingFilesCount, deletedFilesCount, addedRowsCount,
-          existingRowsCount, deletedRowsCount, partitions, keyMetadata, firstRowId, false);
+          existingRowsCount, deletedRowsCount, partitions, keyMetadata, firstRowId, false, null);
+    }
+
+    DecodedManifestFile(
+        String path, long length, int specId, int content,
+        long sequenceNumber, long minSequenceNumber, Long snapshotId,
+        int addedFilesCount, int existingFilesCount, int deletedFilesCount,
+        long addedRowsCount, long existingRowsCount, long deletedRowsCount,
+        List<PartitionFieldSummary> partitions, byte[] keyMetadata, Long firstRowId,
+        InlineManifests.Content inlineContent) {
+      this(path, length, specId, content, sequenceNumber, minSequenceNumber, snapshotId,
+          addedFilesCount, existingFilesCount, deletedFilesCount, addedRowsCount,
+          existingRowsCount, deletedRowsCount, partitions, keyMetadata, firstRowId, false,
+          inlineContent);
     }
 
     private DecodedManifestFile(
@@ -2761,8 +2832,9 @@ public class ProtoCodec {
         int addedFilesCount, int existingFilesCount, int deletedFilesCount,
         long addedRowsCount, long existingRowsCount, long deletedRowsCount,
         List<PartitionFieldSummary> partitions, byte[] keyMetadata, Long firstRowId,
-        boolean relative) {
+        boolean relative, InlineManifests.Content inlineContent) {
       this.relative = relative;
+      this.inlineContent = inlineContent;
       this.path = path;
       this.length = length;
       this.specId = specId;
@@ -2783,6 +2855,9 @@ public class ProtoCodec {
 
     /** Whether {@link #path} is a name under its table's manifest prefix, still to resolve. */
     boolean relative() { return relative; }
+
+    /** The manifest's content, where the catalog holds it; null if it is a file. */
+    InlineManifests.Content inlineContent() { return inlineContent; }
 
     @Override public String path() { return path; }
     @Override public long length() { return length; }

@@ -260,6 +260,16 @@ enum LocalCatalogMode {
     return paged;
   }
 
+  /**
+   * Whether every catalog of an inline-ML mode inlines manifests' content
+   * (docs/INLINE_MANIFESTS.md), {@code fileio.catalog.test.manifest.content}, with bodies up to
+   * {@code fileio.catalog.test.manifest.content.max.bytes} (unset: the catalog's default).
+   */
+  static final boolean MANIFEST_CONTENT = Boolean.getBoolean("fileio.catalog.test.manifest.content");
+
+  static final Integer MANIFEST_CONTENT_MAX_BYTES =
+      Integer.getInteger("fileio.catalog.test.manifest.content.max.bytes");
+
   /** This mode's table metadata storage, on a shared log. */
   LocalCatalogMode onSharedLog() {
     return inlineML ? MEMLOG_ML : inlineTM ? MEMLOG_TM : MEMLOG;
@@ -356,6 +366,16 @@ enum LocalCatalogMode {
       properties.put(LogCatalogProperties.LOG_CHECKPOINT_RECORDS, String.valueOf(maxAppendCount));
     }
     properties.putAll(extra);
+    // where the catalog inlines manifest lists, as the mode and the test's properties have it
+    if (MANIFEST_CONTENT
+        && Boolean.parseBoolean(properties.get("fileio.catalog.inline.manifests"))
+        && !extra.containsKey(LogCatalog.INLINE_MANIFEST_CONTENT)) {
+      properties.put(LogCatalog.INLINE_MANIFEST_CONTENT, "true");
+      if (MANIFEST_CONTENT_MAX_BYTES != null) {
+        properties.put(
+            LogCatalog.INLINE_MANIFEST_CONTENT_MAX_BYTES, String.valueOf(MANIFEST_CONTENT_MAX_BYTES));
+      }
+    }
     return properties;
   }
 

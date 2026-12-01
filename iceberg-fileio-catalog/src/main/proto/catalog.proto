@@ -983,6 +983,22 @@ message ManifestFileEntry {
   // Present whenever the manifest has one, 0 included (a v3 table's first data
   // manifest); absent for a manifest whose rows have no ids yet.
   int64  first_row_id           = 16;
+  // The manifest's content, where the catalog holds it instead of a file at
+  // its path (docs/INLINE_MANIFESTS.md). Absent: the manifest is a file.
+  InlineManifest inline_manifest = 21;
+}
+
+// A manifest's content: the body of the Avro file its writer wrote, verbatim
+// (its blocks, compressed by the writer's codec, each ending in the file's
+// sync marker). The file's header is Iceberg's manifest writer's for the
+// format version, the entry's content and spec, bound to the schema named
+// here, with this codec and the body's last sync marker: the manifest
+// regenerates byte for byte.
+message InlineManifest {
+  uint32 format_version = 1;
+  int32  schema_id      = 2;   // present, 0 included
+  string avro_codec     = 3;   // absent: deflate
+  bytes  body           = 4;
 }
 
 message PartitionFieldSummaryEntry {

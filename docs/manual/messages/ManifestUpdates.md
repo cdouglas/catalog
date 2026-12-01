@@ -70,6 +70,7 @@ new snapshot. Writers always set `position`.
 |  17 | `no_partitions`        | bool                                | True when the manifest has no partition summaries (null, as in a v1 manifest); absent for a list, which may be empty (an unpartitioned spec). |
 |  15 | `key_metadata`         | bytes                               |                                                                                                                                               |
 |  16 | `first_row_id`         | int64                               | Present whenever the manifest has one, 0 included (a v3 table's first data manifest); absent for a manifest whose rows have no ids yet.       |
+|  21 | `inline_manifest`      | InlineManifest                      | The manifest's content, where the catalog holds it instead of a file at its path (docs/INLINE_MANIFESTS.md). Absent: the manifest is a file.  |
 
 <!-- end generated -->
 
@@ -84,6 +85,17 @@ new snapshot. Writers always set `position`.
 
 <!-- end generated -->
 
+<!-- generated: fields InlineManifest -->
+
+|   # | Field            | Type   | catalog.proto says  |
+| --: | ---------------- | ------ | ------------------- |
+|   1 | `format_version` | uint32 |                     |
+|   2 | `schema_id`      | int32  | present, 0 included |
+|   3 | `avro_codec`     | string | absent: deflate     |
+|   4 | `body`           | bytes  |                     |
+
+<!-- end generated -->
+
 `ProtoCodec` writes a manifest Iceberg's `SnapshotProducer` named under the table's manifest
 prefix as its commit's UUID and its number (`<prefix><uuid>-m<number>.avro`), anything else as
 its path whole; then its length, and the rest when they are not 0 or absent: the spec id, the
@@ -91,7 +103,10 @@ content, the sequence numbers, the counts. `added_snapshot_id` is left out when 
 update's snapshot, and `no_added_snapshot_id` says the manifest has none. The partition
 summaries are written for every field, and `no_partitions` marks a manifest with none at all (a
 v1 manifest's), which an empty list (an unpartitioned spec's) is not. `first_row_id` is present
-whenever the manifest has one, 0 included.
+whenever the manifest has one, 0 included. `inline_manifest` is present only where the writer
+holds the manifest in the catalog rather than in a file (`fileio.catalog.inline.manifest.content`,
+off by default): the body of the Avro file its writer wrote, from which a read regenerates that
+file byte for byte ([INLINE_MANIFESTS.md][INLINE_MANIFESTS]).
 
 ### Apply
 
@@ -212,6 +227,7 @@ its list on the new parent's.
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
 [SPEC_ML]: ../../SPEC_ML.md
+[INLINE_MANIFESTS]: ../../INLINE_MANIFESTS.md
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java
 [InlineDeltaCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/InlineDeltaCodec.java
 [NativeDelta]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/NativeDelta.java

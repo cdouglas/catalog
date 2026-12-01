@@ -4607,13 +4607,14 @@ class TestCatalogFaultProperties {
      * The data or delete files {@code manifest} reaches (its entries but those it deletes), read
      * once: a manifest never changes.
      */
-    private List<String> liveFiles(ManifestFile manifest, Map<Integer, PartitionSpec> specs) {
+    private List<String> liveFiles(
+        ManifestFile manifest, Map<Integer, PartitionSpec> specs, FileIO tableIO) {
       return manifestFiles.computeIfAbsent(manifest.path(), path -> {
         List<String> files = new ArrayList<>();
         try (CloseableIterable<? extends org.apache.iceberg.ContentFile<?>> entries =
             manifest.content() == org.apache.iceberg.ManifestContent.DATA
-                ? org.apache.iceberg.ManifestFiles.read(manifest, io, specs)
-                : org.apache.iceberg.ManifestFiles.readDeleteManifest(manifest, io, specs)) {
+                ? org.apache.iceberg.ManifestFiles.read(manifest, tableIO, specs)
+                : org.apache.iceberg.ManifestFiles.readDeleteManifest(manifest, tableIO, specs)) {
           entries.forEach(file -> files.add(file.location()));
         } catch (java.io.IOException e) {
           throw new java.io.UncheckedIOException(e);
@@ -4717,12 +4718,14 @@ class TestCatalogFaultProperties {
                 "%s: snapshot %d names schema %d, which the table does not have",
                 id, snapshot.snapshotId(), snapshot.schemaId());
             for (ManifestFile manifest : snapshot.allManifests(io)) {
-              check(io.newInputFile(manifest.path()).exists(),
+              // through the table's FileIO, which serves a manifest whose content the catalog
+              // holds (INLINE_MANIFESTS.md MI2)
+              check(table.io().newInputFile(manifest).exists(),
                   "%s: snapshot %d references missing manifest %s",
                   id, snapshot.snapshotId(), manifest.path());
               // and every data and delete file it reaches (A7: an expiry's or a purge's cleanup
               // must spare the files a snapshot still reaches)
-              for (String reached : liveFiles(manifest, metadata.specsById())) {
+              for (String reached : liveFiles(manifest, metadata.specsById(), table.io())) {
                 check(io.newInputFile(reached).exists(),
                     "%s: snapshot %d reaches %s through manifest %s, but the file is gone", id,
                     snapshot.snapshotId(), reached, manifest.path());
@@ -4768,7 +4771,7 @@ class TestCatalogFaultProperties {
               check(m.firstRowId() == null, "%s: delete manifest %s has first row id %s",
                   id, m.path(), m.firstRowId());
               try (org.apache.iceberg.ManifestReader<org.apache.iceberg.DeleteFile> reader =
-                  org.apache.iceberg.ManifestFiles.readDeleteManifest(m, io, table.specs())) {
+                  org.apache.iceberg.ManifestFiles.readDeleteManifest(m, table.io(), table.specs())) {
                 for (org.apache.iceberg.DeleteFile f : reader) {
                   state.deletes.put(f.location(),
                       f.referencedDataFile() == null ? "" : f.referencedDataFile());
