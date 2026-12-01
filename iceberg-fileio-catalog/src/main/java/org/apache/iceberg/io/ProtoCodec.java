@@ -3426,15 +3426,15 @@ public class ProtoCodec {
     }
   }
 
-  /**
-   * Updates an inline table's metadata, by a delta (structured changes, {@code deltaBytes}) or
-   * full metadata ({@code fullMetadata}): exactly one is non-null, or the update does not apply
-   * ({@code update: no payload}). An update that moves the table to a metadata file (an eviction)
-   * is an {@link UpdateTableLocationAction}.
-   */
   /** Why a table update that would change a pooled manifest's entry does not apply. */
   static final String POOL_RESTATED = "pool: restates a pooled manifest";
 
+  /**
+   * Updates an inline table's metadata, by a delta (structured changes, {@code deltaBytes}) or
+   * full metadata ({@code fullMetadata}): exactly one is non-null, and an update with neither fails
+   * the read. An update that moves the table to a metadata file (an eviction) is an {@link
+   * UpdateTableLocationAction}.
+   */
   public static class UpdateTableInlineAction implements Action {
     final int id;
     final int version;
@@ -3590,8 +3590,8 @@ public class ProtoCodec {
       // The table's version must be the one the update read, unless the catalog's conflict
       // encoding admits a delta on a version that changed since, finalized where it lands; and
       // its manifest updates must leave every pooled entry as it is.
-      return (deltaBytes != null || fullMetadata != null)
-          && ConflictEncodings.admits(table(), builder) && !restatesPooledManifest(builder)
+      checkPayload();
+      return ConflictEncodings.admits(table(), builder) && !restatesPooledManifest(builder)
           && !headOnlyOnAPointerTable(builder) && sealed(builder) == null;
     }
 
@@ -3647,6 +3647,20 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks that the update carries a delta or full metadata. No writer sends neither, and a newer
+     * writer's payload in a field this reader does not know would decode as neither, where a reader
+     * knowing the field would apply it (Bug 147 (empty update rejected)).
+     *
+     * @throws UndefinedValueException for an update with neither
+     */
+    private void checkPayload() {
+      if (deltaBytes == null && fullMetadata == null) {
+        throw new UndefinedValueException(
+            "update: table " + id + " with no payload this reader knows");
+      }
+    }
+
+    /**
      * Whether this is a head-only full update ({@link #headOnly}) of a table that is not inline,
      * which holds no snapshots to keep: it does not apply. Writers send one only for an inline
      * table, at the version they read, where it lands (a full update is pinned).
@@ -3664,9 +3678,7 @@ public class ProtoCodec {
      */
     @Override
     public String explain(CatalogState.Builder builder) {
-      if (deltaBytes == null && fullMetadata == null) {
-        return "update: no payload";
-      }
+      checkPayload();
       String needed = sealedSnapshotNeeded(builder);
       if (needed != null) {
         return needed;

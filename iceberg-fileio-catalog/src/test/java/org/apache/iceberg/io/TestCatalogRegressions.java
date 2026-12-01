@@ -9790,4 +9790,37 @@ public class TestCatalogRegressions {
           .hasStackTraceContaining("which a view does not take");
     }
   }
+
+  /**
+   * Bug 147 (empty update rejected): an UpdateTableInline with neither a delta nor full metadata
+   * was rejected as {@code update: no payload}. No writer sends one, and a newer writer's payload
+   * in a field this reader does not know decodes as none, which a reader knowing the field would
+   * apply. Replay now fails the read on it, naming the record. Found reviewing the manual's record
+   * pages.
+   */
+  @Nested
+  class AnUpdateWithNoPayload {
+    // db (namespace 1) at version 2, holding inline table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .inlineTbl(1, 1, "t", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/t"),
+            CatalogTestSupport.inlineTableCodec(), "s3://bucket/db/t/metadata/")
+        .build();
+
+    @Test
+    void none() {
+      unreadable(file, intentionOf(new ProtoCodec.UpdateTableInlineAction(1, 3, null, null,
+          InlineMetadataCodecs.TAG_JSON_GZIP)));
+    }
+
+    @Test
+    void aPayloadInAFieldTheReaderDoesNotKnow() throws java.io.IOException {
+      // an UpdateTableInline of table 1 at version 3, its payload in field 99
+      ByteArrayOutputStream body = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeVarint(body, 1, 1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 2, 3);
+      org.intentlog.wire.ProtoWire.writeBytes(body, 99, new byte[] {0x0a, 0x00});
+      unreadable(file, intentionOf(9, body.toByteArray()));
+    }
+  }
 }

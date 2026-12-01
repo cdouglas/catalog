@@ -1435,20 +1435,19 @@ public class TestProtoActions {
     }
 
     @Test
-    void updateInlineTableWithNoPayloadDoesNotApply() {
+    void updateInlineTableWithNoPayloadFailsTheRead() {
       byte[] file = catalog()
           .ns(1, 0, "db", 1)
           .inlineTbl(1, 1, "tbl", 1, SAMPLE_INLINE_METADATA, SAMPLE_MANIFEST_PREFIX)
           .build();
       ProtoCodec.UpdateTableInlineAction empty =
           new ProtoCodec.UpdateTableInlineAction(1, 1, null, null, (byte) 0);
-      ProtoCodec.Transaction t = txn(empty);
-      Replica<CatalogState> result = apply(file, t);
+      CatalogState.Builder state = apply(file).state().toBuilder();
 
-      assertThat(result.committed().contains(t.id())).isFalse();
-      assertThat(empty.explain(result.state().toBuilder())).isEqualTo("update: no payload");
-      TableIdentifier tbl = TableIdentifier.of(Namespace.of("db"), "tbl");
-      assertThat(result.state().tableVersion(result.state().tableId(tbl))).isEqualTo(1);
+      assertThatThrownBy(() -> empty.explain(state))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+      assertThatThrownBy(() -> apply(file, txn(empty)))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
 
     @Test
