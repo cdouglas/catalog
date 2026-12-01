@@ -152,7 +152,7 @@ their indices in the parent's list:
 
 ```
 offset  bytes                      field                                   value
-     0  1a 02 00 01                RemoveManifestDelta.parent_indices = 3  2 bytes
+     0  1a 02 00 01                RemoveManifestDelta.parent_indices = 3  0, 1
 ```
 
 4 bytes. [Open in the explorer](../../format-explorer/index.html#build=RemoveManifestDelta:1a020001)

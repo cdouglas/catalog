@@ -163,7 +163,8 @@ class ManualFixtures {
         return fields(words[1]);
       case "dump":
         return words.length > 2
-            ? dump(page, words[1], words[2], words.length > 3 ? Integer.parseInt(words[3]) : 1)
+            ? dump(page, words[1], words[2], words.length > 3 ? Integer.parseInt(words[3]) : 1,
+                words.length > 4 ? Integer.parseInt(words[4]) : Integer.MAX_VALUE)
             : dump(page, words[1]);
       case "judge":
         return judge(words[1], List.of(words).subList(2, words.length));
@@ -334,7 +335,13 @@ class ManualFixtures {
 
   /** A writer of the catalog at {@link #CATALOG} in {@code mode}: inline ({@code APPEND_ML}) or not. */
   private static LogCatalog writer(InMemoryAtomicFileIO io, String encoding, LocalCatalogMode mode) {
-    Map<String, String> props = new HashMap<>();
+    return writer(io, encoding, mode, Map.of());
+  }
+
+  /** {@link #writer}, with {@code extra} catalog properties. */
+  private static LogCatalog writer(InMemoryAtomicFileIO io, String encoding, LocalCatalogMode mode,
+      Map<String, String> extra) {
+    Map<String, String> props = new HashMap<>(extra);
     props.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
     Random ids;
     synchronized (SNAPSHOT_IDS) {
@@ -608,7 +615,12 @@ class ManualFixtures {
    * (structural): Iceberg's new table, with a fixed uuid and creation time so its bytes repeat.
    */
   private static byte[] newTableMetadata() {
-    TableMetadata created = TableMetadata.newTableMetadata(SCHEMA, SPEC, "mem:///w/ns/u", Map.of());
+    return newTableMetadata("mem:///w/ns/u");
+  }
+
+  /** {@link #newTableMetadata()} of a table at {@code location}. */
+  private static byte[] newTableMetadata(String location) {
+    TableMetadata created = TableMetadata.newTableMetadata(SCHEMA, SPEC, location, Map.of());
     String json = TableMetadataParser.toJson(created)
         .replace(created.uuid(), "6d1c2b8e-4f3a-4c1e-9b7d-2a5e8f0c3d41")
         .replace(Long.toString(created.lastUpdatedMillis()), Long.toString(DELTA_MILLIS));
@@ -683,6 +695,124 @@ class ManualFixtures {
   }
 
   // ============================================================
+  // The example catalog: its checkpoint, a sealed block's page, a bring-back
+  // ============================================================
+
+  /** The pointer table of the example catalog ({@link #exampleCatalog}). */
+  private static final TableIdentifier P = TableIdentifier.of("ns", "p");
+  /** The metadata file {@link #P}'s create names. */
+  private static final String P_LOCATION = "mem:///w/ns/p/metadata/00000-p.metadata.json";
+
+  /**
+   * The example catalog's snapshot paging: blocks of 2 sequence numbers and a window of 1, so its
+   * table seals blocks within a few commits.
+   */
+  private static final Map<String, String> EXAMPLE_PAGING = Map.of(
+      LogCatalogProperties.SNAPSHOT_BLOCK, "2", LogCatalogProperties.SNAPSHOT_WINDOW, "1");
+
+  /** Bytes a dump starts from, and the message they are. */
+  record Source(String root, byte[] bytes) {}
+
+  /**
+   * The example catalog, its state and the record a second writer of it commits: see {@link
+   * #exampleCatalog}.
+   */
+  record ExampleCatalog(CatalogState state, byte[] bringBack) {}
+
+  /** Dumps of the example catalog, by name, beside the record {@link #EXAMPLES}. */
+  private static final Map<String, java.util.function.Supplier<Source>> SOURCES = Map.of(
+      "catalog", () -> new Source("Checkpoint",
+          ProtoCodec.encodeCheckpointState(exampleCatalog().state())),
+      "page", () -> new Source("SnapshotPage", examplePage(1)),
+      "bring-back", () -> new Source("Action", actionBytes(only(
+          ProtoCodec.decodeIntention(exampleCatalog().bringBack()).actions(),
+          ProtoCodec.UpdateTableInlineAction.class))));
+
+  private static ExampleCatalog exampleCatalog;
+
+  /**
+   * A catalog that holds one entity of each kind, at the manual's encoding and with blocks of 2
+   * snapshots ({@link #EXAMPLE_PAGING}): namespace {@code ns} (id 1), with property {@code owner},
+   * and its empty child {@code ns.old} (2); inline table {@code ns.t} (1), created with fixed
+   * metadata ({@link #newTableMetadata(String)}) and then appended to five times, a file in a
+   * partition each time, which seals its blocks 0 (sequence number 1) and 1 (2 and 3); pointer
+   * table {@code ns.p} (2); and inline view {@code ns.w} (1). Its records are a writer's, each
+   * pinned ({@link #pinned}: the commits' times and UUIDs) and replayed, so its bytes repeat. Then a
+   * second writer of that catalog rolls {@code ns.t}'s main back onto the sealed snapshot of
+   * sequence number 3, bringing it back: that record, pinned too.
+   */
+  static synchronized ExampleCatalog exampleCatalog() {
+    if (exampleCatalog != null) {
+      return exampleCatalog;
+    }
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog a = writer(io, ManifestWindowEncoding.NAME, LocalCatalogMode.APPEND_ML,
+        EXAMPLE_PAGING);
+    a.createNamespace(NS, Map.of("owner", "analytics"));
+    a.createNamespace(OLD);
+    new CatalogMutation(a.log().read())
+        .createTableInline(T, newTableMetadata("mem:///w/ns/t"),
+            InlineMetadataCodecs.STRUCTURAL.tag())
+        .commit(a.log());
+    Table table = a.loadTable(T);
+    for (int i = 0; i < 5; i++) {
+      table.newFastAppend().appendFile(file("e" + i, CATEGORIES.get(i % 3))).commit();
+    }
+    new CatalogMutation(a.log().read()).createTable(P, P_LOCATION).commit(a.log());
+    new CatalogMutation(a.log().read())
+        .createView(W, viewMetadata(W, "select id from ns.t", Map.of()))
+        .commit(a.log());
+
+    org.intentlog.LogView view = org.intentlog.fileio.AtomicFileLog.decode(io.bytes(CATALOG));
+    List<String> uuids = new ArrayList<>();
+    List<byte[]> records = new ArrayList<>();
+    for (byte[] record : view.records()) {
+      records.add(pinnedRecord(record, uuids));
+    }
+    byte[] file =
+        org.intentlog.fileio.AtomicFileLog.encode(view.checkpoint().orElse(null), records);
+    CatalogState state = CatalogTestSupport.replay(file).state();
+
+    // A second writer of the pinned catalog rolls main back onto a sealed snapshot
+    InMemoryAtomicFileIO second = new InMemoryAtomicFileIO();
+    second.seed(CATALOG, file);
+    Table back = writer(second, ManifestWindowEncoding.NAME, LocalCatalogMode.APPEND_ML)
+        .loadTable(T);
+    long parent = back.currentSnapshot().parentId();
+    long sealed = back.snapshot(parent).parentId();
+    back.manageSnapshots().rollbackTo(sealed).commit();
+    List<byte[]> after =
+        org.intentlog.fileio.AtomicFileLog.decode(second.bytes(CATALOG)).records();
+    byte[] rollback = pinnedRecord(after.get(after.size() - 1), uuids);
+    exampleCatalog = new ExampleCatalog(
+        state, org.intentlog.wire.LogEnvelope.decodeRecord(rollback).intention());
+    return exampleCatalog;
+  }
+
+  /** {@code record} (log.proto's) with its intention {@link #pinned}, by {@code uuids} so far. */
+  private static byte[] pinnedRecord(byte[] record, List<String> uuids) {
+    org.intentlog.wire.LogEnvelope.Record decoded =
+        org.intentlog.wire.LogEnvelope.decodeRecord(record);
+    if (!decoded.isIntention()) {
+      return record;
+    }
+    byte[] intention = decoded.intention().clone();
+    pin(CatalogProto.schema(), "Intention", intention, 0, intention.length, uuids);
+    return org.intentlog.wire.LogEnvelope.encodeRecord(decoded.id(), intention);
+  }
+
+  /** The page of the example catalog's sealed block {@code block} of {@code ns.t}. */
+  private static byte[] examplePage(long block) {
+    for (Map.Entry<String, byte[]> page :
+        CatalogStateMachine.INSTANCE.pages(exampleCatalog().state()).entrySet()) {
+      if (SnapshotPages.parseName(page.getKey())[2] == block) {
+        return page.getValue();
+      }
+    }
+    throw new IllegalStateException("The example catalog sealed no block " + block);
+  }
+
+  // ============================================================
   // Dumps: a record's bytes, field by field
   // ============================================================
 
@@ -690,7 +820,7 @@ class ManualFixtures {
     Staged staged = EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME);
     byte[] bytes = pinned(actionBytes(staged.action));
     List<String[]> rows = new ArrayList<>();
-    walk(CatalogProto.schema(), "Action", bytes, 0, bytes.length, 0, rows);
+    walk(CatalogProto.schema(), "Action", bytes, 0, bytes.length, 0, Integer.MAX_VALUE, rows);
     StringBuilder out = new StringBuilder(dumpText(rows)).append('\n');
     String link = page.getParent().relativize(EXPLORER).toString().replace('\\', '/');
     out.append(bytes.length).append(" bytes. [Open in the explorer](").append(link)
@@ -701,20 +831,30 @@ class ManualFixtures {
   /**
    * A dump of the {@code n}th message of type {@code messageName} (from 1, in the order its bytes
    * come) that {@code example}'s record holds, alone: offsets from its own first byte, and a link
-   * that opens it in the explorer.
+   * that opens it in the explorer. {@code example} may also name one of the {@link #SOURCES}, and
+   * {@code messageName} its root, whole. Messages nested deeper than {@code depth} are not
+   * expanded.
    */
-  static String dump(Path page, String example, String messageName, int n) {
-    Staged staged = EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME);
-    byte[] action = pinned(actionBytes(staged.action));
-    List<int[]> found = new ArrayList<>();
-    nested(CatalogProto.schema(), "Action", action, 0, action.length, messageName, found);
-    if (found.size() < n) {
-      throw new IllegalArgumentException("Example " + example + " holds " + found.size() + " "
-          + messageName + " messages, not " + n);
+  static String dump(Path page, String example, String messageName, int n, int depth) {
+    Source source = SOURCES.containsKey(example)
+        ? SOURCES.get(example).get()
+        : new Source("Action", pinned(actionBytes(
+            EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME).action)));
+    byte[] bytes;
+    if (messageName.equals(source.root()) && n == 1) {
+      bytes = source.bytes();
+    } else {
+      List<int[]> found = new ArrayList<>();
+      nested(CatalogProto.schema(), source.root(), source.bytes(), 0, source.bytes().length,
+          messageName, found);
+      if (found.size() < n) {
+        throw new IllegalArgumentException("Example " + example + " holds " + found.size() + " "
+            + messageName + " messages, not " + n);
+      }
+      bytes = Arrays.copyOfRange(source.bytes(), found.get(n - 1)[0], found.get(n - 1)[1]);
     }
-    byte[] bytes = Arrays.copyOfRange(action, found.get(n - 1)[0], found.get(n - 1)[1]);
     List<String[]> rows = new ArrayList<>();
-    walk(CatalogProto.schema(), messageName, bytes, 0, bytes.length, 0, rows);
+    walk(CatalogProto.schema(), messageName, bytes, 0, bytes.length, 0, depth, rows);
     StringBuilder out = new StringBuilder(dumpText(rows)).append('\n');
     String link = page.getParent().relativize(EXPLORER).toString().replace('\\', '/');
     out.append(bytes.length).append(" bytes. [Open in the explorer](").append(link)
@@ -727,6 +867,16 @@ class ManualFixtures {
   private static final List<UUID> COMMIT_UUIDS = List.of(
       UUID.fromString("0a1b2c3d-4e5f-4a6b-8c7d-8e9fa0b1c2d3"),
       UUID.fromString("1b2c3d4e-5f6a-4b7c-8d8e-9fa0b1c2d3e4"));
+
+  /** The {@code i}th commit's UUID: {@link #COMMIT_UUIDS}, then ones that count on from it. */
+  private static UUID commitUuid(int i) {
+    if (i < COMMIT_UUIDS.size()) {
+      return COMMIT_UUIDS.get(i);
+    }
+    UUID last = COMMIT_UUIDS.get(COMMIT_UUIDS.size() - 1);
+    return new UUID(last.getMostSignificantBits(),
+        last.getLeastSignificantBits() + (i - COMMIT_UUIDS.size() + 1));
+  }
 
   /**
    * {@code action}'s bytes with what Iceberg reads from the clock or draws at random as it commits,
@@ -774,7 +924,7 @@ class ManualFixtures {
             if (!uuids.contains(uuid)) {
               uuids.add(uuid);
             }
-            UUID pinned = COMMIT_UUIDS.get(uuids.indexOf(uuid));
+            UUID pinned = commitUuid(uuids.indexOf(uuid));
             overwrite(bytes, payload, payload + length, ByteBuffer.allocate(16)
                 .putLong(pinned.getMostSignificantBits())
                 .putLong(pinned.getLeastSignificantBits()).array(), name);
@@ -868,7 +1018,7 @@ class ManualFixtures {
   }
 
   private static void walk(CatalogProto.Schema schema, String messageName, byte[] bytes,
-      int start, int end, int depth, List<String[]> rows) {
+      int start, int end, int depth, int maxDepth, List<String[]> rows) {
     CatalogProto.Message message = schema.messages.get(messageName);
     int[] at = {start};
     while (at[0] < end) {
@@ -900,9 +1050,14 @@ class ManualFixtures {
           String type = field != null ? field.type : "bytes";
           if (type.startsWith("map<")) {
             rows.add(row(rowStart, bytes, at[0], label, mapEntry(bytes, payload, payload + length)));
-          } else if (schema.messages.containsKey(type)) {
+          } else if (field != null && packed(schema, field)) {
+            rows.add(row(rowStart, bytes, at[0], label,
+                packedText(schema, field, bytes, payload, payload + length)));
+          } else if (schema.messages.containsKey(type) && depth < maxDepth) {
             rows.add(row(rowStart, bytes, payload, label, type + ", " + length + " bytes"));
-            walk(schema, type, bytes, payload, payload + length, depth + 1, rows);
+            walk(schema, type, bytes, payload, payload + length, depth + 1, maxDepth, rows);
+          } else if (schema.messages.containsKey(type)) {
+            rows.add(row(rowStart, bytes, at[0], label, type + ", " + length + " bytes"));
           } else if ("string".equals(type)) {
             String text = new String(bytes, payload, length, StandardCharsets.UTF_8);
             rows.add(row(rowStart, bytes, at[0], label, "\"" + text + "\""));
@@ -969,6 +1124,37 @@ class ManualFixtures {
         }
         return Long.toString(value);
     }
+  }
+
+  /**
+   * The values of packed field {@code field} that {@code bytes} holds from {@code start} to {@code
+   * end}, the first 8 of them, then how many there are.
+   */
+  private static String packedText(CatalogProto.Schema schema, CatalogProto.Field field,
+      byte[] bytes, int start, int end) {
+    List<String> values = new ArrayList<>();
+    int[] at = {start};
+    while (at[0] < end) {
+      switch (field.type) {
+        case "fixed64":
+        case "sfixed64":
+          values.add(Long.toString(ByteBuffer.wrap(bytes, at[0], 8)
+              .order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong()));
+          at[0] += 8;
+          break;
+        case "fixed32":
+        case "sfixed32":
+          values.add(Integer.toUnsignedString(ByteBuffer.wrap(bytes, at[0], 4)
+              .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt()));
+          at[0] += 4;
+          break;
+        default:
+          values.add(varintText(schema, field, varint(bytes, at)));
+      }
+    }
+    return values.size() <= 8
+        ? String.join(", ", values)
+        : String.join(", ", values.subList(0, 8)) + ", … (" + values.size() + ")";
   }
 
   /** A dump row: the bytes from {@code start} to {@code end}, at most 8 of them shown. */
@@ -1189,7 +1375,7 @@ class ManualFixtures {
         if (node.field.name.equals("footprint")) {
           byte[] bytes = java.util.Arrays.copyOfRange(record, node.start, node.end);
           List<String[]> rows = new ArrayList<>();
-          walk(schema, "AddSnapshot", bytes, 0, bytes.length, 0, rows);
+          walk(schema, "AddSnapshot", bytes, 0, bytes.length, 0, Integer.MAX_VALUE, rows);
           return new StringBuilder(dumpText(rows)).append('\n').append(bytes.length)
               .append(" bytes of the record's ").append(record.length).append(".\n").toString();
         }
