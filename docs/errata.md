@@ -445,6 +445,20 @@ referents could then skip the record and still serve everything else:
   record applied. A reader that skipped it cannot say, so its lookup of that id
   is unknown.
 
+The converse case is a field a reader does not know inside a message it knows.
+Replay skips it (protobuf's forward compatibility, SPEC.md §"Schema
+Evolution"), where it fails the read on an action type, a table update type, a
+codec or a footprint kind it does not know. A field that only adds information
+is safe to skip, but a newer writer's field that changes what a record does (an
+option on an update, a condition on an action, an entry a summary must hold)
+would be applied by the readers that know it and ignored by the others, and
+their states would part without either noticing. A scope witness does not help
+here: the reader does not know it skipped anything that matters. Closing it
+takes a record-level reader version or a list of the features a record needs,
+which a reader must know or fail the read (as `Checkpoint.min_reader_version`
+gates checkpoints), or failing the read on every unknown field of a record but
+those declared skippable.
+
 The prototype needs none of this. Every reader runs one build, and the format
 has no older readers to keep (SPEC.md §"Schema Evolution"). Until it does,
 failing the read is the safe default: an engine that rejected a record a newer

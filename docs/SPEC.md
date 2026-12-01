@@ -1137,7 +1137,9 @@ unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in `CreateNamespace`,
 
 - Unknown fields are silently skipped during decode (`ProtoCodec.skipField`,
   for wire types 0, 1, 2 and 5); an unknown wire type throws, failing the
-  read.
+  read. A newer writer's field that changes what a record does would part
+  the readers that skip it from those that know it ([errata.md](errata.md)
+  D33); with one implementation, none arrives.
 - An action type the reader does not know fails the read: an engine that
   knows it would apply it, so one that rejected the record, or applied the
   rest of it, would hold another state. So does a table metadata update type
