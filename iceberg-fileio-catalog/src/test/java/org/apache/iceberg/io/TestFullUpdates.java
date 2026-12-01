@@ -274,7 +274,7 @@ class TestFullUpdates {
   }
 
   @org.junit.jupiter.api.Test
-  void aHeadOnlyUpdateOfAPointerTableDoesNotApply() {
+  void aHeadOnlyUpdateOfAPointerTableIsRefusedAsItStages() {
     LogCatalog pointer = catalog(LocalCatalogMode.APPEND);
     pointer.createNamespace(Namespace.of("ns"));
     Table table = pointer.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
@@ -282,11 +282,11 @@ class TestFullUpdates {
     byte[] head = InlineMetadataCodecs.byTag(InlineMetadataCodecs.TAG_JSON_GZIP)
         .encode(current(table));
     CatalogMutation mut = new CatalogMutation(pointer.log().read())
-        .updateTableInline(TABLE, head, InlineMetadataCodecs.TAG_JSON_GZIP)
-        .removingSnapshots(TABLE, new long[0]);
-    org.assertj.core.api.Assertions.assertThatThrownBy(() -> mut.commit(pointer.log()))
-        .isInstanceOf(org.apache.iceberg.exceptions.CommitFailedException.class)
-        .hasMessageContaining("head only on a pointer table");
+        .updateTableInline(TABLE, head, InlineMetadataCodecs.TAG_JSON_GZIP);
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> mut.removingSnapshots(TABLE, new long[0]))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("a pointer table in the read");
     assertThat(pointer.log().read().state().isInlineTable(TABLE)).isFalse();
   }
 

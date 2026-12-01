@@ -687,6 +687,9 @@ public class CatalogMutation {
    * targets, dropping {@code removed} of that version's snapshots (SNAPSHOT_PAGING.md step 1).
    */
   public CatalogMutation removingSnapshots(TableIdentifier table, long[] removed) {
+    // Replay fails the read on a head-only update of a pointer table: no writer sends one
+    Preconditions.checkArgument(original.isInlineTable(table),
+        "Cannot send only the head of %s, a pointer table in the read", table);
     inlineTableUpdateRemovals.put(table, removed);
     return this;
   }

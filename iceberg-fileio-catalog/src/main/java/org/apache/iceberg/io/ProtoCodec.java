@@ -3635,8 +3635,11 @@ public class ProtoCodec {
       // encoding admits a delta on a version that changed since, finalized where it lands; and
       // its manifest updates must leave every pooled entry as it is.
       checkPayload();
-      return ConflictEncodings.admits(table(), builder) && !restatesPooledManifest(builder)
-          && !headOnlyOnAPointerTable(builder) && sealed(builder) == null;
+      if (!ConflictEncodings.admits(table(), builder)) {
+        return false;
+      }
+      checkHeadOnly(builder);
+      return !restatesPooledManifest(builder) && sealed(builder) == null;
     }
 
     /**
@@ -3714,6 +3717,22 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks, for an update the encoding admitted, that it is no head-only full update of a table
+     * that is not inline ({@link #headOnlyOnAPointerTable}). A full update applies only on the
+     * version its writer read, where the table is as the writer read it, so such an update is one
+     * no writer sends (CatalogMutation refuses it as it stages), which a later writer could give a
+     * meaning (Bug 151 (head-only pointer update rejected)).
+     *
+     * @throws UndefinedValueException for a head-only full update of a table that is not inline
+     */
+    private void checkHeadOnly(CatalogState.Builder builder) {
+      if (headOnlyOnAPointerTable(builder)) {
+        throw new UndefinedValueException(
+            "full: head only, of table " + id + ", which its writer read as a pointer table");
+      }
+    }
+
+    /**
      * Why the update does not apply. A sealed snapshot it needed comes first (Bug 129 (sealed
      * rejections misattributed)): where one is, what an encoding's judgment or the merge read
      * of the table lacked it, and its reason (a merge's parent "gone", a window's parent "not an
@@ -3731,11 +3750,9 @@ public class ProtoCodec {
       if (why != null) {
         return why;
       }
+      checkHeadOnly(builder);
       if (restatesPooledManifest(builder)) {
         return POOL_RESTATED;
-      }
-      if (headOnlyOnAPointerTable(builder)) {
-        return "full: head only on a pointer table";
       }
       return imports(builder);
     }

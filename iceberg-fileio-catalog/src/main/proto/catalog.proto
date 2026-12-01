@@ -584,7 +584,8 @@ message UpdateTableInline {
   // removed_snapshot_ids, in their order, and appends the new ones
   // (SNAPSHOT_PAGING.md step 1), never building the whole table from the
   // record. Absent, full_metadata holds the whole table (as on a pointer
-  // table returning to inline storage), which replaces the table's.
+  // table returning to inline storage), which replaces the table's. Set on a
+  // pointer table, it fails the read.
   bool head_only = 10;
   // With head_only: the ids of the snapshots of the version the update read
   // that it drops.

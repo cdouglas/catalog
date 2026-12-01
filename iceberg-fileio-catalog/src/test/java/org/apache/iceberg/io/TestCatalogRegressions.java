@@ -9974,4 +9974,28 @@ public class TestCatalogRegressions {
       assertThat(skipped.rejection()).isEqualTo(org.intentlog.Replay.SKIPPED);
     }
   }
+
+  /**
+   * Bug 151 (head-only pointer update rejected): a head-only full UpdateTableInline of a table that
+   * is not inline was rejected ({@code full: head only on a pointer table}). A full update applies
+   * only on the version its writer read, so its writer read a pointer table and sent only the
+   * head, which no writer does, and CatalogMutation staged one if asked. Replay now fails the read
+   * on it, naming the record, and CatalogMutation refuses to stage it. Found reviewing the
+   * manual's UpdateTableInline page.
+   */
+  @Nested
+  class AHeadOnlyUpdateOfAPointerTable {
+    // db (namespace 1) at version 2, holding pointer table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .tbl(1, 1, "t", 3, "s3://bucket/db/t/v3.metadata.json")
+        .build();
+
+    @Test
+    void failsTheRead() {
+      unreadable(file, intentionOf(new ProtoCodec.UpdateTableInlineAction(1, 3, null,
+          CatalogTestSupport.newInlineTable("s3://bucket/db/t"), InlineMetadataCodecs.TAG_JSON_GZIP,
+          null, false, true, new long[0])));
+    }
+  }
 }
