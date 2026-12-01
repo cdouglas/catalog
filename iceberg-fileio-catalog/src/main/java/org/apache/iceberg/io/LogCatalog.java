@@ -149,6 +149,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   private final Map<String, String> catalogProperties;
   // Whether its table commits pin what Iceberg commits once (FileIOTableOperations.doCommit)
   private boolean pinsCommitOnce = true;
+  // Where its table commits' snapshot ids come from: null for Iceberg's random ones (snapshotIds)
+  private LongSupplier snapshotIds = null;
   // What the names its writes bind require of their namespaces (fileio.catalog.create.condition)
   private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
   // The InlineSnapshots this catalog's loads of inline tables made, for later loads to reuse
@@ -193,6 +195,16 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   LogCatalog clock(LongSupplier clockMs) {
     Preconditions.checkState(log == null, "The catalog's clock is set before it is initialized");
     this.clock = clockMs;
+    return this;
+  }
+
+  /**
+   * Makes the catalog's table commits take their snapshot ids from {@code ids} instead of Iceberg's
+   * random ones: for tests whose bytes must repeat (the format manual's examples). It holds for
+   * the tables the catalog opens after the call.
+   */
+  LogCatalog snapshotIds(LongSupplier ids) {
+    this.snapshotIds = ids;
     return this;
   }
 
@@ -699,6 +711,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             : new FileIOTableOperations(
                 tableIdentifier, log, io, inline, inlineSnapshots, read, cleanup);
     ops.pinsCommitOnce = pinsCommitOnce;
+    ops.snapshotIds = snapshotIds;
     ops.workers = workers;
     ops.pinsExpiries = !LogCatalogProperties.expiryMerge(catalogProperties);
     ops.createCondition = createCondition;
@@ -1170,6 +1183,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private boolean loaded = false;
     // Whether a commit of what Iceberg commits once pins it (LogCatalog.leavingCommitOnceUnpinned)
     private boolean pinsCommitOnce = true;
+    // Where its commits' snapshot ids come from: null for Iceberg's (LogCatalog.snapshotIds)
+    private LongSupplier snapshotIds = null;
     // What these operations' parallel work runs on (LogCatalog.executeWith): null for Iceberg's
     // worker pool
     private java.util.concurrent.ExecutorService workers = null;
@@ -1179,6 +1194,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private boolean replaces = false;
     // What a create through these operations requires of its namespace
     private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
+
+    @Override
+    public long newSnapshotId() {
+      return snapshotIds != null ? snapshotIds.getAsLong() : super.newSnapshotId();
+    }
 
     /**
      * Operations on {@code tableId}, as {@link LogCatalog#newTableOps} makes them, handing what a

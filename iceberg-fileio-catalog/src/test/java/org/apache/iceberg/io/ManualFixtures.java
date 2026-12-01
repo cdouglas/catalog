@@ -26,11 +26,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -158,7 +162,9 @@ class ManualFixtures {
       case "fields":
         return fields(words[1]);
       case "dump":
-        return dump(page, words[1]);
+        return words.length > 2
+            ? dump(page, words[1], words[2], words.length > 3 ? Integer.parseInt(words[3]) : 1)
+            : dump(page, words[1]);
       case "judge":
         return judge(words[1], List.of(words).subList(2, words.length));
       case "grid":
@@ -330,8 +336,23 @@ class ManualFixtures {
   private static LogCatalog writer(InMemoryAtomicFileIO io, String encoding, LocalCatalogMode mode) {
     Map<String, String> props = new HashMap<>();
     props.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
-    return mode.catalog(io, "mem:///w", "c", props);
+    Random ids;
+    synchronized (SNAPSHOT_IDS) {
+      ids = SNAPSHOT_IDS.computeIfAbsent(io, store -> new Random(SNAPSHOT_SEED));
+    }
+    return mode.catalog(io, "mem:///w", "c", props).snapshotIds(() -> {
+      synchronized (ids) {
+        return ids.nextLong() & Long.MAX_VALUE;
+      }
+    });
   }
+
+  /**
+   * The snapshot ids of each store's writers, one seeded sequence a store, so that an example's
+   * bytes repeat and two writers of a store never draw one id ({@link LogCatalog#snapshotIds}).
+   */
+  private static final Map<InMemoryAtomicFileIO, Random> SNAPSHOT_IDS = new WeakHashMap<>();
+  private static final long SNAPSHOT_SEED = 20260101L;
 
   /** A data file of one row in partition {@code category}. */
   private static DataFile file(String name, String category) {
@@ -450,6 +471,20 @@ class ManualFixtures {
         .commit()));
     // A serializable catalog transaction: it scans ns.s and appends to ns.t
     EXAMPLES.put("transaction", ManualFixtures::transaction);
+    // Changes to the table's head, each as Iceberg commits it: a column added, a sort order, a
+    // tag on main's head, and an expiry of the table's first snapshot
+    EXAMPLES.put("add-column", encoding -> committed(encoding,
+        table -> table.updateSchema().addColumn("price", Types.LongType.get()).commit()));
+    EXAMPLES.put("sort-order", encoding -> committed(encoding,
+        table -> table.replaceSortOrder().asc("id").commit()));
+    EXAMPLES.put("tag", encoding -> committed(encoding,
+        table -> table.manageSnapshots()
+            .createTag("v1", table.currentSnapshot().snapshotId()).commit()));
+    EXAMPLES.put("expire", encoding -> committed(encoding,
+        table -> table.expireSnapshots()
+            .expireSnapshotId(table.currentSnapshot().parentId())
+            .cleanExpiredFiles(false)
+            .commit()));
   }
 
   /**
@@ -653,7 +688,7 @@ class ManualFixtures {
 
   static String dump(Path page, String example) {
     Staged staged = EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME);
-    byte[] bytes = actionBytes(staged.action);
+    byte[] bytes = pinned(actionBytes(staged.action));
     List<String[]> rows = new ArrayList<>();
     walk(CatalogProto.schema(), "Action", bytes, 0, bytes.length, 0, rows);
     StringBuilder out = new StringBuilder(dumpText(rows)).append('\n');
@@ -661,6 +696,156 @@ class ManualFixtures {
     out.append(bytes.length).append(" bytes. [Open in the explorer](").append(link)
         .append("#build=Action:").append(hex(bytes, 0, bytes.length, "")).append(")\n");
     return out.toString();
+  }
+
+  /**
+   * A dump of the {@code n}th message of type {@code messageName} (from 1, in the order its bytes
+   * come) that {@code example}'s record holds, alone: offsets from its own first byte, and a link
+   * that opens it in the explorer.
+   */
+  static String dump(Path page, String example, String messageName, int n) {
+    Staged staged = EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME);
+    byte[] action = pinned(actionBytes(staged.action));
+    List<int[]> found = new ArrayList<>();
+    nested(CatalogProto.schema(), "Action", action, 0, action.length, messageName, found);
+    if (found.size() < n) {
+      throw new IllegalArgumentException("Example " + example + " holds " + found.size() + " "
+          + messageName + " messages, not " + n);
+    }
+    byte[] bytes = Arrays.copyOfRange(action, found.get(n - 1)[0], found.get(n - 1)[1]);
+    List<String[]> rows = new ArrayList<>();
+    walk(CatalogProto.schema(), messageName, bytes, 0, bytes.length, 0, rows);
+    StringBuilder out = new StringBuilder(dumpText(rows)).append('\n');
+    String link = page.getParent().relativize(EXPLORER).toString().replace('\\', '/');
+    out.append(bytes.length).append(" bytes. [Open in the explorer](").append(link)
+        .append("#build=").append(messageName).append(':').append(hex(bytes, 0, bytes.length, ""))
+        .append(")\n");
+    return out.toString();
+  }
+
+  /** The UUIDs a dump gives the commits it shows, in the order their manifests come. */
+  private static final List<UUID> COMMIT_UUIDS = List.of(
+      UUID.fromString("0a1b2c3d-4e5f-4a6b-8c7d-8e9fa0b1c2d3"),
+      UUID.fromString("1b2c3d4e-5f6a-4b7c-8d8e-9fa0b1c2d3e4"));
+
+  /**
+   * {@code action}'s bytes with what Iceberg reads from the clock or draws at random as it commits,
+   * other than snapshot ids ({@link #writer} seeds those), pinned in place, so a dump repeats: a
+   * delta's {@code last_updated_ms} becomes {@link #DELTA_MILLIS}, each new snapshot's {@code
+   * timestamp_delta_ms} 0 (its time the delta's), and each commit UUID its manifests are named
+   * under one of {@link #COMMIT_UUIDS}. Each keeps its length.
+   */
+  static byte[] pinned(byte[] action) {
+    byte[] bytes = action.clone();
+    pin(CatalogProto.schema(), "Action", bytes, 0, bytes.length, new ArrayList<>());
+    return bytes;
+  }
+
+  private static void pin(CatalogProto.Schema schema, String messageName, byte[] bytes,
+      int start, int end, List<String> uuids) {
+    CatalogProto.Message message = schema.messages.get(messageName);
+    int[] at = {start};
+    while (at[0] < end) {
+      long tag = varint(bytes, at);
+      CatalogProto.Field field = message != null ? message.field((int) (tag >>> 3)) : null;
+      String name = field != null ? messageName + "." + field.name : "";
+      int valueStart = at[0];
+      switch ((int) (tag & 7)) {
+        case 0:
+          varint(bytes, at);
+          if (name.equals("TableMetadataDelta.last_updated_ms")) {
+            overwrite(bytes, valueStart, at[0], varintBytes(DELTA_MILLIS), name);
+          } else if (name.equals("AddSnapshot.timestamp_delta_ms")) {
+            overwrite(bytes, valueStart, at[0], new byte[] {0}, name);
+          }
+          break;
+        case 1:
+          at[0] += 8;
+          break;
+        case 5:
+          at[0] += 4;
+          break;
+        case 2: {
+          int length = (int) varint(bytes, at);
+          int payload = at[0];
+          at[0] += length;
+          if (name.equals("ManifestFileEntry.manifest_uuid")) {
+            String uuid = hex(bytes, payload, payload + length, "");
+            if (!uuids.contains(uuid)) {
+              uuids.add(uuid);
+            }
+            UUID pinned = COMMIT_UUIDS.get(uuids.indexOf(uuid));
+            overwrite(bytes, payload, payload + length, ByteBuffer.allocate(16)
+                .putLong(pinned.getMostSignificantBits())
+                .putLong(pinned.getLeastSignificantBits()).array(), name);
+          } else if (field != null && schema.messages.containsKey(field.type)) {
+            pin(schema, field.type, bytes, payload, payload + length, uuids);
+          }
+          break;
+        }
+        default:
+          throw new IllegalStateException("Wire type " + (tag & 7) + " at " + at[0]);
+      }
+    }
+  }
+
+  /** Puts {@code value} over {@code bytes} from {@code start} to {@code end}, of its length. */
+  private static void overwrite(byte[] bytes, int start, int end, byte[] value, String what) {
+    if (value.length != end - start) {
+      throw new IllegalStateException("Cannot pin " + what + " in place: " + (end - start)
+          + " bytes, " + value.length + " pinned");
+    }
+    System.arraycopy(value, 0, bytes, start, value.length);
+  }
+
+  private static byte[] varintBytes(long value) {
+    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+    while ((value & ~0x7fL) != 0) {
+      out.write((int) ((value & 0x7f) | 0x80));
+      value >>>= 7;
+    }
+    out.write((int) value);
+    return out.toByteArray();
+  }
+
+  /**
+   * Adds to {@code found} the start and end of each message of type {@code target} in the message
+   * {@code messageName} that {@code bytes} holds from {@code start} to {@code end}, nested at any
+   * depth, in the order their bytes come.
+   */
+  private static void nested(CatalogProto.Schema schema, String messageName, byte[] bytes,
+      int start, int end, String target, List<int[]> found) {
+    CatalogProto.Message message = schema.messages.get(messageName);
+    int[] at = {start};
+    while (at[0] < end) {
+      long tag = varint(bytes, at);
+      CatalogProto.Field field = message != null ? message.field((int) (tag >>> 3)) : null;
+      switch ((int) (tag & 7)) {
+        case 0:
+          varint(bytes, at);
+          break;
+        case 1:
+          at[0] += 8;
+          break;
+        case 5:
+          at[0] += 4;
+          break;
+        case 2: {
+          int length = (int) varint(bytes, at);
+          int payload = at[0];
+          at[0] += length;
+          if (field != null && schema.messages.containsKey(field.type)) {
+            if (field.type.equals(target)) {
+              found.add(new int[] {payload, payload + length});
+            }
+            nested(schema, field.type, bytes, payload, payload + length, target, found);
+          }
+          break;
+        }
+        default:
+          throw new IllegalStateException("Wire type " + (tag & 7) + " at " + at[0]);
+      }
+    }
   }
 
   /**
