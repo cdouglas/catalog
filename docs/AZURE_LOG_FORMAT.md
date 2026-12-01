@@ -131,7 +131,7 @@ sweep" are the algorithms; the code follows them, with these particulars:
   if its segment hadn't ended before it (its length and CRC checked), else void. Every copy void
   is `LogVoidException`.
 - **A checkpoint** restates the object's prefix, if it records one, and the Installs from its
-  position's segment on, and retires those before, each with its end (as read, or read now). It keeps the older Retired entries, but
+  position's segment on, and retires those before, each with its end (as read, or read now; one that cannot read an end is not sent, since the end is what voids a late append there). It keeps the older Retired entries, but
   those past their TTL whose segments it deleted (where the entry locates them): an entry is
   dropped only once its segment is gone. A checkpoint at the object's own position with other
   bytes is refused (I11).

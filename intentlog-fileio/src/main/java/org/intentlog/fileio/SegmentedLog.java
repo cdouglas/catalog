@@ -1036,7 +1036,9 @@ public final class SegmentedLog implements SharedLog {
       return;
     }
     Set<String> deleted = new HashSet<>();
+    Seg endless = null;
     for (int attempt = 0; attempt < options.sendAttempts(); attempt++) {
+      endless = null;
       Cat c = existing();
       if (c.logId().equals(t.logId) && t.position.equals(c.ck())) {
         if (!Arrays.equals(c.checkpoint(), checkpoint)) {
@@ -1050,6 +1052,23 @@ public final class SegmentedLog implements SharedLog {
         return; // another log, or a newer checkpoint
       }
       long now = options.clockMs().getAsLong();
+      // the segments it retires, each with its end, which voids a late append there: it retires
+      // none without it, and so sends nothing (nor deletes) before it knows every end
+      List<byte[]> retiring = new ArrayList<>();
+      for (Seg s : c.segs()) {
+        if (s.ordinal() < t.position.ordinal()) {
+          SegmentPosition end = endOf(c, s);
+          if (end == null) {
+            endless = s;
+            break;
+          }
+          retiring.add(LogEnvelope.encodeRetiredSegment(new RetiredSegment(s.ordinal(), s.name(),
+              s.location(), end.encode(), now)));
+        }
+      }
+      if (endless != null) {
+        continue; // read again
+      }
       List<byte[]> records = new ArrayList<>();
       records.add(LogEnvelope.encodeCheckpointThrough(t.position.encode()));
       if (c.recorded() != null) {
@@ -1066,13 +1085,7 @@ public final class SegmentedLog implements SharedLog {
           records.add(LogEnvelope.encodeRetiredSegment(old));
         }
       }
-      for (Seg s : c.segs()) {
-        if (s.ordinal() < t.position.ordinal()) {
-          SegmentPosition end = endOf(c, s);
-          records.add(LogEnvelope.encodeRetiredSegment(new RetiredSegment(s.ordinal(), s.name(),
-              s.location(), end == null ? null : end.encode(), now)));
-        }
-      }
+      records.addAll(retiring);
       try {
         Receipt r = catalog.replace(c.view().tail(), checkpoint, records);
         adopt(parseCat(catalog.readThrough(r, Duration.ZERO)));
@@ -1081,22 +1094,30 @@ public final class SegmentedLog implements SharedLog {
         // an Install or another checkpoint landed: read again
       }
     }
+    if (endless != null) {
+      throw new LogNotSentException(this + " could not read where segment " + endless.ordinal()
+          + " ended, which retiring it needs, in " + options.sendAttempts() + " attempts", null);
+    }
     throw new LogNotSentException(this + " could not store a checkpoint in "
         + options.sendAttempts() + " attempts", null);
   }
 
-  /** Where {@code s}, which has ended, ended: as read before, or by reading it; null if unknown. */
+  /**
+   * Where {@code s}, which has ended, ended: as read before, or by reading it; null if unknown. A
+   * walk from its start records its end as it passes it, so the end counts though the walk then
+   * failed, or must start again, further on.
+   */
   private SegmentPosition endOf(Cat c, Seg s) {
     SegmentPosition end = ends.get(s.name());
     if (end != null) {
       return end;
     }
     try {
-      Walk w = walk(c, new SegmentPosition(s.ordinal(), 0, 0));
-      return w == null ? null : ends.get(s.name());
+      walk(c, new SegmentPosition(s.ordinal(), 0, 0));
     } catch (RuntimeException e) {
-      return null;
+      // a read failed: of s, so its end is unknown, or of a later segment, after it
     }
+    return ends.get(s.name());
   }
 
   /**

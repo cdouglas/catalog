@@ -309,11 +309,13 @@ GC record, read through it, PageOuts, `putCheckpoint`, `trim`.
   - an `InstallSegment` for each segment from `through`'s ordinal on, as the object
     names them, each with its limit (open segments installed ahead among them);
   - a `RetiredSegment` for each segment before `through`'s ordinal that the object
-    named: those newly retired, with now's time and their end, and the older entries
-    but those it deleted. It deletes the segment of each older entry whose TTL has
-    passed, where the entry locates it, before the replace drops the entry, and keeps
-    the entry of one whose delete failed: an entry is its segment's only reference that
-    needs no listing to follow.
+    named: those newly retired, with now's time and their end (as read, or read now: a
+    checkpoint that cannot read where one ended is not sent, since the entry's end is
+    what voids a late append there), and the older entries but those it deleted. It
+    deletes the segment of each older entry whose TTL has passed, where the entry
+    locates it, before the replace drops the entry, and keeps the entry of one whose
+    delete failed: an entry is its segment's only reference that needs no listing to
+    follow.
 
   A CAS that loses (an Install landed) reads again and retries. The replace never
   carries records, so appends to segments never race a compaction.

@@ -199,6 +199,63 @@ class TestSegmentedLog {
   }
 
   /**
+   * A checkpoint retires each segment before its own with the end its records stop at, which
+   * voids a late append there. A compactor that has read no segment walks from the first: an end
+   * the walk passed counts, though the walk then failed in a later segment.
+   */
+  @Test
+  void aCheckpointRetiresASegmentWithTheEndItsWalkPassed() {
+    SegmentedLog writer = created(3);
+    SegmentedLog stale = log(3);
+    stale.read(); // knows segment 0 alone, open
+    writer.readThrough(writer.append(record(), null), Duration.ZERO);
+    store.append(segment(0), SegmentFrames.seal(0)); // another writer ends segment 0
+    writer.read(); // sees it end
+    writer.readThrough(writer.append(record(), null), Duration.ZERO); // in segment 1
+    Receipt late = stale.append(record(), null); // in segment 0, after its seal: void
+    LogTail through = writer.read().tail(); // in segment 1
+
+    String one = segment(1);
+    store.intercept((op, name) -> op == InMemorySegmentStore.Op.READ && name.equals(one)
+        ? InMemorySegmentStore.Fault.FAIL_BEFORE : InMemorySegmentStore.Fault.NONE);
+    log(3).putCheckpoint(through, checkpoint(1, through));
+    store.intercept((op, name) -> InMemorySegmentStore.Fault.NONE);
+
+    assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).retired())
+        .singleElement()
+        .satisfies(r -> assertThat(r.end()).hasSize(SegmentPosition.BYTES));
+    assertThatThrownBy(() -> log(3).readThrough(late, Duration.ZERO))
+        .isInstanceOf(LogConflictException.class);
+  }
+
+  /**
+   * A checkpoint that cannot read where a segment it retires ended is not sent: a Retired entry
+   * without its end could not void a late append there, whose read-through would find it trimmed.
+   */
+  @Test
+  void aCheckpointThatCannotReadWhereASegmentEndedIsNotSent() {
+    SegmentedLog writer = created(1);
+    writer.readThrough(writer.append(record(), null), Duration.ZERO);
+    writer.readThrough(writer.append(record(), null), Duration.ZERO); // in segment 1
+    LogTail through = writer.read().tail();
+    byte[] before = io.bytes(LOCATION);
+
+    String zero = segment(0);
+    store.intercept((op, name) -> op == InMemorySegmentStore.Op.READ && name.equals(zero)
+        ? InMemorySegmentStore.Fault.FAIL_BEFORE : InMemorySegmentStore.Fault.NONE);
+    assertThatThrownBy(() -> log(1).putCheckpoint(through, checkpoint(1, through)))
+        .isInstanceOf(LogNotSentException.class)
+        .hasMessageContaining("ended");
+    assertThat(io.bytes(LOCATION)).isEqualTo(before);
+
+    store.intercept((op, name) -> InMemorySegmentStore.Fault.NONE);
+    log(1).putCheckpoint(through, checkpoint(1, through));
+    assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).retired())
+        .singleElement()
+        .satisfies(r -> assertThat(r.end()).hasSize(SegmentPosition.BYTES));
+  }
+
+  /**
    * A retired segment is deleted by the name its Retired entry holds, and a checkpoint keeps the
    * entry until its segment is gone: a store that cannot list (a SAS without container scope)
    * still reclaims every segment a checkpoint retires, and a delete that failed is sent again.
