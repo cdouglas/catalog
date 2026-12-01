@@ -746,7 +746,7 @@ message CommitFootprint {
 // or merge append); its retry commits on any version of its branch.
 // VALIDATED: its retry checks only its checks (an overwrite, a row delta, a
 // rewrite, a delete, a dynamic partition overwrite). OPAQUE: anything else.
-// A kind a reader does not know (UNSPECIFIED included) reads as no footprint.
+// A kind a reader does not know (UNSPECIFIED included) fails the read.
 enum FootprintKind {
   FOOTPRINT_KIND_UNSPECIFIED = 0;
   BLIND                      = 1;
@@ -756,7 +756,7 @@ enum FootprintKind {
 
 // That no commit since added data files, added delete files, or removed data
 // files in a scope: a row filter, partitions, or (neither) every file. A
-// check of a kind a reader does not know makes its footprint OPAQUE.
+// check of a kind a reader does not know fails the read.
 message FootprintCheck {
   CheckKind      kind       = 1;
   // The row filter, as Iceberg's expression JSON (ExpressionParser).

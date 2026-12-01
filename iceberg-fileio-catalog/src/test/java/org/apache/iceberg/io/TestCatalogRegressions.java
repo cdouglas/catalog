@@ -9998,4 +9998,62 @@ public class TestCatalogRegressions {
           null, false, true, new long[0])));
     }
   }
+
+  /**
+   * Bug 152 (unknown footprint kinds degraded): a snapshot's footprint of a kind this reader did
+   * not know (UNSPECIFIED included) read as none, and a check of an unknown kind made its footprint
+   * OPAQUE. Each judges the record more coarsely than a reader that knows the kind, which may
+   * merge a record this one rejects, and the two would part. No writer sends either; replay now
+   * fails the read on them, naming the record. Found reviewing the manual's conflict pages.
+   */
+  @Nested
+  class AFootprintOfAKindTheReaderDoesNotKnow {
+    // db (namespace 1) at version 2, holding inline table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .inlineTbl(1, 1, "t", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/t"),
+            CatalogTestSupport.inlineTableCodec(), "s3://bucket/db/t/metadata/")
+        .build();
+
+    /** A delta that adds a snapshot whose footprint is {@code footprint}, {@code from} made {@code to}. */
+    private byte[] patched(Footprint footprint, byte[] from, byte[] to) {
+      byte[] bytes = InlineDeltaCodec.encodeDelta(List.of(new InlineDeltaCodec.AddSnapshotUpdate(
+          7L, "", Map.of("operation", "overwrite"), 0L, 0, 1L, 6L, null, null, footprint)), 0L);
+      int at = -1;
+      for (int i = 0; i + from.length <= bytes.length; i++) {
+        if (java.util.Arrays.equals(bytes, i, i + from.length, from, 0, from.length)) {
+          assertThat(at).as("one footprint").isEqualTo(-1);
+          at = i;
+        }
+      }
+      assertThat(at).as("the footprint's bytes").isNotNegative();
+      System.arraycopy(to, 0, bytes, at, to.length);
+      return bytes;
+    }
+
+    private void unknown(byte[] delta, String why) {
+      assertThatThrownBy(() -> InlineDeltaCodec.decodeDelta(delta))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasMessageContaining(why);
+      unreadable(file, intentionOf(ProtoCodec.UpdateTableInlineAction.delta(1, 3, delta)));
+    }
+
+    @Test
+    void aFootprintKind() {
+      // the snapshot's footprint (field 10): BLIND, kind 1, made 7 and then UNSPECIFIED, 0
+      byte[] blind = {0x52, 0x02, 0x08, 0x01};
+      unknown(patched(Footprint.BLIND, blind, new byte[] {0x52, 0x02, 0x08, 0x07}), "kind 7");
+      unknown(patched(Footprint.BLIND, blind, new byte[] {0x52, 0x02, 0x08, 0x00}), "kind 0");
+    }
+
+    @Test
+    void aCheckKind() {
+      // VALIDATED (3) with one check, NO_DATA_ADDED (1) of every file, made kind 9
+      Footprint validated = Footprint.validated(List.of(new Footprint.Check(
+          org.apache.iceberg.CommitFootprint.Check.Kind.NO_DATA_ADDED, Footprint.Scope.EVERYTHING)));
+      byte[] from = {0x52, 0x06, 0x08, 0x03, 0x12, 0x02, 0x08, 0x01};
+      byte[] to = {0x52, 0x06, 0x08, 0x03, 0x12, 0x02, 0x08, 0x09};
+      unknown(patched(validated, from, to), "a check of kind 9");
+    }
+  }
 }

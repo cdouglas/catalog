@@ -331,8 +331,8 @@ added there (the retry would delete them too); `OPAQUE` for anything else
 (a commit that validates its ancestry, appends a manifest that keeps its
 path, has no parent, or cherry-picks). A partition value is the field's
 Iceberg single-value serialization, as a manifest's partition summaries
-bound it; a check of a kind a reader does not know makes the footprint
-`OPAQUE`. A snapshot whose producer the writer
+bound it. A footprint or check of a kind a reader does not know fails the
+read: a reader that knew the kind might merge the record. A snapshot whose producer the writer
 does not know (one with a manifest list file) has none, and a conflict
 encoding that needs it judges the record by its version (`blind-append`).
 

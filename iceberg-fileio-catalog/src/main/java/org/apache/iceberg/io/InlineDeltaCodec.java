@@ -224,7 +224,7 @@ public class InlineDeltaCodec {
   static final int FK_VALIDATED = 3;
 
   // FootprintCheck, PartitionScope, PartitionTuple and PartitionValue field numbers, and
-  // CheckKind wire values (1-based; a kind the decoder does not know makes the footprint opaque)
+  // CheckKind wire values (1-based; a kind the decoder does not know fails the read)
   private static final int FC_KIND = 1;
   private static final int FC_FILTER = 2;
   private static final int FC_PARTITIONS = 3;
@@ -2999,24 +2999,23 @@ public class InlineDeltaCodec {
   }
 
   /**
-   * A footprint; null for a kind this build does not know (no footprint, which coarsens), and
-   * opaque for a check it cannot read.
+   * A footprint. A kind this build does not know, UNSPECIFIED included, or a check of one, fails
+   * the read: no writer sends one, and a reader that read it as no footprint or as opaque would
+   * judge the record otherwise than a build that knows it, which may merge it (Bug 152 (unknown
+   * footprint kinds degraded)).
+   *
+   * @throws ProtoCodec.UndefinedValueException for a kind this build does not know
    */
   private static Footprint decodeFootprint(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int kind = 0;
     List<Footprint.Check> checks = new ArrayList<>();
-    boolean unreadable = false;
     while (in.available() > 0) {
       int tag = readVarint(in);
       if (tag >>> 3 == FP_KIND) {
         kind = readVarint(in);
       } else if (tag >>> 3 == FP_CHECKS) {
-        Footprint.Check check = decodeCheck(readLengthDelimitedBytes(in));
-        unreadable |= check == null;
-        if (check != null) {
-          checks.add(check);
-        }
+        checks.add(decodeCheck(readLengthDelimitedBytes(in)));
       } else {
         skipField(in, tag & 0x7);
       }
@@ -3027,13 +3026,18 @@ public class InlineDeltaCodec {
       case FK_OPAQUE:
         return Footprint.OPAQUE;
       case FK_VALIDATED:
-        return unreadable ? Footprint.OPAQUE : Footprint.validated(checks);
+        return Footprint.validated(checks);
       default:
-        return null;
+        throw new ProtoCodec.UndefinedValueException(
+            "footprint: kind " + kind + ", which this reader does not know");
     }
   }
 
-  /** A check, or null for a kind this build does not know. */
+  /**
+   * A check.
+   *
+   * @throws ProtoCodec.UndefinedValueException for a kind this build does not know
+   */
   private static Footprint.Check decodeCheck(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int kind = 0;
@@ -3071,7 +3075,8 @@ public class InlineDeltaCodec {
         checkKind = org.apache.iceberg.CommitFootprint.Check.Kind.NO_DATA_REMOVED;
         break;
       default:
-        return null;
+        throw new ProtoCodec.UndefinedValueException(
+            "footprint: a check of kind " + kind + ", which this reader does not know");
     }
     Footprint.Scope scope =
         filter != null
