@@ -52,6 +52,9 @@ import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.view.ImmutableSQLViewRepresentation;
+import org.apache.iceberg.view.ImmutableViewVersion;
+import org.apache.iceberg.view.ViewMetadata;
 import org.intentlog.Replica;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -89,12 +92,18 @@ class ManualFixtures {
   private static final TableIdentifier S = TableIdentifier.of("ns", "s");
   /** The name the create examples bind. */
   private static final TableIdentifier U = TableIdentifier.of("ns", "u");
+  /** The uuid of the view examples' metadata, fixed so its bytes repeat. */
+  private static final String VIEW_UUID = "2f6b9e1a-7c3d-4e8b-a5f0-9d1c3b7e4a62";
   /** The metadata file of the pointer commit the {@code location-update} example stages. */
   private static final String T_LOCATION = "mem:///w/ns/t/metadata/00005-t.metadata.json";
   /** The metadata file a pointer writer's create of {@link #U} names. */
   private static final String U_LOCATION = "mem:///w/ns/u/metadata/00000-u.metadata.json";
   /** The name the rename examples move {@link #T} to. */
   private static final TableIdentifier V = TableIdentifier.of("ns", "v");
+  /** The view the view examples change ({@link #viewSetup}). */
+  private static final TableIdentifier W = TableIdentifier.of("ns", "w");
+  /** The name the view rename examples move {@link #W} to. */
+  private static final TableIdentifier Y = TableIdentifier.of("ns", "y");
   private static final Schema SCHEMA =
       new Schema(
           Types.NestedField.required(1, "id", Types.IntegerType.get()),
@@ -388,6 +397,16 @@ class ManualFixtures {
         m -> m.createTableInline(U, newTableMetadata(), InlineMetadataCodecs.STRUCTURAL.tag()),
         ProtoCodec.CreateTableInlineAction.class);
     byCondition("rename-table", m -> m.renameTable(T, V), ProtoCodec.RenameTableAction.class);
+    // Views: a create of ns.u, and changes to view ns.w ({@link #viewSetup})
+    byCondition("create-view", m -> m.createView(U, viewMetadata(U, "select 1", Map.of())),
+        ProtoCodec.CreateViewAction.class);
+    EXAMPLES.put("update-view", encoding -> stage(encoding, ManualFixtures::viewSetup,
+        m -> m.updateView(W, viewMetadata(W, "select id from ns.t", Map.of("comment", "sales"))),
+        ProtoCodec.UpdateViewAction.class));
+    EXAMPLES.put("drop-view", encoding -> stage(encoding, ManualFixtures::viewSetup,
+        m -> m.dropView(W), ProtoCodec.DropViewAction.class));
+    byCondition("rename-view", ManualFixtures::viewSetup, m -> m.renameView(W, Y),
+        ProtoCodec.RenameViewAction.class);
     // A pointer table's commit: ns.t kept in metadata files, by writers that do not inline
     EXAMPLES.put("location-update", encoding -> {
       InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
@@ -521,17 +540,28 @@ class ManualFixtures {
    */
   private static void byCondition(String name, Consumer<CatalogMutation> change,
       Class<? extends ProtoCodec.Action> kind) {
-    EXAMPLES.put(name + "-by-name",
-        encoding -> stage(encoding, CatalogMutation.CreateCondition.NAME, change, kind));
-    EXAMPLES.put(name + "-by-version",
-        encoding -> stage(encoding, CatalogMutation.CreateCondition.NAMESPACE, change, kind));
+    byCondition(name, a -> { }, change, kind);
   }
 
-  /** A record staged by {@code change} on {@link #tableSetup} under create condition {@code condition}. */
-  private static Staged stage(String encoding, CatalogMutation.CreateCondition condition,
+  /** {@link #byCondition}, staged after {@code before} commits on {@link #tableSetup}. */
+  private static void byCondition(String name, Consumer<LogCatalog> before,
       Consumer<CatalogMutation> change, Class<? extends ProtoCodec.Action> kind) {
+    EXAMPLES.put(name + "-by-name",
+        encoding -> stage(encoding, before, CatalogMutation.CreateCondition.NAME, change, kind));
+    EXAMPLES.put(name + "-by-version", encoding ->
+        stage(encoding, before, CatalogMutation.CreateCondition.NAMESPACE, change, kind));
+  }
+
+  /**
+   * A record staged by {@code change} on {@link #tableSetup}, after {@code before} commits, under
+   * create condition {@code condition}.
+   */
+  private static Staged stage(String encoding, Consumer<LogCatalog> before,
+      CatalogMutation.CreateCondition condition, Consumer<CatalogMutation> change,
+      Class<? extends ProtoCodec.Action> kind) {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     LogCatalog a = tableSetup(io, encoding);
+    before.accept(a);
     Replica<CatalogState> read = a.log().read();
     CatalogMutation mutation = new CatalogMutation(read, condition);
     change.accept(mutation);
@@ -564,6 +594,35 @@ class ManualFixtures {
       throw new IllegalStateException("A first record of two actions, not " + records);
     }
     return records.get(0).actions();
+  }
+
+  /**
+   * The metadata of view {@code view}, inline as an inline writer sends it (Iceberg's view JSON,
+   * gzipped): one version of {@code sql} over {@link #SCHEMA}, made at a fixed time with a fixed
+   * uuid so its bytes repeat, with {@code properties}.
+   */
+  private static CatalogState.ViewMetadataRef viewMetadata(
+      TableIdentifier view, String sql, Map<String, String> properties) {
+    return InlineViewMetadata.encode(ViewMetadata.builder()
+        .assignUUID(VIEW_UUID)
+        .setLocation("mem:///w/" + view.namespace() + "/" + view.name())
+        .setProperties(properties)
+        .setCurrentVersion(ImmutableViewVersion.builder()
+            .versionId(1)
+            .schemaId(SCHEMA.schemaId())
+            .timestampMillis(DELTA_MILLIS)
+            .defaultNamespace(NS)
+            .addRepresentations(
+                ImmutableSQLViewRepresentation.builder().dialect("spark").sql(sql).build())
+            .build(), SCHEMA)
+        .build());
+  }
+
+  /** Creates view {@link #W}, inline, through {@code a}'s log: the view examples' setup. */
+  private static void viewSetup(LogCatalog a) {
+    new CatalogMutation(a.log().read())
+        .createView(W, viewMetadata(W, "select id from ns.t", Map.of()))
+        .commit(a.log());
   }
 
   private static ProtoCodec.Action only(
@@ -1034,6 +1093,16 @@ class ManualFixtures {
     named("ns-u-view", "view `ns.u` created", c -> c.buildView(U).withSchema(SCHEMA)
         .withDefaultNamespace(NS).withQuery("spark", "select 1").create());
     named("ns-v", "table `ns.v` created", c -> c.createTable(V, SCHEMA));
+    named("ns-y", "table `ns.y` created", c -> c.createTable(Y, SCHEMA));
+    // Of view ns.w ({@link #viewSetup})
+    named("w-property", "a property of view `ns.w` set", c ->
+        c.loadView(W).updateProperties().set("owner", "etl").commit());
+    named("w-replaced", "view `ns.w` replaced", c -> c.loadView(W).replaceVersion()
+        .withQuery("spark", "select category from ns.t").withSchema(SCHEMA)
+        .withDefaultNamespace(NS).commit());
+    named("w-dropped", "view `ns.w` dropped", c -> c.dropView(W));
+    named("w-renamed", "view `ns.w` renamed to `ns.z`", c ->
+        c.renameView(W, TableIdentifier.of("ns", "z")));
     // Of namespace ns.old
     named("old-dropped", "`ns.old` dropped", c -> c.dropNamespace(OLD));
     named("old-property", "a property of `ns.old` set", c ->
