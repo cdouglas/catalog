@@ -171,8 +171,8 @@ public class TestProtoCatalogFormat {
   public void testTransactionEncodeDecode() {
     // Create a transaction with some actions
     List<ProtoCodec.Action> actions = List.of(
-        new ProtoCodec.CreateNamespaceAction(-1, 1, 0, 0, "mydb"),
-        new ProtoCodec.CreateTableAction(-1, 1, -1, -1, "mytable", "s3://bucket/metadata.json")
+        new ProtoCodec.CreateNamespaceAction(-1, 0, 0, "mydb"),
+        new ProtoCodec.CreateTableAction(-1, -1, -1, "mytable", "s3://bucket/metadata.json")
     );
 
     UUID txnId = UuidV7.newUuidV7();
@@ -235,8 +235,8 @@ public class TestProtoCatalogFormat {
 
     // Create a transaction that creates a namespace and table
     List<ProtoCodec.Action> actions = List.of(
-        new ProtoCodec.CreateNamespaceAction(-1, 1, 0, 0, "mydb"),
-        new ProtoCodec.CreateTableAction(-1, 1, -1, -1, "mytable", "s3://bucket/metadata.json")
+        new ProtoCodec.CreateNamespaceAction(-1, 0, 0, "mydb"),
+        new ProtoCodec.CreateTableAction(-1, -1, -1, "mytable", "s3://bucket/metadata.json")
     );
 
     ProtoCodec.Transaction txn = new ProtoCodec.Transaction(UuidV7.newUuidV7(), actions);
@@ -274,7 +274,7 @@ public class TestProtoCatalogFormat {
     byte[] checkpointBytes =
         CatalogTestSupport.checkpoint(CatalogTestSupport.LOG_ID, CommittedSet.EMPTY, empty);
     List<ProtoCodec.Action> actions = List.of(
-        new ProtoCodec.CreateNamespaceAction(-1, 1, 0, 0, "testns")
+        new ProtoCodec.CreateNamespaceAction(-1, 0, 0, "testns")
     );
     ProtoCodec.Transaction txn = new ProtoCodec.Transaction(UuidV7.newUuidV7(), actions);
     byte[] txnBytes = ProtoCodec.encodeTransaction(txn);
@@ -329,9 +329,9 @@ public class TestProtoCatalogFormat {
     // Transaction A: create dingos -> dingos.yaks -> tblY
     // Build actions directly: late-bound ids, a later create naming an earlier one's
     List<ProtoCodec.Action> actionsA = List.of(
-        new ProtoCodec.CreateNamespaceAction(-1, 1, 0, 0, "dingos"),
-        new ProtoCodec.CreateNamespaceAction(-2, 1, -1, -1, "yaks"),
-        new ProtoCodec.CreateTableAction(-1, 1, -2, -1, "tblY", "yak://chinchilla/tblY")
+        new ProtoCodec.CreateNamespaceAction(-1, 0, 0, "dingos"),
+        new ProtoCodec.CreateNamespaceAction(-2, -1, -1, "yaks"),
+        new ProtoCodec.CreateTableAction(-1, -2, -1, "tblY", "yak://chinchilla/tblY")
     );
     ProtoCodec.Transaction txnA = new ProtoCodec.Transaction(UuidV7.newUuidV7(), actionsA);
     byte[] txnABytes = toTransactionRecord(txnA);
@@ -370,14 +370,14 @@ public class TestProtoCatalogFormat {
 
     // txnB: create tblD in dingos - should succeed
     List<ProtoCodec.Action> actionsB = List.of(
-        new ProtoCodec.CreateTableAction(-1, 1, 1, 1, "tblD", "yak://chinchilla/tblD")
+        new ProtoCodec.CreateTableAction(-1, 1, 1, "tblD", "yak://chinchilla/tblD")
     );
     ProtoCodec.Transaction txnB = new ProtoCodec.Transaction(UuidV7.newUuidV7(), actionsB);
 
     // txnC: also tries to update tblY from version 1 - should FAIL
     // because txnA already updated it to version 2
     List<ProtoCodec.Action> actionsC = List.of(
-        new ProtoCodec.CreateNamespaceAction(-1, 1, 0, 0, "yaks"),
+        new ProtoCodec.CreateNamespaceAction(-1, 0, 0, "yaks"),
         new ProtoCodec.UpdateTableLocationAction(1, 1, "yak://chinchilla/tblY3")
     );
     ProtoCodec.Transaction txnC = new ProtoCodec.Transaction(UuidV7.newUuidV7(), actionsC);
@@ -421,9 +421,9 @@ public class TestProtoCatalogFormat {
     byte[] origBytes = toFullFileBytes(builder.build());
 
     ProtoCodec.Transaction namespace = new ProtoCodec.Transaction(UuidV7.newUuidV7(),
-        List.of(new ProtoCodec.CreateNamespaceAction(2, 1, 0, 0, "yaks")));
+        List.of(new ProtoCodec.CreateNamespaceAction(2, 0, 0, "yaks")));
     ProtoCodec.Transaction table = new ProtoCodec.Transaction(UuidV7.newUuidV7(),
-        List.of(new ProtoCodec.CreateTableAction(1, 1, 1, 1, "tblY", "yak://chinchilla/tblY")));
+        List.of(new ProtoCodec.CreateTableAction(1, 1, 1, "tblY", "yak://chinchilla/tblY")));
     byte[] combined =
         appendBytes(origBytes, toTransactionRecord(namespace), toTransactionRecord(table));
 
@@ -441,7 +441,7 @@ public class TestProtoCatalogFormat {
 
     // txnA: create a namespace
     List<ProtoCodec.Action> actionsA = List.of(
-        new ProtoCodec.CreateNamespaceAction(-1, 1, 0, 0, "dingos")
+        new ProtoCodec.CreateNamespaceAction(-1, 0, 0, "dingos")
     );
     ProtoCodec.Transaction txnA = new ProtoCodec.Transaction(UuidV7.newUuidV7(), actionsA);
     byte[] txnARecord = toTransactionRecord(txnA);
@@ -521,7 +521,7 @@ public class TestProtoCatalogFormat {
     // txnB: read table at version 1 - should fail because txnA updated it
     List<ProtoCodec.Action> actionsB = List.of(
         new ProtoCodec.ReadTableAction(1, 1),
-        new ProtoCodec.CreateNamespaceAction(-1, 1, 0, 0, "newns")
+        new ProtoCodec.CreateNamespaceAction(-1, 0, 0, "newns")
     );
     ProtoCodec.Transaction txnB = new ProtoCodec.Transaction(UuidV7.newUuidV7(), actionsB);
 

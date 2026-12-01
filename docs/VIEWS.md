@@ -196,7 +196,6 @@ message View {
 // its namespace's version.
 message CreateView {
   int32 id = 1;                      // late-bound (negative)
-  int32 version = 2;                 // the new view's version (1)
   int32 namespace_id = 3;            // negative if created in this transaction
   oneof namespace_condition {
     int32 namespace_version  = 4;    // must match; -1 if late-bound

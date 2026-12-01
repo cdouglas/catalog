@@ -227,7 +227,7 @@ final class CatalogStateGenerators {
           String tblName = randomLowercaseName(rng, 1, 8, inUse);
           if (tblName == null) tblName = "tbl" + newTblId;
           String loc = "test://warehouse/ns" + nsId + "/" + tblName + "/v1.metadata.json";
-          return new ProtoCodec.CreateTableAction(newTblId, 1, nsId, nsVersion, tblName, loc);
+          return new ProtoCodec.CreateTableAction(newTblId, nsId, nsVersion, tblName, loc);
         }
 
         case 2: {
@@ -268,7 +268,7 @@ final class CatalogStateGenerators {
     }
     String name = randomLowercaseName(rng, 1, 8, inUse);
     if (name == null) name = "ns" + newNsId;
-    return new ProtoCodec.CreateNamespaceAction(newNsId, 1, 0, 0, name);
+    return new ProtoCodec.CreateNamespaceAction(newNsId, 0, 0, name);
   }
 
   // ============================================================

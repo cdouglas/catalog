@@ -232,7 +232,6 @@ public class ProtoCodec {
 
   // CreateNamespace field numbers
   private static final int CREATE_NS_ID = 1;
-  private static final int CREATE_NS_VERSION = 2;
   private static final int CREATE_NS_PARENT_ID = 3;
   private static final int CREATE_NS_PARENT_VERSION = 4;
   private static final int CREATE_NS_NAME = 5;
@@ -255,7 +254,6 @@ public class ProtoCodec {
 
   // CreateTable field numbers
   private static final int CREATE_TBL_ID = 1;
-  private static final int CREATE_TBL_VERSION = 2;
   private static final int CREATE_TBL_NS_ID = 3;
   private static final int CREATE_TBL_NS_VERSION = 4;
   private static final int CREATE_TBL_NAME = 5;
@@ -310,7 +308,6 @@ public class ProtoCodec {
 
   // CreateTableInline field numbers
   private static final int CREATE_INLINE_TBL_ID = 1;
-  private static final int CREATE_INLINE_TBL_VERSION = 2;
   private static final int CREATE_INLINE_TBL_NS_ID = 3;
   private static final int CREATE_INLINE_TBL_NS_VERSION = 4;
   private static final int CREATE_INLINE_TBL_NAME = 5;
@@ -331,7 +328,6 @@ public class ProtoCodec {
 
   // CreateView field numbers
   private static final int CREATE_VIEW_ID = 1;
-  private static final int CREATE_VIEW_VERSION = 2;
   private static final int CREATE_VIEW_NS_ID = 3;
   private static final int CREATE_VIEW_NS_VERSION = 4;
   private static final int CREATE_VIEW_NS_REMOVALS = 5;
@@ -1318,7 +1314,6 @@ public class ProtoCodec {
       CreateNamespaceAction a = (CreateNamespaceAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, CREATE_NS_ID, a.id);
-      writeVarint(inner, CREATE_NS_VERSION, a.version);
       writeVarint(inner, CREATE_NS_PARENT_ID, a.parentId);
       // the oneof's member, written even when 0
       if (a.byName) {
@@ -1353,7 +1348,6 @@ public class ProtoCodec {
       CreateTableAction a = (CreateTableAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, CREATE_TBL_ID, a.id);
-      writeVarint(inner, CREATE_TBL_VERSION, a.version);
       writeVarint(inner, CREATE_TBL_NS_ID, a.namespaceId);
       if (a.byName) {
         writeVarint(inner, CREATE_TBL_NS_REMOVALS, a.namespaceRemovals);
@@ -1431,7 +1425,6 @@ public class ProtoCodec {
       CreateTableInlineAction a = (CreateTableInlineAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, CREATE_INLINE_TBL_ID, a.id);
-      writeVarint(inner, CREATE_INLINE_TBL_VERSION, a.version);
       writeVarint(inner, CREATE_INLINE_TBL_NS_ID, a.namespaceId);
       if (a.byName) {
         writeVarint(inner, CREATE_INLINE_TBL_NS_REMOVALS, a.namespaceRemovals);
@@ -1472,7 +1465,6 @@ public class ProtoCodec {
       CreateViewAction a = (CreateViewAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, CREATE_VIEW_ID, a.id);
-      writeVarint(inner, CREATE_VIEW_VERSION, a.version);
       writeVarint(inner, CREATE_VIEW_NS_ID, a.namespaceId);
       if (a.byName) {
         writeVarint(inner, CREATE_VIEW_NS_REMOVALS, a.namespaceRead);
@@ -1649,7 +1641,7 @@ public class ProtoCodec {
 
   private static CreateViewAction decodeCreateView(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int id = 0, version = 0, nsId = 0, nsRead = 0;
+    int id = 0, nsId = 0, nsRead = 0;
     boolean byName = false; // the oneof's last member read; neither: a version of 0
     String name = "";
     byte[] inline = null;
@@ -1660,9 +1652,6 @@ public class ProtoCodec {
       switch (tag >>> 3) {
         case CREATE_VIEW_ID:
           id = readVarint(in);
-          break;
-        case CREATE_VIEW_VERSION:
-          version = readVarint(in);
           break;
         case CREATE_VIEW_NS_ID:
           nsId = readVarint(in);
@@ -1693,7 +1682,7 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new CreateViewAction(id, version, nsId, byName, nsRead, name,
+    return new CreateViewAction(id, nsId, byName, nsRead, name,
         viewMetadata(inline, location, codec, "CreateView action (view " + id + ")"));
   }
 
@@ -1787,7 +1776,7 @@ public class ProtoCodec {
 
   private static CreateNamespaceAction decodeCreateNamespace(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int id = 0, version = 0, parentId = 0, parentRead = 0;
+    int id = 0, parentId = 0, parentRead = 0;
     boolean byName = false; // the oneof's last member read; neither: a version of 0
     String name = "";
 
@@ -1797,9 +1786,6 @@ public class ProtoCodec {
       switch (fieldNumber) {
         case CREATE_NS_ID:
           id = readVarint(in);
-          break;
-        case CREATE_NS_VERSION:
-          version = readVarint(in);
           break;
         case CREATE_NS_PARENT_ID:
           parentId = readVarint(in);
@@ -1819,7 +1805,7 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new CreateNamespaceAction(id, version, parentId, byName, parentRead, name);
+    return new CreateNamespaceAction(id, parentId, byName, parentRead, name);
   }
 
   private static DropNamespaceAction decodeDropNamespace(byte[] bytes) throws IOException {
@@ -1898,7 +1884,7 @@ public class ProtoCodec {
 
   private static CreateTableAction decodeCreateTable(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int id = 0, version = 0, nsId = 0, nsVersion = 0;
+    int id = 0, nsId = 0, nsVersion = 0;
     boolean byName = false; // nsVersion is the namespace's removals; neither member: version 0
     String name = "", metadataLocation = "";
 
@@ -1908,9 +1894,6 @@ public class ProtoCodec {
       switch (fieldNumber) {
         case CREATE_TBL_ID:
           id = readVarint(in);
-          break;
-        case CREATE_TBL_VERSION:
-          version = readVarint(in);
           break;
         case CREATE_TBL_NS_ID:
           nsId = readVarint(in);
@@ -1933,7 +1916,7 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new CreateTableAction(id, version, nsId, byName, nsVersion, name, metadataLocation);
+    return new CreateTableAction(id, nsId, byName, nsVersion, name, metadataLocation);
   }
 
   private static DropTableAction decodeDropTable(byte[] bytes) throws IOException {
@@ -2009,7 +1992,7 @@ public class ProtoCodec {
 
   private static CreateTableInlineAction decodeCreateTableInline(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int id = 0, version = 0, nsId = 0, nsVersion = 0;
+    int id = 0, nsId = 0, nsVersion = 0;
     boolean byName = false; // nsVersion is the namespace's removals; neither member: version 0
     String name = "";
     byte[] metadata = new byte[0];
@@ -2022,9 +2005,6 @@ public class ProtoCodec {
       switch (fieldNumber) {
         case CREATE_INLINE_TBL_ID:
           id = readVarint(in);
-          break;
-        case CREATE_INLINE_TBL_VERSION:
-          version = readVarint(in);
           break;
         case CREATE_INLINE_TBL_NS_ID:
           nsId = readVarint(in);
@@ -2057,7 +2037,7 @@ public class ProtoCodec {
         metadataCodec != null,
         "CreateTableInline action missing required codec tag (table %s)", id);
     return new CreateTableInlineAction(
-        id, version, nsId, byName, nsVersion, name, metadata, metadataCodec, deltaBytes);
+        id, nsId, byName, nsVersion, name, metadata, metadataCodec, deltaBytes);
   }
 
   private static UpdateTableInlineAction decodeUpdateTableInline(byte[] bytes) throws IOException {
@@ -3056,7 +3036,6 @@ public class ProtoCodec {
    */
   public static class CreateNamespaceAction implements Action {
     final int id;
-    final int version;
     final int parentId;
     /** By name: the parent's removals as read; else its version. -1: late-bound. */
     final boolean byName;
@@ -3065,8 +3044,8 @@ public class ProtoCodec {
     final String name;
 
     /** A create conditioned on its parent's version, {@code parentVersion}. */
-    public CreateNamespaceAction(int id, int version, int parentId, int parentVersion, String name) {
-      this(id, version, parentId, false, parentVersion, name);
+    public CreateNamespaceAction(int id, int parentId, int parentVersion, String name) {
+      this(id, parentId, false, parentVersion, name);
     }
 
     /**
@@ -3074,9 +3053,8 @@ public class ProtoCodec {
      * byName}, else its version.
      */
     public CreateNamespaceAction(
-        int id, int version, int parentId, boolean byName, int parentRead, String name) {
+        int id, int parentId, boolean byName, int parentRead, String name) {
       this.id = id;
-      this.version = version;
       this.parentId = parentId;
       this.byName = byName;
       this.parentVersion = byName ? 0 : parentRead;
@@ -3108,12 +3086,12 @@ public class ProtoCodec {
       // Resolve the parent first so a record naming itself as parent is unbound.
       int boundParentId = ids.namespace(parentId);
       return new CreateNamespaceAction(
-          ids.defineNamespace(id), version, boundParentId, byName, parentRead(), name);
+          ids.defineNamespace(id), boundParentId, byName, parentRead(), name);
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
-      builder.addNamespace(id, parentId, name, version);
+      builder.addNamespace(id, parentId, name, CatalogState.FIRST_VERSION);
       // Creating a child namespace mutates the parent's children set; bump so
       // concurrent mutations of the parent (create sibling, drop parent, set
       // property) fail verify if they captured the pre-bump version.
@@ -3231,7 +3209,6 @@ public class ProtoCodec {
    */
   public static class CreateTableAction implements Action {
     final int id;
-    final int version;
     final int namespaceId;
     /** By name: the namespace's removals as read; else its version. -1: late-bound. */
     final boolean byName;
@@ -3241,19 +3218,18 @@ public class ProtoCodec {
     final String metadataLocation;
 
     /** A create conditioned on its namespace's version, {@code namespaceVersion}. */
-    public CreateTableAction(int id, int version, int namespaceId, int namespaceVersion,
+    public CreateTableAction(int id, int namespaceId, int namespaceVersion,
                              String name, String metadataLocation) {
-      this(id, version, namespaceId, false, namespaceVersion, name, metadataLocation);
+      this(id, namespaceId, false, namespaceVersion, name, metadataLocation);
     }
 
     /**
      * A create conditioned on {@code namespaceRead}: the namespace's removals as read if {@code
      * byName}, else its version.
      */
-    public CreateTableAction(int id, int version, int namespaceId, boolean byName,
+    public CreateTableAction(int id, int namespaceId, boolean byName,
         int namespaceRead, String name, String metadataLocation) {
       this.id = id;
-      this.version = version;
       this.namespaceId = namespaceId;
       this.byName = byName;
       this.namespaceVersion = byName ? 0 : namespaceRead;
@@ -3279,13 +3255,13 @@ public class ProtoCodec {
     @Override
     public Action bind(IdBinding ids) {
       int boundNamespaceId = ids.namespace(namespaceId);
-      return new CreateTableAction(ids.defineTable(id), version, boundNamespaceId, byName,
+      return new CreateTableAction(ids.defineTable(id), boundNamespaceId, byName,
           namespaceRead(), name, metadataLocation);
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
-      builder.addTable(id, namespaceId, name, version, metadataLocation);
+      builder.addTable(id, namespaceId, name, CatalogState.FIRST_VERSION, metadataLocation);
       // Adding a table mutates the parent's children set; bump so concurrent
       // ns mutations (drop, set-property, create sibling table) fail verify.
       builder.bumpNamespaceVersion(namespaceId);
@@ -3867,7 +3843,6 @@ public class ProtoCodec {
    */
   public static class CreateTableInlineAction implements Action {
     final int id;
-    final int version;
     final int namespaceId;
     /** By name: the namespace's removals as read; else its version. -1: late-bound. */
     final boolean byName;
@@ -3888,16 +3863,16 @@ public class ProtoCodec {
     final byte[] deltaBytes;
 
     public CreateTableInlineAction(
-        int id, int version, int namespaceId, int namespaceVersion,
+        int id, int namespaceId, int namespaceVersion,
         String name, byte[] metadata, byte metadataCodec) {
-      this(id, version, namespaceId, namespaceVersion, name, metadata,
+      this(id, namespaceId, namespaceVersion, name, metadata,
           metadataCodec, null);
     }
 
     public CreateTableInlineAction(
-        int id, int version, int namespaceId, int namespaceVersion,
+        int id, int namespaceId, int namespaceVersion,
         String name, byte[] metadata, byte metadataCodec, byte[] deltaBytes) {
-      this(id, version, namespaceId, false, namespaceVersion, name, metadata, metadataCodec,
+      this(id, namespaceId, false, namespaceVersion, name, metadata, metadataCodec,
           deltaBytes);
     }
 
@@ -3906,10 +3881,9 @@ public class ProtoCodec {
      * byName}, else its version.
      */
     public CreateTableInlineAction(
-        int id, int version, int namespaceId, boolean byName, int namespaceRead,
+        int id, int namespaceId, boolean byName, int namespaceRead,
         String name, byte[] metadata, byte metadataCodec, byte[] deltaBytes) {
       this.id = id;
-      this.version = version;
       this.namespaceId = namespaceId;
       this.byName = byName;
       this.namespaceVersion = byName ? 0 : namespaceRead;
@@ -3938,7 +3912,7 @@ public class ProtoCodec {
     public Action bind(IdBinding ids) {
       int boundNamespaceId = ids.namespace(namespaceId);
       return new CreateTableInlineAction(
-          ids.defineTable(id), version, boundNamespaceId, byName, namespaceRead(), name,
+          ids.defineTable(id), boundNamespaceId, byName, namespaceRead(), name,
           metadata, metadataCodec, deltaBytes);
     }
 
@@ -3947,7 +3921,7 @@ public class ProtoCodec {
       // The table's manifest prefix, its metadata directory, which its manifests' names are
       // relative to while it stays inline; a checkpoint copies it.
       builder.addInlineTable(
-          id, namespaceId, name, version, metadata, metadataCodec,
+          id, namespaceId, name, CatalogState.FIRST_VERSION, metadata, metadataCodec,
           CatalogState.manifestPrefix(InlineTable.ofBytes(metadata, metadataCodec)));
       if (deltaBytes != null) {
         // Inline-ML create: land the manifest lists of the create transaction's snapshots,
@@ -4071,7 +4045,6 @@ public class ProtoCodec {
    */
   public static class CreateViewAction implements Action {
     final int id;
-    final int version;
     final int namespaceId;
     /** By name: the namespace's removals as read; else its version. -1: late-bound. */
     final boolean byName;
@@ -4079,10 +4052,9 @@ public class ProtoCodec {
     final String name;
     final CatalogState.ViewMetadataRef metadata;
 
-    public CreateViewAction(int id, int version, int namespaceId, boolean byName,
+    public CreateViewAction(int id, int namespaceId, boolean byName,
         int namespaceRead, String name, CatalogState.ViewMetadataRef metadata) {
       this.id = id;
-      this.version = version;
       this.namespaceId = namespaceId;
       this.byName = byName;
       this.namespaceRead = namespaceRead;
@@ -4107,13 +4079,13 @@ public class ProtoCodec {
     @Override
     public Action bind(IdBinding ids) {
       int boundNamespaceId = ids.namespace(namespaceId);
-      return new CreateViewAction(ids.defineView(id), version, boundNamespaceId, byName,
+      return new CreateViewAction(ids.defineView(id), boundNamespaceId, byName,
           namespaceRead, name, metadata);
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
-      builder.addView(id, namespaceId, name, version, metadata);
+      builder.addView(id, namespaceId, name, CatalogState.FIRST_VERSION, metadata);
       // As a table create: the namespace's children changed
       builder.bumpNamespaceVersion(namespaceId);
     }

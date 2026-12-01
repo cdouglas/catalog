@@ -23,7 +23,6 @@ version as read (`parent_version`), or its removals as read and the name free (`
 |   # | Field             | Type                            | catalog.proto says                                |
 | --: | ----------------- | ------------------------------- | ------------------------------------------------- |
 |   1 | `id`              | int32                           | late-bound (negative); 0, the root, is rejected   |
-|   2 | `version`         | int32                           | the new namespace's version (1)                   |
 |   3 | `parent_id`       | int32                           | 0 = root; negative if created in this transaction |
 |   4 | `parent_version`  | int32, oneof `parent_condition` | must match; -1 if the parent is late-bound        |
 |   6 | `parent_removals` | int32, oneof `parent_condition` | must match, and the name free; -1 if late-bound   |
@@ -64,7 +63,7 @@ verify(c, S)                          c: the CreateNamespace, S: the state where
 ```
 apply(c, S)
   id := bind(c.id)                     the catalog's next namespace id, in the record's order
-  S.namespaces[id] := {parent: c.parent_id, name: c.name, version: c.version, removals: 0}
+  S.namespaces[id] := {parent: c.parent_id, name: c.name, version: 1, removals: 0}
   S.namespaces[c.parent_id].version += 1
 ```
 
@@ -76,15 +75,14 @@ apply(c, S)
 
 ```
 offset  bytes                      field                              value
-     0  0a 11                      Action.create_namespace = 1        CreateNamespace, 17 bytes
+     0  0a 0f                      Action.create_namespace = 1        CreateNamespace, 15 bytes
      2  08 ff ff ff ff 0f            id = 1                           -1
-     8  10 01                        version = 2                      1
-    10  18 01                        parent_id = 3                    1
-    12  30 00                        parent_removals = 6              0
-    14  2a 03 6e 65 77               name = 5                         "new"
+     8  18 01                        parent_id = 3                    1
+    10  30 00                        parent_removals = 6              0
+    12  2a 03 6e 65 77               name = 5                         "new"
 ```
 
-19 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:0a1108ffffffff0f1001180130002a036e6577)
+17 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:0a0f08ffffffff0f180130002a036e6577)
 
 <!-- end generated -->
 

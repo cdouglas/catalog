@@ -241,7 +241,6 @@ differ), its member written even when 0:
 ```protobuf
 message CreateNamespace {
   int32  id             = 1;    // late-bound (negative); 0, the root, is rejected
-  int32  version        = 2;    // the new namespace's version (1)
   int32  parent_id      = 3;    // 0 = root; negative if created in this transaction
   oneof parent_condition {
     int32 parent_version  = 4;  // must match; -1 if the parent is late-bound
@@ -270,7 +269,6 @@ message RemoveNamespaceProperty {
 
 message CreateTable {
   int32  id                = 1; // late-bound (negative)
-  int32  version           = 2; // the new table's version (1)
   int32  namespace_id      = 3; // negative if created in this transaction
   oneof namespace_condition {
     int32 namespace_version  = 4; // must match; -1 if the namespace is late-bound
@@ -368,7 +366,6 @@ state.
 // its namespace's version.
 message CreateView {
   int32 id = 1;                      // late-bound (negative)
-  int32 version = 2;                 // the new view's version (1)
   int32 namespace_id = 3;            // negative if created in this transaction
   oneof namespace_condition {
     int32 namespace_version  = 4;
@@ -936,8 +933,8 @@ late-bound ID, and replay binds it to a real ID:
   before children) and numbers new namespaces and tables `-1, -2, ...`
   (separate sequences). Actions later in the same transaction reference
   a new entity by its late-bound ID.
-- A create's own `version` is 1, the version replay gives the new
-  entity. A field that names another entity's version or removals
+- A create carries no version of its own: replay gives the new entity
+  version 1. A field that names another entity's version or removals
   (`parent_version`, `namespace_version`, `new_namespace_version`, and the
   `*_removals` beside them) is `-1` when that entity is created in the
   same txn.
@@ -1128,7 +1125,8 @@ that falls out of these rules.
 Protobuf's forward and backward compatibility applies: new field numbers
 can be added without breaking old readers. The format has never been
 deployed, so a removed field's number is not reserved, and some numbers are
-unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2).
+unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in `CreateNamespace`,
+`CreateTable`, `CreateTableInline` and `CreateView`).
 
 - Unknown fields are silently skipped during decode (`ProtoCodec.skipField`,
   for wire types 0, 1, 2 and 5); an unknown wire type throws, failing the

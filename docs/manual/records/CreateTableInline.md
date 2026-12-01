@@ -24,7 +24,6 @@ with it, their manifest lists in `delta`.
 |   # | Field                | Type                               | catalog.proto says                                                                                                                                                                                          |
 | --: | -------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 |   1 | `id`                 | int32                              | late-bound (negative)                                                                                                                                                                                       |
-|   2 | `version`            | int32                              | the new table's version (1)                                                                                                                                                                                 |
 |   3 | `namespace_id`       | int32                              | negative if created in this transaction                                                                                                                                                                     |
 |   4 | `namespace_version`  | int32, oneof `namespace_condition` | must match; -1 if late-bound                                                                                                                                                                                |
 |   9 | `namespace_removals` | int32, oneof `namespace_condition` | must match, and the name free; -1 if late-bound                                                                                                                                                             |
@@ -35,12 +34,12 @@ with it, their manifest lists in `delta`.
 
 <!-- end generated -->
 
-ProtoCodec writes fields 1 to 7 always, the condition (field 4 or 9) in its place among them, and
-`delta` only for a create transaction with snapshots. `metadata` is Iceberg's `TableMetadata` in
-the codec `metadata_codec` names (`fileio.catalog.inline.tm.codec`): `CODEC_STRUCTURAL` (1), the
-default, Iceberg's metadata JSON without its snapshots and metadata log, which follow in columns
-of their own, all gzipped; or `CODEC_JSON_GZIP` (0), Iceberg's metadata JSON gzipped
-([SPEC_TM.md](../../SPEC_TM.md#inline-tm-codecs)).
+ProtoCodec writes every field but `delta` always, the condition (field 4 or 9) in its place among
+them, and `delta` only for a create transaction with snapshots. `metadata` is Iceberg's
+`TableMetadata` in the codec `metadata_codec` names (`fileio.catalog.inline.tm.codec`):
+`CODEC_STRUCTURAL` (1), the default, Iceberg's metadata JSON without its snapshots and metadata log,
+which follow in columns of their own, all gzipped; or `CODEC_JSON_GZIP` (0), Iceberg's metadata JSON
+gzipped ([SPEC_TM.md](../../SPEC_TM.md#inline-tm-codecs)).
 
 ### Verify
 
@@ -56,7 +55,7 @@ naming the record ([LOG.md](../../LOG.md#replay)).
 apply(c, S)
   id := bind(c.id)                     the catalog's next table id, in the record's order
   n := bind(c.namespace_id)
-  S.tables[id] := {namespace: n, name: c.name, version: c.version,
+  S.tables[id] := {namespace: n, name: c.name, version: 1,
                    inline: c.metadata in c.metadata_codec,
                    manifest prefix: the metadata directory of c.metadata's location}
   if c.delta is set:                   a create transaction's snapshots
@@ -77,17 +76,16 @@ Iceberg's new table with the schema and partition spec of `ns.t`:
 
 ```
 offset  bytes                      field                              value
-     0  52 ad 03                   Action.create_table_inline = 10    CreateTableInline, 429 bytes
+     0  52 ab 03                   Action.create_table_inline = 10    CreateTableInline, 427 bytes
      3  08 ff ff ff ff 0f            id = 1                           -1
-     9  10 01                        version = 2                      1
-    11  18 01                        namespace_id = 3                 1
-    13  48 00                        namespace_removals = 9           0
-    15  2a 01 75                     name = 5                         "u"
-    18  32 99 03 1f 8b 08 00 00 …    metadata = 6                     409 bytes
-   430  38 01                        metadata_codec = 7               CODEC_STRUCTURAL
+     9  18 01                        namespace_id = 3                 1
+    11  48 00                        namespace_removals = 9           0
+    13  2a 01 75                     name = 5                         "u"
+    16  32 99 03 1f 8b 08 00 00 …    metadata = 6                     409 bytes
+   428  38 01                        metadata_codec = 7               CODEC_STRUCTURAL
 ```
 
-432 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:52ad0308ffffffff0f1001180148002a01753299031f8b08000000000000ff7592dd6edb300c85db027b115e5b75eca649e757197aa148742ac0923c8a5ad10579df3e4629393fed86fa4ee2d1e1c743dfbdff38c018c96b567f90928b0186be01d6bb0955cecec2001bdb997ef7846a3d3e68b5361daa9fbbad55bd7ec4a771651eecba8306a668345703f0e887b66d5fdb90da5c4a3ab14af83b6330a842f63b241856a7429ead66b4ca2718baed66dbf78f9b55f94e7513a7ec832a2c8266321106b1332fe875bd15e17212835f07e0b719053b3165c3d2fdab727438d945581cbb0682f6452fa70648201da114e4354a108b970b0cc7e6503485e1f442e6c57da4b7efdf09830b7b383e1f9f1bb038ea3c09f98ce6cc3d6b625752abb70bd6e7fa27daff9b32e990caf62abd84e2b8b0a49849623eb156877ae824d285a4eee3dabae650f3be20466215c9229d41d3e56681fc52bc50d639678a33ca5828ca03bc9263bc9766b27dbe37d1cf84a9fc68ca448b46d0ff26b692ee75b341cfe925726dad64418463b1124962f9c5123b532024d2eb0cff56d2d9648afba23ddededcde7c0037d4296cef0200003801)
+430 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:52ab0308ffffffff0f180148002a01753299031f8b08000000000000ff7592dd6edb300c85db027b115e5b75eca649e757197aa148742ac0923c8a5ad10579df3e4629393fed86fa4ee2d1e1c743dfbdff38c018c96b567f90928b0186be01d6bb0955cecec2001bdb997ef7846a3d3e68b5361daa9fbbad55bd7ec4a771651eecba8306a668345703f0e887b66d5fdb90da5c4a3ab14af83b6330a842f63b241856a7429ead66b4ca2718baed66dbf78f9b55f94e7513a7ec832a2c8266321106b1332fe875bd15e17212835f07e0b719053b3165c3d2fdab727438d945581cbb0682f6452fa70648201da114e4354a108b970b0cc7e6503485e1f442e6c57da4b7efdf09830b7b383e1f9f1bb038ea3c09f98ce6cc3d6b625752abb70bd6e7fa27daff9b32e990caf62abd84e2b8b0a49849623eb156877ae824d285a4eee3dabae650f3be20466215c9229d41d3e56681fc52bc50d639678a33ca5828ca03bc9263bc9766b27dbe37d1cf84a9fc68ca448b46d0ff26b692ee75b341cfe925726dad64418463b1124962f9c5123b532024d2eb0cff56d2d9648afba23ddededcde7c0037d4296cef0200003801)
 
 <!-- end generated -->
 

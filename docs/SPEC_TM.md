@@ -156,7 +156,6 @@ replace's updates to the table it holds.
 ```protobuf
 message CreateTableInline {
   int32  id                = 1;   // late-bound (negative)
-  int32  version           = 2;   // the new table's version (1)
   int32  namespace_id      = 3;   // negative if created in this transaction
   oneof namespace_condition {     // as CreateTable's (SPEC.md)
     int32 namespace_version  = 4; // must match; -1 if late-bound

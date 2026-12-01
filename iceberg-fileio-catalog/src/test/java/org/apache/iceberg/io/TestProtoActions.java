@@ -200,17 +200,17 @@ public class TestProtoActions {
       if (a instanceof ProtoCodec.CreateNamespaceAction) {
         ProtoCodec.CreateNamespaceAction c = (ProtoCodec.CreateNamespaceAction) a;
         bound.add(new ProtoCodec.CreateNamespaceAction(
-            ns.get(c.id), c.version, ns.getOrDefault(c.parentId, c.parentId), c.byName,
+            ns.get(c.id), ns.getOrDefault(c.parentId, c.parentId), c.byName,
             c.byName ? c.parentRemovals : c.parentVersion, c.name));
       } else if (a instanceof ProtoCodec.CreateTableAction) {
         ProtoCodec.CreateTableAction c = (ProtoCodec.CreateTableAction) a;
         bound.add(new ProtoCodec.CreateTableAction(
-            tbl.get(c.id), c.version, ns.getOrDefault(c.namespaceId, c.namespaceId), c.byName,
+            tbl.get(c.id), ns.getOrDefault(c.namespaceId, c.namespaceId), c.byName,
             c.byName ? c.namespaceRemovals : c.namespaceVersion, c.name, c.metadataLocation));
       } else if (a instanceof ProtoCodec.CreateTableInlineAction) {
         ProtoCodec.CreateTableInlineAction c = (ProtoCodec.CreateTableInlineAction) a;
         bound.add(new ProtoCodec.CreateTableInlineAction(
-            tbl.get(c.id), c.version, ns.getOrDefault(c.namespaceId, c.namespaceId), c.byName,
+            tbl.get(c.id), ns.getOrDefault(c.namespaceId, c.namespaceId), c.byName,
             c.byName ? c.namespaceRemovals : c.namespaceVersion, c.name, c.metadata,
             c.metadataCodec, c.deltaBytes));
       } else if (a instanceof ProtoCodec.SetNamespacePropertyAction) {
@@ -235,8 +235,8 @@ public class TestProtoActions {
   }
 
   static ProtoCodec.CreateNamespaceAction createNs(
-      int id, int parentId, String name, int version, int parentVersion) {
-    return new ProtoCodec.CreateNamespaceAction(id, version, parentId, parentVersion, name);
+      int id, int parentId, String name, int parentVersion) {
+    return new ProtoCodec.CreateNamespaceAction(id, parentId, parentVersion, name);
   }
 
   static ProtoCodec.DropNamespaceAction dropNs(int id, int version) {
@@ -254,8 +254,8 @@ public class TestProtoActions {
   }
 
   static ProtoCodec.CreateTableAction createTbl(
-      int id, int nsId, String name, int version, int nsVersion, String location) {
-    return new ProtoCodec.CreateTableAction(id, version, nsId, nsVersion, name, location);
+      int id, int nsId, String name, int nsVersion, String location) {
+    return new ProtoCodec.CreateTableAction(id, nsId, nsVersion, name, location);
   }
 
   static ProtoCodec.DropTableAction dropTbl(int id, int version) {
@@ -272,16 +272,16 @@ public class TestProtoActions {
   }
 
   static ProtoCodec.CreateTableInlineAction createTblInline(
-      int id, int nsId, String name, int version, int nsVersion, byte[] metadata) {
+      int id, int nsId, String name, int nsVersion, byte[] metadata) {
     return new ProtoCodec.CreateTableInlineAction(
-        id, version, nsId, nsVersion, name, metadata, InlineMetadataCodecs.TAG_JSON_GZIP);
+        id, nsId, nsVersion, name, metadata, InlineMetadataCodecs.TAG_JSON_GZIP);
   }
 
   /** CreateTableInline action with an explicit codec tag. */
   static ProtoCodec.CreateTableInlineAction createTblInline(
-      int id, int nsId, String name, int version, int nsVersion, byte[] metadata, byte codec) {
+      int id, int nsId, String name, int nsVersion, byte[] metadata, byte codec) {
     return new ProtoCodec.CreateTableInlineAction(
-        id, version, nsId, nsVersion, name, metadata, codec);
+        id, nsId, nsVersion, name, metadata, codec);
   }
 
   /** UpdateTableInline in FULL mode (replace inline metadata). */
@@ -352,9 +352,9 @@ public class TestProtoActions {
 
     @Test
     void namespaceActionsSayWhetherTheNamespaceMovedOrIsGone() {
-      assertThat(explain(createNs(-1, 1, "x", 1, 1))).isEqualTo("namespace: version");
-      assertThat(explain(createNs(-1, 9, "x", 1, 1))).isEqualTo("namespace: gone");
-      assertThat(explain(createNs(0, 1, "x", 1, 2))).isEqualTo("namespace: the root");
+      assertThat(explain(createNs(-1, 1, "x", 1))).isEqualTo("namespace: version");
+      assertThat(explain(createNs(-1, 9, "x", 1))).isEqualTo("namespace: gone");
+      assertThat(explain(createNs(0, 1, "x", 2))).isEqualTo("namespace: the root");
       assertThat(explain(dropNs(1, 1))).isEqualTo("namespace: version");
       assertThat(explain(dropNs(9, 1))).isEqualTo("namespace: gone");
       assertThat(explain(dropNs(0, 1))).isEqualTo("namespace: the root");
@@ -364,7 +364,7 @@ public class TestProtoActions {
 
     @Test
     void tableActionsSayWhatOfTheirCheckFailed() {
-      assertThat(explain(createTbl(-1, 1, "u", 1, 1, "s3://bucket/u")))
+      assertThat(explain(createTbl(-1, 1, "u", 1, "s3://bucket/u")))
           .isEqualTo("namespace: version");
       assertThat(explain(dropTbl(1, 2))).isEqualTo("table: version");
       assertThat(explain(dropTbl(9, 1))).isEqualTo("table: gone");
@@ -391,7 +391,7 @@ public class TestProtoActions {
     @Test
     void appliesUnderRoot() {
       byte[] file = catalog().build();
-      Replica<CatalogState> result = apply(file, txn(createNs(1, 0, "db", 1, 0)));
+      Replica<CatalogState> result = apply(file, txn(createNs(1, 0, "db", 0)));
 
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
       assertThat(result.state().namespaceVersion(result.state().namespaceId(Namespace.of("db")))).isEqualTo(1);
@@ -400,7 +400,7 @@ public class TestProtoActions {
     @Test
     void appliesUnderExistingParent() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
-      Replica<CatalogState> result = apply(file, txn(createNs(2, 1, "schema", 1, 1)));
+      Replica<CatalogState> result = apply(file, txn(createNs(2, 1, "schema", 1)));
 
       assertThat(result.state().containsNamespace(Namespace.of("db", "schema"))).isTrue();
     }
@@ -409,7 +409,7 @@ public class TestProtoActions {
     void rejectsOnParentVersionMismatch() {
       byte[] file = catalog().ns(1, 0, "db", 3).build();
       // parent_version=1 doesn't match db's actual version=3
-      ProtoCodec.Transaction t = txn(createNs(2, 1, "schema", 1, 1));
+      ProtoCodec.Transaction t = txn(createNs(2, 1, "schema", 1));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.state().containsNamespace(Namespace.of("db", "schema"))).isFalse();
@@ -421,7 +421,7 @@ public class TestProtoActions {
       byte[] file = catalog().build();
       // the parent is created by the same record: the child names its late-bound id, with -1
       Replica<CatalogState> result =
-          apply(file, txn(createNs(1, 0, "db", 1, 0), createNs(2, 1, "schema", 1, -1)));
+          apply(file, txn(createNs(1, 0, "db", 0), createNs(2, 1, "schema", -1)));
 
       assertThat(result.state().containsNamespace(Namespace.of("db", "schema"))).isTrue();
     }
@@ -429,7 +429,7 @@ public class TestProtoActions {
     @Test
     void failsTheReadOnVersionMinusOneForAParentThatExists() {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
-      ProtoCodec.Transaction t = txn(createNs(2, 1, "schema", 1, -1));
+      ProtoCodec.Transaction t = txn(createNs(2, 1, "schema", -1));
       assertThatThrownBy(() -> apply(file, t))
           .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
@@ -438,9 +438,9 @@ public class TestProtoActions {
     void multipleInSameTransaction() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "a", 1, 0),
-          createNs(2, 0, "b", 1, 0),
-          createNs(3, 1, "child", 1, -1)));
+          createNs(1, 0, "a", 0),
+          createNs(2, 0, "b", 0),
+          createNs(3, 1, "child", -1)));
 
       assertThat(result.state().containsNamespace(Namespace.of("a"))).isTrue();
       assertThat(result.state().containsNamespace(Namespace.of("b"))).isTrue();
@@ -523,7 +523,7 @@ public class TestProtoActions {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
       // x is created by the same record: the set names its late-bound id, with version -1
       Replica<CatalogState> result =
-          apply(file, txn(createNs(2, 0, "x", 1, 0), setNsProp(2, -1, "k", "v")));
+          apply(file, txn(createNs(2, 0, "x", 0), setNsProp(2, -1, "k", "v")));
 
       assertThat(result.state().namespaceProperties(Namespace.of("x")))
           .containsEntry("k", "v");
@@ -601,7 +601,7 @@ public class TestProtoActions {
     void appliesToANamespaceItsRecordCreates() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       // x is created by the same record with k, which a later action removes; no writer sends it
-      Replica<CatalogState> result = apply(file, txn(createNs(2, 0, "x", 1, 0),
+      Replica<CatalogState> result = apply(file, txn(createNs(2, 0, "x", 0),
           setNsProp(2, -1, "k", "v"), removeNsProp(2, -1, "k")));
 
       assertThat(result.state().namespaceProperties(Namespace.of("x"))).doesNotContainKey("k");
@@ -639,7 +639,7 @@ public class TestProtoActions {
     void appliesInExistingNamespace() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       Replica<CatalogState> result = apply(file,
-          txn(createTbl(1, 1, "users", 1, 1, "s3://bucket/users/v1")));
+          txn(createTbl(1, 1, "users", 1, "s3://bucket/users/v1")));
 
       TableIdentifier users = TableIdentifier.of(Namespace.of("db"), "users");
       assertThat(result.state().location(users)).isEqualTo("s3://bucket/users/v1");
@@ -649,7 +649,7 @@ public class TestProtoActions {
     void rejectsOnNamespaceVersionMismatch() {
       byte[] file = catalog().ns(1, 0, "db", 3).build();
       // ns_version=1 doesn't match actual version=3
-      ProtoCodec.Transaction t = txn(createTbl(1, 1, "users", 1, 1, "s3://bucket/users/v1"));
+      ProtoCodec.Transaction t = txn(createTbl(1, 1, "users", 1, "s3://bucket/users/v1"));
       Replica<CatalogState> result = apply(file, t);
 
       TableIdentifier users = TableIdentifier.of(Namespace.of("db"), "users");
@@ -661,7 +661,7 @@ public class TestProtoActions {
     void failsTheReadOnVersionMinusOneForANamespaceThatExists() {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
       // -1 is for a namespace the record creates, named by its late-bound id
-      ProtoCodec.Transaction t = txn(createTbl(1, 1, "users", 1, -1, "s3://bucket/users/v1"));
+      ProtoCodec.Transaction t = txn(createTbl(1, 1, "users", -1, "s3://bucket/users/v1"));
       assertThatThrownBy(() -> apply(file, t))
           .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
@@ -670,8 +670,8 @@ public class TestProtoActions {
     void createNamespaceAndTableInSameTransaction() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "db", 1, 0),
-          createTbl(1, 1, "users", 1, -1, "s3://bucket/users/v1")));
+          createNs(1, 0, "db", 0),
+          createTbl(1, 1, "users", -1, "s3://bucket/users/v1")));
 
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
       TableIdentifier users = TableIdentifier.of(Namespace.of("db"), "users");
@@ -682,8 +682,8 @@ public class TestProtoActions {
     void multipleTablesInSameNamespace() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       Replica<CatalogState> result = apply(file, txn(
-          createTbl(1, 1, "users", 1, 1, "s3://bucket/users/v1"),
-          createTbl(2, 1, "orders", 1, 1, "s3://bucket/orders/v1")));
+          createTbl(1, 1, "users", 1, "s3://bucket/users/v1"),
+          createTbl(2, 1, "orders", 1, "s3://bucket/orders/v1")));
 
       Namespace db = Namespace.of("db");
       assertThat(result.state().location(TableIdentifier.of(db, "users")))
@@ -834,7 +834,7 @@ public class TestProtoActions {
       // ReadTable at correct version, paired with a create to prove the txn applied
       ProtoCodec.Transaction t = txn(
           readTbl(1, 1),
-          createNs(2, 0, "other", 1, 0));
+          createNs(2, 0, "other", 0));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.committed().contains(t.id())).isTrue();
@@ -850,7 +850,7 @@ public class TestProtoActions {
       // ReadTable expects version 1, actual is 3
       ProtoCodec.Transaction t = txn(
           readTbl(1, 1),
-          createNs(2, 0, "other", 1, 0));
+          createNs(2, 0, "other", 0));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.committed().contains(t.id())).isFalse();
@@ -869,7 +869,7 @@ public class TestProtoActions {
       // t2: read-your-writes check at version 1, should fail
       ProtoCodec.Transaction t2 = txn(
           readTbl(1, 1),
-          createNs(2, 0, "marker", 1, 0));
+          createNs(2, 0, "marker", 0));
       Replica<CatalogState> result = apply(file, t1, t2);
 
       assertThat(result.committed().contains(t1.id())).isTrue();
@@ -998,7 +998,7 @@ public class TestProtoActions {
           .tbl(1, 1, "users", 1, "s3://users/v1")
           .build();
       ProtoCodec.Transaction t = txn(
-          createNs(2, 0, "archive", 1, 0),
+          createNs(2, 0, "archive", 0),
           renameTbl(1, 1, 2, -1, "users"));
       Replica<CatalogState> r = apply(file, t);
 
@@ -1024,7 +1024,7 @@ public class TestProtoActions {
 
       // First action is valid, second has version mismatch
       ProtoCodec.Transaction t = txn(
-          createNs(2, 0, "newns", 1, 0),
+          createNs(2, 0, "newns", 0),
           updateTbl(1, 1, "s3://v4"));  // expects version 1, actual is 3
       Replica<CatalogState> result = apply(file, t);
 
@@ -1039,11 +1039,11 @@ public class TestProtoActions {
     void independentTransactionsApplySequentially() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
 
-      ProtoCodec.Transaction t1 = txn(createNs(2, 0, "analytics", 1, 0));
+      ProtoCodec.Transaction t1 = txn(createNs(2, 0, "analytics", 0));
       ProtoCodec.Transaction t2 = txn(
-          createTbl(1, 1, "users", 1, 1, "s3://users/v1"));
+          createTbl(1, 1, "users", 1, "s3://users/v1"));
       ProtoCodec.Transaction t3 = txn(
-          createTbl(2, 2, "events", 1, 1, "s3://events/v1")); // analytics, as t1 created it
+          createTbl(2, 2, "events", 1, "s3://events/v1")); // analytics, as t1 created it
       Replica<CatalogState> result = apply(file, t1, t2, t3);
 
       assertThat(result.state().containsNamespace(Namespace.of("analytics"))).isTrue();
@@ -1061,7 +1061,7 @@ public class TestProtoActions {
       byte[] file = catalog().build();
       UUID sharedId = UuidV7.newUuidV7();
 
-      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 1, 0));
+      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 0));
       // Same ID appended twice
       Replica<CatalogState> result = apply(file, t, t);
 
@@ -1078,7 +1078,7 @@ public class TestProtoActions {
           .build();
 
       // Transaction with the same ID as one already in the checkpoint
-      ProtoCodec.Transaction t = txn(priorTxnId, createNs(2, 0, "should_not_appear", 1, 0));
+      ProtoCodec.Transaction t = txn(priorTxnId, createNs(2, 0, "should_not_appear", 0));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.state().containsNamespace(Namespace.of("should_not_appear"))).isFalse();
@@ -1097,10 +1097,10 @@ public class TestProtoActions {
     void lateBoundNestedNamespaceHierarchy() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "a", 1, 0),
-          createNs(2, 1, "b", 1, -1),
-          createNs(3, 2, "c", 1, -1),
-          createTbl(1, 3, "leaf", 1, -1, "s3://deep/leaf")));
+          createNs(1, 0, "a", 0),
+          createNs(2, 1, "b", -1),
+          createNs(3, 2, "c", -1),
+          createTbl(1, 3, "leaf", -1, "s3://deep/leaf")));
 
       assertThat(result.state().containsNamespace(Namespace.of("a"))).isTrue();
       assertThat(result.state().containsNamespace(Namespace.of("a", "b"))).isTrue();
@@ -1121,7 +1121,7 @@ public class TestProtoActions {
       // mutation), so the subsequent dropNs must capture v=2.
       ProtoCodec.Transaction t1 = txn(dropTbl(1, 1));
       ProtoCodec.Transaction t2 = txn(dropNs(1, 2));
-      ProtoCodec.Transaction t3 = txn(createNs(2, 0, "production", 1, 1)); // t2 bumped the root
+      ProtoCodec.Transaction t3 = txn(createNs(2, 0, "production", 1)); // t2 bumped the root
       Replica<CatalogState> result = apply(file, t1, t2, t3);
 
       assertThat(result.state().containsNamespace(Namespace.of("staging"))).isFalse();
@@ -1133,7 +1133,7 @@ public class TestProtoActions {
     void createNamespaceWithPropertiesInSameTransaction() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "db", 1, 0),
+          createNs(1, 0, "db", 0),
           setNsProp(1, -1, "owner", "alice"),
           setNsProp(1, -1, "env", "prod")));
 
@@ -1162,15 +1162,15 @@ public class TestProtoActions {
 
       // Step 1: create namespace structure
       ProtoCodec.Transaction t1 = txn(
-          createNs(1, 0, "warehouse", 1, 0),
-          createNs(2, 1, "bronze", 1, -1),
-          createNs(3, 1, "silver", 1, -1),
+          createNs(1, 0, "warehouse", 0),
+          createNs(2, 1, "bronze", -1),
+          createNs(3, 1, "silver", -1),
           setNsProp(1, -1, "owner", "data-team"));
 
       // Step 2: create tables
       ProtoCodec.Transaction t2 = txn(
-          createTbl(1, 2, "raw_events", 1, 1, "s3://wh/bronze/raw_events/v1"),
-          createTbl(2, 3, "enriched", 1, 1, "s3://wh/silver/enriched/v1"));
+          createTbl(1, 2, "raw_events", 1, "s3://wh/bronze/raw_events/v1"),
+          createTbl(2, 3, "enriched", 1, "s3://wh/silver/enriched/v1"));
 
       // Step 3: update a table
       ProtoCodec.Transaction t3 = txn(
@@ -1350,7 +1350,7 @@ public class TestProtoActions {
     void createTableInlineApplies() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       Replica<CatalogState> result = apply(file,
-          txn(createTblInline(1, 1, "events", 1, 1, SAMPLE_INLINE_METADATA)));
+          txn(createTblInline(1, 1, "events", 1, SAMPLE_INLINE_METADATA)));
 
       TableIdentifier events = TableIdentifier.of(Namespace.of("db"), "events");
       assertThat(result.state().tables()).contains(events);
@@ -1363,7 +1363,7 @@ public class TestProtoActions {
     void createTableInlineRejectsNamespaceVersionMismatch() {
       byte[] file = catalog().ns(1, 0, "db", 3).build();
       ProtoCodec.Transaction t = txn(
-          createTblInline(1, 1, "events", 1, 1, SAMPLE_INLINE_METADATA));
+          createTblInline(1, 1, "events", 1, SAMPLE_INLINE_METADATA));
       Replica<CatalogState> result = apply(file, t);
 
       assertThat(result.committed().contains(t.id())).isFalse();
@@ -1374,8 +1374,8 @@ public class TestProtoActions {
     void createTableInlineWithLateBoundNamespace() {
       byte[] file = catalog().build();
       Replica<CatalogState> result = apply(file, txn(
-          createNs(1, 0, "db", 1, 0),
-          createTblInline(1, 1, "events", 1, -1, SAMPLE_INLINE_METADATA)));
+          createNs(1, 0, "db", 0),
+          createTblInline(1, 1, "events", -1, SAMPLE_INLINE_METADATA)));
 
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
       TableIdentifier events = TableIdentifier.of(Namespace.of("db"), "events");
@@ -1386,8 +1386,8 @@ public class TestProtoActions {
     void mixedInlineAndPointerCreatesInSameTransaction() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       Replica<CatalogState> result = apply(file, txn(
-          createTbl(1, 1, "pointer", 1, 1, "s3://bucket/pointer/v1"),
-          createTblInline(2, 1, "inline", 1, 1, SAMPLE_INLINE_METADATA)));
+          createTbl(1, 1, "pointer", 1, "s3://bucket/pointer/v1"),
+          createTblInline(2, 1, "inline", 1, SAMPLE_INLINE_METADATA)));
 
       TableIdentifier pointer = TableIdentifier.of(Namespace.of("db"), "pointer");
       TableIdentifier inline = TableIdentifier.of(Namespace.of("db"), "inline");
@@ -1401,7 +1401,7 @@ public class TestProtoActions {
     void createTableInlineEncodeDecode() {
       // Verify the action survives encode/decode roundtrip
       ProtoCodec.CreateTableInlineAction action =
-          createTblInline(1, 1, "tbl", 1, 1, SAMPLE_INLINE_METADATA);
+          createTblInline(1, 1, "tbl", 1, SAMPLE_INLINE_METADATA);
       ProtoCodec.Transaction txn = new ProtoCodec.Transaction(
           UuidV7.newUuidV7(), List.of(action));
 
@@ -1626,7 +1626,7 @@ public class TestProtoActions {
       byte[] meta = new byte[] {1, 2, 3, 4, 5};
 
       ProtoCodec.Transaction txn = txn(
-          createTblInline(-1, 1, "tbl", 1, 1, meta, InlineMetadataCodecs.TAG_STRUCTURAL));
+          createTblInline(-1, 1, "tbl", 1, meta, InlineMetadataCodecs.TAG_STRUCTURAL));
       Replica<CatalogState> result = apply(file, txn);
 
       Integer id = result.state().tableId(TableIdentifier.of(Namespace.of("db"), "tbl"));
@@ -2187,13 +2187,13 @@ public class TestProtoActions {
     void createNamespaceRejectedWhenParentVersionMoved() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       // First txn: create child under "db" at parentVersion=1
-      ProtoCodec.Transaction first = txn(createNs(2, 1, "schema", 1, 1));
+      ProtoCodec.Transaction first = txn(createNs(2, 1, "schema", 1));
       byte[] afterFirst = replayAndSerialize(file, first);
 
       // Replay the same logical action against post-apply state with fresh
       // UUID: parent "db" is now v=2 (bumped by child create), action captured
       // parentVersion=1, must be rejected.
-      ProtoCodec.Transaction replay = txn(createNs(3, 1, "schema2", 1, 1));
+      ProtoCodec.Transaction replay = txn(createNs(3, 1, "schema2", 1));
       Replica<CatalogState> result = apply(afterFirst, replay);
       assertThat(result.state().containsNamespace(Namespace.of("db", "schema"))).isTrue();
       assertThat(result.state().containsNamespace(Namespace.of("db", "schema2"))).isFalse();
@@ -2208,7 +2208,7 @@ public class TestProtoActions {
 
       // A: create table t1 under "db" capturing nsVersion=1
       ProtoCodec.Transaction recordA = txn(
-          createTbl(1, 1, "t1", 1, 1, "s3://t1/v1"));
+          createTbl(1, 1, "t1", 1, "s3://t1/v1"));
       // B: drop t1 capturing tbl version=1
       ProtoCodec.Transaction recordB = txn(dropTbl(1, 1));
 
@@ -2217,7 +2217,7 @@ public class TestProtoActions {
       // Re-apply content of A with a fresh UUID. "db" is now at v=3 (create
       // and drop each bumped it); the captured nsVersion=1 must be rejected.
       ProtoCodec.Transaction replayA = txn(
-          createTbl(1, 1, "t1", 1, 1, "s3://t1/v1"));
+          createTbl(1, 1, "t1", 1, "s3://t1/v1"));
       Replica<CatalogState> result = apply(afterAB, replayA);
 
       assertThat(result.state().tableId(TableIdentifier.of(Namespace.of("db"), "t1")))
@@ -2231,11 +2231,11 @@ public class TestProtoActions {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       byte[] md = "{\"format-version\":2}".getBytes();
 
-      ProtoCodec.Transaction recordA = txn(createTblInline(1, 1, "t1", 1, 1, md));
+      ProtoCodec.Transaction recordA = txn(createTblInline(1, 1, "t1", 1, md));
       ProtoCodec.Transaction recordB = txn(dropTbl(1, 1));
       byte[] afterAB = replayAndSerialize(file, recordA, recordB);
 
-      ProtoCodec.Transaction replayA = txn(createTblInline(1, 1, "t1", 1, 1, md));
+      ProtoCodec.Transaction replayA = txn(createTblInline(1, 1, "t1", 1, md));
       Replica<CatalogState> result = apply(afterAB, replayA);
 
       assertThat(result.state().tableId(TableIdentifier.of(Namespace.of("db"), "t1")))
@@ -2346,7 +2346,7 @@ public class TestProtoActions {
       // of defense must hold (invariant I2).
       byte[] file = catalog().build();
       UUID sharedId = UuidV7.newUuidV7();
-      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 1, 0));
+      ProtoCodec.Transaction t = txn(sharedId, createNs(1, 0, "db", 0));
       Replica<CatalogState> result = apply(file, t, t);
       assertThat(result.state().containsNamespace(Namespace.of("db"))).isTrue();
       assertThat(result.state().namespaceVersion(result.state().namespaceId(Namespace.of("db"))))
@@ -2389,8 +2389,8 @@ public class TestProtoActions {
       // (id=0), which is versioned like any other parent: both capture v=0;
       // first to commit wins, second must be rejected on replay.
       byte[] file = baseFile();
-      ProtoCodec.Transaction t1 = txn(createNs(3, 0, "a", 1, 0));
-      ProtoCodec.Transaction t2 = txn(createNs(4, 0, "b", 1, 0));
+      ProtoCodec.Transaction t1 = txn(createNs(3, 0, "a", 0));
+      ProtoCodec.Transaction t2 = txn(createNs(4, 0, "b", 0));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().containsNamespace(Namespace.of("a"))).isTrue();
       assertThat(r.state().containsNamespace(Namespace.of("b"))).isFalse();
@@ -2402,8 +2402,8 @@ public class TestProtoActions {
       // Two concurrent creates under NON-root parent "db". Both capture v=1;
       // first to commit wins, second must be rejected on replay.
       byte[] file = baseFile();
-      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child1", 1, 1));
-      ProtoCodec.Transaction t2 = txn(createNs(4, 1, "child2", 1, 1));
+      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child1", 1));
+      ProtoCodec.Transaction t2 = txn(createNs(4, 1, "child2", 1));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().containsNamespace(Namespace.of("db", "child1"))).isTrue();
       assertThat(r.state().containsNamespace(Namespace.of("db", "child2"))).isFalse();
@@ -2413,7 +2413,7 @@ public class TestProtoActions {
     @Test
     void createNsChildVsSetNsProperty_conflict_nsVersion() {
       byte[] file = baseFile();
-      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child", 1, 1));
+      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child", 1));
       ProtoCodec.Transaction t2 = txn(setNsProp(1, 1, "env", "prod"));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().containsNamespace(Namespace.of("db", "child"))).isTrue();
@@ -2425,7 +2425,7 @@ public class TestProtoActions {
     @Test
     void createNsChildVsDropNs_conflict_nsVersion() {
       byte[] file = baseFile();
-      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child", 1, 1));
+      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child", 1));
       ProtoCodec.Transaction t2 = txn(dropNs(1, 1));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().containsNamespace(Namespace.of("db"))).isTrue();
@@ -2435,8 +2435,8 @@ public class TestProtoActions {
     @Test
     void createNsChildVsCreateTbl_conflict_nsVersion() {
       byte[] file = baseFile();
-      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child", 1, 1));
-      ProtoCodec.Transaction t2 = txn(createTbl(3, 1, "t3", 1, 1, "s3://t3"));
+      ProtoCodec.Transaction t1 = txn(createNs(3, 1, "child", 1));
+      ProtoCodec.Transaction t2 = txn(createTbl(3, 1, "t3", 1, "s3://t3"));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("db"), "t3"))).isNull();
       assertThat(r.committed().contains(t2.id())).isFalse();
@@ -2458,7 +2458,7 @@ public class TestProtoActions {
     void dropNsVsCreateTbl_conflict_nsVersion() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       ProtoCodec.Transaction t1 = txn(dropNs(1, 1));
-      ProtoCodec.Transaction t2 = txn(createTbl(1, 1, "t1", 1, 1, "s3://t1"));
+      ProtoCodec.Transaction t2 = txn(createTbl(1, 1, "t1", 1, "s3://t1"));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("db"), "t1"))).isNull();
       assertThat(r.committed().contains(t2.id())).isFalse();
@@ -2494,7 +2494,7 @@ public class TestProtoActions {
     void setNsPropertyVsCreateTbl_conflict_nsVersion() {
       byte[] file = baseFile();
       ProtoCodec.Transaction t1 = txn(setNsProp(1, 1, "env", "prod"));
-      ProtoCodec.Transaction t2 = txn(createTbl(3, 1, "t3", 1, 1, "s3://t3"));
+      ProtoCodec.Transaction t2 = txn(createTbl(3, 1, "t3", 1, "s3://t3"));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("db"), "t3"))).isNull();
       assertThat(r.committed().contains(t2.id())).isFalse();
@@ -2523,8 +2523,8 @@ public class TestProtoActions {
       // Two creates under the same ns from independent transactions — the
       // second captured the pre-first nsVersion and must be rejected.
       byte[] file = baseFile();
-      ProtoCodec.Transaction t1 = txn(createTbl(3, 1, "tA", 1, 1, "s3://tA"));
-      ProtoCodec.Transaction t2 = txn(createTbl(4, 1, "tB", 1, 1, "s3://tB"));
+      ProtoCodec.Transaction t1 = txn(createTbl(3, 1, "tA", 1, "s3://tA"));
+      ProtoCodec.Transaction t2 = txn(createTbl(4, 1, "tB", 1, "s3://tB"));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("db"), "tA"))).isNotNull();
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("db"), "tB"))).isNull();
@@ -2535,8 +2535,8 @@ public class TestProtoActions {
     void createTblInDifferentNs_compose() {
       // Two creates under DIFFERENT namespaces — independent, both succeed.
       byte[] file = baseFile();
-      ProtoCodec.Transaction t1 = txn(createTbl(3, 1, "tA", 1, 1, "s3://tA"));
-      ProtoCodec.Transaction t2 = txn(createTbl(4, 2, "tB", 1, 1, "s3://tB"));
+      ProtoCodec.Transaction t1 = txn(createTbl(3, 1, "tA", 1, "s3://tA"));
+      ProtoCodec.Transaction t2 = txn(createTbl(4, 2, "tB", 1, "s3://tB"));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("db"), "tA"))).isNotNull();
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("other"), "tB"))).isNotNull();
@@ -2547,8 +2547,8 @@ public class TestProtoActions {
       // A table's drop bumps its namespace's version (design.md, the DT row): a table create, a
       // child namespace's create and a property change staged before it are rejected.
       byte[] file = baseFile();
-      ProtoCodec.Transaction create = txn(createTbl(3, 1, "t3", 1, 1, "s3://t3"));
-      ProtoCodec.Transaction child = txn(createNs(3, 1, "child", 1, 1));
+      ProtoCodec.Transaction create = txn(createTbl(3, 1, "t3", 1, "s3://t3"));
+      ProtoCodec.Transaction child = txn(createNs(3, 1, "child", 1));
       ProtoCodec.Transaction prop = txn(setNsProp(1, 1, "env", "prod"));
       Replica<CatalogState> r = apply(file, txn(dropTbl(2, 1)), create, child, prop);
       assertThat(r.state().namespaceVersion(1)).isEqualTo(2);
@@ -2674,7 +2674,7 @@ public class TestProtoActions {
       byte[] file = baseFile();
       // ns1 ("db") starts at v=1. CreateTable bumps it to v=2. Rename
       // captured newNamespaceVersion=1, so verify fails.
-      ProtoCodec.Transaction t1 = txn(createTbl(3, 1, "newcomer", 1, 1, "s3://newcomer/v1"));
+      ProtoCodec.Transaction t1 = txn(createTbl(3, 1, "newcomer", 1, "s3://newcomer/v1"));
       ProtoCodec.Transaction t2 = txn(renameTbl(1, 1, 1, 1, "renamed"));
       Replica<CatalogState> r = apply(file, t1, t2);
       assertThat(r.state().tableId(TableIdentifier.of(Namespace.of("db"), "newcomer"))).isEqualTo(3);
@@ -2705,19 +2705,19 @@ public class TestProtoActions {
 
   static ProtoCodec.CreateTableAction createTblByName(
       int id, int nsId, String name, int nsRemovals, String location) {
-    return new ProtoCodec.CreateTableAction(id, 1, nsId, true, nsRemovals, name, location);
+    return new ProtoCodec.CreateTableAction(id, nsId, true, nsRemovals, name, location);
   }
 
   static ProtoCodec.CreateTableInlineAction createTblInlineByName(
       int id, int nsId, String name, int nsRemovals) {
-    return new ProtoCodec.CreateTableInlineAction(id, 1, nsId, true, nsRemovals, name,
+    return new ProtoCodec.CreateTableInlineAction(id, nsId, true, nsRemovals, name,
         CatalogTestSupport.newInlineTable("s3://" + name), CatalogTestSupport.inlineTableCodec(),
         null);
   }
 
   static ProtoCodec.CreateNamespaceAction createNsByName(
       int id, int parentId, String name, int parentRemovals) {
-    return new ProtoCodec.CreateNamespaceAction(id, 1, parentId, true, parentRemovals, name);
+    return new ProtoCodec.CreateNamespaceAction(id, parentId, true, parentRemovals, name);
   }
 
   static ProtoCodec.RenameTableAction renameTblByName(
@@ -2750,7 +2750,7 @@ public class TestProtoActions {
     @Test
     void createTblVsCreateTbl_compose() {
       Replica<CatalogState> r = apply(baseFile(),
-          txn(createTbl(3, 1, "tA", 1, 1, "s3://tA")),
+          txn(createTbl(3, 1, "tA", 1, "s3://tA")),
           txn(createTblByName(4, 1, "tB", 0, "s3://tB")));
       assertThat(r.state().containsTable(tA)).isTrue();
       assertThat(r.state().containsTable(tB)).isTrue();
@@ -2790,7 +2790,7 @@ public class TestProtoActions {
     void createTblVsCreateNsChild_compose() {
       // A table and a child namespace may share a name, as they may by namespace version
       Replica<CatalogState> r = apply(baseFile(),
-          txn(createTbl(3, 1, "a", 1, 1, "s3://a")),
+          txn(createTbl(3, 1, "a", 1, "s3://a")),
           txn(createNsByName(4, 1, "a", 0)));
       assertThat(r.state().containsTable(TableIdentifier.of(Namespace.of("db"), "a"))).isTrue();
       assertThat(r.state().containsNamespace(Namespace.of("db", "a"))).isTrue();
@@ -2857,7 +2857,7 @@ public class TestProtoActions {
     @Test
     void createByNameVsCreateByNamespace_conflict_nsVersion() {
       // A create by name still bumps the namespace's version
-      ProtoCodec.Transaction serial = txn(createTbl(4, 1, "tB", 1, 1, "s3://tB"));
+      ProtoCodec.Transaction serial = txn(createTbl(4, 1, "tB", 1, "s3://tB"));
       Replica<CatalogState> r = apply(baseFile(),
           txn(createTblByName(3, 1, "tA", 0, "s3://tA")), serial);
       assertThat(r.state().containsTable(tA)).isTrue();
@@ -2878,8 +2878,8 @@ public class TestProtoActions {
       // A concrete namespace with -1, or a late-bound one with a count: no pairing a writer sends
       ProtoCodec.Transaction concrete = txn(createTblByName(3, 1, "tA", -1, "s3://tA"));
       ProtoCodec.Transaction lateBound = new ProtoCodec.Transaction(UuidV7.newUuidV7(), List.of(
-          new ProtoCodec.CreateNamespaceAction(-1, 1, 0, true, 0, "fresh"),
-          new ProtoCodec.CreateTableAction(-1, 1, -1, true, 0, "tA", "s3://tA")));
+          new ProtoCodec.CreateNamespaceAction(-1, 0, true, 0, "fresh"),
+          new ProtoCodec.CreateTableAction(-1, -1, true, 0, "tA", "s3://tA")));
       assertThatThrownBy(() -> apply(baseFile(), concrete))
           .isInstanceOf(org.intentlog.UnreadableRecordException.class);
       assertThatThrownBy(() -> apply(baseFile(), lateBound))
@@ -2889,11 +2889,11 @@ public class TestProtoActions {
     @Test
     void byNameActionsRoundTripTheCodec() {
       ProtoCodec.Transaction txn = new ProtoCodec.Transaction(UuidV7.newUuidV7(), List.of(
-          new ProtoCodec.CreateNamespaceAction(-1, 1, 0, true, 0, "fresh"),
-          new ProtoCodec.CreateTableAction(-1, 1, -1, true, -1, "tA", "s3://tA"),
+          new ProtoCodec.CreateNamespaceAction(-1, 0, true, 0, "fresh"),
+          new ProtoCodec.CreateTableAction(-1, -1, true, -1, "tA", "s3://tA"),
           createTblByName(-2, 1, "tB", 7, "s3://tB"),
           renameTblByName(1, 1, 1, 300, "renamed"),
-          new ProtoCodec.CreateTableInlineAction(-3, 1, 2, true, 0, "tC",
+          new ProtoCodec.CreateTableInlineAction(-3, 2, true, 0, "tC",
               CatalogTestSupport.newInlineTable("s3://tC"),
               CatalogTestSupport.inlineTableCodec(), null)));
       byte[] bytes = ProtoCodec.encodeTransaction(txn);
@@ -2907,7 +2907,7 @@ public class TestProtoActions {
       assertThat(rn.newNamespaceRemovals).isEqualTo(300);
       ProtoCodec.CreateTableAction byVersion = (ProtoCodec.CreateTableAction)
           ProtoCodec.decodeTransaction(ProtoCodec.encodeTransaction(
-              txn(createTbl(3, 1, "tA", 1, 0, "s3://tA")))).actions().get(0);
+              txn(createTbl(3, 1, "tA", 0, "s3://tA")))).actions().get(0);
       assertThat(byVersion.byName).as("a version of 0, written").isFalse();
     }
   }

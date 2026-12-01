@@ -194,8 +194,9 @@ public class FormatExplorerFixtures {
         "Record 0: the empty transaction FileIOCatalog.initialize commits to create the file. "
             + "Its id joins the committed set, like any other.");
     log.append(txn(2), mut -> mut.createNamespace(Namespace.of("analytics")),
-        "Record 1: CreateNamespace(id = -1, version = 1, parent_id = 0, parent_removals = 0). "
-            + "The id is late-bound: replay binds -1 to the checkpoint's next_namespace_id, 1. "
+        "Record 1: CreateNamespace(id = -1, parent_id = 0, parent_removals = 0). "
+            + "The id is late-bound: replay binds -1 to the checkpoint's next_namespace_id, 1, "
+            + "and gives the namespace version 1. "
             + "parent_removals, the oneof's member a writer sends by default "
             + "(fileio.catalog.create.condition name), is the root's removals when the writer "
             + "read it, the names freed under it: the create applies if none was freed since "

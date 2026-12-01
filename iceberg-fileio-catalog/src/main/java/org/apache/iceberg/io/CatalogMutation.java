@@ -1053,7 +1053,7 @@ public class CatalogMutation {
       int nsId = nextLateNsid--;
       nsIdMap.put(ns, nsId);
       actions.add(new ProtoCodec.CreateNamespaceAction(
-          nsId, 1, parentId, byName(), parentVersion, name));
+          nsId, parentId, byName(), parentVersion, name));
 
       // Add properties for this namespace. Null values are remove markers
       // from a subsequent updateProperties call; skip them since there is
@@ -1226,7 +1226,7 @@ public class CatalogMutation {
 
       int tblId = nextLateTblid--;
       actions.add(new ProtoCodec.CreateTableAction(
-          tblId, 1, nsId, byName, nsVersion, ident.name(), entry.getValue()));
+          tblId, nsId, byName, nsVersion, ident.name(), entry.getValue()));
     }
 
     // Process inline table creates
@@ -1252,7 +1252,7 @@ public class CatalogMutation {
       int tblId = nextLateTblid--;
       byte[] createDelta = inlineTableCreateDeltas.get(ident);
       actions.add(new ProtoCodec.CreateTableInlineAction(
-          tblId, 1, nsId, byName, nsVersion, ident.name(), metadata, codec, createDelta));
+          tblId, nsId, byName, nsVersion, ident.name(), metadata, codec, createDelta));
     }
 
     int nextLateViewId = -1;
@@ -1271,7 +1271,7 @@ public class CatalogMutation {
         nsRead = bindingRead(nsId);
       }
       actions.add(new ProtoCodec.CreateViewAction(
-          nextLateViewId--, 1, nsId, byName, nsRead, ident.name(), entry.getValue()));
+          nextLateViewId--, nsId, byName, nsRead, ident.name(), entry.getValue()));
     }
 
     // Namespace drops last, children before parents: a namespace this transaction drops is empty

@@ -25,7 +25,6 @@ and views alike.
 |   # | Field                | Type                               | catalog.proto says                              |
 | --: | -------------------- | ---------------------------------- | ----------------------------------------------- |
 |   1 | `id`                 | int32                              | late-bound (negative)                           |
-|   2 | `version`            | int32                              | the new table's version (1)                     |
 |   3 | `namespace_id`       | int32                              | negative if created in this transaction         |
 |   4 | `namespace_version`  | int32, oneof `namespace_condition` | must match; -1 if the namespace is late-bound   |
 |   7 | `namespace_removals` | int32, oneof `namespace_condition` | must match, and the name free; -1 if late-bound |
@@ -68,7 +67,7 @@ verify(c, S)                          c: the CreateTable, S: the state where its
 apply(c, S)
   id := bind(c.id)                     the catalog's next table id, in the record's order
   n := bind(c.namespace_id)
-  S.tables[id] := {namespace: n, name: c.name, version: c.version, metadata: c.metadata_location}
+  S.tables[id] := {namespace: n, name: c.name, version: 1, metadata: c.metadata_location}
   S.namespaces[n].version += 1
 ```
 
@@ -80,16 +79,15 @@ apply(c, S)
 
 ```
 offset  bytes                      field                              value
-     0  2a 3d                      Action.create_table = 5            CreateTable, 61 bytes
+     0  2a 3b                      Action.create_table = 5            CreateTable, 59 bytes
      2  08 ff ff ff ff 0f            id = 1                           -1
-     8  10 01                        version = 2                      1
-    10  18 01                        namespace_id = 3                 1
-    12  38 00                        namespace_removals = 7           0
-    14  2a 01 75                     name = 5                         "u"
-    17  32 2c 6d 65 6d 3a 2f 2f …    metadata_location = 6            "mem:///w/ns/u/metadata/00000-u.metadata.json"
+     8  18 01                        namespace_id = 3                 1
+    10  38 00                        namespace_removals = 7           0
+    12  2a 01 75                     name = 5                         "u"
+    15  32 2c 6d 65 6d 3a 2f 2f …    metadata_location = 6            "mem:///w/ns/u/metadata/00000-u.metadata.json"
 ```
 
-63 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:2a3d08ffffffff0f1001180138002a0175322c6d656d3a2f2f2f772f6e732f752f6d657461646174612f30303030302d752e6d657461646174612e6a736f6e)
+61 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:2a3b08ffffffff0f180138002a0175322c6d656d3a2f2f2f772f6e732f752f6d657461646174612f30303030302d752e6d657461646174612e6a736f6e)
 
 <!-- end generated -->
 

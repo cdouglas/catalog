@@ -48,6 +48,9 @@ public class CatalogState {
   /** Id of the root namespace's row. Every catalog has one; it is never dropped. */
   static final int ROOT_ID = 0;
 
+  /** The version a create gives what it creates: a namespace, a table or a view. */
+  static final int FIRST_VERSION = 1;
+
   // ID tracking
   private final int nextNamespaceId;
   private final int nextTableId;

@@ -838,7 +838,7 @@ public class TestCatalogRegressions {
       assertThat(new ProtoCodec.DropNamespaceAction(CatalogState.ROOT_ID, rootVersion)
               .verify(builder))
           .isFalse();
-      assertThat(new ProtoCodec.CreateNamespaceAction(CatalogState.ROOT_ID, 1, 0, -1, "x")
+      assertThat(new ProtoCodec.CreateNamespaceAction(CatalogState.ROOT_ID, 0, -1, "x")
               .verify(builder))
           .isFalse();
       assertThatThrownBy(() -> builder.removeNamespace(CatalogState.ROOT_ID))
@@ -1079,7 +1079,7 @@ public class TestCatalogRegressions {
               UuidV7.newUuidV7(),
               List.of(
                   new ProtoCodec.DropNamespaceAction(b, version),
-                  new ProtoCodec.CreateNamespaceAction(-1, 1, b, version, "x")));
+                  new ProtoCodec.CreateNamespaceAction(-1, b, version, "x")));
       byte[] record = ProtoCodec.encodeTransaction(txn);
       byte[] file;
       try (InputStream in = io.newInputFile(RACE_LOC).newStream()) {
@@ -9253,7 +9253,7 @@ public class TestCatalogRegressions {
             e -> assertThat(e.recordId()).isEqualTo(txn.id()));
 
     ProtoCodec.Transaction next = TestProtoActions.txn(
-        TestProtoActions.createNs(99, 0, "next", 1, before.namespaceVersion(CatalogState.ROOT_ID)));
+        TestProtoActions.createNs(99, 0, "next", before.namespaceVersion(CatalogState.ROOT_ID)));
     org.intentlog.LogView view = AtomicFileLog.decode(file);
     List<byte[]> records = new ArrayList<>(view.records());
     records.add(ProtoCodec.encodeTransaction(txn));
@@ -9398,20 +9398,20 @@ public class TestCatalogRegressions {
 
     @Test
     void aCreateByVersionInANamespaceThatIsThere() {
-      undefined(file, TestProtoActions.createTbl(1, 1, "u", 1, -1, "s3://bucket/u/v1.metadata.json"));
+      undefined(file, TestProtoActions.createTbl(1, 1, "u", -1, "s3://bucket/u/v1.metadata.json"));
     }
 
     @Test
     void aCreateByVersionInANamespaceThatIsGone() {
-      undefined(file, TestProtoActions.createTbl(1, 9, "u", 1, -1, "s3://bucket/u/v1.metadata.json"));
-      undefined(file, TestProtoActions.createNs(2, 9, "x", 1, -1));
+      undefined(file, TestProtoActions.createTbl(1, 9, "u", -1, "s3://bucket/u/v1.metadata.json"));
+      undefined(file, TestProtoActions.createNs(2, 9, "x", -1));
     }
 
     @Test
     void aCreateByNameInANamespaceThatIsThere() {
       // by name, -1 is a namespace the record creates too
-      undefined(file, new ProtoCodec.CreateNamespaceAction(-1, 1, 1, true, -1, "x"));
-      undefined(file, new ProtoCodec.CreateTableAction(-1, 1, 1, true, -1, "u",
+      undefined(file, new ProtoCodec.CreateNamespaceAction(-1, 1, true, -1, "x"));
+      undefined(file, new ProtoCodec.CreateTableAction(-1, 1, true, -1, "u",
           "s3://bucket/u/v1.metadata.json"));
     }
 
@@ -9428,7 +9428,7 @@ public class TestCatalogRegressions {
     void aNamespaceItsRecordCreatesTakesProperties() {
       // x (namespace 2) created under the root (version 0), late-bound, with a property
       ProtoCodec.Transaction txn = TestProtoActions.txn(
-          TestProtoActions.createNs(2, 0, "x", 1, 0),
+          TestProtoActions.createNs(2, 0, "x", 0),
           TestProtoActions.setNsProp(2, -1, "k", "v"));
       Replica<CatalogState> after = TestProtoActions.apply(file, txn);
       assertThat(after.committed().contains(txn.id())).as("landed").isTrue();
@@ -9500,7 +9500,6 @@ public class TestCatalogRegressions {
     void aCreateTableInlineWithoutItsCodec() throws java.io.IOException {
       ByteArrayOutputStream body = new ByteArrayOutputStream();
       org.intentlog.wire.ProtoWire.writeVarint(body, 1, -1);
-      org.intentlog.wire.ProtoWire.writeVarint(body, 2, 1);
       org.intentlog.wire.ProtoWire.writeVarint(body, 3, 1);
       org.intentlog.wire.ProtoWire.writeVarint(body, 9, 0);
       org.intentlog.wire.ProtoWire.writeString(body, 5, "u");
@@ -9551,7 +9550,7 @@ public class TestCatalogRegressions {
 
     @Test
     void aCreateWhoseDeltaDoesNotDecode() {
-      unreadable(intention(new ProtoCodec.CreateTableInlineAction(-1, 1, 1, true, 0, "u",
+      unreadable(intention(new ProtoCodec.CreateTableInlineAction(-1, 1, true, 0, "u",
           CatalogTestSupport.newInlineTable("s3://bucket/db/u"),
           CatalogTestSupport.inlineTableCodec(), new byte[] {0x0a, 0x7f, 0x01, 0x02})));
     }

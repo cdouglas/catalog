@@ -24,7 +24,6 @@ which replay binds to the catalog's next view id, and binds the name as a
 |   # | Field                | Type                               | catalog.proto says                              |
 | --: | -------------------- | ---------------------------------- | ----------------------------------------------- |
 |   1 | `id`                 | int32                              | late-bound (negative)                           |
-|   2 | `version`            | int32                              | the new view's version (1)                      |
 |   3 | `namespace_id`       | int32                              | negative if created in this transaction         |
 |   4 | `namespace_version`  | int32, oneof `namespace_condition` | must match; -1 if late-bound                    |
 |   5 | `namespace_removals` | int32, oneof `namespace_condition` | must match, and the name free; -1 if late-bound |
@@ -35,10 +34,10 @@ which replay binds to the catalog's next view id, and binds the name as a
 
 <!-- end generated -->
 
-ProtoCodec writes fields 1 to 6 always, zeros included, then the metadata, whole: `inline_metadata`
-and its `codec`, which must be `CODEC_JSON_GZIP` (the structural codec is a table codec, and a
-view refuses it), or `metadata_location`. Inline metadata without its codec does not decode, and
-fails the read.
+ProtoCodec writes `id`, `namespace_id`, the condition and `name` always, zeros included, then the
+metadata, whole: `inline_metadata` and its `codec`, which must be `CODEC_JSON_GZIP` (the structural
+codec is a table codec, and a view refuses it), or `metadata_location`. Inline metadata without its
+codec does not decode, and fails the read.
 
 ### Verify
 
@@ -58,7 +57,7 @@ verify(c, S)                          c: the CreateView, S: the state where its 
 apply(c, S)
   id := bind(c.id)                     the catalog's next view id, in the record's order
   n := bind(c.namespace_id)
-  S.views[id] := {namespace: n, name: c.name, version: c.version, metadata: c's}
+  S.views[id] := {namespace: n, name: c.name, version: 1, metadata: c's}
   S.namespaces[n].version += 1
 ```
 
@@ -72,17 +71,16 @@ View `ns.u` created by name, in `ns` (id 1), its metadata inline (one version of
 
 ```
 offset  bytes                      field                              value
-     0  72 bc 02                   Action.create_view = 14            CreateView, 316 bytes
+     0  72 ba 02                   Action.create_view = 14            CreateView, 314 bytes
      3  08 ff ff ff ff 0f            id = 1                           -1
-     9  10 01                        version = 2                      1
-    11  18 01                        namespace_id = 3                 1
-    13  28 00                        namespace_removals = 5           0
-    15  32 01 75                     name = 6                         "u"
-    18  3a a8 02 1f 8b 08 00 00 …    inline_metadata = 7              296 bytes
-   317  48 00                        codec = 9                        CODEC_JSON_GZIP
+     9  18 01                        namespace_id = 3                 1
+    11  28 00                        namespace_removals = 5           0
+    13  32 01 75                     name = 6                         "u"
+    16  3a a8 02 1f 8b 08 00 00 …    inline_metadata = 7              296 bytes
+   315  48 00                        codec = 9                        CODEC_JSON_GZIP
 ```
 
-319 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:72bc0208ffffffff0f1001180128003201753aa8021f8b08000000000000ff7d904b8ec2300c86af32f23a51698176e855100b93b89d689ab6e40142a877c7a15009a4992c22bf7efbb36f70367491311a0d35144d79dc518eb2526b2d37f47d94b86d5672a773b53e56b4c1b20001cde02c067926e7cdd0439d0be80685e1e180255b675976c97a9f45aef6ea872c7aa8f73708d791b8c40717555872320d5f715f439d9e0b5384dbf668533d7b021c9da271c409569378f5327d8049cc8a6251300db583bbfead6306d3b7301da68300159da37e59493ec73fdd19e923178c251fd08ed2723eafcaaa28b6e52abdcfbd7cb41699a5be4d02343518bb2013a81f5131cb1e78c421918e8e3c733c4ef97eb15397cec53fdbd4910a5f3907b4c164a7e088eef7b9cd8bb41bdab9c77fa86f6bb1fe0e31fc1f25120200004800)
+317 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:72ba0208ffffffff0f180128003201753aa8021f8b08000000000000ff7d904b8ec2300c86af32f23a51698176e855100b93b89d689ab6e40142a877c7a15009a4992c22bf7efbb36f70367491311a0d35144d79dc518eb2526b2d37f47d94b86d5672a773b53e56b4c1b20001cde02c067926e7cdd0439d0be80685e1e180255b675976c97a9f45aef6ea872c7aa8f73708d791b8c40717555872320d5f715f439d9e0b5384dbf668533d7b021c9da271c409569378f5327d8049cc8a6251300db583bbfead6306d3b7301da68300159da37e59493ec73fdd19e923178c251fd08ed2723eafcaaa28b6e52abdcfbd7cb41699a5be4d02343518bb2013a81f5131cb1e78c421918e8e3c733c4ef97eb15397cec53fdbd4910a5f3907b4c164a7e088eef7b9cd8bb41bdab9c77fa86f6bb1fe0e31fc1f25120200004800)
 
 <!-- end generated -->
 

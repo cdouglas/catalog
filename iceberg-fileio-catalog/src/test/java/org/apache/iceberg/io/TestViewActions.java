@@ -84,12 +84,12 @@ public class TestViewActions {
   /** A view create by name, its namespace's removals as read: the default create condition. */
   static ProtoCodec.CreateViewAction createView(
       int lateId, int nsId, int removals, String name, ViewMetadataRef metadata) {
-    return new ProtoCodec.CreateViewAction(lateId, 1, nsId, true, removals, name, metadata);
+    return new ProtoCodec.CreateViewAction(lateId, nsId, true, removals, name, metadata);
   }
 
   static ProtoCodec.CreateTableAction createTable(int lateId, int nsId, int removals, String name) {
     return new ProtoCodec.CreateTableAction(
-        lateId, 1, nsId, true, removals, name, "s3://bucket/" + name + "/v1.metadata.json");
+        lateId, nsId, true, removals, name, "s3://bucket/" + name + "/v1.metadata.json");
   }
 
   static boolean landed(Replica<CatalogState> result, ProtoCodec.Transaction txn) {
@@ -159,7 +159,7 @@ public class TestViewActions {
     void aViewIsCreatedInANamespaceItsTransactionCreates() {
       byte[] file = catalog().build();
       ProtoCodec.Transaction t = txn(
-          new ProtoCodec.CreateNamespaceAction(-1, 1, 0, true, 0, "db"),
+          new ProtoCodec.CreateNamespaceAction(-1, 0, true, 0, "db"),
           createView(-1, -1, -1, "v", inline("SELECT 1")));
       CatalogState state = apply(file, t).state();
 
@@ -185,7 +185,7 @@ public class TestViewActions {
     void aCreateByVersionFailsOnceTheNamespaceMoved() {
       byte[] file = catalog().ns(1, 0, "db", 3).build();
       ProtoCodec.CreateViewAction create =
-          new ProtoCodec.CreateViewAction(-1, 1, 1, false, 2, "v", inline("SELECT 1"));
+          new ProtoCodec.CreateViewAction(-1, 1, false, 2, "v", inline("SELECT 1"));
       ProtoCodec.Transaction t = txn(create);
 
       Replica<CatalogState> result = apply(file, t);
@@ -212,7 +212,7 @@ public class TestViewActions {
       byte[] file = catalog().ns(1, 0, "db", 1).view(1, 1, "v", 1, inline("SELECT 1")).build();
       ProtoCodec.Transaction pointer = txn(createTable(-1, 1, 0, "v"));
       ProtoCodec.Transaction inlined = txn(new ProtoCodec.CreateTableInlineAction(
-          -1, 1, 1, true, 0, "v", new byte[] {1}, InlineMetadataCodecs.TAG_JSON_GZIP, null));
+          -1, 1, true, 0, "v", new byte[] {1}, InlineMetadataCodecs.TAG_JSON_GZIP, null));
       Replica<CatalogState> result = apply(file, pointer, inlined);
 
       assertThat(landed(result, pointer)).isFalse();
@@ -394,8 +394,8 @@ public class TestViewActions {
     void everyViewActionRoundTrips() {
       ViewMetadataRef metadata = inline("SELECT 1");
       List<ProtoCodec.Action> actions = List.of(
-          new ProtoCodec.CreateViewAction(-1, 1, 3, true, 7, "v", metadata),
-          new ProtoCodec.CreateViewAction(-2, 1, -1, false, -1, "w", pointer("s3://m.json")),
+          new ProtoCodec.CreateViewAction(-1, 3, true, 7, "v", metadata),
+          new ProtoCodec.CreateViewAction(-2, -1, false, -1, "w", pointer("s3://m.json")),
           new ProtoCodec.UpdateViewAction(4, 2, metadata),
           new ProtoCodec.UpdateViewAction(4, 3, pointer("s3://m2.json")),
           new ProtoCodec.DropViewAction(5, 6),
