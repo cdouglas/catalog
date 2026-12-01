@@ -409,6 +409,51 @@ bytes against 161; a replace's record of 29 against 145).
 **Trigger to revisit:** checkpoint bytes of a pointer catalog with many tables
 or views mattering in a measured workload.
 
+### D33. A reader cannot skip a record it cannot read (no scope witness)
+
+A record a reader cannot read fails the read, naming the record
+(`UnreadableRecordException`, [LOG.md](LOG.md) §"Replay"): one that does not
+decode, or that holds an action type, a codec or a value this build does not
+know or no writer sends. Only an operator gets past it, by having every engine
+skip the record by its id (`fileio.catalog.replay.skip`), and every engine must
+skip alike. So once a record lands that a reader does not understand, that
+reader cannot read the catalog at all, even if it never touches what the
+record names.
+
+A scope witness would let it read on. A transaction's read witness bounds what
+its commit depends on to the refs it read; a scope witness would bound what a
+record may change to the entities it names. A reader that knows a record's
+referents could then skip the record and still serve everything else:
+- **Referents.** The record names each entity it may change, in a part every
+  reader decodes apart from its actions: namespaces, tables and views by id,
+  and each namespace whose names it may bind or free.
+- **Taint.** A skipped record taints its referents: their state is unknown, and
+  so is whether the record applied. A later record that names a tainted entity
+  is tainted too, since its verdict depends on that state, and it taints its
+  own referents. A malformed record over table A taints A; a later transaction
+  over {A, B} then has an unknown outcome, so B is tainted too. Names count: a
+  skipped create taints its namespace's version and names, so every later
+  create in that namespace, rename into it, or drop of it is tainted.
+- **Reads.** A load, a commit or a listing that touches a tainted entity
+  throws, and the rest is served as usual. A commit whose own record is
+  tainted has an unknown outcome.
+- **Compaction.** A reader holding taint cannot write a checkpoint, because it
+  does not know its tainted entities' state. It leaves compaction to a reader
+  that read every record, or carries the tainted records past the checkpoint
+  unapplied.
+- **The committed set.** A tainted record's id joins the set only if the
+  record applied. A reader that skipped it cannot say, so its lookup of that id
+  is unknown.
+
+The prototype needs none of this. Every reader runs one build, and the format
+has no older readers to keep (SPEC.md §"Schema Evolution"). Until it does,
+failing the read is the safe default: an engine that rejected a record a newer
+engine applies, or applied its guess at one, would part from that engine
+without either noticing.
+
+**Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
+a mixed fleet of engines, or a format change that older readers must survive.
+
 ### D8. Typed-protobuf encoding for Iceberg structural types (skip JSON serde)
 
 `AddSortOrderUpdate` is encoded structurally (see SPEC_TM.md §"Other
