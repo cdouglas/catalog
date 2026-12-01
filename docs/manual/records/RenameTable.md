@@ -16,7 +16,7 @@ its removals and the name free.
 | Written by | `renameTable` ([`LogCatalog#renameTable`][LogCatalog]) and a catalog transaction's rename ([`CatalogMutation#renameTable`][CatalogMutation]); the new name's condition by `fileio.catalog.create.condition` |
 | Applies where | the table is at `version`, and the new name binds in the destination: by name, the namespace exists, has freed no name since the read, and no table or view there has the name; by version, the namespace is at the version read |
 | Changes | moves the table to the new name and bumps its version, every stamp of its encoding with it; bumps the version and removals of the namespace it leaves, and the version of the one it enters if that is another |
-| Rejections | the table's: `table: version`, `table: gone` (a version below 0 fails the read); then the new name's, as a CreateTable's: by name `name: namespace gone`, `name: a name freed since`, `name: taken`, `name: malformed`; by version `namespace: version`, `namespace: gone`, `namespace: malformed` |
+| Rejections | the table's: `table: version`, `table: gone` (a version below 0 fails the read); then the new name's, as a CreateTable's: by name `name: namespace gone`, `name: a name freed since`, `name: taken`; by version `namespace: version`, `namespace: gone` (a -1 that does not go with a late-bound id fails the read) |
 
 ### Fields
 

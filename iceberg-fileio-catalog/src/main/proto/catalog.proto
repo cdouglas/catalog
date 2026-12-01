@@ -341,7 +341,7 @@ message Action {
 // a record that names one before its create is rejected. A `*_version` (or
 // `*_removals`) of -1 means the namespace it names is late-bound, so there is
 // no version to check; -1 with a concrete id, or a late-bound id with
-// anything else, is rejected.
+// anything else, fails the read.
 //
 // An action that binds a name (a create, a rename's new name) says what it
 // requires of the namespace it binds it in, in a oneof the writer chooses

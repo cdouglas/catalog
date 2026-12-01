@@ -827,8 +827,8 @@ late-bound ID, and replay binds it to a real ID:
   (separate sequences). Actions later in the same transaction reference
   a new entity by its late-bound ID.
 - A namespace's version field is set to `-1` when the namespace was
-  created in the same txn, and only then: replay rejects -1 with a
-  concrete id, and a version with a late-bound one. What a drop, rename or update names is never
+  created in the same txn, and only then: replay fails the read on -1
+  with a concrete id, and on a version with a late-bound one. What a drop, rename or update names is never
   late-bound, and its version, which its writer read, is 0 or more: replay
   fails the read on a negative one ([SPEC.md](SPEC.md) §"Pointer-Mode Action
   Messages").

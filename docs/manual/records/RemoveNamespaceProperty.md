@@ -14,7 +14,7 @@ read, and replay applies them only where the namespace is still at that version.
 | Written by | `removeProperties` ([`LogCatalog#removeProperties`][LogCatalog]) and a catalog transaction's property changes ([`CatalogMutation#updateProperties`][CatalogMutation], with a null value) |
 | Applies where | the namespace is at `namespace_version` |
 | Changes | removes the key if the namespace has it; bumps the namespace's version either way |
-| Rejections | `namespace: version`, `namespace: gone`, `namespace: malformed` |
+| Rejections | `namespace: version`, `namespace: gone`; a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
@@ -37,7 +37,7 @@ verify(r, S)                          r: the RemoveNamespaceProperty, S: the sta
   n := r.namespace_id                  n < 0: a namespace this record creates, late-bound
   if n < 0 or r.namespace_version < 0:
     if n < 0 and r.namespace_version = -1: admit
-    else:                              reject "namespace: malformed"
+    else:                              fail the read                no pairing a writer sends
   v := S.namespaces[n].version         -1 if it is gone
   if v ≠ r.namespace_version:
     if v < 0:                          reject "namespace: gone"

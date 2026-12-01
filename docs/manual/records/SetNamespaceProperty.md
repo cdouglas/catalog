@@ -14,7 +14,7 @@ version.
 | Written by | `setProperties` ([`LogCatalog#setProperties`][LogCatalog]), a namespace's create with properties, and a catalog transaction's property changes ([`CatalogMutation#updateProperties`][CatalogMutation]) |
 | Applies where | the namespace is at `namespace_version`; for a namespace the record creates (its late-bound id, with -1), wherever that create applies |
 | Changes | sets the property; bumps the namespace's version (not its removals) |
-| Rejections | `namespace: version`, `namespace: gone`, `namespace: malformed` |
+| Rejections | `namespace: version`, `namespace: gone`; a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
@@ -41,7 +41,7 @@ verify(s, S)                          s: the SetNamespaceProperty, S: the state 
   n := s.namespace_id                  n < 0: a namespace this record creates, late-bound
   if n < 0 or s.namespace_version < 0:
     if n < 0 and s.namespace_version = -1: admit
-    else:                              reject "namespace: malformed"
+    else:                              fail the read                no pairing a writer sends
   v := S.namespaces[n].version         -1 if it is gone
   if v ≠ s.namespace_version:
     if v < 0:                          reject "namespace: gone"

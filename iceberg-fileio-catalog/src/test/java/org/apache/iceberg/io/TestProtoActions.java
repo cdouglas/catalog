@@ -19,6 +19,7 @@
 package org.apache.iceberg.io;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -426,13 +427,11 @@ public class TestProtoActions {
     }
 
     @Test
-    void rejectsVersionMinusOneForAParentThatExists() {
+    void failsTheReadOnVersionMinusOneForAParentThatExists() {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
       ProtoCodec.Transaction t = txn(createNs(2, 1, "schema", 1, -1));
-      Replica<CatalogState> result = apply(file, t);
-
-      assertThat(result.state().containsNamespace(Namespace.of("db", "schema"))).isFalse();
-      assertThat(result.committed().contains(t.id())).isFalse();
+      assertThatThrownBy(() -> apply(file, t))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
 
     @Test
@@ -531,13 +530,11 @@ public class TestProtoActions {
     }
 
     @Test
-    void rejectsVersionMinusOneForANamespaceThatExists() {
+    void failsTheReadOnVersionMinusOneForANamespaceThatExists() {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
       ProtoCodec.Transaction t = txn(setNsProp(1, -1, "k", "v"));
-      Replica<CatalogState> result = apply(file, t);
-
-      assertThat(result.state().namespaceProperties(Namespace.of("db"))).doesNotContainKey("k");
-      assertThat(result.committed().contains(t.id())).isFalse();
+      assertThatThrownBy(() -> apply(file, t))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
 
     @Test
@@ -611,17 +608,14 @@ public class TestProtoActions {
     }
 
     @Test
-    void rejectsVersionMinusOneForANamespaceThatExists() {
+    void failsTheReadOnVersionMinusOneForANamespaceThatExists() {
       byte[] file = catalog()
           .ns(1, 0, "db", 1)
           .prop(1, "owner", "alice")
           .build();
       ProtoCodec.Transaction t = txn(removeNsProp(1, -1, "owner"));
-      Replica<CatalogState> result = apply(file, t);
-
-      assertThat(result.state().namespaceProperties(Namespace.of("db")))
-          .containsEntry("owner", "alice");
-      assertThat(result.committed().contains(t.id())).isFalse();
+      assertThatThrownBy(() -> apply(file, t))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
 
     @Test
@@ -664,15 +658,12 @@ public class TestProtoActions {
     }
 
     @Test
-    void rejectsVersionMinusOneForANamespaceThatExists() {
+    void failsTheReadOnVersionMinusOneForANamespaceThatExists() {
       byte[] file = catalog().ns(1, 0, "db", 5).build();
       // -1 is for a namespace the record creates, named by its late-bound id
       ProtoCodec.Transaction t = txn(createTbl(1, 1, "users", 1, -1, "s3://bucket/users/v1"));
-      Replica<CatalogState> result = apply(file, t);
-
-      TableIdentifier users = TableIdentifier.of(Namespace.of("db"), "users");
-      assertThat(result.state().location(users)).isNull();
-      assertThat(result.committed().contains(t.id())).isFalse();
+      assertThatThrownBy(() -> apply(file, t))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
 
     @Test
@@ -2883,15 +2874,16 @@ public class TestProtoActions {
     }
 
     @Test
-    void malformedConditions_neverApply() {
-      // A concrete namespace with -1, or a late-bound one with a count
+    void undefinedConditions_failTheRead() {
+      // A concrete namespace with -1, or a late-bound one with a count: no pairing a writer sends
       ProtoCodec.Transaction concrete = txn(createTblByName(3, 1, "tA", -1, "s3://tA"));
       ProtoCodec.Transaction lateBound = new ProtoCodec.Transaction(UuidV7.newUuidV7(), List.of(
           new ProtoCodec.CreateNamespaceAction(-1, 1, 0, true, 0, "fresh"),
           new ProtoCodec.CreateTableAction(-1, 1, -1, true, 0, "tA", "s3://tA")));
-      Replica<CatalogState> r = apply(baseFile(), concrete, lateBound);
-      assertThat(r.committed().contains(concrete.id())).isFalse();
-      assertThat(r.committed().contains(lateBound.id())).isFalse();
+      assertThatThrownBy(() -> apply(baseFile(), concrete))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
+      assertThatThrownBy(() -> apply(baseFile(), lateBound))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
     }
 
     @Test

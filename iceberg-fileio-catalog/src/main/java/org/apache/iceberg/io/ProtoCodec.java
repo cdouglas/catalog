@@ -2929,17 +2929,15 @@ public class ProtoCodec {
    * </ul>
    *
    * <p>A {@code read} of -1 is a namespace this record creates (late-bound, a negative id), which
-   * has nothing to check. A concrete namespace with -1, or a late-bound one with a version or a
-   * count, is malformed, and never holds ({@code namespace: malformed}, {@code name: malformed}):
-   * by name, skipping the count would let a name freed later bind again.
+   * has nothing to check. Any other pairing fails the read ({@link #lateBound}).
    */
   static String bindingProblem(CatalogState.Builder builder, int nsId, boolean byName, int read,
       Binds kind, String name) {
     if (!byName) {
       return namespaceReadProblem(builder, nsId, read);
     }
-    if (nsId < 0 || read < 0) {
-      return nsId < 0 && read == -1 ? null : "name: malformed";
+    if (lateBound("name", nsId, read)) {
+      return null;
     }
     if (builder.namespaceEntry(nsId) == null) {
       return "name: namespace gone";
@@ -2993,20 +2991,37 @@ public class ProtoCodec {
   }
 
   /**
+   * Whether namespace {@code nsId}, with {@code read}, what its writer read of it (a version or
+   * removals), is one the same record creates: a late-bound (negative) id with -1, which has
+   * nothing to check. A concrete id goes with 0 or more. Any other pairing is none a writer sends
+   * (Bug 141 (namespace at -1 unchecked)): a concrete id with -1 would skip the check on a
+   * namespace that exists, and on one that is gone store a property, or put a table, under an id
+   * no namespace has; by name, skipping the count would let a name freed later bind again.
+   *
+   * @throws UndefinedValueException for any other pairing, which fails the read
+   */
+  static boolean lateBound(String kind, int nsId, int read) {
+    if (nsId >= 0 && read >= 0) {
+      return false;
+    }
+    if (nsId < 0 && read == -1) {
+      return true;
+    }
+    throw new UndefinedValueException(kind + ": namespace " + nsId + " read as " + read
+        + " (-1 goes with a late-bound id, and only with one)");
+  }
+
+  /**
    * Why an action's check that namespace {@code nsId} is at {@code read}, the version its writer
    * read, does not hold on {@code builder}, or null if it holds (a property change; a binding by
-   * the namespace's version, {@link #bindingProblem}): a namespace the same record creates (a
-   * late-bound id, a negative one, with -1) has no version to check; any other is at {@code read}
-   * ({@link #versionProblem}). A concrete id with -1, or a late-bound one with a version, is
-   * malformed, and never holds: a concrete id with -1 would apply over every change to the
-   * namespace, and on a namespace that is gone store a property, or put a table, under an id no
-   * namespace has (Bug 141 (namespace at -1 unchecked)), as a binding by name refuses one.
+   * the namespace's version, {@link #bindingProblem}): a namespace the same record creates has no
+   * version to check ({@link #lateBound}); any other is at {@code read} ({@link #versionProblem}).
+   *
+   * @throws UndefinedValueException for a pairing of id and version no writer sends
    */
   static String namespaceReadProblem(CatalogState.Builder builder, int nsId, int read) {
-    if (nsId < 0 || read < 0) {
-      return nsId < 0 && read == -1 ? null : "namespace: malformed";
-    }
-    return versionProblem("namespace", builder.namespaceVersion(nsId), read);
+    return lateBound("namespace", nsId, read) ? null
+        : versionProblem("namespace", builder.namespaceVersion(nsId), read);
   }
 
   /** What an action binds a name for, which decides the names it may not take. */

@@ -14,7 +14,7 @@ version as read (`parent_version`), or its removals as read and the name free (`
 | Written by | `createNamespace`, and a catalog transaction's ([`CatalogMutation#createNamespace`][CatalogMutation]); the writer chooses the condition by `fileio.catalog.create.condition`: `name` (the default) or `namespace` |
 | Applies where | by name: the parent exists, has freed no name since the read, and has no child of that name; by version: the parent is at the version read |
 | Changes | adds the namespace at version 1; bumps the parent's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`, `name: malformed`; by version: `namespace: version`, `namespace: gone`, `namespace: malformed`; either: `namespace: the root` |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`; either: `namespace: the root`. A -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
@@ -44,14 +44,14 @@ verify(c, S)                          c: the CreateNamespace, S: the state where
   by version (parent_version set):
     if p < 0 or c.parent_version < 0:
       if p < 0 and c.parent_version = -1: admit                     a parent created in this record
-      else:                            reject "namespace: malformed"
+      else:                            fail the read                no pairing a writer sends
     if p is gone:                      reject "namespace: gone"
     if S.namespaces[p].version ≠ c.parent_version:
                                        reject "namespace: version"
   by name (parent_removals set):
     if p < 0 or c.parent_removals < 0:
       if p < 0 and c.parent_removals = -1: admit
-      else:                            reject "name: malformed"
+      else:                            fail the read
     if S.namespaces[p] is none:        reject "name: namespace gone"
     if S.namespaces[p].removals ≠ c.parent_removals:
                                        reject "name: a name freed since"

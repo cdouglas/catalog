@@ -210,8 +210,8 @@ creates; later
 actions of the same transaction may name it (see [Late-Binding](#late-binding)).
 A `*_version` of -1 means the namespace it names is late-bound, so there is
 no version to check, and a late-bound namespace's is always -1: a concrete
-namespace with -1, or a late-bound one with a version, never applies
-(`namespace: malformed`). What a drop, rename, update or read names by id
+namespace with -1, or a late-bound one with a version, is no pairing a writer
+sends and fails the read, as a negative version below does. What a drop, rename, update or read names by id
 (`DropNamespace`, `DropTable`, `RenameTable`'s table, `UpdateTableLocation`,
 `ReadTable`, `UpdateTableInline`, `UpdateView`, `DropView`, `RenameView`'s
 view) is never late-bound, and its `version` is the one its writer read, 0 or
@@ -236,8 +236,7 @@ differ), its member written even when 0:
 
 `-1` in either means the namespace is created in the same transaction
 (late-bound): there is nothing of it to check. A concrete namespace with
-`-1`, or a late-bound one with a version or a count, never applies
-(`namespace: malformed`, `name: malformed`).
+`-1`, or a late-bound one with a version or a count, fails the read.
 
 ```protobuf
 message CreateNamespace {
@@ -812,8 +811,7 @@ walk; or `merge: <Landing's reason>` / `unresolved: <reason>` for a record the
 encoding admitted that cannot merge or name its parents. Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
 version they read moved), `namespace: gone`, `table: gone`, `namespace: the
-root`, `namespace: malformed` (a namespace's -1 without a late-bound id), a
-binding's `name: taken`, `name: a name freed since`, `name: namespace
+root`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
 gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `encoding:
 already set`, `encoding: malformed`, `paging: the catalog has had tables`. No code branches on a
 reason: a writer's exception comes from the state its commit lost to.
@@ -1086,8 +1084,8 @@ A name binds in a namespace by the condition the record names
 
 | Condition (the oneof's member) | Holds where the record lands if |
 |---|---|
-| `*_version` (`namespace`) | the namespace's version is the one read; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a version, never holds |
-| `*_removals` (`name`) | the namespace (by id) exists, its removals are those read, and no table or view of it (for a table's or a view's name) or no child namespace of it (for a namespace's) has the name; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a count, never holds |
+| `*_version` (`namespace`) | the namespace's version is the one read; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a version, fails the read |
+| `*_removals` (`name`) | the namespace (by id) exists, its removals are those read, and no table or view of it (for a table's or a view's name) or no child namespace of it (for a namespace's) has the name; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a count, fails the read |
 
 The name check is the one `CatalogMutation` makes as it stages: a table's
 or a view's name against the namespace's tables and views, which share one
