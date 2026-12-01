@@ -175,9 +175,8 @@ class TestConflictBuckets {
         new ConflictEncodings.Config(
             LamportMinusPropertiesEncoding.NAME, BucketHash.NONE, 16, 0))) {
       ProtoCodec.SetConflictEncodingAction action = new ProtoCodec.SetConflictEncodingAction(bad);
-      assertThat(action.verify(CatalogState.builder())).as("%s", bad).isFalse();
-      assertThat(action.explain(CatalogState.builder())).as("%s", bad)
-          .isEqualTo("encoding: malformed");
+      assertThatThrownBy(() -> action.verify(CatalogState.builder())).as("%s", bad)
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
       assertThatThrownBy(() -> ConflictEncodings.of(bad))
           .isInstanceOf(IllegalArgumentException.class);
     }

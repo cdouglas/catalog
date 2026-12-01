@@ -762,7 +762,7 @@ creating writer sends its properties' counts and hash
 does not bucket: refs under all but `lamport` and `lamport-minus-properties`,
 partitions under `blind-append` and `partition-vector`. The record applies
 only to a configuration of its encoding, each kind it buckets in 1 to 4,096
-buckets with a hash and nothing else (`encoding: malformed`). A later hash
+buckets with a hash and nothing else; another fails the read. A later hash
 is a new `BucketHash` value. Refs or partitions that share a bucket conflict
 where apart they would not: a false positive, never a false merge.
 
@@ -809,7 +809,7 @@ encoding admitted that cannot merge or name its parents. Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
 version they read moved), `namespace: gone`, `table: gone`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
 gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `view: gone`, `encoding:
-already set`, `encoding: malformed`, `paging: the catalog has had tables`. No code branches on a
+already set`, `paging: the catalog has had tables`. No code branches on a
 reason: a writer's exception comes from the state its commit lost to.
 Writers count their conflicts by reason
 (`CatalogLog.CommitCounts.conflictReasons`), and a replay of a log can count

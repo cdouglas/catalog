@@ -60,6 +60,7 @@ import org.intentlog.CommittedSet;
 import org.intentlog.DedupHorizonExceededException;
 import org.intentlog.Replica;
 import org.intentlog.memory.InMemorySharedLog;
+import org.intentlog.wire.LogEnvelope;
 import org.intentlog.wire.UuidV7;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -9874,6 +9875,75 @@ public class TestCatalogRegressions {
     @Test
     void aDropOfTheRoot() {
       unreadable(file, record(TestProtoActions.dropNs(0, 1)));
+    }
+  }
+
+  /**
+   * Bug 149 (malformed catalog settings rejected): a SetConflictEncoding whose configuration is
+   * not one of its encoding's (a kind it buckets with no buckets, more than 4,096, a hash for an
+   * encoding that buckets nothing) was rejected as {@code encoding: malformed}, and a
+   * SetSnapshotPaging with a block of 0 or less or a window below 0 as {@code paging: malformed}.
+   * No writer sends one, and a later build could take one (more buckets, say): a reader that
+   * rejected it would judge every table update otherwise than that build. Replay now fails the
+   * read on either, naming the record; a checkpoint's settings are checked alike. Found reviewing
+   * the manual's SetConflictEncoding and SetSnapshotPaging pages.
+   */
+  @Nested
+  class CatalogSettingsNoWriterSends {
+    private final byte[] empty = TestProtoActions.catalog().ns(1, 0, "db", 2).build();
+
+    @Test
+    void anEncodingConfiguration() {
+      BucketHash murmur = BucketHash.MURMUR3_X86_32;
+      for (ConflictEncodings.Config bad : List.of(
+          new ConflictEncodings.Config(ConcernVectorEncoding.NAME, murmur, 0, 0),
+          new ConflictEncodings.Config(ConcernVectorEncoding.NAME, murmur, 4097, 0),
+          new ConflictEncodings.Config(LamportEncoding.NAME, murmur, 0, 0))) {
+        unreadable(empty, intentionOf(new ProtoCodec.SetConflictEncodingAction(bad)));
+      }
+    }
+
+    @Test
+    void paging() {
+      unreadable(empty, intentionOf(new ProtoCodec.SetSnapshotPagingAction(0, 8)));
+      unreadable(empty, intentionOf(new ProtoCodec.SetSnapshotPagingAction(4, -1)));
+    }
+
+    @Test
+    void pagingInACheckpoint() {
+      // a block above 0, which the encoder writes, with a window below 0
+      CatalogState.Builder builder = CatalogState.builder();
+      builder.setSnapshotPaging(4, -8);
+      byte[] file = CatalogTestSupport.encodeFullFile(builder.build());
+      assertThatThrownBy(() -> CatalogTestSupport.replay(file))
+          .hasStackTraceContaining("checkpoint paging: block 4, window -8");
+    }
+
+    @Test
+    void anEncodingInACheckpoint() {
+      // The encoder refuses a configuration not of its encoding, so the test writes one itself:
+      // concern-vector's ref buckets at the most it takes, 4,096, then made 4,097
+      CatalogState.Builder builder = CatalogState.builder();
+      builder.setConflictEncoding(new ConflictEncodings.Config(ConcernVectorEncoding.NAME,
+          BucketHash.MURMUR3_X86_32, ConflictEncodings.MAX_BUCKETS, 0));
+      byte[] payload = CatalogStateMachine.INSTANCE.encodeCheckpoint(builder.build());
+      byte[] most = {0x18, (byte) 0x80, 0x20}; // ref_buckets = 4096
+      int at = -1;
+      for (int i = 0; i + most.length <= payload.length; i++) {
+        if (Arrays.equals(payload, i, i + most.length, most, 0, most.length)) {
+          assertThat(at).as("one ref_buckets field").isEqualTo(-1);
+          at = i;
+        }
+      }
+      assertThat(at).isNotNegative();
+      payload[at + 1] = (byte) 0x81; // 4097
+      byte[] file = AtomicFileLog.encode(CatalogTestSupport.FILE_INCARNATION,
+          LogEnvelope.encodeCheckpoint(
+              CatalogTestSupport.LOG_ID, CommittedSet.EMPTY.bytes(), payload),
+          List.of());
+      assertThatThrownBy(() -> CatalogTestSupport.replay(file))
+          .hasStackTraceContaining("checkpoint encoding: concern-vector")
+          .hasStackTraceContaining("4097 ref buckets");
     }
   }
 }

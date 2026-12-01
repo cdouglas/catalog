@@ -378,8 +378,8 @@ public class TestProtoActions {
     void catalogSettingsSayWhyTheyCameTooLate() {
       assertThat(explain(new ProtoCodec.SetSnapshotPagingAction(4, 8)))
           .isEqualTo("paging: the catalog has had tables");
-      assertThat(explain(new ProtoCodec.SetSnapshotPagingAction(0, 8)))
-          .isEqualTo("paging: malformed");
+      assertThatThrownBy(() -> new ProtoCodec.SetSnapshotPagingAction(0, 8).verify(state.toBuilder()))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
     }
   }
 

@@ -502,9 +502,9 @@ message RenameView {
 // configuration of its encoding: each kind it buckets (refs under all but
 // lamport and lamport-minus-properties; partitions under blind-append and
 // partition-vector) in 1 to 4,096 buckets with a hash, 0 buckets of a kind
-// it does not, and BUCKET_HASH_NONE if it buckets nothing ("encoding:
-// malformed"). A reader that does not know the encoding or the hash fails
-// the read: its replay could differ.
+// it does not, and BUCKET_HASH_NONE if it buckets nothing. Another
+// configuration fails the read, as does an encoding or a hash the reader does
+// not know: its replay could differ.
 message SetConflictEncoding {
   ConflictEncoding encoding = 1;
 }
@@ -534,7 +534,8 @@ enum BucketHash {
 
 // Sets the catalog's snapshot paging (Checkpoint.snapshot_paging). Applies
 // only to a catalog that has no paging and has never had a table, as
-// SetConflictEncoding.
+// SetConflictEncoding. A block of 0 or less, or a window below 0, fails the
+// read.
 message SetSnapshotPaging {
   SnapshotPaging paging = 1;
 }

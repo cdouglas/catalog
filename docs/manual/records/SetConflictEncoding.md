@@ -17,7 +17,7 @@ judged under another later.
 | Written by | the writer that creates the catalog ([`CatalogLog#bootstrap`][CatalogLog], from [`LogCatalog#initialize`][LogCatalog]): `fileio.catalog.conflict.encoding` (default `manifest-window`), `.conflict.ref.buckets` (16), `.conflict.partition.buckets` (64), `.conflict.bucket.hash` (`murmur3_x86_32`), in one record with a [SetSnapshotPaging](SetSnapshotPaging.md) |
 | Applies where | the catalog has no encoding and has never had a table, and `encoding` is a configuration of the encoding it names |
 | Changes | sets the catalog's encoding, which its checkpoints keep (`Checkpoint.conflict_encoding`) |
-| Rejections | `encoding: already set`, `encoding: the catalog has had tables`, `encoding: malformed`; an encoding this build does not know fails the read |
+| Rejections | `encoding: already set`, `encoding: the catalog has had tables`; an encoding this build does not know, or a configuration not of its encoding, fails the read |
 
 ### Fields
 
@@ -50,13 +50,13 @@ encoding: the properties of a kind it does not bucket are not written ([`Conflic
 
 ```
 verify(s, S)                          s: the SetConflictEncoding, S: the state where its record lands
-  if S has an encoding:                reject "encoding: already set"
-  if S has had a table:                reject "encoding: the catalog has had tables"
-                                       its next table id is not 1: ids are never reused
   if this build does not know s.encoding.name:
                                        fail the read                a newer writer's encoding
   if s.encoding is not a configuration of its encoding:
-                                       reject "encoding: malformed"
+                                       fail the read                no writer sends one
+  if S has an encoding:                reject "encoding: already set"
+  if S has had a table:                reject "encoding: the catalog has had tables"
+                                       its next table id is not 1: ids are never reused
   admit
 ```
 
@@ -134,8 +134,9 @@ Once it has had a table, no record can set another encoding.
 An encoding name, or a bucket hash, this build has no code for fails the read: a newer writer's
 catalog, which this reader cannot replay as the newer one would, so it stops rather than decide
 the catalog's records otherwise. A configuration this build knows to be wrong for its encoding
-(no buckets of a kind it buckets, say) is rejected as `encoding: malformed`, as every build that
-knows the encoding rejects it.
+(no buckets of a kind it buckets, say) fails the read too: no writer sends one, and a later build
+could take it (more than 4,096 buckets, say), so a reader that rejected it would judge the
+catalog's table updates otherwise than that build.
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

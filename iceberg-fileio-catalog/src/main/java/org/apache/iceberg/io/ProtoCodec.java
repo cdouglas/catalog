@@ -543,11 +543,15 @@ public class ProtoCodec {
           case CHECKPOINT_NEXT_VIEW_ID:
             builder.setNextViewId(readVarint(in));
             break;
-          case CHECKPOINT_CONFLICT_ENCODING:
-            builder.setConflictEncoding(decodeConflictEncoding(readLengthDelimitedBytes(in)));
+          case CHECKPOINT_CONFLICT_ENCODING: {
+            ConflictEncodings.Config config = decodeConflictEncoding(readLengthDelimitedBytes(in));
+            checkEncoding("checkpoint encoding", config);
+            builder.setConflictEncoding(config);
             break;
+          }
           case CHECKPOINT_SNAPSHOT_PAGING: {
             int[] paging = decodeSnapshotPaging(readLengthDelimitedBytes(in));
+            checkPaging("checkpoint paging", paging[0], paging[1]);
             builder.setSnapshotPaging(paging[0], paging[1]);
             break;
           }
@@ -1581,6 +1585,40 @@ public class ProtoCodec {
   }
 
   /** A SnapshotPaging message's block and window. */
+  /**
+   * Checks snapshot paging as a record or checkpoint sends it: a block above 0 (paging is off
+   * where there is none) and a window of 0 or more. No writer sends another, and a value of 2^31
+   * or more reads here as negative where a reader of wider ints would page by it (Bug 149
+   * (malformed catalog settings rejected)).
+   *
+   * @throws UndefinedValueException for other paging
+   */
+  static void checkPaging(String kind, int block, int window) {
+    if (block <= 0 || window < 0) {
+      throw new UndefinedValueException(
+          kind + ": block " + block + ", window " + window + ", which no writer sends");
+    }
+  }
+
+  /**
+   * Checks a conflict encoding's configuration as a record or checkpoint sends it: an encoding and
+   * a hash this build knows (another would judge every table update otherwise), and a
+   * configuration of its encoding ({@link ConflictEncodings#malformed}). No writer sends another,
+   * and a later build could take one (more than 4,096 buckets, say), so a reader that rejected it
+   * would judge the catalog's table updates otherwise than that build (Bug 149 (malformed catalog
+   * settings rejected)).
+   *
+   * @throws IllegalStateException for an encoding this build does not know
+   * @throws UndefinedValueException for a configuration that is not one of its encoding's
+   */
+  static void checkEncoding(String kind, ConflictEncodings.Config config) {
+    ConflictEncodings.checkKnown(config.name());
+    String malformed = ConflictEncodings.malformed(config);
+    if (malformed != null) {
+      throw new UndefinedValueException(kind + ": " + config + ": " + malformed);
+    }
+  }
+
   private static int[] decodeSnapshotPaging(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int block = 0;
@@ -4300,19 +4338,19 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      if (builder.conflictEncodingName() != null || builder.nextTableId() != 1) {
-        return false;
-      }
-      // Fails the read for an encoding this build does not know: its replay would differ.
-      ConflictEncodings.checkKnown(config.name());
-      return ConflictEncodings.malformed(config) == null;
+      return explain(builder) == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return ConflictEncodings.malformed(config) != null ? "encoding: malformed"
-          : builder.conflictEncodingName() != null ? "encoding: already set"
+      checkConfig();
+      return builder.conflictEncodingName() != null ? "encoding: already set"
           : builder.nextTableId() != 1 ? "encoding: the catalog has had tables" : null;
+    }
+
+    /** Checks the configuration against the record alone ({@link #checkEncoding}). */
+    private void checkConfig() {
+      checkEncoding("encoding", config);
     }
 
     @Override
@@ -4338,14 +4376,13 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      return block > 0 && window >= 0 && builder.snapshotBlock() == 0
-          && builder.nextTableId() == 1;
+      return explain(builder) == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return block <= 0 || window < 0 ? "paging: malformed"
-          : builder.snapshotBlock() != 0 ? "paging: already set"
+      checkPaging("paging", block, window);
+      return builder.snapshotBlock() != 0 ? "paging: already set"
           : builder.nextTableId() != 1 ? "paging: the catalog has had tables" : null;
     }
 

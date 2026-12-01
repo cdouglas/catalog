@@ -101,8 +101,10 @@ class TestSnapshotPaging {
 
     CatalogState.Builder paged = CatalogState.builder().setSnapshotPaging(4, 8);
     assertThat(new ProtoCodec.SetSnapshotPagingAction(4, 8).verify(paged)).isFalse();
-    assertThat(new ProtoCodec.SetSnapshotPagingAction(0, 8).verify(CatalogState.builder()))
-        .isFalse();
+    // no writer sends a block of 0: it fails the read
+    assertThatThrownBy(
+            () -> new ProtoCodec.SetSnapshotPagingAction(0, 8).verify(CatalogState.builder()))
+        .isInstanceOf(ProtoCodec.UndefinedValueException.class);
     assertThat(new ProtoCodec.SetSnapshotPagingAction(4, 8).verify(CatalogState.builder()))
         .isTrue();
   }

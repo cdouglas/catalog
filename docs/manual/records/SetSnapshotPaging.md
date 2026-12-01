@@ -17,7 +17,7 @@ paging and has never had a table.
 | Written by | the writer that creates the catalog ([`CatalogLog#bootstrap`][CatalogLog], from [`LogCatalog#initialize`][LogCatalog]), after the SetConflictEncoding in its first record: `fileio.catalog.snapshot.block` (default 256) and `fileio.catalog.snapshot.window` (default 1,024); none with a block of 0, or on a log without a page store |
 | Applies where | the paging is well formed (a block above 0), and the catalog has no paging and has never had a table |
 | Changes | sets the catalog's block and window, which its checkpoints keep |
-| Rejections | `paging: malformed`, `paging: already set`, `paging: the catalog has had tables` |
+| Rejections | `paging: already set`, `paging: the catalog has had tables`; a block of 0 or less, or a window below 0, fails the read |
 
 ### Fields
 
@@ -45,7 +45,7 @@ ProtoCodec writes both fields of `SnapshotPaging` always.
 ```
 verify(p, S)                          p: the SetSnapshotPaging, S: the state where its record lands
   if p.paging.block ≤ 0 or p.paging.window < 0:
-                                       reject "paging: malformed"
+                                       fail the read                 no writer sends one
   if S has paging (a block above 0):   reject "paging: already set"
   if S has had a table:                reject "paging: the catalog has had tables"
                                        its next table id is not 1: ids are never reused
@@ -53,7 +53,8 @@ verify(p, S)                          p: the SetSnapshotPaging, S: the state whe
 ```
 
 `block` and `window` are unsigned on the wire and read into a Java `int`, where a value of 2^31
-or more is negative: malformed, as a block of 0 is.
+or more is negative, and fails the read, as a block of 0 does: a reader of wider ints would page
+by it.
 
 ### Apply
 
