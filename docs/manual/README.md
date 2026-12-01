@@ -7,7 +7,8 @@ stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md
 looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
 the build, so they say what the code does today.
 
-It holds every record, the messages inside a table's commits, and the checkpoint's entities; the [conflict
+It holds every record, the messages inside a table's commits, the checkpoint's entities, and the
+log's envelope; the [conflict
 encodings](conflict/README.md), how they decide, with [each encoding](conflict/encodings.md) in
 real replays; and one piece of shared state, [conflict_state](conflict/stamps.md).
 
@@ -62,7 +63,20 @@ A compaction writes the catalog's state as a checkpoint, each entity a row of it
 Their examples are one catalog, built from a writer's records with their times and UUIDs pinned,
 so its bytes repeat ([`ManualFixtures#exampleCatalog`][ManualFixtures]).
 
-To come: the log's envelope (`LogCheckpoint`, `LogRecord`, the committed set, `PageOut`).
+## The log
+
+The intention log carries the catalog's checkpoint and records in an envelope of its own,
+[log.proto][logproto]'s, whatever state machine it replicates:
+
+| Message | In | Page |
+|---|---|---|
+| `LogCheckpoint` | the log's checkpoint | [LogCheckpoint](log/LogCheckpoint.md) |
+| `CommittedTransactions`, `CommittedBlock`, `CommittedPageRef`, `CommittedPage` | `LogCheckpoint.committed`, pages apart from the log | [Committed set](log/CommittedSet.md) |
+| `LogRecord`, `AdvanceHorizon`, `PageOut`, `InstallSegment`, `RetiredSegment` | the records after the checkpoint | [LogRecord](log/LogRecord.md) |
+
+Their examples are one log: the example catalog's intentions with fixed ids, replayed, then
+compacted once with a block of its committed set paged out
+([`ManualFixtures#exampleLog`][ManualFixtures]).
 
 ## How a page reads
 
@@ -74,7 +88,7 @@ judges it, and what it changes. Then a paragraph says what it is for, and the pa
 | Section | What it holds |
 |---|---|
 | (card) | who writes the record, where it applies, what it changes, the reasons replay gives for rejecting it |
-| Fields | each field's number, name and type, and catalog.proto's comment on it (generated); then how the codec writes them |
+| Fields | each field's number, name and type, and its proto's comment on it (catalog.proto's, or log.proto's for the envelope; generated); then how the codec writes them |
 | Verify | replay's check of the record on the state where it lands, as pseudo-code |
 | Apply | what replay changes when the check passes, as pseudo-code |
 | Example | a record a writer staged, dumped field by field (generated), with a link that opens it in the [explorer](../format-explorer/index.html) |
@@ -141,11 +155,12 @@ A page marks what the code computes, each marker at the start of its line:
   <!-- end generated -->
 ```
 
-The kinds are `fields <message>` (from catalog.proto), `dump <example> [<message> [<n>
+The kinds are `fields <message>` (from catalog.proto or log.proto), `dump <example> [<message> [<n>
 [<depth>]]]` (a record a writer stages, encoded by `ProtoCodec`; or the nth message of a type it
 holds, alone; `catalog`, `page` and `bring-back` dump the example catalog's checkpoint, a sealed
-block's page and a record that brings a snapshot back; messages nested deeper than `<depth>` are
-not expanded),
+block's page and a record that brings a snapshot back, and `log-checkpoint`, `log-record`,
+`page-out`, `advance-horizon` and `committed-page` the example log's; messages nested deeper than
+`<depth>` are not expanded),
 `judge <example> [<change>…]` (replay's verdicts after other
 writers' changes, every one or those named: a column for each conflict encoding; for a record that
 binds a name, one for each create condition; for a record judged by an entry's version, one
