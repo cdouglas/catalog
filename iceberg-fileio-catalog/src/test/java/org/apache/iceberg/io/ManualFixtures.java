@@ -89,6 +89,8 @@ class ManualFixtures {
   private static final TableIdentifier S = TableIdentifier.of("ns", "s");
   /** The name the create examples bind. */
   private static final TableIdentifier U = TableIdentifier.of("ns", "u");
+  /** The metadata file of the pointer commit the {@code location-update} example stages. */
+  private static final String T_LOCATION = "mem:///w/ns/t/metadata/00005-t.metadata.json";
   /** The metadata file a pointer writer's create of {@link #U} names. */
   private static final String U_LOCATION = "mem:///w/ns/u/metadata/00000-u.metadata.json";
   /** The name the rename examples move {@link #T} to. */
@@ -257,25 +259,36 @@ class ManualFixtures {
     final InMemoryAtomicFileIO io;
     final List<ProtoCodec.Action> actions;
     final ProtoCodec.Action action;
+    /** How another writer opens the catalog: as the example's writer did. */
+    final LocalCatalogMode mode;
 
     Staged(InMemoryAtomicFileIO io, ProtoCodec.Action action) {
-      this(io, List.of(action));
+      this(io, List.of(action), LocalCatalogMode.APPEND_ML);
     }
 
     Staged(InMemoryAtomicFileIO io, List<ProtoCodec.Action> actions) {
+      this(io, actions, LocalCatalogMode.APPEND_ML);
+    }
+
+    Staged(InMemoryAtomicFileIO io, List<ProtoCodec.Action> actions, LocalCatalogMode mode) {
       this.io = io;
       this.actions = actions;
       this.action = actions.size() == 1 ? actions.get(0) : null;
+      this.mode = mode;
     }
 
     /** A second writer of the same catalog, to land a change before the staged record does. */
     LogCatalog other(String encoding) {
-      return writer(io, encoding);
+      return writer(io, encoding, mode);
     }
 
-    /** The catalog's state where the staged record lands now, read afresh. */
+    /**
+     * The catalog's state where the staged record lands now, read afresh; an empty catalog's, before
+     * its log exists (a first record's).
+     */
     CatalogState.Builder landing() {
-      return CatalogTestSupport.log(io, CATALOG).read().state().toBuilder();
+      CatalogLog log = CatalogTestSupport.log(io, CATALOG);
+      return (io.newInputFile(CATALOG).exists() ? log.read() : log.empty()).state().toBuilder();
     }
 
     /** Replay's verdict on the staged record where it lands now: null if it applies. */
@@ -301,9 +314,14 @@ class ManualFixtures {
   }
 
   private static LogCatalog writer(InMemoryAtomicFileIO io, String encoding) {
+    return writer(io, encoding, LocalCatalogMode.APPEND_ML);
+  }
+
+  /** A writer of the catalog at {@link #CATALOG} in {@code mode}: inline ({@code APPEND_ML}) or not. */
+  private static LogCatalog writer(InMemoryAtomicFileIO io, String encoding, LocalCatalogMode mode) {
     Map<String, String> props = new HashMap<>();
     props.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
-    return LocalCatalogMode.APPEND_ML.catalog(io, "mem:///w", "c", props);
+    return mode.catalog(io, "mem:///w", "c", props);
   }
 
   /** A data file of one row in partition {@code category}. */
@@ -323,7 +341,13 @@ class ManualFixtures {
    * is empty. {@code ns} ends at version 3: created, then a child and a table created in it.
    */
   private static LogCatalog tableSetup(InMemoryAtomicFileIO io, String encoding) {
-    LogCatalog a = writer(io, encoding);
+    return tableSetup(io, encoding, LocalCatalogMode.APPEND_ML);
+  }
+
+  /** {@link #tableSetup} by a writer in {@code mode}: with {@code APPEND}, a pointer table. */
+  private static LogCatalog tableSetup(
+      InMemoryAtomicFileIO io, String encoding, LocalCatalogMode mode) {
+    LogCatalog a = writer(io, encoding, mode);
     a.createNamespace(NS);
     a.createNamespace(OLD);
     Table table = a.createTable(T, SCHEMA, SPEC);
@@ -364,6 +388,20 @@ class ManualFixtures {
         m -> m.createTableInline(U, newTableMetadata(), InlineMetadataCodecs.STRUCTURAL.tag()),
         ProtoCodec.CreateTableInlineAction.class);
     byCondition("rename-table", m -> m.renameTable(T, V), ProtoCodec.RenameTableAction.class);
+    // A pointer table's commit: ns.t kept in metadata files, by writers that do not inline
+    EXAMPLES.put("location-update", encoding -> {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog a = tableSetup(io, encoding, LocalCatalogMode.APPEND);
+      CatalogMutation mutation = new CatalogMutation(a.log().read()).updateTable(T, T_LOCATION);
+      return new Staged(io, List.of(only(mutation.intention().actions(),
+          ProtoCodec.UpdateTableLocationAction.class)), LocalCatalogMode.APPEND);
+    });
+    // The catalog's first record, as a writer that creates the catalog writes it: the encoding,
+    // then the paging, judged on an empty catalog
+    EXAMPLES.put("set-encoding", encoding -> new Staged(new InMemoryAtomicFileIO(),
+        List.of(firstRecord().get(0))));
+    EXAMPLES.put("set-paging", encoding -> new Staged(new InMemoryAtomicFileIO(),
+        List.of(firstRecord().get(1))));
     // Records judged by an entry's version: each holds what it changes to the version read
     EXAMPLES.put("drop-namespace", encoding -> stage(encoding, m -> m.dropNamespace(OLD),
         ProtoCodec.DropNamespaceAction.class));
@@ -510,6 +548,22 @@ class ManualFixtures {
         .replace(created.uuid(), "6d1c2b8e-4f3a-4c1e-9b7d-2a5e8f0c3d41")
         .replace(Long.toString(created.lastUpdatedMillis()), Long.toString(DELTA_MILLIS));
     return InlineMetadataCodecs.STRUCTURAL.encode(TableMetadataParser.fromJson(json));
+  }
+
+  /**
+   * The actions of the first record a writer that creates the catalog writes, at the default
+   * encoding and paging ({@link CatalogLog#bootstrap}): SetConflictEncoding, then SetSnapshotPaging.
+   */
+  private static List<ProtoCodec.Action> firstRecord() {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    CatalogTestSupport.log(io, CATALOG).bootstrap(
+        ConflictEncodings.defaults(ManifestWindowEncoding.NAME),
+        LogCatalogProperties.DEFAULT_SNAPSHOT_BLOCK, LogCatalogProperties.DEFAULT_SNAPSHOT_WINDOW);
+    List<ProtoCodec.Transaction> records = CatalogTestSupport.decodeRecords(io.bytes(CATALOG));
+    if (records.size() != 1 || records.get(0).actions().size() != 2) {
+      throw new IllegalStateException("A first record of two actions, not " + records);
+    }
+    return records.get(0).actions();
   }
 
   private static ProtoCodec.Action only(
@@ -990,6 +1044,57 @@ class ManualFixtures {
         c.createTable(TableIdentifier.of("ns", "old", "u"), SCHEMA));
   }
 
+  /** What lands before a catalog's first record ({@code set-encoding}, {@code set-paging}). */
+  private static final Map<String, FirstChange> FIRST_CHANGES = new LinkedHashMap<>();
+
+  /** A change to a store with no catalog yet, which another writer makes. */
+  private static final class FirstChange {
+    final String text;
+    final Consumer<InMemoryAtomicFileIO> lands;
+
+    FirstChange(String text, Consumer<InMemoryAtomicFileIO> lands) {
+      this.text = text;
+      this.lands = lands;
+    }
+  }
+
+  static {
+    FIRST_CHANGES.put("nothing", new FirstChange("nothing", io -> { }));
+    FIRST_CHANGES.put("first-record", new FirstChange(
+        "another writer's first record: `lamport`, no paging",
+        io -> CatalogTestSupport.log(io, CATALOG).bootstrap(LamportEncoding.NAME)));
+    FIRST_CHANGES.put("first-record-paged", new FirstChange(
+        "another writer's first record: `lamport`, paging 16/64",
+        io -> CatalogTestSupport.log(io, CATALOG).bootstrap(
+            ConflictEncodings.defaults(LamportEncoding.NAME), 16, 64)));
+    FIRST_CHANGES.put("table-first", new FirstChange(
+        "a table created, with no first record before it",
+        io -> {
+          CatalogLog log = CatalogTestSupport.log(io, CATALOG);
+          new CatalogMutation(log.empty()).createNamespace(NS).createTable(T, T_LOCATION)
+              .commit(log);
+        }));
+  }
+
+  /** The examples judged on an empty catalog, by {@link #FIRST_CHANGES}. */
+  private static final Set<String> FIRST_RECORDS = Set.of("set-encoding", "set-paging");
+
+  /** Replay's verdict on a first-record example after each of {@code names}, in one column. */
+  private static String judgeFirst(String example, List<String> names) {
+    List<List<String>> rows = new ArrayList<>();
+    for (String name : names) {
+      FirstChange change = FIRST_CHANGES.get(name);
+      if (change == null) {
+        throw new IllegalArgumentException("No first change " + name + ": " + FIRST_CHANGES.keySet());
+      }
+      Staged staged = EXAMPLES.get(example).apply(ManifestWindowEncoding.NAME);
+      change.lands.accept(staged.io);
+      String verdict = staged.verdict();
+      rows.add(List.of(change.text, verdict == null ? "✓" : "`" + verdict + "`"));
+    }
+    return table("ll", List.of("Lands first", "Verdict"), rows);
+  }
+
   /** What an unnamed {@code judge namespace} block lands before a staged create in {@code ns}. */
   private static final List<String> NAMESPACE_CHANGES =
       List.of("nothing", "ns-property", "ns-child", "ns-table", "old-dropped", "ns-new");
@@ -1003,6 +1108,9 @@ class ManualFixtures {
    * column. A column that is not an encoding's must be the same verdict under every encoding.
    */
   static String judge(String example, List<String> names) {
+    if (FIRST_RECORDS.contains(example)) {
+      return judgeFirst(example, names.isEmpty() ? List.copyOf(FIRST_CHANGES.keySet()) : names);
+    }
     for (String name : names) {
       if (!CHANGES.containsKey(name)) {
         throw new IllegalArgumentException("No change " + name + ": " + CHANGES.keySet());

@@ -108,8 +108,9 @@ A page marks what the code computes, each marker at the start of its line:
 The kinds are `fields <message>` (from catalog.proto), `dump <example>` (a record a writer
 stages, encoded by `ProtoCodec`), `judge <example> [<change>…]` (replay's verdicts after other
 writers' changes, every one or those named: a column for each conflict encoding; for a record that
-binds a name, one for each create condition; or, for a record judged by an entry's version, one
-column; a column that is not an encoding's must be the same under every encoding), `grid
+binds a name, one for each create condition; for a record judged by an entry's version, one
+column; a column that is not an encoding's must be the same under every encoding; and for a
+catalog's first record, one column of verdicts on a catalog that has no log yet), `grid
 <example> <encoding> <change>` (the stamps the record's witness reads after one change), and
 `layout`, `buckets` and `stamps <encoding>` (the conflict encodings' state). An example is a record staged by a `CatalogMutation`, or committed
 through Iceberg and the catalog object put back to the version it was staged on, so another
