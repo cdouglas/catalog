@@ -1635,7 +1635,10 @@ public class ProtoCodec {
       case ACTION_RENAME_VIEW:
         return decodeRenameView(actionBytes);
       default:
-        return new UnknownAction(actionType, actionBytes);
+        // A newer writer's action: applying the rest of its record without it, or rejecting the
+        // record, would part from an engine that knows it (Bug 145 (unknown action passed))
+        throw new UndefinedValueException(
+            "action: type " + actionType + ", which this reader does not know");
     }
   }
 
@@ -4313,36 +4316,6 @@ public class ProtoCodec {
     @Override
     public void apply(CatalogState.Builder builder) {
       builder.setSnapshotPaging(block, window);
-    }
-  }
-
-  /**
-   * Represents an unknown action type for forward compatibility.
-   * Unknown actions are preserved but do not verify or apply.
-   */
-  public static class UnknownAction implements Action {
-    final int actionType;
-    final byte[] bytes;
-
-    public UnknownAction(int actionType, byte[] bytes) {
-      this.actionType = actionType;
-      this.bytes = bytes;
-    }
-
-    @Override
-    public boolean verify(CatalogState.Builder builder) {
-      // Unknown actions always verify (forward compatibility)
-      return true;
-    }
-
-    @Override
-    public String explain(CatalogState.Builder builder) {
-      return null; // it never fails
-    }
-
-    @Override
-    public void apply(CatalogState.Builder builder) {
-      // Unknown actions don't modify state
     }
   }
 }

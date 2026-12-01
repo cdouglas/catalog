@@ -9699,4 +9699,34 @@ public class TestCatalogRegressions {
           .hasStackTraceContaining("inline table: inline metadata in codec 7");
     }
   }
+
+  /**
+   * Bug 145 (unknown action passed): an action of a type this reader does not know decoded as an
+   * UnknownAction, which verified and applied nothing, so the rest of its record applied without
+   * it; an engine that knows the type would apply it, or reject the record, and the two would part.
+   * Replay now fails the read on it, naming the record. Found reviewing the manual's record pages.
+   */
+  @Nested
+  class AnActionOfATypeTheReaderDoesNotKnow {
+    // db (namespace 1) at version 2
+    private final byte[] file = TestProtoActions.catalog().ns(1, 0, "db", 2).build();
+
+    @Test
+    void alone() throws java.io.IOException {
+      unreadable(file, intentionOf(99, new byte[] {8, 1}));
+    }
+
+    @Test
+    void besideOnesItKnows() throws java.io.IOException {
+      ByteArrayOutputStream known = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeVarint(known, 1, 1);
+      org.intentlog.wire.ProtoWire.writeVarint(known, 2, 2);
+      org.intentlog.wire.ProtoWire.writeString(known, 3, "k");
+      org.intentlog.wire.ProtoWire.writeString(known, 4, "v");
+      ByteArrayOutputStream both = new ByteArrayOutputStream();
+      both.write(intentionOf(3, known.toByteArray())); // a SetNamespaceProperty of db
+      both.write(intentionOf(99, new byte[] {8, 1}));
+      unreadable(file, both.toByteArray());
+    }
+  }
 }

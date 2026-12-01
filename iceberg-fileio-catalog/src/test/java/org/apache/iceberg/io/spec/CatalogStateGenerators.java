@@ -313,9 +313,7 @@ final class CatalogStateGenerators {
     /** A bare SetConflictEncoding, as a catalog's first record carries. */
     SET_CONFLICT_ENCODING,
     /** A bare SetSnapshotPaging, as a catalog's first record may carry. */
-    SET_SNAPSHOT_PAGING,
-    /** An action of a type this build does not know. */
-    UNKNOWN
+    SET_SNAPSHOT_PAGING
   }
 
   /** The ops a writer's transaction is drawn from, weighted toward names that collide. */
@@ -344,7 +342,6 @@ final class CatalogStateGenerators {
           break;
         case SET_CONFLICT_ENCODING:
         case SET_SNAPSHOT_PAGING:
-        case UNKNOWN:
           weight = 0; // drawn apart (BARE)
           break;
         default:
@@ -359,7 +356,7 @@ final class CatalogStateGenerators {
 
   /** The bare actions, one of which a writer's transaction is now and then. */
   private static final List<WriterOp> BARE =
-      List.of(WriterOp.SET_CONFLICT_ENCODING, WriterOp.SET_SNAPSHOT_PAGING, WriterOp.UNKNOWN);
+      List.of(WriterOp.SET_CONFLICT_ENCODING, WriterOp.SET_SNAPSHOT_PAGING);
 
   /**
    * A writer's transaction: its intention, the ops it staged, for a trace, and the names it binds
@@ -410,7 +407,7 @@ final class CatalogStateGenerators {
    * removals or versions of the namespaces it binds names in, as the read holds them):
    * one to three ops drawn with {@code rng} from {@link #NAMESPACES}, {@link #TABLE_NAMES} and
    * the read's tables, skipping those the read refuses; or, now and then, one bare action of the
-   * kinds no catalog operation stages (a conflict encoding, snapshot paging, an unknown action).
+   * kinds no catalog operation stages (a conflict encoding, snapshot paging).
    * Null if nothing staged.
    */
   static Staged writerTransaction(
@@ -423,10 +420,8 @@ final class CatalogStateGenerators {
           return bare(new ProtoCodec.SetConflictEncodingAction(encoding),
               "setConflictEncoding(" + encoding + ")");
         }
-        case SET_SNAPSHOT_PAGING:
-          return bare(new ProtoCodec.SetSnapshotPagingAction(2, 1), "setSnapshotPaging(2, 1)");
         default:
-          return bare(new ProtoCodec.UnknownAction(99, new byte[] {8, 1}), "unknown(99)");
+          return bare(new ProtoCodec.SetSnapshotPagingAction(2, 1), "setSnapshotPaging(2, 1)");
       }
     }
     CatalogMutation mutation =

@@ -1072,7 +1072,6 @@ by its id (`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay").
 | DropView                 | view version matches                                      |
 | RenameView               | view version matches; the new name binds in the destination namespace (below) |
 | SetConflictEncoding      | the catalog has no encoding and has never had a table; a configuration of its encoding ([Conflict Encodings](#conflict-encodings)) |
-| unknown action type      | always passes (`UnknownAction`)                           |
 
 A version that must match is one its writer read, 0 or more: a negative one
 fails the read ([Pointer-Mode Action Messages](#pointer-mode-action-messages)).
@@ -1117,7 +1116,7 @@ view's create, drop and rename bump namespaces' versions as a table's do, so
 a namespace's drop staged before a view's create fails (VIEWS.md V8); an
 `UpdateView` bumps only the view. A create by name bumps its namespace's
 version as one by version does, so a namespace's drop, and a create by
-version, conflict with it. `ReadTable` and unknown actions change nothing.
+version, conflict with it. `ReadTable` changes nothing.
 See [design.md](design.md) for the operation × operation conflict matrix
 that falls out of these rules.
 
@@ -1132,8 +1131,9 @@ unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in `CreateNamespace`,
 - Unknown fields are silently skipped during decode (`ProtoCodec.skipField`,
   for wire types 0, 1, 2 and 5); an unknown wire type throws, failing the
   read.
-- An unknown action type decodes as `UnknownAction`, which always
-  verifies and applies nothing; the record's other actions apply.
+- An action type the reader does not know fails the read: an engine that
+  knows it would apply it, so one that rejected the record, or applied the
+  rest of it, would hold another state.
 - A reader refuses a checkpoint or record that names a conflict encoding it
   does not know (`ConflictEncodings.byName`).
 - `Checkpoint.min_reader_version` gates changes a reader cannot skip safely:
