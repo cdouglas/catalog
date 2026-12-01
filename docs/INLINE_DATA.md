@@ -68,6 +68,7 @@ What it costs: every replica reads every inline byte, so a budget bounds it
 | The footer is virtual, assembled from the valid entries in the log | Every footer and every DV is replay's projection of the records that applied | A writer-written footer or DV is cumulative, so writes to one file would be sequential, as v4's manifest DVs are |
 | Concurrent writes to one file commute when their DVs don't overlap | At snapshot isolation, a record's deletes are admitted if no position they name was deleted since its read, and the DV becomes the union | Positions never move: new rows go last ([Concurrent deletes](#concurrent-deletes)) |
 | The open file exists only when sealed | It exists in replay from its first row group. Iceberg sees it only once sealed, and each write as a piece before that | Iceberg data files are immutable ([ID3](#decisions)) |
+| If a DV covers a whole row group, the footer omits it; the writer copies its rows into the new row group (regional copy-on-write) | Copies are cut into pieces of one row group, so a dead row group is a dead piece, which the update removes. In a file of many row groups, it leaves the footer at the next seal | Dropping a row group from a footer moves the positions after it, and a data file's positions are fixed ([Updates](#updates-copy-small-regions)) |
 | A file never spans a segment | An open file is one segment's | Paging a segment moves whole files |
 | Reify before reclaiming the segment | Page out before retiring it: a copy into a data page, not a table update | Paths don't change, so old snapshots still read; GC is the catalog's page GC |
 | A schema change closes open files | An open file has one schema, spec and partition; a change starts a new one | A footer has one schema, and an Iceberg data file one partition |
@@ -188,6 +189,46 @@ granular. Limits:
 The same move made inline manifest lists blind: Iceberg makes a writer rebuild every cumulative
 structure (the manifest list, v4's manifest DV, a data file's DV, a footer). In the log each is a
 fold of deltas, so writers append blind and replay refuses only real overlaps.
+
+## Updates: copy small regions
+
+An update can copy the row group it changes, with its changes, into the record's new row groups,
+and delete the old one whole. These are rmow-bench's region designs:
+- **RMoR:** a DV covers the old row group whole, and the reader skips it;
+- **RMoW-external:** the new footer no longer lists the old row group. In the log this is free,
+  since the footer is a projection.
+
+rmow-bench's cut (`layout.cut`) writes the copy as several row groups, cut where the write changes
+it. A hot row is then alone in its row group after its first update.
+
+Positions decide where an old row group can leave a footer. Dropping one moves every position
+after it, and a data file's positions are fixed: DVs name them, and Iceberg files are immutable.
+- **Pieces.** The writer cuts its copies into pieces of one row group each. A dead row group is
+  then a dead piece, and the update removes it. That is Iceberg's copy-on-write at the size of a
+  row group (`OverwriteFiles`: remove the piece, add the copies). The footprint's existing checks
+  judge it (no data removed, no deletes added, on that piece), so it needs no new rule.
+  rmow-bench's merge compaction has the same rule: a file with no live row leaves the table.
+- **Files of many row groups** (sealed files, loaded files). A DV covers the dead row group until
+  the next seal drops it and remaps the positions after it. Until then, readers pay for it:
+  Iceberg's `ReadConf` skips row groups by statistics, dictionaries and bloom filters, not by
+  deletes. rmow-bench's skipping reader would avoid the cost ([Later](#later)).
+
+**Conflicts become the region's.** A copy carries rows its writer didn't change, so a concurrent
+update of any of them must conflict. Otherwise one writer's copy would revive the other's old row.
+With the cut, a hot row is alone in its piece after its first update, so its conflicts are its own.
+
+**Which to use is a size policy,** and rmow-bench measured it. Copying writes more and reads
+less: ranges stay disjoint, so a footer's statistics place each row exactly, which point reads
+need. At Iceberg's 128 MiB row groups, the cut read 1.16 times a window's live bytes (MoR: 14.4),
+and wrote 3.04 times the bytes of rmow-bench's deferred merges (its lab page `region-cut.md`). So:
+- **Small regions** (pieces, small tables) are copied, and conflicts are per region.
+- **Large regions** (loaded files) take DV positions, merged at row granularity by
+  [Concurrent deletes](#concurrent-deletes). Their new versions go in pieces, which are folded
+  back by a density threshold (rmow-bench's RMoR-density, θ = 6%) or by its merge compaction.
+
+In TPC-C, district and warehouse rows each end in a piece of their own. The current snapshot
+holds one live piece per hot row. Each update is its own compaction, so no background rewrite
+races it. Stock and customer rows, loaded as files, take DVs.
 
 ## Sealing
 
@@ -345,7 +386,7 @@ with Azure's append and ranged-read profiles.
 | 0. Spikes | Iceberg's generic and vectorized readers on a piece's virtual file with a canonical footer. On the real account, Put Block From URL with a range of an append blob into a block blob. A bytes field's offset from a frame's offset | each a recorded yes or no |
 | 1. Inline manifests | INLINE_MANIFESTS.md, designed and built | its own plan |
 | 2. One-append commits | Buffers, records with row groups and positions, open files, projections, reads, the budget and eviction | differential and fault properties green |
-| 3. Concurrent deletes | The admission rule, its refusal and its oracle reference | DI4 mutants caught |
+| 3. Updates | The admission rule for concurrent deletes, with its refusal and oracle reference; cut copies of small regions | DI4 mutants caught; a hot row in a piece of its own after its first update |
 | 4. Paging | Page-out at checkpoints, page GC, repacking, export | DI5 and DI6 oracles; their mutants caught |
 | 5. Sealing | The base-offset map, the lineage projection, the sequence-number rule | rebase oracle; DI8 mutants caught |
 | 6. Measure | catalog-bench: a single-process archetype of small commits and updates on the Azure profile, inline data against inline lists with files: commit latency, conflicts, replica read bytes, scan requests | numbers for the paper |
@@ -355,6 +396,9 @@ with Azure's append and ranged-read profiles.
 - **Commuting seals.** A delete that lands on a piece after a seal replaced it translates through
   the seal's map into the sealed file's DV, then meets the same overlap rule. A seal then never
   fails on a concurrent delete.
+- **The skipping reader.** Iceberg's Parquet reader skips a row group that its DV covers whole,
+  as rmow-bench's does (`DeletedRanges`: a range check on the bitmap's containers). It is a
+  fork change for files of many row groups.
 - **Statistics once.** A footer entry's chunk statistics and the manifest entry's bounds encode
   one set of values ([Footers](#footers)).
 - **Packing.** A seal that merges small row groups, re-encoding them with DVs applied, as
@@ -387,6 +431,7 @@ with Azure's append and ranged-read profiles.
 | ID8 | A segment's live row groups are paged out before the checkpoint that retires it, into pages in the log's page store. | Snapshot paging's order, applied to data. Table tools never list the store (rmow-bench's GC finding). |
 | ID9 | Applying DVs is Iceberg's own compaction. | Seals and pages copy or list bytes, and never re-encode. |
 | ID10 | Distributed writers write files. | Their bytes are in tasks. Containers are Later. |
+| ID11 | Updates copy small regions, cut where they change, into pieces of one row group; large regions take DV positions. | rmow-bench: copies keep ranges disjoint for point reads, and make an update its own compaction. A DV keeps a large region's write small. |
 
 ## Open questions
 
