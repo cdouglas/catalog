@@ -38,7 +38,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.io.InlineDeltaCodec.AddSnapshotUpdate;
 import org.apache.iceberg.io.InlineDeltaCodec.DeltaUpdate;
 import org.apache.iceberg.io.InlineDeltaCodec.RemoveManifestUpdate;
@@ -50,8 +50,9 @@ import org.junit.jupiter.api.Test;
 /**
  * What a delta names by reference to a new snapshot's parent (catalog.proto CompactSummary and
  * RemoveManifestDelta): the parent's extra summary entries the snapshot keeps, and the manifests it
- * removes, by their indices in the parent's list. A writer names only what its base holds; replay
- * takes them where the record lands and refuses a record whose parent is not there.
+ * removes, by their indices in the parent's list. A writer names only what its base holds, so a
+ * record naming what the version it read lacks fails the read; replay takes them where the record
+ * lands and refuses a record whose parent is not there.
  */
 class TestParentReferences {
   private static final String PREFIX = "s3://bucket/db/tbl/metadata/";
@@ -216,37 +217,38 @@ class TestParentReferences {
         .containsExactly(before.get(0));
   }
 
+  /** A delta removing by an index its parent's list lacks, on the version it read, fails the read. */
   @Test
-  void aRecordWhoseParentsListLacksAnIndexItNamesIsRefused() {
+  void aRecordWhoseParentsListLacksAnIndexItNamesFailsTheRead() {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     Table table = twoAppends(io);
     TableMetadata base = ((HasTableOperations) table).operations().current();
     long head = base.currentSnapshot().snapshotId();
 
-    assertThatThrownBy(
-            () ->
-                commit(io, base, List.of(
-                    add(33L, head, false),
-                    new SetSnapshotRefUpdate("main", 33L, "branch", 0, 0L, 0L),
-                    new RemoveManifestUpdate(33L, new int[] {5}))))
-        .isInstanceOf(CommitFailedException.class);
-    assertThat(reload(io).currentSnapshot().snapshotId()).isEqualTo(head);
+    unreadable(
+        io,
+        () ->
+            commit(io, base, List.of(
+                add(33L, head, false),
+                new SetSnapshotRefUpdate("main", 33L, "branch", 0, 0L, 0L),
+                new RemoveManifestUpdate(33L, new int[] {5}))),
+        "the parent's list whose manifests it removes by index is gone");
   }
 
+  /** A delta keeping the summary of a parent the version it read lacks fails the read. */
   @Test
-  void aRecordKeepingTheSummaryOfAParentTheTableLacksIsRefused() {
+  void aRecordKeepingTheSummaryOfAParentTheTableLacksFailsTheRead() {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     Table table = twoAppends(io);
     TableMetadata base = ((HasTableOperations) table).operations().current();
-    long head = base.currentSnapshot().snapshotId();
 
-    assertThatThrownBy(
-            () ->
-                commit(io, base, List.of(
-                    add(33L, 999L, true),
-                    new SetSnapshotRefUpdate("main", 33L, "branch", 0, 0L, 0L))))
-        .isInstanceOf(CommitFailedException.class);
-    assertThat(reload(io).currentSnapshot().snapshotId()).isEqualTo(head);
+    unreadable(
+        io,
+        () ->
+            commit(io, base, List.of(
+                add(33L, 999L, true),
+                new SetSnapshotRefUpdate("main", 33L, "branch", 0, 0L, 0L))),
+        "the parent whose summary entries its snapshot takes is gone");
   }
 
   /** A writer names the manifests it adds under its table's manifest prefix. */
@@ -270,9 +272,12 @@ class TestParentReferences {
         .allMatch(path -> path.startsWith(prefix));
   }
 
-  /** A delta whose manifests' names are under another prefix than the table's does not apply. */
+  /**
+   * A delta whose manifests' names are under another prefix than the table's, on the version it
+   * read, fails the read.
+   */
   @Test
-  void aRecordNamingManifestsUnderAnotherPrefixIsRefused() {
+  void aRecordNamingManifestsUnderAnotherPrefixFailsTheRead() {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     Table table = twoAppends(io);
     TableMetadata base = ((HasTableOperations) table).operations().current();
@@ -283,14 +288,28 @@ class TestParentReferences {
         org.apache.iceberg.ManifestContent.DATA, 0L, 0L, 33L, 1, 0, 0, 1L, 0L, 0L,
         List.of(), null, null);
 
-    assertThatThrownBy(
-            () ->
-                commit(io, base, List.of(
-                    add(33L, head, false),
-                    new SetSnapshotRefUpdate("main", 33L, "branch", 0, 0L, 0L),
-                    new InlineDeltaCodec.AddManifestUpdate(33L, named, elsewhere, 0))))
-        .isInstanceOf(CommitFailedException.class);
-    assertThat(reload(io).currentSnapshot().snapshotId()).isEqualTo(head);
+    unreadable(
+        io,
+        () ->
+            commit(io, base, List.of(
+                add(33L, head, false),
+                new SetSnapshotRefUpdate("main", 33L, "branch", 0, 0L, 0L),
+                new InlineDeltaCodec.AddManifestUpdate(33L, named, elsewhere, 0))),
+        "its manifests' names are under another prefix than the table's");
+  }
+
+  /**
+   * {@code commit} lands a record no writer sends: its outcome is unknown, and every read of the
+   * catalog fails on the record, saying {@code why}.
+   */
+  private void unreadable(InMemoryAtomicFileIO io, Runnable commit, String why) {
+    assertThatThrownBy(commit::run)
+        .isInstanceOf(CommitStateUnknownException.class)
+        .hasRootCauseInstanceOf(ProtoCodec.UndefinedValueException.class)
+        .hasStackTraceContaining(why);
+    assertThatThrownBy(() -> reload(io))
+        .hasRootCauseInstanceOf(ProtoCodec.UndefinedValueException.class)
+        .hasStackTraceContaining(why);
   }
 
   /** A new inline-ML snapshot {@code snapshotId}, a child of {@code parentId}. */
