@@ -356,8 +356,8 @@ block's runs in place, without materializing the set.
 `CommittedSetCodec` encodes and decodes the whole set from scratch: the
 reference the incremental set must match byte for byte
 (`TestCommittedSetBlocks`). Every entry is a UUIDv7:
-`CommittedSet.Builder.add` refuses any other, and replay rejects a record
-whose id is not one.
+`CommittedSet.Builder.add` refuses any other, and replay fails the read on a
+record whose id is not one.
 
 ## Replay
 
@@ -385,8 +385,9 @@ function replay(machine, checkpoint, records, watch):
             continue                          # a copy of one applied, or at or below the floor
         if machine.skips(r.id):               # an operator's override: rejected unread
             continue
-        i = isV7(r.id) ? machine.decodeIntention(r.intention) : none
-        if i and i.verify(b):                 # a throw here or in apply fails the read
+        if not isV7(r.id): fail the read     # no writer sends one
+        i = machine.decodeIntention(r.intention)
+        if i.verify(b):                       # a throw here or in apply fails the read
             i.apply(b)
             set.add(r.id)
             if r.id == watch and outcome == NOT_SEEN: outcome = APPLIED
@@ -402,9 +403,9 @@ lands second has no effect. `watch` is a committing writer's own id:
 `seen` says whether any record of it was among the records replayed. A writer
 learns its outcome from these (see [The commit loop](#the-commit-loop)).
 
-A record replay cannot replay is not rejected: if its intention does not
-decode, or judging or applying it throws, replay fails the read, naming the
-record (`UnreadableRecordException`). Its frame checks, so its bytes are
+A record replay cannot replay is not rejected: if its id is not a UUIDv7,
+its intention does not decode, or judging or applying it throws, replay fails
+the read, naming the record (`UnreadableRecordException`). Its frame checks, so its bytes are
 what a writer wrote, and another engine (a newer build, or one without this
 one's fault) may apply it; a reader that rejected it could hold another
 state than one that applied it. A length below zero or past the end of the

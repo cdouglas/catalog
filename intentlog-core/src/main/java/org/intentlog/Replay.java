@@ -30,9 +30,10 @@ import org.intentlog.wire.UuidV7;
  * block its writer paged (docs/COMMITTED_PAGING.md); neither carries an id, and both apply wherever
  * they land. An intention record applies once: replay skips one whose id the committed set holds
  * (a retry of one applied) or that is at or below the set's floor (it may be a retry of one whose
- * id was paged or aged out; replay never reads a page), and one whose id is not a UUIDv7; it
- * applies one whose preconditions hold where it lands, and adds its id to the set; it skips one
- * whose preconditions do not hold.
+ * id was paged or aged out; replay never reads a page). It applies one whose preconditions hold
+ * where it lands, and adds its id to the set; it skips one whose preconditions do not hold. One it
+ * cannot read (its id is not a UUIDv7, it does not decode, judging or applying it throws) fails the
+ * read ({@link UnreadableRecordException}).
  */
 public final class Replay {
 
@@ -58,8 +59,6 @@ public final class Replay {
     void rejected(UUID id, String reason);
   }
 
-  /** Why replay rejects a record whose id is not a UUIDv7. */
-  public static final String NOT_V7 = "log: not a UUIDv7 record";
 
   /** Why replay rejects a record its machine skips, unread ({@link StateMachine#skips}). */
   public static final String SKIPPED = "log: skipped by the operator";
@@ -268,13 +267,18 @@ public final class Replay {
         }
         continue;
       }
-      // The committed set holds only UUIDv7s (its encoding drops the version bits), so a record
-      // with another id cannot apply: reject it, don't fail the read.
       I intention;
       boolean applies;
       try {
-        intention = UuidV7.isV7(id) ? machine.decodeIntention(record.intention()) : null;
-        applies = intention != null && intention.verify(builder);
+        if (!UuidV7.isV7(id)) {
+          // The committed set holds only UUIDv7s (its encoding drops the version bits), and no
+          // writer sends another id: a reader that rejected one would part from one that gave it
+          // a meaning (Bug 150 (non-v7 record id rejected))
+          throw new IllegalStateException(
+              "its id is not a UUIDv7, which no writer sends and the committed set cannot hold");
+        }
+        intention = machine.decodeIntention(record.intention());
+        applies = intention.verify(builder);
         if (applies) {
           intention.apply(builder);
         }
@@ -291,7 +295,7 @@ public final class Replay {
       } else if (watched || rejections != null) {
         // Why, from the state it was judged on: only where it was rejected, so a replay that
         // rejects nothing pays nothing.
-        String why = intention == null ? NOT_V7 : explain(intention, builder);
+        String why = explain(intention, builder);
         if (watched) {
           outcome = Outcome.REJECTED;
           rejection = why;

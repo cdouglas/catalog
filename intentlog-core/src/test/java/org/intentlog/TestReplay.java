@@ -19,6 +19,7 @@
 package org.intentlog;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
 import java.util.ArrayList;
@@ -198,12 +199,11 @@ class TestReplay {
   }
 
   @Test
-  void aRecordWithoutAUuidV7IsRejected() {
+  void aRecordWithoutAUuidV7FailsTheRead() {
     UUID v4 = UUID.randomUUID();
-    Replay.Result<ToyMachine.Versions> result =
-        Replay.replay(MACHINE, null, List.of(record(v4, "k", 0)), v4);
-    assertThat(result.builder().build()).doesNotContainKey("k");
-    assertThat(result.outcome()).isEqualTo(Replay.Outcome.REJECTED);
+    assertThatThrownBy(() -> Replay.replay(MACHINE, null, List.of(record(v4, "k", 0)), v4))
+        .isInstanceOfSatisfying(UnreadableRecordException.class,
+            e -> assertThat(e.recordId()).isEqualTo(v4));
   }
 
   @Test

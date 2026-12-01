@@ -630,7 +630,7 @@ final class LogTrace {
       if (!decoded.isIntention()) {
         return null;
       } else if (!UuidV7.isV7(decoded.id())) {
-        return Replay.NOT_V7;
+        throw new IllegalStateException("A record whose id is not a UUIDv7: " + decoded.id());
       } else if (!committed.mayApply(decoded.id())) {
         return "log: a copy of an entry that applied";
       }

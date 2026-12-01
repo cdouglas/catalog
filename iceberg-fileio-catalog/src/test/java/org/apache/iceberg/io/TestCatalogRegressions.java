@@ -9946,4 +9946,32 @@ public class TestCatalogRegressions {
           .hasStackTraceContaining("4097 ref buckets");
     }
   }
+
+  /**
+   * Bug 150 (non-v7 record id rejected): a record whose id is not a UUIDv7 was rejected ({@code
+   * log: not a UUIDv7 record}). No writer sends one, and the committed set cannot hold one (its
+   * encoding drops the version bits): a reader that gave one a meaning would part from one that
+   * rejected it. Replay now fails the read on it, naming the record; an operator may skip it by
+   * its id. Found reviewing the manual's record pages.
+   */
+  @Nested
+  class ARecordWhoseIdIsNotAUuidV7 {
+    @Test
+    void failsTheRead() {
+      org.intentlog.LogView view =
+          AtomicFileLog.decode(TestProtoActions.catalog().ns(1, 0, "db", 2).build());
+      List<byte[]> records = new ArrayList<>(view.records());
+      java.util.UUID v4 = java.util.UUID.randomUUID();
+      records.add(ProtoCodec.encodeTransaction(
+          new ProtoCodec.Transaction(v4, List.of(TestProtoActions.setNsProp(1, 2, "k", "v")))));
+      byte[] checkpoint = view.checkpoint().orElseThrow();
+
+      assertThatThrownBy(() -> CatalogTestSupport.replay(AtomicFileLog.encode(checkpoint, records)))
+          .isInstanceOfSatisfying(org.intentlog.UnreadableRecordException.class,
+              e -> assertThat(e.recordId()).isEqualTo(v4));
+      org.intentlog.Replay.Result<CatalogState.Builder> skipped = org.intentlog.Replay.replay(
+          CatalogStateMachine.forCatalog(false, java.util.Set.of(v4)), checkpoint, records, v4);
+      assertThat(skipped.rejection()).isEqualTo(org.intentlog.Replay.SKIPPED);
+    }
+  }
 }

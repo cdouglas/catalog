@@ -2680,7 +2680,10 @@ public class ProtoCodec {
      * read-time behavior as any other rejected transaction.
      */
     public boolean verify(CatalogState.Builder builder) {
-      return UuidV7.isV7(id) && intention.verify(builder);
+      if (!UuidV7.isV7(id)) {
+        throw new UndefinedValueException("record: id " + id + " is not a UUIDv7");
+      }
+      return intention.verify(builder);
     }
 
     /** Applies this transaction's intention (see {@link CatalogIntention#apply}). */

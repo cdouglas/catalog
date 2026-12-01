@@ -609,7 +609,7 @@ with `full_metadata`; 0 included), and `TableMetadataDelta.last_updated_ms`.
 
 The log replays each record ([LOG.md](LOG.md) §"Replay"): it skips a record
 whose id the committed set holds or that is at or below its GC horizon, and
-one whose id is not a UUIDv7; it decodes the rest with `CatalogStateMachine`,
+fails the read on one whose id is not a UUIDv7; it decodes the rest with `CatalogStateMachine`,
 and applies an intention if `CatalogIntention.verify` accepts it on the state
 the record lands on ([Action Verification Rules](#action-verification-rules)),
 binding its late-bound ids ([Late-Binding](#late-binding)). A record that
@@ -1032,9 +1032,9 @@ would lose its metadata file there.
 ## Action Verification Rules
 
 Replay applies a record only if the committed set admits its id (not in the
-set, and above its GC horizon; [LOG.md](LOG.md) §"The committed set and GC"),
-the id is a UUIDv7, and `CatalogIntention.verify` accepts it. A record it
-cannot replay (its intention, or a `TableMetadataDelta` it carries, does not
+set, and above its GC horizon; [LOG.md](LOG.md) §"The committed set and GC")
+and `CatalogIntention.verify` accepts it. A record it cannot replay (its id
+is not a UUIDv7; its intention, or a `TableMetadataDelta` it carries, does not
 decode; a value this build does not know, such as a conflict encoding or an
 inline metadata codec; a value no writer sends) is not rejected: replay fails
 the read, naming it, unless the reader skips it by its id
