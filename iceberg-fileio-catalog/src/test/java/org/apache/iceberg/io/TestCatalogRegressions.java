@@ -9437,6 +9437,46 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Replays {@code file} (namespace 1 at version 2) with a record of {@code intention}, then a
+   * well-formed one: the read fails, naming the record; skipping it, replay rejects it unread and
+   * applies the next.
+   */
+  static void unreadable(byte[] file, byte[] intention) {
+    org.intentlog.LogView view = AtomicFileLog.decode(file);
+    List<byte[]> records = new ArrayList<>(view.records());
+    java.util.UUID bad = UuidV7.newUuidV7();
+    records.add(org.intentlog.wire.LogEnvelope.encodeRecord(bad, intention));
+    ProtoCodec.Transaction after = TestProtoActions.txn(TestProtoActions.setNsProp(1, 2, "k", "v"));
+    records.add(ProtoCodec.encodeTransaction(after));
+    byte[] checkpoint = view.checkpoint().orElseThrow();
+
+    assertThatThrownBy(() -> CatalogTestSupport.replay(AtomicFileLog.encode(checkpoint, records)))
+        .isInstanceOfSatisfying(org.intentlog.UnreadableRecordException.class,
+            e -> assertThat(e.recordId()).isEqualTo(bad));
+
+    org.intentlog.Replay.Result<CatalogState.Builder> skipped = org.intentlog.Replay.replay(
+        CatalogStateMachine.forCatalog(false, java.util.Set.of(bad)), checkpoint, records, bad);
+    assertThat(skipped.outcome()).isEqualTo(org.intentlog.Replay.Outcome.REJECTED);
+    assertThat(skipped.rejection()).isEqualTo(org.intentlog.Replay.SKIPPED);
+    assertThat(skipped.committed().build().contains(bad)).isFalse();
+    assertThat(skipped.committed().build().contains(after.id())).as("the next record").isTrue();
+  }
+
+  /** An Intention of one Action whose oneof member {@code type} holds {@code body}. */
+  static byte[] intentionOf(int type, byte[] body) throws java.io.IOException {
+    ByteArrayOutputStream action = new ByteArrayOutputStream();
+    org.intentlog.wire.ProtoWire.writeLengthDelimited(action, type, body);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    org.intentlog.wire.ProtoWire.writeLengthDelimited(out, 3, action.toByteArray());
+    return out.toByteArray();
+  }
+
+  /** The bytes of an intention of {@code action}, which decodes; its payload may not. */
+  static byte[] intentionOf(ProtoCodec.Action action) {
+    return ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(action)));
+  }
+
+  /**
    * Bug 142 (undecodable record failed replay): a record whose bytes do not decode (a field cut
    * short, a wire type protobuf does not have, a length below zero, a required codec missing, a
    * delta that does not decode) threw out of replay as whatever its decoder threw, naming no
@@ -9457,43 +9497,16 @@ public class TestCatalogRegressions {
             CatalogTestSupport.inlineTableCodec(), "s3://bucket/db/t/metadata/")
         .build();
 
-    /**
-     * Replays {@link #file} with a record of {@code intention}, then a well-formed one: the read
-     * fails, naming the record; skipping it, replay rejects it unread and applies the next.
-     */
     private void unreadable(byte[] intention) {
-      org.intentlog.LogView view = AtomicFileLog.decode(file);
-      List<byte[]> records = new ArrayList<>(view.records());
-      java.util.UUID bad = UuidV7.newUuidV7();
-      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(bad, intention));
-      ProtoCodec.Transaction after = TestProtoActions.txn(TestProtoActions.setNsProp(1, 2, "k", "v"));
-      records.add(ProtoCodec.encodeTransaction(after));
-      byte[] checkpoint = view.checkpoint().orElseThrow();
-
-      assertThatThrownBy(() -> CatalogTestSupport.replay(AtomicFileLog.encode(checkpoint, records)))
-          .isInstanceOfSatisfying(org.intentlog.UnreadableRecordException.class,
-              e -> assertThat(e.recordId()).isEqualTo(bad));
-
-      org.intentlog.Replay.Result<CatalogState.Builder> skipped = org.intentlog.Replay.replay(
-          CatalogStateMachine.forCatalog(false, java.util.Set.of(bad)), checkpoint, records, bad);
-      assertThat(skipped.outcome()).isEqualTo(org.intentlog.Replay.Outcome.REJECTED);
-      assertThat(skipped.rejection()).isEqualTo(org.intentlog.Replay.SKIPPED);
-      assertThat(skipped.committed().build().contains(bad)).isFalse();
-      assertThat(skipped.committed().build().contains(after.id())).as("the next record").isTrue();
+      TestCatalogRegressions.unreadable(file, intention);
     }
 
-    /** An Intention of one Action whose oneof member {@code type} holds {@code body}. */
     private byte[] intention(int type, byte[] body) throws java.io.IOException {
-      ByteArrayOutputStream action = new ByteArrayOutputStream();
-      org.intentlog.wire.ProtoWire.writeLengthDelimited(action, type, body);
-      ByteArrayOutputStream out = new ByteArrayOutputStream();
-      org.intentlog.wire.ProtoWire.writeLengthDelimited(out, 3, action.toByteArray());
-      return out.toByteArray();
+      return intentionOf(type, body);
     }
 
-    /** The bytes of an intention of {@code action}, which decodes; its payload may not. */
     private byte[] intention(ProtoCodec.Action action) {
-      return ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(action)));
+      return intentionOf(action);
     }
 
     @Test
@@ -9628,6 +9641,62 @@ public class TestCatalogRegressions {
       assertThat(explain(new ProtoCodec.DropViewAction(1, 2))).isEqualTo("view: version");
       assertThat(explain(new ProtoCodec.RenameViewAction(1, 2, 1, false, 2, "w")))
           .isEqualTo("view: version");
+    }
+  }
+
+  /**
+   * Bug 144 (unknown inline codec admitted): a CreateTableInline, or an UpdateTableInline with full
+   * metadata, in a codec this reader does not know, and no delta, was admitted. Replay keeps a
+   * table's metadata as the bytes its record sent until a load decodes them, so the table landed
+   * and no load here could read it, where a reader knowing the codec would have. A tag past a byte
+   * was cut to one: 257 read as the structural codec. Replay now fails the read on a tag it does
+   * not know, in a record (naming it) or in a checkpoint's inline table. Found reviewing the
+   * manual's CreateTableInline page.
+   */
+  @Nested
+  class InlineMetadataInACodecTheReaderDoesNotKnow {
+    // db (namespace 1) at version 2, holding inline table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .inlineTbl(1, 1, "t", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/t"),
+            CatalogTestSupport.inlineTableCodec(), "s3://bucket/db/t/metadata/")
+        .build();
+
+    @Test
+    void aCreate() {
+      unreadable(file, intentionOf(new ProtoCodec.CreateTableInlineAction(-1, 1, true, 0, "u",
+          CatalogTestSupport.newInlineTable("s3://bucket/db/u"), (byte) 7, null)));
+    }
+
+    @Test
+    void aFullUpdate() {
+      unreadable(file, intentionOf(ProtoCodec.UpdateTableInlineAction.full(
+          1, 3, CatalogTestSupport.newInlineTable("s3://bucket/db/t"), (byte) 7)));
+    }
+
+    @Test
+    void aTagPastAByte() throws java.io.IOException {
+      // a CreateTableInline whose codec is 257, a byte's 1 (structural) past 256
+      ByteArrayOutputStream body = new ByteArrayOutputStream();
+      org.intentlog.wire.ProtoWire.writeVarint(body, 1, -1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 3, 1);
+      org.intentlog.wire.ProtoWire.writeVarint(body, 9, 0);
+      org.intentlog.wire.ProtoWire.writeString(body, 5, "u");
+      org.intentlog.wire.ProtoWire.writeBytes(body, 6,
+          CatalogTestSupport.newInlineTable("s3://bucket/db/u"));
+      org.intentlog.wire.ProtoWire.writeVarint(body, 7, 257);
+      unreadable(file, intentionOf(10, body.toByteArray()));
+    }
+
+    @Test
+    void aCheckpointsInlineTable() {
+      byte[] unknown = TestProtoActions.catalog()
+          .ns(1, 0, "db", 2)
+          .inlineTbl(1, 1, "t", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/t"),
+              (byte) 7, "s3://bucket/db/t/metadata/")
+          .build();
+      assertThatThrownBy(() -> CatalogTestSupport.replay(unknown))
+          .hasStackTraceContaining("inline table: inline metadata in codec 7");
     }
   }
 }

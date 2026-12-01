@@ -82,7 +82,10 @@ written whole.
 
 Inline `TableMetadata` bytes pass through one of two codecs. Decode is
 always driven by the per-record codec tag on the wire — the writer's
-configured codec only affects newly-written records.
+configured codec only affects newly-written records. A tag the reader does
+not know, in a record or a checkpoint, fails the read: replay keeps the
+metadata as bytes until a load, so it would otherwise land a table no load
+could read.
 
 | Codec | Tag | When used |
 |-------|-----|-----------|

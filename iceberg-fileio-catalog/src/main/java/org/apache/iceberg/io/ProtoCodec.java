@@ -1016,7 +1016,7 @@ public class ProtoCodec {
           snapRefBytes.add(readLengthDelimitedBytes(in));
           break;
         case INLINE_TBL_METADATA_CODEC:
-          metadataCodec = (byte) readVarint(in);
+          metadataCodec = tableCodec("inline table", readVarint(in));
           break;
         case INLINE_TBL_CONFLICT_STATE:
           conflictState = readLengthDelimitedBytes(in);
@@ -2024,7 +2024,7 @@ public class ProtoCodec {
           metadata = readLengthDelimitedBytes(in);
           break;
         case CREATE_INLINE_TBL_METADATA_CODEC:
-          metadataCodec = (byte) readVarint(in);
+          metadataCodec = tableCodec("CreateTableInline", readVarint(in));
           break;
         case CREATE_INLINE_TBL_DELTA:
           deltaBytes = readLengthDelimitedBytes(in);
@@ -2070,7 +2070,7 @@ public class ProtoCodec {
           fullMetadata = readLengthDelimitedBytes(in);
           break;
         case UPDATE_INLINE_FULL_METADATA_CODEC:
-          fullMetadataCodec = (byte) readVarint(in);
+          fullMetadataCodec = tableCodec("UpdateTableInline", readVarint(in));
           break;
         case UPDATE_INLINE_ML_DELTA:
           mlDeltaBytes = readLengthDelimitedBytes(in);
@@ -2956,6 +2956,23 @@ public class ProtoCodec {
     if (read < 0) {
       throw new UndefinedValueException(kind + ": version " + read + ", which no writer reads");
     }
+  }
+
+  /**
+   * The codec {@code tag} that {@code kind} (a record, or a checkpoint's inline table) names for
+   * a table's inline metadata: one this reader knows ({@link InlineMetadataCodecs#byTag}). Replay
+   * keeps the metadata as the bytes the record sent, which only a load decodes, so a tag it did
+   * not know would land a table it could not load and a reader knowing the codec could (Bug 144
+   * (unknown inline codec admitted)).
+   *
+   * @throws UndefinedValueException for a tag no codec here has, one past a byte included
+   */
+  static byte tableCodec(String kind, int tag) {
+    if (tag != InlineMetadataCodecs.TAG_JSON_GZIP && tag != InlineMetadataCodecs.TAG_STRUCTURAL) {
+      throw new UndefinedValueException(
+          kind + ": inline metadata in codec " + tag + ", which this reader does not know");
+    }
+    return (byte) tag;
   }
 
   /**

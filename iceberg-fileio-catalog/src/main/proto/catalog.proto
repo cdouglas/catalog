@@ -207,7 +207,8 @@ message NamespaceProperty {
 // inline in the catalog file (CreateTableInline.metadata, the
 // UpdateTableInline.full_metadata oneof case, and InlineTable.metadata in the
 // checkpoint). The codec field is required wherever such bytes appear: the
-// decoder rejects a record without it, 0 included. CODEC_JSON_GZIP is
+// decoder rejects a record without it, 0 included. A codec the reader does
+// not know fails the read, wherever it appears. CODEC_JSON_GZIP is
 // Iceberg's TableMetadataParser.Codec.GZIP. CODEC_STRUCTURAL is the
 // structural columnar layout described in docs/TM_ENCODING_BENCH_RESULTS.md;
 // it is gzip-wrapped too, and the first varint after gunzip is the layout's
@@ -569,8 +570,8 @@ message UpdateTableInline {
     TableMetadataDelta delta = 3;   // structured metadata changes
     bytes  full_metadata     = 4;   // encoded TableMetadata; see full_metadata_codec
   }
-  // Codec for `full_metadata`. Only meaningful when the oneof is set to
-  // full_metadata; ignored otherwise.
+  // Codec for `full_metadata`, which writers send with it alone. A codec
+  // the reader does not know fails the read.
   InlineMetadataCodec full_metadata_codec = 6;
   // Optional, with full_metadata only: manifest updates for the lists of
   // the inline-ML snapshots the commit adds, and of any inline snapshot the

@@ -44,10 +44,10 @@ gzipped ([SPEC_TM.md](../../SPEC_TM.md#inline-tm-codecs)).
 ### Verify
 
 As a [CreateTable](CreateTable.md#verify)'s: the same function judges both, by the condition the
-record sent. Nothing in `metadata` or `delta` is checked. Replay applies the metadata as it is, so
-metadata that does not decode lands, and the table it makes cannot be loaded. A `delta` that does
-not decode, or a codec this build does not know with one, fails the read as the create applies,
-naming the record ([LOG.md](../../LOG.md#replay)).
+record sent. A `metadata_codec` this build does not know fails the read, naming the record
+([LOG.md](../../LOG.md#replay)), as does a `delta` that does not decode, as the create applies.
+Nothing else in `metadata` is checked: replay keeps the metadata as it is, so metadata that does
+not decode in a codec it knows lands, and the table it makes cannot be loaded.
 
 ### Apply
 
