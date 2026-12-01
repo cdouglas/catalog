@@ -190,7 +190,7 @@ message SnapshotPage {
 }
 ```
 
-- **Name.** `t<table id>/<block>-<digest hex>`, placed by the provider's page
+- **Name.** `snap.<table id>.<table version>.<block>.<digest hex>`, placed by the provider's page
   store (the `PageStore` SPI that COMMITTED_PAGING.md adds, under another
   prefix). Every compactor at one position seals the same blocks with the
   same bytes, so racing compactors' PUTs agree.

@@ -1,0 +1,127 @@
+# Namespace
+
+**A namespace's row** · `message Namespace`, `message NamespaceProperty` in [catalog.proto][proto]
+· in `Checkpoint.namespaces` and `.namespace_properties` · its name, parent, version and removals;
+its properties apart
+
+A namespace is a row: its id, its parent's id, its own name (one level), its version, and how
+many names it has freed. Its full name is the path of names up to the root. Its properties are
+rows of their own, by namespace and key. The records that bind a name read the namespace's
+removals, and those that change it or drop it read its version.
+
+## At a glance
+
+| | |
+|---|---|
+| In | `Checkpoint.namespaces`, by id; `Checkpoint.namespace_properties`, by namespace id, then key |
+| Changed by | its version: a create in it (a child [namespace](../records/CreateNamespace.md), a [table](../records/CreateTable.md), an [inline table](../records/CreateTableInline.md), a [view](../records/CreateView.md)), a rename into or out of it, a drop in it, and a change to its properties; its removals: a drop in it, and a rename out of a name in it |
+| Read by | a create's or a rename's binding of a name in it (its removals, or its version: [CreateNamespace](../records/CreateNamespace.md#two-conditions)); [DropNamespace](../records/DropNamespace.md), [SetNamespaceProperty](../records/SetNamespaceProperty.md), [RemoveNamespaceProperty](../records/RemoveNamespaceProperty.md) (its version) |
+| Fails the read | a namespace whose parent the checkpoint lacks |
+
+### Fields
+
+<!-- generated: fields Namespace -->
+
+|   # | Field       | Type   | catalog.proto says                                                                                                                                                                                                                                                        |
+| --: | ----------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|   1 | `id`        | int32  |                                                                                                                                                                                                                                                                           |
+|   2 | `version`   | int32  |                                                                                                                                                                                                                                                                           |
+|   3 | `parent_id` | int32  | 0 = root                                                                                                                                                                                                                                                                  |
+|   4 | `name`      | string | single level name, not full path                                                                                                                                                                                                                                          |
+|   5 | `removals`  | int32  | The names the namespace has freed: each drop of a table, a view or a child namespace, and each rename of a table or a view out of its name there, adds one. It only grows, so a create by name (CreateTable.namespace_removals) that failed stays failed. Absent while 0. |
+
+<!-- end generated -->
+
+<!-- generated: fields NamespaceProperty -->
+
+|   # | Field          | Type   | catalog.proto says |
+| --: | -------------- | ------ | ------------------ |
+|   1 | `namespace_id` | int32  |                    |
+|   2 | `key`          | string |                    |
+|   3 | `value`        | string |                    |
+
+<!-- end generated -->
+
+ProtoCodec writes `id`, `version`, `parent_id` and `name` for every namespace, the root's 0s and
+empty name included, and `removals` when it is not 0; a property's three fields always.
+
+### Example
+
+Namespace `ns` of the example catalog ([Checkpoint](Checkpoint.md#example)), at version 6: it was
+created with a property (2), then its child `ns.old`, tables `ns.t` and `ns.p` and view `ns.w`
+were created in it. It has freed no name, so its removals are absent.
+
+<!-- generated: dump catalog Namespace 2 -->
+
+```
+offset  bytes                      field                              value
+     0  08 01                      Namespace.id = 1                   1
+     2  10 06                      Namespace.version = 2              6
+     4  18 00                      Namespace.parent_id = 3            0
+     6  22 02 6e 73                Namespace.name = 4                 "ns"
+```
+
+10 bytes. [Open in the explorer](../../format-explorer/index.html#build=Namespace:08011006180022026e73)
+
+<!-- end generated -->
+
+Its property:
+
+<!-- generated: dump catalog NamespaceProperty -->
+
+```
+offset  bytes                      field                               value
+     0  08 01                      NamespaceProperty.namespace_id = 1  1
+     2  12 05 6f 77 6e 65 72       NamespaceProperty.key = 2           "owner"
+     9  1a 09 61 6e 61 6c 79 74 …  NamespaceProperty.value = 3         "analytics"
+```
+
+20 bytes. [Open in the explorer](../../format-explorer/index.html#build=NamespaceProperty:080112056f776e65721a09616e616c7974696373)
+
+<!-- end generated -->
+
+### Code
+
+| | |
+|---|---|
+| Encode, decode | [`ProtoCodec#encodeNamespace`][ProtoCodec], [`ProtoCodec#decodeNamespace`][ProtoCodec], [`ProtoCodec#encodeNamespaceProperty`][ProtoCodec], [`ProtoCodec#decodeNamespaceProperty`][ProtoCodec] |
+| Names | [`CatalogState#rebuildLookups`][CatalogState] |
+| Tests | [`TestProtoActions`][TestProtoActions], [`TestVerifyStabilityProperties`][TestVerifyStabilityProperties] |
+
+## Full description
+
+### The root
+
+Every checkpoint holds the root as a row: id 0, parent 0, an empty name. It is no namespace a
+caller can name, but its version orders top-level creates and drops as any parent's orders its
+children's, and its removals count the top-level names freed.
+
+### Version and removals
+
+A namespace's version moves whenever something in it changes: a create, a rename into or out of
+it, a drop, a property. A record that drops the namespace or changes its properties applies only
+on the version it read. A record that binds a name in it reads the namespace's removals instead:
+how many names it has freed, by drops and renames out. They only grow, so a create that failed
+because a name was taken stays failed, even once the name is free again, which keeps a late copy
+of a rejected create from binding it (the ABA,
+[CreateNamespace](../records/CreateNamespace.md#two-conditions)). A writer with
+`fileio.catalog.create.condition` `namespace` binds by the version instead; each record says
+which it sent.
+
+### Names
+
+A namespace's full name is its parent's with its own appended. The reader builds every name once
+the rows are read ([`CatalogState#rebuildLookups`][CatalogState]), so a row may come before its
+parent's; a row whose parent is missing fails the read. Tables and views name their namespace by
+id, and a row whose namespace is missing fails the read likewise.
+
+### Properties
+
+A property is a row of its namespace's id, its key and its value, in the order of id, then key.
+A namespace's drop removes its properties with it.
+
+[proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
+[ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java
+[CatalogState]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/CatalogState.java
+[TestProtoActions]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestProtoActions.java
+[TestVerifyStabilityProperties]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/spec/TestVerifyStabilityProperties.java

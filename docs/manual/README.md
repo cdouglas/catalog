@@ -7,7 +7,7 @@ stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md
 looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
 the build, so they say what the code does today.
 
-It holds every record, and the messages inside a table's commits; the [conflict
+It holds every record, the messages inside a table's commits, and the checkpoint's entities; the [conflict
 encodings](conflict/README.md), how they decide, with [each encoding](conflict/encodings.md) in
 real replays; and one piece of shared state, [conflict_state](conflict/stamps.md).
 
@@ -46,8 +46,23 @@ metadata updates:
 | `AddManifestDelta`, `RemoveManifestDelta`, `ManifestFileEntry`, `PartitionFieldSummaryEntry` | updates 12, 13 | [Manifest updates](messages/ManifestUpdates.md) |
 | `SetSnapshotRef`, `RemoveSnapshots`, schemas, specs, sort orders, properties, location, statistics | updates 2-11, 14-19 | [Table updates](messages/TableUpdates.md) |
 
-To come: the checkpoint's entities (`Namespace`, `Table`, `InlineTable`, `View`), and the log's
-envelope (`LogCheckpoint`, `LogRecord`, the committed set, `PageOut`).
+## The checkpoint
+
+A compaction writes the catalog's state as a checkpoint, each entity a row of it:
+
+| Message | In | Page |
+|---|---|---|
+| `Checkpoint`, `SnapshotPaging` | `LogCheckpoint.state` | [Checkpoint](checkpoint/Checkpoint.md) |
+| `Namespace`, `NamespaceProperty` | `Checkpoint.namespaces`, `.namespace_properties` | [Namespace](checkpoint/Namespace.md) |
+| `Table` | `Checkpoint.tables` | [Table](checkpoint/Table.md) |
+| `InlineTable`, `SnapshotManifestRefs` | `Checkpoint.inline_tables` | [InlineTable](checkpoint/InlineTable.md) |
+| `View` | `Checkpoint.views` | [View](checkpoint/View.md) |
+| `SealedBlock`, `SnapshotPage`, `BroughtBack` | `InlineTable.sealed_blocks`, the log's page store, `UpdateTableInline.brought_back` | [Sealed blocks](checkpoint/SealedBlocks.md) |
+
+Their examples are one catalog, built from a writer's records with their times and UUIDs pinned,
+so its bytes repeat ([`ManualFixtures#exampleCatalog`][ManualFixtures]).
+
+To come: the log's envelope (`LogCheckpoint`, `LogRecord`, the committed set, `PageOut`).
 
 ## How a page reads
 
@@ -126,8 +141,11 @@ A page marks what the code computes, each marker at the start of its line:
   <!-- end generated -->
 ```
 
-The kinds are `fields <message>` (from catalog.proto), `dump <example> [<message> [<n>]]` (a
-record a writer stages, encoded by `ProtoCodec`; or the nth message of a type it holds, alone),
+The kinds are `fields <message>` (from catalog.proto), `dump <example> [<message> [<n>
+[<depth>]]]` (a record a writer stages, encoded by `ProtoCodec`; or the nth message of a type it
+holds, alone; `catalog`, `page` and `bring-back` dump the example catalog's checkpoint, a sealed
+block's page and a record that brings a snapshot back; messages nested deeper than `<depth>` are
+not expanded),
 `judge <example> [<change>…]` (replay's verdicts after other
 writers' changes, every one or those named: a column for each conflict encoding; for a record that
 binds a name, one for each create condition; for a record judged by an entry's version, one
