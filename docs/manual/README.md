@@ -7,7 +7,7 @@ stay [catalog.proto][proto] and [log.proto][logproto] for the bytes and [SPEC.md
 looking a record up. Its tables, dumps and verdicts are generated from the code and checked by
 the build, so they say what the code does today.
 
-It holds ten of the records so far; the [conflict encodings](conflict/README.md), how they
+It holds thirteen of the records so far; the [conflict encodings](conflict/README.md), how they
 decide, with [each encoding](conflict/encodings.md) in real replays; and one piece of shared
 state, [conflict_state](conflict/stamps.md).
 
@@ -21,13 +21,13 @@ state, [conflict_state](conflict/stamps.md).
 | 4 | `RemoveNamespaceProperty` | the namespace's version | [RemoveNamespaceProperty](records/RemoveNamespaceProperty.md) |
 | 5 | `CreateTable` | its namespace's condition | [CreateTable](records/CreateTable.md) |
 | 6 | `DropTable` | the table's version | [DropTable](records/DropTable.md) |
-| 7 | `UpdateTableLocation` | the conflict encoding (the version) | |
+| 7 | `UpdateTableLocation` | the conflict encoding (the version) | [UpdateTableLocation](records/UpdateTableLocation.md) |
 | 8 | `ReadTable` | the conflict encoding | [ReadTable](records/ReadTable.md) |
 | 9 | `UpdateTableInline` | the conflict encoding | [UpdateTableInline](records/UpdateTableInline.md) |
 | 10 | `CreateTableInline` | its namespace's condition | [CreateTableInline](records/CreateTableInline.md) |
 | 11 | `RenameTable` | the table's version and its new namespace's condition | [RenameTable](records/RenameTable.md) |
-| 12 | `SetConflictEncoding` | an empty catalog | |
-| 13 | `SetSnapshotPaging` | an empty catalog | |
+| 12 | `SetConflictEncoding` | an empty catalog | [SetConflictEncoding](records/SetConflictEncoding.md) |
+| 13 | `SetSnapshotPaging` | an empty catalog | [SetSnapshotPaging](records/SetSnapshotPaging.md) |
 | 14-17 | `CreateView`, `UpdateView`, `DropView`, `RenameView` | as their table counterparts | |
 
 To come: the messages inside them (`TableMetadataDelta` and its updates, `AddSnapshot`,
