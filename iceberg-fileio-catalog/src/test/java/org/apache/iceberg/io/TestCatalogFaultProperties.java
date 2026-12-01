@@ -288,6 +288,8 @@ class TestCatalogFaultProperties {
       @ForAll @IntRange(min = 0, max = 7) int wholeReaders,
       @ForAll @IntRange(min = 0, max = 7) int fusedWriters,
       @ForAll @IntRange(min = 0, max = 7) int namespaceWriters,
+      @ForAll @IntRange(min = 0, max = 7) int contentWriters,
+      @ForAll("contentLimits") int contentLimit,
       @ForAll("clockOffsets") List<Long> clockOffsets,
       @ForAll("segmentLimits") int segmentLimit,
       @ForAll("encodings") String encoding,
@@ -295,7 +297,7 @@ class TestCatalogFaultProperties {
       @ForAll("schedules") List<Cmd> schedule) {
     new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, false, strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
-        namespaceWriters, clockOffsets,
+        namespaceWriters, contentWriters, contentLimit, clockOffsets,
         segmentLimit, encoding, knobs)
         .execute(schedule);
   }
@@ -315,6 +317,8 @@ class TestCatalogFaultProperties {
       @ForAll @IntRange(min = 0, max = 7) int wholeReaders,
       @ForAll @IntRange(min = 0, max = 7) int fusedWriters,
       @ForAll @IntRange(min = 0, max = 7) int namespaceWriters,
+      @ForAll @IntRange(min = 0, max = 7) int contentWriters,
+      @ForAll("contentLimits") int contentLimit,
       @ForAll("clockOffsets") List<Long> clockOffsets,
       @ForAll("segmentLimits") int segmentLimit,
       @ForAll("encodings") String encoding,
@@ -322,7 +326,7 @@ class TestCatalogFaultProperties {
       @ForAll("schedules") List<Cmd> schedule) {
     new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, true, strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
-        namespaceWriters, clockOffsets,
+        namespaceWriters, contentWriters, contentLimit, clockOffsets,
         segmentLimit, encoding, knobs)
         .execute(schedule);
   }
@@ -411,6 +415,18 @@ class TestCatalogFaultProperties {
    * The largest inline table update. Small limits move tables in and out of inline storage: a
    * big property evicts a table, and removing it lets the table back in.
    */
+  /**
+   * The largest manifest body a writer that inlines manifests holds in the catalog: the default,
+   * or one below most of the fuzzer's one-commit manifests, which then go to their files as
+   * their producers close them (INLINE_MANIFESTS.md MD3).
+   */
+  @Provide
+  Arbitrary<Integer> contentLimits() {
+    return Arbitraries.frequencyOf(
+        Tuple.of(3, Arbitraries.just(LogCatalog.DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES)),
+        Tuple.of(1, Arbitraries.just(200)));
+  }
+
   @Provide
   Arbitrary<Integer> maxUpdateSizes() {
     return Arbitraries.of(768, 2048, 8192, InlineDeltaCodec.APPEND_LIMIT);
@@ -1581,7 +1597,8 @@ class TestCatalogFaultProperties {
     Run(List<LocalCatalogMode> modes, int maxUpdateSize, boolean faults, boolean strictVersions,
         InMemoryAtomicFileIO.ReadMode reads, boolean recordingReads, int gzipWriters,
         int gcWriters, int pagingWriters,
-        int wholeReaders, int fusedWriters, int namespaceWriters, List<Long> clockOffsets,
+        int wholeReaders, int fusedWriters, int namespaceWriters, int contentWriters,
+        int contentLimit, List<Long> clockOffsets,
         int segmentLimit,
         String encoding, List<WriterKnobs> knobs) {
       this.faults = faults;
@@ -1599,8 +1616,14 @@ class TestCatalogFaultProperties {
         io.limitSegments(segmentLimit);
       }
       Statistics.label("segment limit").collect(segmentLimit);
+      long inliningWriters = java.util.stream.IntStream.range(0, modes.size())
+          .filter(i -> modes.get(i).inlineML && (contentWriters >> i & 1) == 1).count();
+      Statistics.label("writers inlining manifests").collect(
+          inliningWriters + (inliningWriters > 0 ? " (bodies to " + contentLimit + " B)" : ""));
       Map<String, String> properties = new HashMap<>(PROPERTIES);
       properties.put(FileIOCatalog.INLINE_MAX_UPDATE_SIZE, String.valueOf(maxUpdateSize));
+      // The checker and drainers write no manifests; each writer draws (below)
+      properties.put(LogCatalog.INLINE_MANIFEST_CONTENT, "false");
       // The first writer creates the catalog, with the encoding its log keeps.
       properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
       Statistics.label("encoding").collect(encoding);
@@ -1644,6 +1667,14 @@ class TestCatalogFaultProperties {
         own.applyTo(writerProperties, (pagingWriters >> i & 1) == 1, azure != null ? azureBlocks : 0);
         int ownLimit = Integer.parseInt(
             writerProperties.get(FileIOCatalog.INLINE_MAX_UPDATE_SIZE));
+        // A writer with inline manifest lists holds its manifests in the catalog, or not
+        // (INLINE_MANIFESTS.md); every writer reads them, whatever its own setting
+        boolean inlining = modes.get(i).inlineML && (contentWriters >> i & 1) == 1;
+        writerProperties.put(LogCatalog.INLINE_MANIFEST_CONTENT, String.valueOf(inlining));
+        if (inlining) {
+          writerProperties.put(
+              LogCatalog.INLINE_MANIFEST_CONTENT_MAX_BYTES, String.valueOf(contentLimit));
+        }
         long offset = clockOffsets.get(i);
         // Each writer compacts after its commits at its own point past the limits: writer 0 at
         // them, the others 0.4 and 0.8 of the limits further on

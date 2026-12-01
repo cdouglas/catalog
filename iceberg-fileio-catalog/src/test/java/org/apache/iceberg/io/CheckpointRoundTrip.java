@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.zip.CRC32;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -106,6 +109,25 @@ public final class CheckpointRoundTrip {
       }
     }
     assertPagesExist(io);
+    assertContentServes(io);
+  }
+
+  /**
+   * Fails if the newest version of a catalog file in {@code io} holds manifest content that breaks
+   * {@link #contentProblem} against the manifest files {@code io} holds. Only the newest: a
+   * manifest's file may be deleted once no retained snapshot names it.
+   */
+  public static void assertContentServes(InMemoryAtomicFileIO io) {
+    for (String location : io.conditionalWrites().keySet()) {
+      byte[] file = io.bytes(location);
+      if (file == null || segmented(file) || location.contains(".committed/")) {
+        continue;
+      }
+      String problem = contentProblem(CatalogTestSupport.replay(file).state(), io::bytes);
+      if (problem != null) {
+        throw new AssertionError("the newest version of " + location + ": " + problem);
+      }
+    }
   }
 
   /**
@@ -454,7 +476,67 @@ public final class CheckpointRoundTrip {
     if (malformed != null) {
       return malformed;
     }
+    String content = contentProblem(replica.state(), null);
+    if (content != null) {
+      return content;
+    }
     return difference(replica);
+  }
+
+  /**
+   * How the manifest content {@code state}'s pools hold breaks INLINE_MANIFESTS.md MI2 or MI3, or
+   * null if it does not: each content whose schema and spec its table has regenerates to a file of
+   * the length its entry records, and to the bytes of the manifest's file where {@code files} has
+   * one (written out, or written through); one whose schema or spec its table lacks has its file
+   * (MD9). With {@code files} null, the lengths alone.
+   */
+  static String contentProblem(CatalogState state, Function<String, byte[]> files) {
+    List<String> problems = new ArrayList<>();
+    for (Map.Entry<Integer, InlineTable> table : new TreeMap<>(state.allInlineTables()).entrySet()) {
+      int id = table.getKey();
+      Map<String, ManifestFile> pool = state.manifestPool(id);
+      if (pool.isEmpty()) {
+        continue;
+      }
+      TableFields fields = table.getValue().fields();
+      Map<String, byte[]> headers = new HashMap<>();
+      pool.forEach((path, manifest) -> {
+        InlineManifests.Content content = InlineManifests.contentOf(manifest);
+        if (content == null) {
+          return;
+        }
+        Schema schema = fields.schemasById.get(content.schemaId());
+        PartitionSpec spec = fields.specsById.get(manifest.partitionSpecId());
+        byte[] file = files != null ? files.apply(path) : null;
+        if (schema == null || spec == null) {
+          if (files != null && file == null) {
+            problems.add(String.format("table %d holds %s, written with schema %d and spec %d, "
+                + "which it lacks, and the manifest has no file", id, path, content.schemaId(),
+                manifest.partitionSpecId()));
+          }
+          return;
+        }
+        byte[] header = headers.computeIfAbsent(
+            content.formatVersion() + "/" + manifest.content() + "/" + spec.specId() + "/"
+                + schema.schemaId() + "/" + content.codec(),
+            key -> InlineManifests.header(
+                content.formatVersion(), manifest.content(), spec, schema, content.codec()));
+        byte[] regenerated = InlineManifests.regenerate(content, header);
+        if (regenerated.length != manifest.length()) {
+          problems.add(String.format("table %d's %s regenerates to %d bytes, its entry says %d",
+              id, path, regenerated.length, manifest.length()));
+        } else if (file != null && !java.util.Arrays.equals(file, regenerated)) {
+          problems.add(String.format(
+              "table %d's %s regenerates to bytes other than its file's", id, path));
+        }
+      });
+    }
+    if (problems.isEmpty()) {
+      return null;
+    }
+    int shown = Math.min(problems.size(), MAX_REPORTED);
+    return "inline manifest content: " + String.join("; ", problems.subList(0, shown))
+        + (problems.size() > shown ? String.format(" (and %d more)", problems.size() - shown) : "");
   }
 
   /**

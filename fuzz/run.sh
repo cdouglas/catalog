@@ -26,7 +26,8 @@
 # property: checks the image, not the code), REBASE_TRIES, ROUND_JOBS (a round's jobs, to rerun
 # some: "race", "faultA1 faultB1"), SNAPSHOT_BLOCK and SNAPSHOT_WINDOW (the snapshot paging the
 # tests' catalogs are created with; unset, the catalog's default; 0, none; 4 and 8 page
-# constantly, 2 and 1 reach re-inlining's import pages).
+# constantly, 2 and 1 reach re-inlining's import pages), MANIFEST_CONTENT=true (catalogs with
+# inline manifest lists hold their manifests in the catalog; the fault and race fuzzers draw it).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT=${OUT:-$HERE/out}
@@ -105,7 +106,7 @@ case $cmd in
       --cpus "$cpu" ${CPU_SHARES:+--cpu-shares "$CPU_SHARES"} \
       -v "$OUT:/out" -v "$(readlink -f "$BUNDLE"):/in/fileio.bundle:ro" \
       -e JOBS -e HEAP -e SHRINKING -e SHRINK_HEAP -e SHRINK_SECONDS -e JOB_TIMEOUT \
-      -e SMOKE -e REBASE_TRIES -e ROUND_JOBS -e SNAPSHOT_BLOCK -e SNAPSHOT_WINDOW \
+      -e SMOKE -e REBASE_TRIES -e ROUND_JOBS -e SNAPSHOT_BLOCK -e SNAPSHOT_WINDOW -e MANIFEST_CONTENT \
       -e SHARDS -e STAGGER \
       "$IMAGE" "$cmd" "$@"
     held=$(docker exec "ce-fuzz-$name" cat /sys/fs/cgroup/memory.max 2>/dev/null || true)

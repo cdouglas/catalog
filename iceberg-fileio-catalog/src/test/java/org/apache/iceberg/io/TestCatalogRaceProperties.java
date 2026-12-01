@@ -155,7 +155,7 @@ class TestCatalogRaceProperties {
         new Setup(5, 0, 10, 0, 8, 0), new Op(Kind.CATALOG_TXN, 17, 0), new Op(Kind.CREATE_TABLE, 0, 0),
         new Op(null, 0, 0), false, true, List.of(0L, 300L, 3L, 0L), "partition-vector",
         InMemoryAtomicFileIO.ReadMode.SPLICE, true, true, false, LocalCatalogMode.CAS,
-        new Op(null, 0, 0), false, 13, 0, WriterKnobs.defaults(4));
+        new Op(null, 0, 0), false, 13, 0, WriterKnobs.defaults(4), 0);
   }
 
   @Property(tries = 1000)
@@ -182,7 +182,8 @@ class TestCatalogRaceProperties {
       @ForAll boolean again,
       @ForAll @IntRange(min = 0, max = 15) int namespaceWriters,
       @ForAll("blockBytes") int blockBytes,
-      @ForAll("knobs") List<WriterKnobs> knobs) {
+      @ForAll("knobs") List<WriterKnobs> knobs,
+      @ForAll @IntRange(min = 0, max = 31) int contentWriters) {
     // The writers' modes on one catalog object, or on a shared log or Append Blobs with the same
     // table metadata storage.
     LocalCatalogMode modeA = fileModeA.on(catalogLog);
@@ -244,7 +245,8 @@ class TestCatalogRaceProperties {
     // ago, 5 ms later at each reading: its ids are older than the race's, in blocks of their own
     // that a writer that pages seals in the race.
     long[] past = {System.currentTimeMillis() - 60_000L};
-    Map<String, String> setupProps = Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+    Map<String, String> setupProps = inlining(
+        Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding), contentWriters, 4, base);
     setup.apply(base.catalog(io, WAREHOUSE, "c", setupProps, () -> past[0] += 5));
     Statistics.label("encoding").collect(encoding);
     if (catalogLog == LocalCatalogMode.Log.AZURE && blockBytes > 0) {
@@ -254,13 +256,17 @@ class TestCatalogRaceProperties {
     }
     // In the race, each writer's clock is off as drawn: its commits may be retried, but end alike
     // Writers A, B, C and D bind the names they create by the namespace's version where their bit
-    // of namespaceWriters is set, else by name, and each has its own settings (WriterKnobs), in the
-    // race and in its serial runs
+    // of namespaceWriters is set, else by name, and each has its own settings (WriterKnobs) and
+    // holds its manifests in the catalog or not, in the race and in its serial runs
     List<Map<String, String>> writerProps = List.of(
-        own(propsA, encoding, namespaceWriters, knobs, 0, modeA),
-        own(props, encoding, namespaceWriters, knobs, 1, modeB),
-        own(props, encoding, namespaceWriters, knobs, 2, modeC),
-        own(props, encoding, namespaceWriters, knobs, 3, modeD));
+        inlining(own(propsA, encoding, namespaceWriters, knobs, 0, modeA), contentWriters, 0,
+            modeA),
+        inlining(own(props, encoding, namespaceWriters, knobs, 1, modeB), contentWriters, 1,
+            modeB),
+        inlining(own(props, encoding, namespaceWriters, knobs, 2, modeC), contentWriters, 2,
+            modeC),
+        inlining(own(props, encoding, namespaceWriters, knobs, 3, modeD), contentWriters, 3,
+            modeD));
     LogCatalog writerA =
         modeA.catalog(io, WAREHOUSE, "c", writerProps.get(0), clock(clockOffsets.get(0)));
     List<LogCatalog> writers = List.of(
@@ -277,6 +283,10 @@ class TestCatalogRaceProperties {
         Statistics.label("writers' knobs").collect(knob);
       }
     }
+    LocalCatalogMode[] contentModes = {modeA, modeB, modeC, modeD, base};
+    Statistics.label("catalogs inlining manifests").collect(
+        java.util.stream.IntStream.range(0, 5)
+            .filter(k -> contentModes[k].inlineML && (contentWriters >> k & 1) == 1).count());
     String[] results = new String[racers.size()];
     int[] writes = {0};
     boolean[] nested = {false};
@@ -699,6 +709,19 @@ class TestCatalogRaceProperties {
     return byNamespace;
   }
 
+  /**
+   * {@code props}, with manifests held in the catalog (INLINE_MANIFESTS.md) if {@code mode} keeps
+   * inline manifest lists and bit {@code writer} of {@code contentWriters} is set, else not
+   * (whatever the test JVM's switch says): every writer reads them, whatever its own setting.
+   */
+  private static Map<String, String> inlining(
+      Map<String, String> props, int contentWriters, int writer, LocalCatalogMode mode) {
+    Map<String, String> inlining = new java.util.HashMap<>(props);
+    inlining.put(LogCatalog.INLINE_MANIFEST_CONTENT,
+        String.valueOf(mode.inlineML && (contentWriters >> writer & 1) == 1));
+    return inlining;
+  }
+
   /** What a run reported: A's result, the racers', D's if it ran and A's second commit's. */
   private static String outcomes(String a, String[] racers, Op d, String resultD, String again) {
     return "A=" + a + " " + java.util.Arrays.toString(racers)
@@ -758,7 +781,8 @@ class TestCatalogRaceProperties {
       @ForAll boolean tailReads,
       @ForAll boolean compactAfter,
       @ForAll("blockBytes") int blockBytes,
-      @ForAll("knobs") List<WriterKnobs> knobs) {
+      @ForAll("knobs") List<WriterKnobs> knobs,
+      @ForAll @IntRange(min = 0, max = 31) int contentWriters) {
     LocalCatalogMode storage = fileModeA.inlineML ? LocalCatalogMode.APPEND_ML
         : fileModeA.inlineTM ? LocalCatalogMode.APPEND_TM : LocalCatalogMode.APPEND;
     // every namespace and table, each table with a snapshot
@@ -770,7 +794,7 @@ class TestCatalogRaceProperties {
     Op c = twoRacers ? new Op(racerC, y, x) : new Op(null, 0, 0);
     aRaceEndsAsASerialRun(fileModeA, fileModeB, fileModeC, storage, catalogLog, setup, a, b, c,
         gc, paging, clockOffsets, encoding, reads, recordingReads, tailReads, compactAfter,
-        fileModeA, new Op(null, 0, 0), false, 0, blockBytes, knobs);
+        fileModeA, new Op(null, 0, 0), false, 0, blockBytes, knobs, contentWriters);
   }
 
   /**
@@ -796,7 +820,7 @@ class TestCatalogRaceProperties {
             new WriterKnobs(0, 0, false, false, true, false, true, true, every, 0, true, false,
                 false, 0),
             new WriterKnobs(0, 0, false, false, true, false, true, false, every, 0, true, false,
-                false, 0)));
+                false, 0)), 9);
   }
 
   /**

@@ -30,7 +30,10 @@
 # with (docs/SNAPSHOT_PAGING.md; LocalCatalogMode; unset, the catalog's default, which seals
 # nothing in the fuzzers' short schedules, except in a round's faultA2 and faultB2, which page at
 # 2 and 1; 0, none; window 8 with a block): 4 seals a table's blocks every few commits, and 2 with
-# a window of 1 reaches re-inlining's import pages.
+# a window of 1 reaches re-inlining's import pages. MANIFEST_CONTENT=true has every catalog with
+# inline manifest lists the tests make hold its manifests in the catalog (docs/INLINE_MANIFESTS.md;
+# LocalCatalogMode): the differential, rebase and other properties; the fault and race fuzzers
+# draw it per writer whatever it says.
 #
 # A round's jobs (tries per @Property, in the order the class declares them):
 #   faultA1-2  TestCatalogFaultProperties.catalogMatchesModel, 30,000, A2 60,000 paging at 2 and 1
@@ -150,6 +153,7 @@ job() {
     start=$(date +%s)
     head="start $(date -Is) $(git rev-parse --short HEAD) fork=$FORK heap=$HEAP shard=${SHARD:-1/1}"
     head+=" shrinking=$SHRINKING timeout=${JOB_TIMEOUT:-none}"
+    head+=" manifest_content=${MANIFEST_CONTENT:-default}"
     head+=" snapshot_block=${SNAPSHOT_BLOCK:-default} snapshot_window=${SNAPSHOT_BLOCK:+${SNAPSHOT_WINDOW:-8}}"
     echo "$head" > "$2"
     {
@@ -158,6 +162,7 @@ job() {
       MAVEN_OPTS=-Xmx512m ${JOB_TIMEOUT:+timeout -k 120 $JOB_TIMEOUT} mvn -o -B $(repo $FORK) test -DskipEngineIT \
         "-DargLine=-Xmx$HEAP -Djqwik.shrinking.default=$SHRINKING -Djqwik.generation.default=RANDOMIZED
           -Djqwik.shrinking.bounded.seconds=${SHRINK_SECONDS:-1800}
+          ${MANIFEST_CONTENT:+-Dfileio.catalog.test.manifest.content=$MANIFEST_CONTENT}
           ${SNAPSHOT_BLOCK:+-Dfileio.catalog.test.snapshot.block=$SNAPSHOT_BLOCK
             -Dfileio.catalog.test.snapshot.window=${SNAPSHOT_WINDOW:-8}}" \
         -Dsurefire.failIfNoSpecifiedTests=false -Dtest="$3" 2>&1
@@ -410,6 +415,10 @@ shrink() {
     SNAPSHOT_BLOCK=$(echo "$head" | sed -n 's/.* snapshot_block=\([0-9]*\) .*/\1/p')
     SNAPSHOT_WINDOW=$(echo "$head" | sed -n 's/.* snapshot_window=\([0-9]*\)$/\1/p')
     [ -n "$SNAPSHOT_BLOCK" ] || unset SNAPSHOT_BLOCK SNAPSHOT_WINDOW
+  fi
+  if [ -z "${MANIFEST_CONTENT:-}" ]; then
+    MANIFEST_CONTENT=$(echo "$head" | sed -n 's/.* manifest_content=\(true\|false\) .*/\1/p')
+    [ -n "$MANIFEST_CONTENT" ] || unset MANIFEST_CONTENT
   fi
   HEAP=${SHRINK_HEAP:-16g}; SHRINKING=BOUNDED; JOBS=${JOBS:-1}
   JOB_TIMEOUT=${JOB_TIMEOUT:-$(( 2 * ${SHRINK_SECONDS:-1800} + 3600 ))}
