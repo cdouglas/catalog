@@ -59,6 +59,14 @@ final class InlineManifests {
   private static final String SCHEMA = "schema";
   /** The codec of Iceberg's manifests by default (gzip): content names any other. */
   static final String DEFLATE = "deflate";
+  /**
+   * The other codecs of the manifests Iceberg's writer writes ({@code
+   * write.manifest.compression-codec}: uncompressed, snappy, zstd), as Avro names them.
+   */
+  static final java.util.Set<String> NAMED_CODECS = java.util.Set.of("null", "snappy", "zstandard");
+  /** The format versions Iceberg's manifest writer writes. */
+  static final int MIN_FORMAT_VERSION = 1;
+  static final int MAX_FORMAT_VERSION = 3;
 
   /**
    * A manifest's content: the body of its writer's Avro file, and what its header is made of
@@ -303,6 +311,38 @@ final class InlineManifests {
     }
     int end = at[0] + SYNC;
     return end <= file.length ? new Header(meta, end) : null;
+  }
+
+  /**
+   * What makes {@code body} no body of an Avro file a writer wrote, or null if nothing does: a
+   * body is blocks, each of some entries in some bytes and ending in the file's sync marker, and
+   * nothing after the last. Walks the blocks' framing; decompresses nothing.
+   */
+  static String malformedBody(byte[] body) {
+    if (body.length == 0) {
+      return "an empty body";
+    }
+    int[] at = {0};
+    try {
+      while (at[0] < body.length) {
+        long count = readLong(body, at);
+        long size = readLong(body, at);
+        if (count <= 0 || size <= 0) {
+          return "a block of " + count + " entries in " + size + " bytes";
+        }
+        if (size > body.length - at[0] - SYNC) {
+          return "a body cut short";
+        }
+        int sync = at[0] + (int) size;
+        if (!Arrays.equals(body, sync, sync + SYNC, body, body.length - SYNC, body.length)) {
+          return "blocks of two sync markers";
+        }
+        at[0] = sync + SYNC;
+      }
+    } catch (IndexOutOfBoundsException | IllegalArgumentException e) {
+      return "a body cut short";
+    }
+    return null;
   }
 
   /**

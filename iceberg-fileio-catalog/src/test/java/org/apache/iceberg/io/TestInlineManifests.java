@@ -19,8 +19,12 @@
 package org.apache.iceberg.io;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -166,6 +170,150 @@ class TestInlineManifests {
     assertThat(CatalogState.Builder.samePoolEntry(
             decoded, new InlineManifests.WithContent(manifest, other)))
         .isFalse();
+  }
+
+  /**
+   * Content no writer sends fails the read, naming it, as any value of a record no writer sends
+   * does (ProtoCodec.UndefinedValueException): a writer inlines only a manifest Iceberg's writer
+   * wrote and that regenerates byte for byte, so the format versions, codecs and bodies of
+   * Iceberg's manifests are the only ones.
+   */
+  static Stream<Arguments> contentNoWriterSends() throws IOException {
+    PartitionSpec spec = SPEC.toUnbound().bind(V1);
+    byte[] body = InlineManifests.content(
+        write(2, spec, "gzip", 3, ManifestContent.DATA)).body();
+    byte[] otherSync = body.clone();
+    otherSync[otherSync.length - 1] ^= 1;
+    ByteArrayOutputStream emptyBlock = new ByteArrayOutputStream();
+    emptyBlock.write(0); // no entries
+    emptyBlock.write(0); // of no bytes
+    emptyBlock.writeBytes(Arrays.copyOfRange(body, body.length - 16, body.length));
+    byte[] dataEntry = dataEntry();
+    return Stream.of(
+        Arguments.of("no format version", dataEntry,
+            new Proto().varint(2, 1).bytes(4, body)),
+        Arguments.of("format version 0", dataEntry,
+            new Proto().varint(1, 0).varint(2, 1).bytes(4, body)),
+        Arguments.of("format version 4", dataEntry,
+            new Proto().varint(1, 4).varint(2, 1).bytes(4, body)),
+        Arguments.of("a delete manifest at format version 1", deleteEntry(),
+            new Proto().varint(1, 1).varint(2, 1).bytes(4, body)),
+        Arguments.of("a negative schema id", dataEntry,
+            new Proto().varint(1, 2).varint(2, -1).bytes(4, body)),
+        Arguments.of("deflate, named", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1).string(3, "deflate").bytes(4, body)),
+        Arguments.of("a codec Iceberg does not write", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1).string(3, "bzip2").bytes(4, body)),
+        Arguments.of("an empty codec", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1).string(3, "").bytes(4, body)),
+        Arguments.of("no body", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1)),
+        Arguments.of("an empty body", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1).bytes(4, new byte[0])),
+        Arguments.of("a body cut short", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1)
+                .bytes(4, Arrays.copyOf(body, body.length - 1))),
+        Arguments.of("a body with bytes past its last block", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1)
+                .bytes(4, Arrays.copyOf(body, body.length + 1))),
+        Arguments.of("blocks of two sync markers", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1).bytes(4, concat(body, otherSync))),
+        Arguments.of("a block of no entries", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1)
+                .bytes(4, concat(body, emptyBlock.toByteArray()))),
+        Arguments.of("an encrypted manifest's", encryptedEntry(),
+            new Proto().varint(1, 2).varint(2, 1).bytes(4, body)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("contentNoWriterSends")
+  void contentNoWriterSendsFailsTheRead(String what, byte[] entry, Proto inline) {
+    byte[] bytes = concat(entry, new Proto().bytes(21, inline.toByteArray()).toByteArray());
+    assertThatThrownBy(() -> ProtoCodec.decodeManifestFileEntry(bytes, ""))
+        .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+        .hasMessageContaining("inline manifest");
+  }
+
+  @Test
+  void contentOfManyBlocksAndAnUnknownFieldDecodes() throws IOException {
+    // uncompressed, 2,000 entries pass Avro's sync interval: several blocks, one sync marker
+    PartitionSpec spec = SPEC.toUnbound().bind(V1);
+    InlineManifests.Content content = InlineManifests.content(
+        write(2, spec, "uncompressed", 2000, ManifestContent.DATA));
+    byte[] body = content.body();
+    byte[] sync = Arrays.copyOfRange(body, body.length - 16, body.length);
+    int syncs = 0;
+    for (int i = 0; i + 16 <= body.length; i++) {
+      if (Arrays.equals(body, i, i + 16, sync, 0, 16)) {
+        syncs += 1;
+      }
+    }
+    assertThat(syncs).isGreaterThan(1);
+    Proto inline = new Proto().varint(1, 2).varint(2, 1).string(3, "null").bytes(4, body)
+        .varint(9, 7); // a field a later writer may add: skipped
+    byte[] bytes = concat(dataEntry(), new Proto().bytes(21, inline.toByteArray()).toByteArray());
+
+    assertThat(InlineManifests.contentOf(ProtoCodec.decodeManifestFileEntry(bytes, "")))
+        .isEqualTo(content);
+  }
+
+  private static byte[] dataEntry() throws IOException {
+    return ProtoCodec.encodeManifestFileEntry(
+        new ProtoCodec.DecodedManifestFile("s3://bucket/t/metadata/m0.avro", 1000, 3, 0, 1, 1, 7L,
+            1, 0, 0, 10, 0, 0, List.of(), null, null), "");
+  }
+
+  private static byte[] deleteEntry() throws IOException {
+    return ProtoCodec.encodeManifestFileEntry(
+        new ProtoCodec.DecodedManifestFile("s3://bucket/t/metadata/m1.avro", 1000, 3, 1, 1, 1, 7L,
+            1, 0, 0, 10, 0, 0, List.of(), null, null), "");
+  }
+
+  private static byte[] encryptedEntry() throws IOException {
+    return ProtoCodec.encodeManifestFileEntry(
+        new ProtoCodec.DecodedManifestFile("s3://bucket/t/metadata/m2.avro", 1000, 3, 0, 1, 1, 7L,
+            1, 0, 0, 10, 0, 0, List.of(), new byte[] {1, 2, 3}, null), "");
+  }
+
+  private static byte[] concat(byte[] a, byte[] b) {
+    byte[] both = Arrays.copyOf(a, a.length + b.length);
+    System.arraycopy(b, 0, both, a.length, b.length);
+    return both;
+  }
+
+  /** Protobuf fields as bytes, written whatever they hold. */
+  static final class Proto {
+    private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+    Proto varint(int field, long value) {
+      raw(((long) field << 3));
+      raw(value);
+      return this;
+    }
+
+    Proto bytes(int field, byte[] value) {
+      raw(((long) field << 3) | 2);
+      raw(value.length);
+      out.writeBytes(value);
+      return this;
+    }
+
+    Proto string(int field, String value) {
+      return bytes(field, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    byte[] toByteArray() {
+      return out.toByteArray();
+    }
+
+    private void raw(long value) {
+      long v = value;
+      while ((v & ~0x7FL) != 0) {
+        out.write((int) ((v & 0x7F) | 0x80));
+        v >>>= 7;
+      }
+      out.write((int) v);
+    }
   }
 
   private static byte[] write(

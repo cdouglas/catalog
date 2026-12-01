@@ -17,7 +17,7 @@ nothing, so an append's list costs one entry however many manifests the table ha
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], after the table updates, for each inline-ML snapshot the commit adds; also in `UpdateTableInline.ml_delta` and `CreateTableInline.delta`, beside metadata sent whole |
 | Applies | a new snapshot's list starts as its parent's inline list (empty for none); each `AddManifestDelta` pools its manifest and inserts it in the list; each `RemoveManifestDelta` takes manifests out |
 | Its record's rejections | `pool: restates a pooled manifest`; past its base, `merge: …` (its prefix, or the parent list it removes by index, is not the table's, among others) |
-| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode; on the version its writer read, names under a prefix not the table's, or a removal by index from a parent list the table lacks or past its end |
+| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode, or whose `inline_manifest` no writer sends (see its fields); on the version its writer read, names under a prefix not the table's, or a removal by index from a parent list the table lacks or past its end |
 
 ### Fields
 
@@ -87,12 +87,12 @@ new snapshot. Writers always set `position`.
 
 <!-- generated: fields InlineManifest -->
 
-|   # | Field            | Type   | catalog.proto says  |
-| --: | ---------------- | ------ | ------------------- |
-|   1 | `format_version` | uint32 |                     |
-|   2 | `schema_id`      | int32  | present, 0 included |
-|   3 | `avro_codec`     | string | absent: deflate     |
-|   4 | `body`           | bytes  |                     |
+|   # | Field            | Type   | catalog.proto says                              |
+| --: | ---------------- | ------ | ----------------------------------------------- |
+|   1 | `format_version` | uint32 | 1 to 3                                          |
+|   2 | `schema_id`      | int32  | present, 0 included                             |
+|   3 | `avro_codec`     | string | absent: deflate; else null, snappy or zstandard |
+|   4 | `body`           | bytes  |                                                 |
 
 <!-- end generated -->
 

@@ -2554,11 +2554,18 @@ public class ProtoCodec {
     return out.toByteArray();
   }
 
+  /**
+   * Decodes an InlineManifest: the content a writer sends is that of a manifest Iceberg's writer
+   * wrote, which regenerates byte for byte (a writer checks it does before it inlines one:
+   * {@link InlineManifests#inlinable}), so its format version, codec and body are such a file's.
+   *
+   * @throws UndefinedValueException for any other: no writer sends one
+   */
   private static InlineManifests.Content decodeInlineManifest(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int formatVersion = 0;
-    int schemaId = 0;
-    String codec = InlineManifests.DEFLATE;
+    Integer formatVersion = null;
+    Integer schemaId = null;
+    String codec = null;
     byte[] body = null;
     while (in.available() > 0) {
       int tag = readVarint(in);
@@ -2579,9 +2586,25 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    Preconditions.checkState(
-        body != null && formatVersion > 0, "Malformed InlineManifest: no body or format version");
-    return new InlineManifests.Content(formatVersion, schemaId, codec, body);
+    String undefined = null;
+    if (formatVersion == null || formatVersion < InlineManifests.MIN_FORMAT_VERSION
+        || formatVersion > InlineManifests.MAX_FORMAT_VERSION) {
+      undefined = "format version " + formatVersion;
+    } else if (schemaId == null || schemaId < 0) {
+      undefined = "schema id " + schemaId;
+    } else if (codec != null && !InlineManifests.NAMED_CODECS.contains(codec)) {
+      // deflate, the default, is the one a writer leaves unnamed
+      undefined = "codec '" + codec + "'";
+    } else if (body == null) {
+      undefined = "no body";
+    } else {
+      undefined = InlineManifests.malformedBody(body);
+    }
+    if (undefined != null) {
+      throw new UndefinedValueException("inline manifest: " + undefined + ", which no writer sends");
+    }
+    return new InlineManifests.Content(
+        formatVersion, schemaId, codec != null ? codec : InlineManifests.DEFLATE, body);
   }
 
   /**
@@ -2698,6 +2721,17 @@ public class ProtoCodec {
       }
     }
 
+    if (inlineContent != null) {
+      // A writer inlines only what Iceberg's writer wrote as a plain Avro file (InlineManifests)
+      if (keyMetadata != null) {
+        throw new UndefinedValueException(
+            "inline manifest: the content of an encrypted manifest, which no writer sends");
+      }
+      if (content == ManifestContent.DELETES.id() && inlineContent.formatVersion() < 2) {
+        throw new UndefinedValueException("inline manifest: a delete manifest at format version "
+            + inlineContent.formatVersion() + ", which no writer sends");
+      }
+    }
     boolean relative = false;
     if (uuid != null) {
       Preconditions.checkState(

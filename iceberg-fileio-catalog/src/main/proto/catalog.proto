@@ -993,11 +993,13 @@ message ManifestFileEntry {
 // sync marker). The file's header is Iceberg's manifest writer's for the
 // format version, the entry's content and spec, bound to the schema named
 // here, with this codec and the body's last sync marker: the manifest
-// regenerates byte for byte.
+// regenerates byte for byte. Content no writer sends (a value but these, a
+// body that is not blocks ending in one sync marker, an encrypted manifest's, a
+// delete manifest's at format version 1) fails the read.
 message InlineManifest {
-  uint32 format_version = 1;
+  uint32 format_version = 1;   // 1 to 3
   int32  schema_id      = 2;   // present, 0 included
-  string avro_codec     = 3;   // absent: deflate
+  string avro_codec     = 3;   // absent: deflate; else null, snappy or zstandard
   bytes  body           = 4;
 }
 
