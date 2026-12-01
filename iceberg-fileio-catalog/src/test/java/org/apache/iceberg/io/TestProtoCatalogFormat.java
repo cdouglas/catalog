@@ -407,13 +407,13 @@ public class TestProtoCatalogFormat {
   }
 
   /**
-   * A create names its entity by a late-bound id, which replay binds. Replay rejects a record whose
-   * create names a concrete id (and the read succeeds): such a create could bring back an id a
-   * drop retired, at version 1, and a stale record whose preconditions failed before the drop
-   * would hold again. Rejection stays stable, which a log that writes without conditions relies on.
+   * A create names its entity by a late-bound id, which replay binds. A create that names a
+   * concrete id could bring back an id a drop retired, at version 1, and a stale record whose
+   * preconditions failed before the drop would hold again. No writer sends one, so replay fails
+   * the read on it, naming the record.
    */
   @Test
-  public void testCreateOfAConcreteIdIsRejected() throws IOException {
+  public void testCreateOfAConcreteIdFailsTheRead() throws IOException {
     CatalogState.Builder builder = CatalogState.builder();
     builder.setNextNamespaceId(2);
     builder.setNextTableId(2);
@@ -424,14 +424,12 @@ public class TestProtoCatalogFormat {
         List.of(new ProtoCodec.CreateNamespaceAction(2, 0, 0, "yaks")));
     ProtoCodec.Transaction table = new ProtoCodec.Transaction(UuidV7.newUuidV7(),
         List.of(new ProtoCodec.CreateTableAction(1, 1, 1, "tblY", "yak://chinchilla/tblY")));
-    byte[] combined =
-        appendBytes(origBytes, toTransactionRecord(namespace), toTransactionRecord(table));
-
-    Replica<CatalogState> result = CatalogTestSupport.replay(combined);
-    assertThat(result.state().containsNamespace(Namespace.of("yaks"))).isFalse();
-    assertThat(result.committed().contains(namespace.id())).isFalse();
-    assertThat(result.state().tables()).isEmpty();
-    assertThat(result.committed().contains(table.id())).isFalse();
+    for (ProtoCodec.Transaction txn : List.of(namespace, table)) {
+      byte[] combined = appendBytes(origBytes, toTransactionRecord(txn));
+      assertThatThrownBy(() -> CatalogTestSupport.replay(combined))
+          .isInstanceOfSatisfying(org.intentlog.UnreadableRecordException.class,
+              e -> assertThat(e.recordId()).isEqualTo(txn.id()));
+    }
   }
 
   @Test

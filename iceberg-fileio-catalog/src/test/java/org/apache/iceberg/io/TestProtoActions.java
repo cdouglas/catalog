@@ -159,8 +159,8 @@ public class TestProtoActions {
   }
 
   /**
-   * A transaction of {@code actions}, its creates' ids late-bound as a writer's are: replay rejects
-   * a create that names a concrete id, so that a rejection is stable. A create's id here is the id
+   * A transaction of {@code actions}, its creates' ids late-bound as a writer's are: replay fails
+   * the read on a create that names a concrete id. A create's id here is the id
    * the test expects replay to bind (the catalog's next id, in the order of the transaction's
    * creates); the record carries -1, -2, ... in its place, per kind, and the transaction's
    * references to it are rewritten to match. A transaction that already names a late-bound id is
@@ -354,10 +354,12 @@ public class TestProtoActions {
     void namespaceActionsSayWhetherTheNamespaceMovedOrIsGone() {
       assertThat(explain(createNs(-1, 1, "x", 1))).isEqualTo("namespace: version");
       assertThat(explain(createNs(-1, 9, "x", 1))).isEqualTo("namespace: gone");
-      assertThat(explain(createNs(0, 1, "x", 2))).isEqualTo("namespace: the root");
       assertThat(explain(dropNs(1, 1))).isEqualTo("namespace: version");
       assertThat(explain(dropNs(9, 1))).isEqualTo("namespace: gone");
-      assertThat(explain(dropNs(0, 1))).isEqualTo("namespace: the root");
+      assertThatThrownBy(() -> createNs(0, 1, "x", 2).verify(state.toBuilder()))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+      assertThatThrownBy(() -> dropNs(0, 1).verify(state.toBuilder()))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
       assertThat(explain(setNsProp(1, 1, "k", "v"))).isEqualTo("namespace: version");
       assertThat(explain(removeNsProp(9, 1, "k"))).isEqualTo("namespace: gone");
     }

@@ -357,7 +357,7 @@ message Action {
 //               a count; otherwise the action never applies.
 
 message CreateNamespace {
-  int32 id = 1;                     // late-bound (negative); 0, the root, is rejected
+  int32 id = 1;                     // late-bound (negative); any other fails the read
   int32 parent_id = 3;              // 0 = root; negative if created in this transaction
   oneof parent_condition {
     int32 parent_version = 4;       // must match; -1 if the parent is late-bound

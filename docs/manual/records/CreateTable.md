@@ -154,7 +154,7 @@ outcome is unknown keeps it.
   then creates.
 - **The id.** A create names its table by a late-bound id, -1, -2, ... in the record's order of
   table creates. A record whose create names a concrete id, or names a late-bound id twice, fails
-  as a whole: `intention: a late-bound reference before its create`.
+  the read, naming the record: no writer sends one.
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

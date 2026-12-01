@@ -2674,20 +2674,7 @@ public class ProtoCodec {
      */
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      // Every late-bound reference must follow the create that defines it;
-      // otherwise apply could not bind it. Reject the record, don't fail the read.
-      IdBinding ids = new IdBinding(builder);
-      List<Action> bound = new ArrayList<>(actions.size());
-      try {
-        for (Action action : actions) {
-          bound.add(action.bind(ids));
-        }
-      } catch (IllegalStateException e) {
-        return false;
-      }
-      if (!selfConsistent(bound)) {
-        return false;
-      }
+      checkWellFormed(builder);
       for (Action action : actions) {
         if (!action.verify(builder)) {
           return false;
@@ -2699,18 +2686,7 @@ public class ProtoCodec {
     /** Why {@link #verify} fails on {@code builder}'s state: the first check that does. */
     @Override
     public String explain(CatalogState.Builder builder) {
-      IdBinding ids = new IdBinding(builder);
-      List<Action> bound = new ArrayList<>(actions.size());
-      try {
-        for (Action action : actions) {
-          bound.add(action.bind(ids));
-        }
-      } catch (IllegalStateException e) {
-        return "intention: a late-bound reference before its create";
-      }
-      if (!selfConsistent(bound)) {
-        return "intention: an action on what another drops";
-      }
+      checkWellFormed(builder);
       for (Action action : actions) {
         if (!action.verify(builder)) {
           return action.explain(builder);
@@ -2720,11 +2696,33 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks the record against itself, as no state could change: each create names a late-bound
+     * id, once, and each late-bound reference follows the create that defines it, so apply can bind
+     * it ({@link IdBinding}); and no action depends on what another drops ({@link
+     * #selfConsistent}). A writer sends no record that fails one (CatalogMutation numbers its
+     * creates and refuses an action on what it drops), and a later writer could give one a meaning
+     * (a create that restores an id, say), so a reader that rejected it would part from one that
+     * applied it (Bug 148 (malformed intention rejected)).
+     *
+     * @throws UndefinedValueException for a record that fails a check
+     */
+    private void checkWellFormed(CatalogState.Builder builder) {
+      IdBinding ids = new IdBinding(builder);
+      List<Action> bound = new ArrayList<>(actions.size());
+      for (Action action : actions) {
+        bound.add(action.bind(ids));
+      }
+      if (!selfConsistent(bound)) {
+        throw new UndefinedValueException("intention: an action on what another of its actions drops");
+      }
+    }
+
+    /**
      * Whether no action references a namespace, table or view that another action of
      * this transaction drops. Every action verifies against the state before
      * the transaction, so such a record would pass verify and then apply to an
      * inconsistent state (a namespace or table whose parent is gone) that no
-     * read could build. Reject the record, don't fail the read.
+     * read could build.
      */
     private static boolean selfConsistent(List<Action> actions) {
       Set<Integer> droppedNamespaces = new HashSet<>();
@@ -2839,11 +2837,11 @@ public class ProtoCodec {
      * Binds a namespace id at its defining create. A create must name its namespace by a
      * late-bound (negative) id: one with a concrete id could bring back an id a drop retired, at
      * version 1, and a stale record whose preconditions failed before the drop would then hold
-     * again. Replay rejects such a record (verify fails), so a rejection is stable.
+     * again. No writer sends one: replay fails the read on it.
      */
     int defineNamespace(int id) {
       if (id >= 0) {
-        throw new IllegalStateException("A create names a concrete namespace id: " + id);
+        throw new UndefinedValueException("intention: a create names concrete namespace id " + id);
       }
       int real = Math.max(nextNamespaceId, builder.nextNamespaceId());
       nextNamespaceId = real + 1;
@@ -2859,7 +2857,7 @@ public class ProtoCodec {
     /** Binds a table id at its defining create, which must be late-bound (as a namespace's). */
     int defineTable(int id) {
       if (id >= 0) {
-        throw new IllegalStateException("A create names a concrete table id: " + id);
+        throw new UndefinedValueException("intention: a create names concrete table id " + id);
       }
       int real = Math.max(nextTableId, builder.nextTableId());
       nextTableId = real + 1;
@@ -2870,7 +2868,7 @@ public class ProtoCodec {
     /** Binds a view id at its defining create, which must be late-bound (as a table's). */
     int defineView(int id) {
       if (id >= 0) {
-        throw new IllegalStateException("A create names a concrete view id: " + id);
+        throw new UndefinedValueException("intention: a create names concrete view id " + id);
       }
       int real = Math.max(nextViewId, builder.nextViewId());
       nextViewId = real + 1;
@@ -2880,14 +2878,15 @@ public class ProtoCodec {
 
     private static void bind(Map<Integer, Integer> bound, int lateId, int real) {
       if (bound.putIfAbsent(lateId, real) != null) {
-        throw new IllegalStateException("Late-bound id defined twice: " + lateId);
+        throw new UndefinedValueException("intention: late-bound id " + lateId + " defined twice");
       }
     }
 
     private static int resolve(Map<Integer, Integer> bound, int lateId, String kind) {
       Integer real = bound.get(lateId);
       if (real == null) {
-        throw new IllegalStateException("Unbound late-bound " + kind + " id: " + lateId);
+        throw new UndefinedValueException(
+            "intention: late-bound " + kind + " id " + lateId + " before its create");
       }
       return real;
     }
@@ -3110,17 +3109,18 @@ public class ProtoCodec {
 
     @Override
     public boolean verify(CatalogState.Builder builder) {
-      if (id == CatalogState.ROOT_ID) {
-        return false;  // the root row exists in every catalog; never replace it
-      }
       // The root is a parent like any other
-      return bindingProblem(builder, parentId, byName, parentRead(), Binds.NAMESPACE, name) == null;
+      return explain(builder) == null;
     }
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return id == CatalogState.ROOT_ID ? "namespace: the root"
-          : bindingProblem(builder, parentId, byName, parentRead(), Binds.NAMESPACE, name);
+      if (id == CatalogState.ROOT_ID) {
+        // The root row exists in every catalog; a create names a late-bound id, so binding fails
+        // first in a record
+        throw new UndefinedValueException("namespace: a create of the root");
+      }
+      return bindingProblem(builder, parentId, byName, parentRead(), Binds.NAMESPACE, name);
     }
 
     @Override
@@ -3158,9 +3158,12 @@ public class ProtoCodec {
     @Override
     public String explain(CatalogState.Builder builder) {
       checkRead("namespace", version);
-      // the root is never dropped
-      return id == CatalogState.ROOT_ID ? "namespace: the root"
-          : versionProblem("namespace", builder.namespaceVersion(id), version);
+      if (id == CatalogState.ROOT_ID) {
+        // The root is never dropped, and no writer sends its drop (Bug 148 (malformed intention
+        // rejected))
+        throw new UndefinedValueException("namespace: a drop of the root");
+      }
+      return versionProblem("namespace", builder.namespaceVersion(id), version);
     }
 
     @Override

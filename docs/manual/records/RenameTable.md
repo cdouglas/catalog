@@ -151,9 +151,9 @@ of the table's metadata. A handle to the old name cannot commit to the renamed t
   into a name its own record frees, by a drop or a rename out, binds by the destination's version
   whatever the writer's condition: every action verifies on the state before the record, where
   the name is still held.
-- **A rename and a drop of one table.** A record that renames a table and drops it is rejected
-  whole: `intention: an action on what another drops`. A transaction drops a renamed table by its
-  name in the read, with no rename.
+- **A rename and a drop of one table.** A record that renames a table and drops it fails the
+  read; the writer never stages one. A transaction drops a renamed table by its name in the read,
+  with no rename.
 - **Views.** Tables and views share one set of names: a rename into a view's name is refused as
   it is staged, and fails at replay as `name: taken` by name or `namespace: version` by version,
   the view's create having moved the namespace. A view moves by its own

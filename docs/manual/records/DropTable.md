@@ -132,9 +132,9 @@ with no metadata file to register.
 - **Snapshot pages.** An inline table's sealed snapshot pages are garbage once the drop lands. A
   compaction drops them from the catalog and deletes them after its checkpoint lands.
 - **In a catalog transaction.** A drop replaces whatever else the transaction read or changed of
-  the table: the record sends no `ReadTable` or update for it. Replay rejects a whole record that
-  drops a table and also reads, updates or renames it: `intention: an action on what another
-  drops`. A transaction may drop a namespace's tables and then the namespace
+  the table: the record sends no `ReadTable` or update for it. A record that drops a table and
+  also reads, updates or renames it fails the read; the writer never stages one. A transaction may
+  drop a namespace's tables and then the namespace
   ([DropNamespace](DropNamespace.md#in-a-catalog-transaction)).
 - **A renamed table.** A transaction drops a table by its name in the transaction's read. It
   cannot drop a name that one of its own renames took

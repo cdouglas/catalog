@@ -14,7 +14,7 @@ version as read (`parent_version`), or its removals as read and the name free (`
 | Written by | `createNamespace`, and a catalog transaction's ([`CatalogMutation#createNamespace`][CatalogMutation]); the writer chooses the condition by `fileio.catalog.create.condition`: `name` (the default) or `namespace` |
 | Applies where | by name: the parent exists, has freed no name since the read, and has no child of that name; by version: the parent is at the version read |
 | Changes | adds the namespace at version 1; bumps the parent's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`; either: `namespace: the root`. A -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A concrete id (the root's included), a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
@@ -22,7 +22,7 @@ version as read (`parent_version`), or its removals as read and the name free (`
 
 |   # | Field             | Type                            | catalog.proto says                                |
 | --: | ----------------- | ------------------------------- | ------------------------------------------------- |
-|   1 | `id`              | int32                           | late-bound (negative); 0, the root, is rejected   |
+|   1 | `id`              | int32                           | late-bound (negative); any other fails the read   |
 |   3 | `parent_id`       | int32                           | 0 = root; negative if created in this transaction |
 |   4 | `parent_version`  | int32, oneof `parent_condition` | must match; -1 if the parent is late-bound        |
 |   6 | `parent_removals` | int32, oneof `parent_condition` | must match, and the name free; -1 if late-bound   |
@@ -38,7 +38,7 @@ condition (field 4 or 6) comes before `name` (field 5). A late-bound id is a neg
 
 ```
 verify(c, S)                          c: the CreateNamespace, S: the state where its record lands
-  if c.id = 0:                         reject "namespace: the root"  it exists in every catalog
+  if c.id ≥ 0:                         fail the read                 a create's id is late-bound
   p := c.parent_id
   by version (parent_version set):
     if p < 0 or c.parent_version < 0:

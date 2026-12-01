@@ -136,8 +136,7 @@ first record is rejected, and its retry, staged on a read that holds the first's
   last: a set and then a removal sends only a
   [`RemoveNamespaceProperty`](RemoveNamespaceProperty.md).
 - **A namespace the transaction drops.** The drop discards the transaction's property changes
-  to that namespace. Replay rejects a whole record that holds both:
-  `intention: an action on what another drops`.
+  to that namespace. A record that holds both fails the read; the writer never stages one.
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

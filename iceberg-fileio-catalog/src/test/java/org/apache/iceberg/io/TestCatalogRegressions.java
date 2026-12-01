@@ -835,12 +835,17 @@ public class TestCatalogRegressions {
           CatalogState.builder();
       int rootVersion = builder.namespaceVersion(CatalogState.ROOT_ID);
 
-      assertThat(new ProtoCodec.DropNamespaceAction(CatalogState.ROOT_ID, rootVersion)
-              .verify(builder))
-          .isFalse();
-      assertThat(new ProtoCodec.CreateNamespaceAction(CatalogState.ROOT_ID, 0, -1, "x")
-              .verify(builder))
-          .isFalse();
+      // no writer sends either, so each fails the read
+      assertThatThrownBy(
+              () -> new ProtoCodec.DropNamespaceAction(CatalogState.ROOT_ID, rootVersion)
+                  .verify(builder))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasMessageContaining("a drop of the root");
+      assertThatThrownBy(
+              () -> new ProtoCodec.CreateNamespaceAction(CatalogState.ROOT_ID, 0, -1, "x")
+                  .verify(builder))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasMessageContaining("a create of the root");
       assertThatThrownBy(() -> builder.removeNamespace(CatalogState.ROOT_ID))
           .isInstanceOf(IllegalArgumentException.class);
     }
@@ -1067,7 +1072,7 @@ public class TestCatalogRegressions {
     }
 
     @Test
-    void replayRejectsARecordThatDropsWhatItReferences() throws IOException {
+    void replayFailsTheReadOfARecordThatDropsWhatItReferences() throws IOException {
       // Bypass the Mut: append the record it used to write.
       InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
       CatalogLog log = log(io, APPEND);
@@ -1087,9 +1092,9 @@ public class TestCatalogRegressions {
       }
       io.seed(RACE_LOC, AtomicFileLog.extend(file, record)); // appended, as an append frames it
 
-      Replica<CatalogState> result = log.read();
-      assertThat(result.committed().contains(txn.id())).isFalse();
-      assertThat(result.state().namespaces()).containsExactlyInAnyOrder(Namespace.of("a"), Namespace.of("b"));
+      assertThatThrownBy(log::read)
+          .hasRootCauseInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasStackTraceContaining("an action on what another of its actions drops");
     }
   }
 
@@ -9821,6 +9826,54 @@ public class TestCatalogRegressions {
       org.intentlog.wire.ProtoWire.writeVarint(body, 2, 3);
       org.intentlog.wire.ProtoWire.writeBytes(body, 99, new byte[] {0x0a, 0x00});
       unreadable(file, intentionOf(9, body.toByteArray()));
+    }
+  }
+
+  /**
+   * Bug 148 (malformed intention rejected): a record that failed a check against itself was
+   * rejected ({@code intention: ...}): a create naming a concrete id (the root's included), a
+   * late-bound id referenced before its create or defined twice, an action on what another of its
+   * actions drops; and a drop of the root ({@code namespace: the root}). No writer sends one, and
+   * a later writer could give one a meaning (a create that restores an id, say), so a reader that
+   * rejected it would part from one that applied it. Replay now fails the read on each, naming the
+   * record. Found reviewing the manual's record pages.
+   */
+  @Nested
+  class ARecordThatFailsAgainstItself {
+    // db (namespace 1) at version 2, holding table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .tbl(1, 1, "t", 3, "s3://bucket/db/t/v3.metadata.json")
+        .build();
+
+    private byte[] record(ProtoCodec.Action... actions) {
+      return ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(actions)));
+    }
+
+    @Test
+    void aCreateOfAConcreteId() {
+      unreadable(file, record(new ProtoCodec.CreateNamespaceAction(2, 0, 0, "x")));
+      unreadable(file, record(new ProtoCodec.CreateNamespaceAction(0, 0, 0, "x")));
+      unreadable(file, record(new ProtoCodec.CreateTableAction(2, 1, 2, "u", "s3://b/u")));
+    }
+
+    @Test
+    void aLateBoundIdBeforeItsCreateOrDefinedTwice() {
+      unreadable(file, record(new ProtoCodec.CreateTableAction(-1, -1, -1, "u", "s3://b/u")));
+      unreadable(file, record(
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "u", "s3://b/u"),
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "w", "s3://b/w")));
+    }
+
+    @Test
+    void anActionOnWhatAnotherDrops() {
+      unreadable(file, record(TestProtoActions.dropTbl(1, 3),
+          TestProtoActions.updateTbl(1, 3, "s3://bucket/db/t/v4.metadata.json")));
+    }
+
+    @Test
+    void aDropOfTheRoot() {
+      unreadable(file, record(TestProtoActions.dropNs(0, 1)));
     }
   }
 }

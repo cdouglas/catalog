@@ -799,7 +799,7 @@
       },
       "CreateNamespace": {
         "fields": [
-          {"number": 1, "name": "id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "late-bound (negative); 0, the root, is rejected"},
+          {"number": 1, "name": "id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "late-bound (negative); any other fails the read"},
           {"number": 3, "name": "parent_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "0 = root; negative if created in this transaction"},
           {"number": 4, "name": "parent_version", "type": "int32", "repeated": false, "packed": false, "oneof": "parent_condition", "comment": "must match; -1 if the parent is late-bound"},
           {"number": 6, "name": "parent_removals", "type": "int32", "repeated": false, "packed": false, "oneof": "parent_condition", "comment": "must match, and the name free; -1 if late-bound"},

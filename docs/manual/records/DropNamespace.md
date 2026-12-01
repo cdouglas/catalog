@@ -15,7 +15,7 @@ record lands.
 | Written by | `dropNamespace` ([`LogCatalog#dropNamespace`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#dropNamespace`][CatalogMutation]); each first checks on its read that the namespace is empty but for what the same transaction drops or renames out |
 | Applies where | the namespace is at `version` |
 | Changes | removes the namespace with its properties; bumps its parent's version and removals |
-| Rejections | `namespace: version`, `namespace: gone`, `namespace: the root`; a version below 0 fails the read |
+| Rejections | `namespace: version`, `namespace: gone`; a version below 0, or a drop of the root, fails the read |
 
 ### Fields
 
@@ -36,7 +36,7 @@ never late-bound.
 ```
 verify(d, S)                          d: the DropNamespace, S: the state where its record lands
   if d.version < 0:                    fail the read                 no writer reads one
-  if d.id = 0:                         reject "namespace: the root"  it is never dropped
+  if d.id = 0:                         fail the read                 no writer drops the root
   v := S.namespaces[d.id].version      -1 if it is gone
   if v ≠ d.version:
     if v < 0:                          reject "namespace: gone"
@@ -130,13 +130,13 @@ read. Replay verifies every action of a record on the state before the record, w
 namespace is still at that version, and then applies them in order. So the drops of the
 namespace's own tables, which bump its version, do not fail the drop that follows them.
 
-Replay rejects a whole record that drops a namespace and also creates or changes something in it
-(a create there, a property, a rename into it): `intention: an action on what another drops`. The
-writer never stages one.
+A record that drops a namespace and also creates or changes something in it (a create there, a
+property, a rename into it) fails the read, naming the record. The writer never stages one.
 
 ### Edge cases
 
-- **The root.** Namespace 0 is never dropped: `namespace: the root`.
+- **The root.** Namespace 0 is never dropped: no writer sends its drop, and a record that holds
+  one fails the read.
 - **A namespace the transaction creates.** It cannot be dropped in the same transaction
   (`IllegalArgumentException`). Dropping it would cancel the create, and the create's condition
   with it, so the empty record would land even after another writer created the same namespace.

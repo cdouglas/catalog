@@ -147,13 +147,13 @@ public class TestViewActions {
     }
 
     @Test
-    void aCreateNamingAConcreteIdIsRejected() {
+    void aCreateNamingAConcreteIdFailsTheRead() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       ProtoCodec.Transaction t = txn(createView(1, 1, 0, "v", inline("SELECT 1")));
-      Replica<CatalogState> result = apply(file, t);
 
-      assertThat(landed(result, t)).isFalse();
-      assertThat(result.state().containsView(V)).isFalse();
+      assertThatThrownBy(() -> apply(file, t))
+          .isInstanceOf(UnreadableRecordException.class)
+          .hasStackTraceContaining("a create names concrete view id 1");
     }
 
     @Test
@@ -354,7 +354,7 @@ public class TestViewActions {
     }
 
     @Test
-    void aTransactionThatDropsAViewCannotUpdateOrRenameIt() {
+    void aTransactionThatDropsAViewAndUpdatesOrRenamesItFailsTheRead() {
       byte[] file = catalog().ns(1, 0, "db", 1).view(1, 1, "v", 1, inline("SELECT 1")).build();
       ProtoCodec.Transaction update = txn(
           new ProtoCodec.DropViewAction(1, 1),
@@ -362,20 +362,23 @@ public class TestViewActions {
       ProtoCodec.Transaction rename = txn(
           new ProtoCodec.DropViewAction(1, 1),
           new ProtoCodec.RenameViewAction(1, 1, 1, true, 0, "w"));
-      Replica<CatalogState> result = apply(file, update, rename);
 
-      assertThat(landed(result, update)).isFalse();
-      assertThat(landed(result, rename)).isFalse();
-      assertThat(result.state().containsView(V)).isTrue();
+      for (ProtoCodec.Transaction t : List.of(update, rename)) {
+        assertThatThrownBy(() -> apply(file, t))
+            .isInstanceOf(UnreadableRecordException.class)
+            .hasStackTraceContaining("an action on what another of its actions drops");
+      }
     }
 
     @Test
-    void aTransactionCannotCreateAViewInANamespaceItDrops() {
+    void aTransactionThatCreatesAViewInANamespaceItDropsFailsTheRead() {
       byte[] file = catalog().ns(1, 0, "db", 1).build();
       ProtoCodec.Transaction t = txn(
           createView(-1, 1, 0, "v", inline("SELECT 1")), new ProtoCodec.DropNamespaceAction(1, 1));
 
-      assertThat(landed(apply(file, t), t)).isFalse();
+      assertThatThrownBy(() -> apply(file, t))
+          .isInstanceOf(UnreadableRecordException.class)
+          .hasStackTraceContaining("an action on what another of its actions drops");
     }
 
     @Test

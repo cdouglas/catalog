@@ -807,8 +807,7 @@ metadata`, `a pointer table`, ...); the first stamp it reads that moved
 walk; or `merge: <Landing's reason>` / `unresolved: <reason>` for a record the
 encoding admitted that cannot merge or name its parents. Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
-version they read moved), `namespace: gone`, `table: gone`, `namespace: the
-root`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
+version they read moved), `namespace: gone`, `table: gone`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
 gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `view: gone`, `encoding:
 already set`, `encoding: malformed`, `paging: the catalog has had tables`. No code branches on a
 reason: a writer's exception comes from the state its commit lost to.
@@ -943,10 +942,10 @@ late-bound ID, and replay binds it to a real ID:
   (`ProtoCodec.IdBinding`), and resolves later references to it. Every
   reader replays the log in the same order, so every reader assigns the
   same IDs.
-- `CatalogIntention.verify` rejects a record that references a late-bound
-  ID before (or without) the create that defines it, that defines one
-  twice, or whose create names a concrete ID, which could bring back an ID
-  a drop retired.
+- A record that references a late-bound ID before (or without) the create
+  that defines it, that defines one twice, or whose create names a concrete
+  ID, which could bring back an ID a drop retired, fails the read: no writer
+  sends one.
 
 Binding at replay is what keeps concurrent creates apart. When writers
 allocated IDs from their own snapshot, two writers that read the same
@@ -1037,18 +1036,21 @@ set, and above its GC horizon; [LOG.md](LOG.md) §"The committed set and GC"),
 the id is a UUIDv7, and `CatalogIntention.verify` accepts it. A record it
 cannot replay (its intention, or a `TableMetadataDelta` it carries, does not
 decode; a value this build does not know, such as a conflict encoding or an
-inline metadata codec) is
-not rejected: replay fails the read, naming it, unless the reader skips it
-by its id (`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay").
+inline metadata codec; a value no writer sends) is not rejected: replay fails
+the read, naming it, unless the reader skips it by its id
+(`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay"). Among the values
+no writer sends, checked against the record alone:
+
+- a late-bound id referenced before (or without) its defining create,
+  or defined twice, or a create that names a concrete id
+  (`ProtoCodec.IdBinding`; [Late-Binding](#late-binding));
+- an action on a namespace, table or view that another of its actions
+  drops (`CatalogIntention.selfConsistent`): every action verifies
+  against the state before the transaction, so such a record would pass
+  and apply to a state no read could build.
+
 `CatalogIntention.verify` rejects a record whose:
 
-- late-bound id is referenced before (or without) its defining create,
-  or defined twice, or whose create names a concrete id
-  (`ProtoCodec.IdBinding`);
-- action references a namespace, table or view that another of its actions
-  drops (`CatalogIntention.selfConsistent`, Bug 14): every action verifies
-  against the state before the transaction, so such a record would pass
-  and apply to a state no read could build;
 - action fails its own `verify()`, checked against the state before the
   transaction, not after the record's earlier actions (every `verify()` is
   stable, S2: one that fails where its record lands fails on every later
@@ -1056,8 +1058,8 @@ by its id (`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay").
 
 | Action                   | Precondition                                              |
 |--------------------------|-----------------------------------------------------------|
-| CreateNamespace          | not the root (id 0); the name binds in the parent (below) |
-| DropNamespace            | not the root (id 0); namespace version matches            |
+| CreateNamespace          | the name binds in the parent (below)                      |
+| DropNamespace            | namespace version matches; a drop of the root (id 0) fails the read |
 | SetNamespaceProperty     | namespace version matches; skipped for a late-bound namespace (with -1) |
 | RemoveNamespaceProperty  | namespace version matches; skipped for a late-bound namespace (with -1) |
 | CreateTable              | the name binds in the namespace (below)                   |
