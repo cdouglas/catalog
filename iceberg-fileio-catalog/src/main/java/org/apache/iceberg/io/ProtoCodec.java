@@ -516,6 +516,8 @@ public class ProtoCodec {
       Map<Integer, byte[]> inlineTables = memo != null ? new HashMap<>() : null;
       // A view names its namespace, whose row may come after it: added once all are read
       List<byte[]> views = new ArrayList<>();
+      // The rows as they come, checked against those before them; discarded once read
+      CheckpointRows rows = new CheckpointRows();
       while (in.available() > 0) {
         int tag = readVarint(in);
         int fieldNumber = tag >>> 3;
@@ -535,13 +537,16 @@ public class ProtoCodec {
             sawMinReaderVersion = true;
             break;
           case CHECKPOINT_NEXT_NAMESPACE_ID:
-            builder.setNextNamespaceId(readVarint(in));
+            rows.nextNamespaceId = readVarint(in);
+            builder.setNextNamespaceId(rows.nextNamespaceId);
             break;
           case CHECKPOINT_NEXT_TABLE_ID:
-            builder.setNextTableId(readVarint(in));
+            rows.nextTableId = readVarint(in);
+            builder.setNextTableId(rows.nextTableId);
             break;
           case CHECKPOINT_NEXT_VIEW_ID:
-            builder.setNextViewId(readVarint(in));
+            rows.nextViewId = readVarint(in);
+            builder.setNextViewId(rows.nextViewId);
             break;
           case CHECKPOINT_CONFLICT_ENCODING: {
             ConflictEncodings.Config config = decodeConflictEncoding(readLengthDelimitedBytes(in));
@@ -556,17 +561,17 @@ public class ProtoCodec {
             break;
           }
           case CHECKPOINT_NAMESPACES:
-            decodeNamespace(readLengthDelimitedBytes(in), builder);
+            decodeNamespace(readLengthDelimitedBytes(in), builder, rows);
             break;
           case CHECKPOINT_TABLES:
-            decodeTable(readLengthDelimitedBytes(in), builder, conflictStates);
+            decodeTable(readLengthDelimitedBytes(in), builder, conflictStates, rows);
             break;
           case CHECKPOINT_NAMESPACE_PROPERTIES:
-            decodeNamespaceProperty(readLengthDelimitedBytes(in), builder);
+            decodeNamespaceProperty(readLengthDelimitedBytes(in), builder, rows);
             break;
           case CHECKPOINT_INLINE_TABLES:
             byte[] inlineTable = readLengthDelimitedBytes(in);
-            int inlineId = decodeInlineTable(inlineTable, builder, conflictStates);
+            int inlineId = decodeInlineTable(inlineTable, builder, conflictStates, rows);
             if (inlineTables != null) {
               inlineTables.put(inlineId, inlineTable);
             }
@@ -585,8 +590,9 @@ public class ProtoCodec {
       EncodingState.Codec stateCodec = builder.conflictEncoding().stateCodec();
       conflictStates.forEach((id, bytes) -> builder.setConflictState(id, stateCodec.decode(bytes)));
       for (byte[] view : views) {
-        decodeView(view, builder);
+        decodeView(view, builder, rows);
       }
+      rows.checkCounters();
       // Rebuild lookups after all entries are loaded (handles out-of-order decoding)
       builder.rebuildLookups();
       if (inlineTables != null) {
@@ -594,6 +600,105 @@ public class ProtoCodec {
       }
     } catch (IOException e) {
       throw new UncheckedIOException(e);
+    }
+  }
+
+  /**
+   * What a checkpoint's read keeps of its rows to check each, as it comes, against those before it:
+   * that they are what a compactor writes ({@link #encodeCheckpointState}). Each kind's rows come
+   * by ascending id, the root's namespace row first, so no id comes twice; a namespace comes after
+   * its parent, whose id is lower, so no parent chain is a cycle; a table's, a view's and a
+   * property's namespace comes before it; a namespace's name is its parent's once, a table's or a
+   * view's its namespace's once, of either kind; properties come by namespace, then key; and each
+   * id counter is past every id of its kind. No writer writes another checkpoint, and a reader
+   * that made something of one (a name finding one of two tables, a row overwriting another of
+   * its id) could part from one that made another (Bug 156 (malformed checkpoint accepted)). The
+   * checks read only these few fields and the builder's maps as rows are added: no second walk.
+   */
+  private static final class CheckpointRows {
+    private int lastNamespace = -1;
+    private int lastTable = 0;
+    private int lastInlineTable = 0;
+    private int lastView = 0;
+    private int lastPropertyNamespace = -1;
+    private String lastPropertyKey = null;
+    // Each namespace's children's names, as "<parent id>/<name>"
+    private final Set<String> namespaceNames = new HashSet<>();
+    // The counters as read; absent, the builder's start
+    int nextNamespaceId = 1;
+    int nextTableId = 1;
+    int nextViewId = 1;
+
+    void namespace(
+        CatalogState.Builder builder, int id, int parentId, String name, int version,
+        int removals) {
+      if (lastNamespace < 0) {
+        check(id == CatalogState.ROOT_ID && parentId == CatalogState.ROOT_ID && name.isEmpty(),
+            "its first namespace row is " + id + " under " + parentId + ", not the root's");
+      } else {
+        check(id > lastNamespace, "namespace " + id + " after " + lastNamespace);
+        check(parentId < id && builder.namespaceEntry(parentId) != null,
+            "namespace " + id + " under " + parentId + ", which does not come before it");
+        check(namespaceNames.add(parentId + "/" + name),
+            "two namespaces named " + name + " under " + parentId);
+      }
+      check(version >= 0 && removals >= 0,
+          "namespace " + id + " at version " + version + " with removals " + removals);
+      lastNamespace = id;
+    }
+
+    void table(
+        CatalogState.Builder builder, boolean inline, int id, int nsId, String name, int version) {
+      int last = inline ? lastInlineTable : lastTable;
+      check(id > last, (inline ? "inline table " : "table ") + id + " after " + last);
+      check(builder.tableEntry(id) == null, "table " + id + " both pointer and inline");
+      check(builder.namespaceEntry(nsId) != null,
+          "table " + id + " in namespace " + nsId + ", which does not come before it");
+      check(!builder.tableNameTaken(nsId, name),
+          "two tables named " + name + " in namespace " + nsId);
+      check(version >= 0, "table " + id + " at version " + version);
+      if (inline) {
+        lastInlineTable = id;
+      } else {
+        lastTable = id;
+      }
+    }
+
+    void view(CatalogState.Builder builder, int id, int nsId, String name, int version) {
+      check(id > lastView, "view " + id + " after " + lastView);
+      check(builder.namespaceEntry(nsId) != null,
+          "view " + id + " in namespace " + nsId + ", which the checkpoint lacks");
+      check(!builder.viewNameTaken(nsId, name) && !builder.tableNameTaken(nsId, name),
+          "view " + id + " named " + name + ", which namespace " + nsId + " holds already");
+      check(version >= 0, "view " + id + " at version " + version);
+      lastView = id;
+    }
+
+    void property(CatalogState.Builder builder, int nsId, String key) {
+      check(nsId > lastPropertyNamespace
+              || lastPropertyKey != null && nsId == lastPropertyNamespace
+                  && key.compareTo(lastPropertyKey) > 0,
+          "property " + key + " of namespace " + nsId + " after " + lastPropertyKey + " of "
+              + lastPropertyNamespace);
+      check(builder.namespaceEntry(nsId) != null,
+          "property " + key + " of namespace " + nsId + ", which does not come before it");
+      lastPropertyNamespace = nsId;
+      lastPropertyKey = key;
+    }
+
+    void checkCounters() {
+      check(lastNamespace >= 0, "no root namespace row");
+      check(nextNamespaceId > lastNamespace && nextTableId > Math.max(lastTable, lastInlineTable)
+              && nextViewId > lastView,
+          "next ids " + nextNamespaceId + ", " + nextTableId + ", " + nextViewId
+              + " not past namespace " + lastNamespace + ", table "
+              + Math.max(lastTable, lastInlineTable) + ", view " + lastView);
+    }
+
+    private static void check(boolean wellFormed, String problem) {
+      if (!wellFormed) {
+        throw new UndefinedValueException("checkpoint: " + problem + ", which no writer writes");
+      }
     }
   }
 
@@ -610,7 +715,8 @@ public class ProtoCodec {
     return out.toByteArray();
   }
 
-  private static void decodeNamespace(byte[] bytes, CatalogState.Builder builder) throws IOException {
+  private static void decodeNamespace(
+      byte[] bytes, CatalogState.Builder builder, CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int id = 0, version = 0, parentId = 0, removals = 0;
     String name = "";
@@ -638,6 +744,7 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
+    rows.namespace(builder, id, parentId, name, version, removals);
     builder.addNamespace(id, parentId, name, version, removals);
   }
 
@@ -656,8 +763,8 @@ public class ProtoCodec {
   }
 
   private static void decodeTable(
-      byte[] bytes, CatalogState.Builder builder, Map<Integer, byte[]> conflictStates)
-      throws IOException {
+      byte[] bytes, CatalogState.Builder builder, Map<Integer, byte[]> conflictStates,
+      CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int id = 0, version = 0, nsId = 0;
     String name = "", metadataLocation = "";
@@ -689,6 +796,7 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
+    rows.table(builder, false, id, nsId, name, version);
     builder.addTable(id, nsId, name, version, metadataLocation);
     if (conflictState != null) {
       conflictStates.put(id, conflictState);
@@ -759,7 +867,8 @@ public class ProtoCodec {
     }
   }
 
-  private static void decodeView(byte[] bytes, CatalogState.Builder builder) throws IOException {
+  private static void decodeView(
+      byte[] bytes, CatalogState.Builder builder, CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int id = 0, version = 0, nsId = 0;
     String name = "";
@@ -797,6 +906,7 @@ public class ProtoCodec {
       }
     }
     CatalogState.ViewMetadataRef metadata = viewMetadata(inline, location, codec, "View " + id);
+    rows.view(builder, id, nsId, name, version);
     builder.addView(id, nsId, name, version, metadata);
   }
 
@@ -808,7 +918,8 @@ public class ProtoCodec {
     return out.toByteArray();
   }
 
-  private static void decodeNamespaceProperty(byte[] bytes, CatalogState.Builder builder) throws IOException {
+  private static void decodeNamespaceProperty(
+      byte[] bytes, CatalogState.Builder builder, CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int nsId = 0;
     String key = "", value = "";
@@ -830,6 +941,7 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
+    rows.property(builder, nsId, key);
     builder.setNamespaceProperty(nsId, key, value);
   }
 
@@ -1000,8 +1112,8 @@ public class ProtoCodec {
 
   /** Decodes an inline table into {@code builder}, and returns its id. */
   private static int decodeInlineTable(
-      byte[] bytes, CatalogState.Builder builder, Map<Integer, byte[]> conflictStates)
-      throws IOException {
+      byte[] bytes, CatalogState.Builder builder, Map<Integer, byte[]> conflictStates,
+      CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     int id = 0, version = 0, nsId = 0, nextOrdinal = 0;
     String name = "", manifestPrefix = "";
@@ -1067,6 +1179,7 @@ public class ProtoCodec {
         poolOrdinals.size() == poolEntryBytes.size(),
         "Inline table %s has %s pooled manifests and %s ordinals", id, poolEntryBytes.size(),
         poolOrdinals.size());
+    rows.table(builder, true, id, nsId, name, version);
     builder.addInlineTable(id, nsId, name, version, metadata, metadataCodec, manifestPrefix);
     if (conflictState != null) {
       conflictStates.put(id, conflictState);

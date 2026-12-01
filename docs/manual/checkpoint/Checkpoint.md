@@ -18,7 +18,7 @@ same bytes. A read starts from it and replays the records after it.
 | Written by | a compaction: [`CatalogStateMachine#encodeCheckpoint`][CatalogStateMachine], [`ProtoCodec#encodeCheckpointState`][ProtoCodec] |
 | Read by | every read that starts from the checkpoint: [`ProtoCodec#decodeCheckpointState`][ProtoCodec] |
 | Holds | the reader version it needs; the next namespace, table and view ids; the conflict encoding and the snapshot paging, once a record has set them; every [namespace](Namespace.md) and its properties, [pointer table](Table.md), [inline table](InlineTable.md) and [view](View.md) |
-| Fails the read | `min_reader_version` absent, or above this build's (2); a conflict encoding or bucket hash the reader does not know, or a configuration that is not its encoding's; paging with a block of 0; an entity that fails its own read; a namespace, table or view whose namespace it lacks |
+| Fails the read | `min_reader_version` absent, or above this build's (2); a conflict encoding or bucket hash the reader does not know, or a configuration that is not its encoding's; paging with a block of 0; rows that are not as the encoder writes them (each kind by ascending id, the root's namespace row first, a row after its namespace, each name once); an id counter not past every id of its kind; an entity that fails its own read |
 
 ### Fields
 
@@ -32,7 +32,7 @@ same bytes. A read starts from it and replays the records after it.
 |   7 | `next_view_id`         | int32                      | Absent until the catalog's first view (then past 1); absent reads as 1.                                                                                                                                                                                                                                                                                                                      |
 |   5 | `conflict_encoding`    | ConflictEncoding           | The catalog's conflict encoding (ConflictEncoding): how replay decides whether a table update conflicts with what landed since its writer read the table, and how it buckets refs and partitions. Absent until a record sets one (SetConflictEncoding), and then replay judges by the Lamport clock, "lamport". A reader that does not know the encoding or its hash refuses the checkpoint. |
 |   6 | `snapshot_paging`      | SnapshotPaging             | How the catalog pages its inline tables' old snapshots (docs/SNAPSHOT_PAGING.md): absent until a record sets it (SetSnapshotPaging), and then no snapshot is paged.                                                                                                                                                                                                                          |
-|  10 | `namespaces`           | repeated Namespace         | Catalog contents, each in order of its key (id; namespace id and then key for properties), so that a checkpoint is a function of the state (I11)                                                                                                                                                                                                                                             |
+|  10 | `namespaces`           | repeated Namespace         | Catalog contents, each in order of its key (id; namespace id and then key for properties), so that a checkpoint is a function of the state (I11). A reader fails one whose rows are not so, whose namespace rows do not start with the root's, whose rows come before their namespaces' (a namespace's parent has a lower id), or that holds a name twice where names are unique.            |
 |  11 | `tables`               | repeated Table             |                                                                                                                                                                                                                                                                                                                                                                                              |
 |  12 | `namespace_properties` | repeated NamespaceProperty |                                                                                                                                                                                                                                                                                                                                                                                              |
 |  13 | `inline_tables`        | repeated InlineTable       | Inline table metadata (tables with metadata stored in the catalog)                                                                                                                                                                                                                                                                                                                           |
@@ -53,8 +53,8 @@ ProtoCodec writes `min_reader_version` first, so a reader refuses a checkpoint i
 before decoding the rest; then the id counters (`next_view_id` only past 1), the encoding and the
 paging once a record has set them, and the entities: namespaces, pointer tables, namespace
 properties, inline tables, views, each by id (properties by namespace id, then key). A reader
-takes them in any order: a table's `conflict_state` waits for the encoding, which decodes it, and
-a view for every namespace.
+checks each row against those before it as it comes, and fails a checkpoint whose rows are not
+so; a table's `conflict_state` waits for the encoding, which decodes it.
 
 ### Example
 

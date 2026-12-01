@@ -10318,4 +10318,138 @@ public class TestCatalogRegressions {
     }
   }
 
+  /**
+   * Bug 156 (malformed checkpoint accepted): a checkpoint's rows are what a compactor wrote, each
+   * kind by id, a namespace after its parent, every name once in its namespace. Reading one, the
+   * codec checked only that a table's namespace existed: two tables (or a table and a view) of
+   * one name decoded, the name finding one of them; rows of one id overwrote each other; a
+   * property of a namespace that was not there was kept; a missing root row left the builder's;
+   * an id past its counter moved the counter; and a namespace parent cycle recursed until the
+   * stack overflowed. No writer writes any of these, and a reader that made something of one
+   * could part from one that made another. The read now fails on each, checked as the rows come,
+   * with no second walk of them. Found writing the manual's checkpoint pages.
+   */
+  @Nested
+  class ACheckpointNoWriterWrites {
+    // db (namespace 1) at version 2, zz (2) with property k; tables t (1) and u (2) and view v (1)
+    // in db
+    private final byte[] state = ProtoCodec.encodeCheckpointState(
+        CatalogTestSupport.decodeFullFile(TestProtoActions.catalog()
+            .ns(1, 0, "db", 2).ns(2, 0, "zz", 1)
+            .tbl(1, 1, "t", 1, "s3://b/t/m.json").tbl(2, 1, "u", 1, "s3://b/u/m.json")
+            .prop(2, "k", "v")
+            .view(1, 1, "v", 1, TestViewActions.pointer("s3://b/views/m.json"))
+            .build()));
+
+    private byte[] patched(byte[] bytes, byte[] from, byte[] to) {
+      int at = -1;
+      for (int i = 0; i + from.length <= bytes.length; i++) {
+        if (Arrays.equals(bytes, i, i + from.length, from, 0, from.length)) {
+          assertThat(at).as("one place holds the bytes").isEqualTo(-1);
+          at = i;
+        }
+      }
+      assertThat(at).as("the bytes are there").isNotEqualTo(-1);
+      byte[] out = new byte[bytes.length - from.length + to.length];
+      System.arraycopy(bytes, 0, out, 0, at);
+      System.arraycopy(to, 0, out, at, to.length);
+      System.arraycopy(bytes, at + from.length, out, at + to.length, bytes.length - at - from.length);
+      return out;
+    }
+
+    private CatalogState decode(byte[] bytes) {
+      CatalogState.Builder builder = CatalogState.builder();
+      ProtoCodec.decodeCheckpointState(bytes, builder);
+      return builder.build();
+    }
+
+    private void malformed(byte[] bytes) {
+      assertThatThrownBy(() -> decode(bytes))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+    }
+
+    private static byte[] bytes(int... values) {
+      byte[] out = new byte[values.length];
+      for (int i = 0; i < values.length; i++) {
+        out[i] = (byte) values[i];
+      }
+      return out;
+    }
+
+    @Test
+    void asWritten() {
+      CatalogState decoded = decode(state);
+      assertThat(decoded.tableById()).containsOnlyKeys(1, 2);
+      assertThat(ProtoCodec.encodeCheckpointState(decoded)).isEqualTo(state);
+    }
+
+    @Test
+    void twoTablesOfOneName() {
+      // u's name (field 4) made t
+      malformed(patched(state, bytes(0x22, 0x01, 'u'), bytes(0x22, 0x01, 't')));
+    }
+
+    @Test
+    void aTableAndAViewOfOneName() {
+      malformed(patched(state, bytes(0x22, 0x01, 'v'), bytes(0x22, 0x01, 't')));
+    }
+
+    @Test
+    void twoNamespacesOfOneId() {
+      malformed(patched(state, bytes(0x08, 0x02, 0x10, 0x01, 0x18, 0x00, 0x22, 0x02, 'z', 'z'),
+          bytes(0x08, 0x01, 0x10, 0x01, 0x18, 0x00, 0x22, 0x02, 'z', 'z')));
+    }
+
+    @Test
+    void twoNamespacesOfOneNameUnderOneParent() {
+      malformed(patched(state, bytes(0x22, 0x02, 'z', 'z'), bytes(0x22, 0x02, 'd', 'b')));
+    }
+
+    @Test
+    void aPropertyOfANamespaceThatIsNotThere() {
+      malformed(patched(state, bytes(0x08, 0x02, 0x12, 0x01, 'k'), bytes(0x08, 0x03, 0x12, 0x01, 'k')));
+    }
+
+    @Test
+    void aNamespaceBeforeItsParent() {
+      // db's parent made zz, which comes after it
+      malformed(patched(state, bytes(0x08, 0x01, 0x10, 0x02, 0x18, 0x00, 0x22, 0x02, 'd', 'b'),
+          bytes(0x08, 0x01, 0x10, 0x02, 0x18, 0x02, 0x22, 0x02, 'd', 'b')));
+    }
+
+    @Test
+    void aNamespaceParentCycle() {
+      byte[] cycle = patched(state, bytes(0x08, 0x01, 0x10, 0x02, 0x18, 0x00, 0x22, 0x02, 'd', 'b'),
+          bytes(0x08, 0x01, 0x10, 0x02, 0x18, 0x02, 0x22, 0x02, 'd', 'b'));
+      malformed(patched(cycle, bytes(0x08, 0x02, 0x10, 0x01, 0x18, 0x00, 0x22, 0x02, 'z', 'z'),
+          bytes(0x08, 0x02, 0x10, 0x01, 0x18, 0x01, 0x22, 0x02, 'z', 'z')));
+    }
+
+    @Test
+    void noRootRow() {
+      // the root's row: id 0, version 0, parent 0, an empty name
+      malformed(patched(state, bytes(0x52, 0x08, 0x08, 0x00, 0x10, 0x00, 0x18, 0x00, 0x22, 0x00),
+          new byte[0]));
+    }
+
+    @Test
+    void anIdPastItsCounter() {
+      // next_table_id 3 made 2, below table u's id
+      malformed(patched(state, bytes(0x10, 0x03, 0x18, 0x03), bytes(0x10, 0x03, 0x18, 0x02)));
+    }
+
+    @Test
+    void aTableBothPointerAndInline() {
+      byte[] both = ProtoCodec.encodeCheckpointState(
+          CatalogTestSupport.decodeFullFile(TestProtoActions.catalog()
+              .ns(1, 0, "db", 2)
+              .tbl(1, 1, "t", 1, "s3://b/t/m.json")
+              .inlineTbl(2, 1, "i", 3, CatalogTestSupport.newInlineTable("s3://b/db/i"),
+                  CatalogTestSupport.inlineTableCodec(), "s3://b/db/i/metadata/")
+              .build()));
+      // the inline table's id made 1
+      malformed(patched(both, bytes(0x08, 0x02, 0x10, 0x03, 0x18, 0x01, 0x22, 0x01, 'i'),
+          bytes(0x08, 0x01, 0x10, 0x03, 0x18, 0x01, 0x22, 0x01, 'i')));
+    }
+  }
 }

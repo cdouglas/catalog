@@ -18,7 +18,7 @@ of old snapshots sealed into a page ([Sealed blocks](SealedBlocks.md)). A pointe
 | In | `Checkpoint.inline_tables`, by id |
 | Changed by | [CreateTableInline](../records/CreateTableInline.md) (adds it at version 1); [UpdateTableInline](../records/UpdateTableInline.md) (its metadata, pool, lists and sealed blocks; a full update of a pointer table makes this row); [RenameTable](../records/RenameTable.md); [DropTable](../records/DropTable.md) (removes it); [UpdateTableLocation](../records/UpdateTableLocation.md) (makes it a pointer table's row) |
 | Read by | every record on the table, by its version or by its encoding's [stamps](../conflict/stamps.md); a load, which builds Iceberg's `TableMetadata` from it |
-| Fails the read | `metadata_codec` absent, or a codec the reader does not know; a different number of `manifest_pool` entries and `pool_ordinals`; a list naming an ordinal the pool lacks; a list change whose base is past the lists before it, whose `added` is not pairs, or that is no change of its base's list; a sealed block that fails its read ([Sealed blocks](SealedBlocks.md)); a table whose namespace the checkpoint lacks |
+| Fails the read | `metadata_codec` absent, or a codec the reader does not know; a different number of `manifest_pool` entries and `pool_ordinals`; a list naming an ordinal the pool lacks; a list change whose base is past the lists before it, whose `added` is not pairs, or that is no change of its base's list; a sealed block that fails its read ([Sealed blocks](SealedBlocks.md)); rows not by ascending id; an id also a pointer table's, or not below `next_table_id`; a namespace that does not come before it; a name its namespace holds already; a negative version |
 
 ### Fields
 

@@ -111,7 +111,11 @@ message Checkpoint {
   SnapshotPaging snapshot_paging = 6;
 
   // Catalog contents, each in order of its key (id; namespace id and then key
-  // for properties), so that a checkpoint is a function of the state (I11)
+  // for properties), so that a checkpoint is a function of the state (I11).
+  // A reader fails one whose rows are not so, whose namespace rows do not
+  // start with the root's, whose rows come before their namespaces' (a
+  // namespace's parent has a lower id), or that holds a name twice where
+  // names are unique.
   repeated Namespace namespaces = 10;
   repeated Table tables = 11;
   repeated NamespaceProperty namespace_properties = 12;

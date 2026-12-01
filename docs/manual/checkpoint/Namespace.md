@@ -16,7 +16,7 @@ removals, and those that change it or drop it read its version.
 | In | `Checkpoint.namespaces`, by id; `Checkpoint.namespace_properties`, by namespace id, then key |
 | Changed by | its version: a create in it (a child [namespace](../records/CreateNamespace.md), a [table](../records/CreateTable.md), an [inline table](../records/CreateTableInline.md), a [view](../records/CreateView.md)), a rename into or out of it, a drop in it, and a change to its properties; its removals: a drop in it, and a rename out of a name in it |
 | Read by | a create's or a rename's binding of a name in it (its removals, or its version: [CreateNamespace](../records/CreateNamespace.md#two-conditions)); [DropNamespace](../records/DropNamespace.md), [SetNamespaceProperty](../records/SetNamespaceProperty.md), [RemoveNamespaceProperty](../records/RemoveNamespaceProperty.md) (its version) |
-| Fails the read | a namespace whose parent the checkpoint lacks |
+| Fails the read | rows not by ascending id, or not starting with the root's; a namespace whose parent does not come before it; two namespaces of one name under one parent; a negative version or removals; an id not below `next_namespace_id`; a property out of order (namespace id, then key), or of a namespace that does not come before it |
 
 ### Fields
 
@@ -111,9 +111,10 @@ which it sent.
 ### Names
 
 A namespace's full name is its parent's with its own appended. The reader builds every name once
-the rows are read ([`CatalogState#rebuildLookups`][CatalogState]), so a row may come before its
-parent's; a row whose parent is missing fails the read. Tables and views name their namespace by
-id, and a row whose namespace is missing fails the read likewise.
+the rows are read ([`CatalogState#rebuildLookups`][CatalogState]). A namespace's parent was
+created before it, so it has a lower id and its row comes first: a reader fails a row whose parent
+has not come, which also rules out a cycle of parents. Tables, views and properties name their
+namespace by id, and their rows come after the namespaces'.
 
 ### Properties
 

@@ -15,7 +15,7 @@ tables and views share one set of names.
 | In | `Checkpoint.views`, by id |
 | Changed by | [CreateView](../records/CreateView.md) (adds it at version 1); [UpdateView](../records/UpdateView.md) (its metadata, whole); [RenameView](../records/RenameView.md); [DropView](../records/DropView.md) (removes it) |
 | Read by | [UpdateView](../records/UpdateView.md), [RenameView](../records/RenameView.md), [DropView](../records/DropView.md), by its version; a binding of a name in its namespace, of either kind, by its name |
-| Fails the read | neither `inline_metadata` nor `metadata_location`; inline metadata without its codec, or in another codec than `CODEC_JSON_GZIP`; a view whose namespace the checkpoint lacks |
+| Fails the read | neither `inline_metadata` nor `metadata_location`; inline metadata without its codec, or in another codec than `CODEC_JSON_GZIP`; rows not by ascending id; an id not below `next_view_id`; a namespace the checkpoint lacks; a name a table or a view of its namespace holds already; a negative version |
 
 ### Fields
 

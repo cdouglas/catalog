@@ -15,7 +15,7 @@ instead; no table is both.
 | In | `Checkpoint.tables`, by id |
 | Changed by | [CreateTable](../records/CreateTable.md) (adds it at version 1); [UpdateTableLocation](../records/UpdateTableLocation.md) (a new metadata file; an inline table that moves to one becomes this row); [RenameTable](../records/RenameTable.md); [DropTable](../records/DropTable.md) (removes it); a full [UpdateTableInline](../records/UpdateTableInline.md) brings it back inline, as an InlineTable row |
 | Read by | every record on the table, by its version or by its encoding's [stamps](../conflict/stamps.md): [UpdateTableLocation](../records/UpdateTableLocation.md), [ReadTable](../records/ReadTable.md), [RenameTable](../records/RenameTable.md), [DropTable](../records/DropTable.md) |
-| Fails the read | a table whose namespace the checkpoint lacks; a `conflict_state` its encoding cannot decode |
+| Fails the read | rows not by ascending id; an id also an inline table's, or not below `next_table_id`; a namespace that does not come before it; a name its namespace holds already; a negative version; a `conflict_state` its encoding cannot decode |
 
 ### Fields
 

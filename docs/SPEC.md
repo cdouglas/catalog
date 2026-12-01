@@ -99,11 +99,19 @@ before views refuses it rather than drop its views; one without a view says
 A checkpoint is a function of the state it holds (I11): the encoder writes
 `namespaces`, `tables`, `inline_tables` and `views` in order of id, and
 `namespace_properties` in order of namespace id and then key; within an inline
-table, `manifest_pool` in order of path and `snapshot_refs` in order of
-snapshot id ([SPEC_ML.md](SPEC_ML.md)). The order of a map in memory depends on
-how it was built (decoded from a checkpoint, or copied from a state and
+table, `manifest_pool` in order of ordinal and `snapshot_refs` in the table's
+snapshot order ([SPEC_ML.md](SPEC_ML.md)). The order of a map in memory depends
+on how it was built (decoded from a checkpoint, or copied from a state and
 changed), so writing in it made two replicas of one state write different
-checkpoints (Bug 80). A decoder accepts any order.
+checkpoints (Bug 80). A reader fails a checkpoint whose rows are not what the
+encoder writes (`ProtoCodec.CheckpointRows`, checked as the rows come, with no
+second walk): each kind by ascending id, the root's namespace row first; a
+namespace after its parent, which has a lower id; a table, a view or a
+property after its namespace; a name once among its parent's namespaces, and
+once among its namespace's tables and views; properties by namespace id, then
+key; no negative version or removals; and each id counter past every id of its
+kind. A table's `conflict_state` waits for the encoding, which may come after
+it.
 
 `conflict_encoding` names how replay decides whether a table update
 conflicts with what landed since its writer read the table ([Conflict
