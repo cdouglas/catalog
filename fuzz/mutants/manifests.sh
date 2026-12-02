@@ -15,6 +15,9 @@
 #   mfnoschema   a commit removing schemas writes none of their manifests first (MD9)
 #   mfpaged      no page is found to hold a manifest's content: a sealed snapshot's manifests have
 #                nothing to serve them (MD6)
+#   mfpageone    a path whose page the catalog's index drops (an expiry removed its snapshots) is
+#                forgotten, though another page it indexed, a later snapshot's, holds it: a retained
+#                snapshot's manifest has neither content nor a file (MD6, MI2)
 #   mfheader     the FileIO regenerates a manifest's header from the table's newest schema, not the
 #                one it was written with (MI3: what it serves and writes out is not the writer's file)
 #   mfretired    the content a commit drops from the pool is not kept: an expiry's cleanup cannot
@@ -47,7 +50,7 @@
 #                read it: no read regenerates it, and it has no file (MI2)
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MANIFEST_CONTENT=${MANIFEST_CONTENT:-true}
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -78,7 +81,10 @@ mutant() { # name main-dir test-dir
       if (base == null) {" "    private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
       if (true) {" ;;
     # no page is indexed as holding a manifest
-    mfpaged) mutate $M/PagedManifests.java "          pageOf.putIfAbsent(manifest.path(), name);" "" ;;
+    mfpaged) mutate $M/PagedManifests.java "          held.add(manifest.path());" "" ;;
+    # a path whose page goes is forgotten, though another page indexed holds it
+    mfpageone) mutate $M/PagedManifests.java "      if (!gone.contains(entry.getKey())) {" \
+      "      if (false) {" ;;
     # headers from the newest schema
     mfheader) mutate $M/InlineMetadataFileIO.java \
       "      Schema schema = schemas.get(held.content.schemaId());" \
