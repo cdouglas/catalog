@@ -77,6 +77,8 @@ iceberg-fileio-catalog/                      the catalog module (Maven), under s
 iceberg-fileio-catalog-runtime/              the jar an engine loads beside Iceberg's runtime: the
                                              catalog and its log, Jackson relocated as the runtime
                                              relocates it; its tests check it links and runs there
+iceberg-fileio-spark-it/                     Spark 4.2 on the runtime jar, in every storage mode,
+                                             against Iceberg's InMemoryCatalog (mvn verify)
 docs/FORMAT.md                               the log format at a glance: where each part is
                                              specified, and what each costs, as measured
 docs/LOG.md                                  the intention log: SPIs, envelope, replay, GC,
@@ -174,8 +176,8 @@ holds it, and `mvn -pl iceberg-fileio-catalog ...` runs a goal in one module
 property tests. `mvn verify` adds the runtime jar's checks
 (`iceberg-fileio-catalog-runtime`: it links and runs on the fork's Spark
 and Flink runtimes, which the fork's `publishToMavenLocal` puts in
-`~/.m2`; see [docs/ENGINE_INTEGRATION.md](docs/ENGINE_INTEGRATION.md))
-and the cloud integration suites (S3, GCS, ADLS); these need credentials
+`~/.m2`), Spark's integration tests (`iceberg-fileio-spark-it`; see
+[docs/ENGINE_INTEGRATION.md](docs/ENGINE_INTEGRATION.md)) and the cloud integration suites (S3, GCS, ADLS); these need credentials
 or emulators (versitygw, fake-gcs-server, Azurite). On Azurite, which has no Data Lake rename, the ADLS catalog
 suites skip; see [docs/INTEGRATION_TESTING.md](docs/INTEGRATION_TESTING.md).
 

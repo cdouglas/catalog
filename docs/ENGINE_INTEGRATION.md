@@ -3,17 +3,17 @@
 The goal: an application on a stock engine, Spark first (Spark 4.2 with the fork's Iceberg
 runtime), uses `FileIOCatalog` as it would any Iceberg catalog: configured by properties, with no
 code of its own, in every storage mode (pointer, inline table metadata, inline manifest lists).
-Integration tests in the build keep it working. Stages 0 and 1 are done; stages 2 and 3 run Spark
-itself.
+Integration tests in the build keep it working. Stages 0, 1 and 2 are done; stage 3 runs Spark as
+an application, across JVMs, on real cloud.
 
 ## Where things stand
 
 The catalog can be loaded by name (`TestLoadableByName`), and the runtime jar
 (`iceberg-fileio-catalog-runtime`) runs it on Iceberg's Spark runtime in a class loader of their
-own, with no Jackson and no other Iceberg modules beside the runtime (`RuntimeCatalogIT`). No
-engine has run it yet. Every other suite, fuzzer and benchmark drives the catalog through Iceberg's
-API in one JVM, on the catalog's own classes. catalog-bench's archetypes model Spark's and Flink's
-commits but not the engines themselves.
+own, with no Jackson and no other Iceberg modules beside the runtime (`RuntimeCatalogIT`). Spark 4.2
+runs it in the build (stage 2, `iceberg-fileio-spark-it`): SQL, the DataFrame API, procedures,
+views and streaming, in every storage mode, reading as Iceberg's `InMemoryCatalog` does. No engine
+has run it across JVMs or on real cloud yet (stage 3).
 
 The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and the extensions) and
 `iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
@@ -77,15 +77,15 @@ the catalog loaded `GCSFileIO`, whatever the warehouse. A FileIO without atomic 
 property and the FileIOs that qualify, and one without atomic operations is closed and refused,
 naming the property, the class and the interface it lacks.
 
-**E4. Spark's `DROP TABLE ... PURGE` fails on an inline table and leaves its files** (open, stage
-2). Spark purges a table itself unless its catalog is a REST catalog with `rest-catalog-purge` set
+**E4. Spark's `DROP TABLE ... PURGE` failed on an inline table and left its files** (fixed, fileio
+fc8a5de). Spark purges a table itself unless its catalog is a REST catalog with `rest-catalog-purge` set
 (`SparkCatalog` refuses that option for any other catalog). It notes the table's metadata file
 location, drops the table without purge, and then, if that location exists, runs
 `deleteReachableFiles` from it. For an inline table the location is
 `inline://<table>#<id>.<version>`, which exists (its length is known, for metadata tables) but
 cannot be read. The drop has already written the table out to its metadata directory before its
 record (`drop.materialize`, the default), but Spark reads the location it noted, not the file the
-drop wrote. So the statement fails after the drop has landed, and the table's files stay.
+drop wrote. So the statement failed after the drop had landed, and the table's files stayed.
 
 The fix is the catalog's, and Spark is unchanged. A table's FileIO reads the location of a version
 its catalog has dropped as the metadata file the drop wrote, and skips deletes of `inline://`
@@ -94,6 +94,9 @@ it reads that file and deletes everything reachable from it, the file included, 
 deletes. Since the catalog maps the location by the table's id, Spark purges the version the drop
 removed, even if a writer changed the table after Spark loaded it.
 
+Tests: `TestPurgeFromMetadataLocation`, which follows Spark's steps, and stage 2's
+`TableLifecycleIT`, which runs the statement.
+
 Writing the table out only for Spark to delete it is wasteful. An option in the fork's
 `SparkCatalog` that purges through the catalog (`dropTable(ident, true)`, as `rest-catalog-purge`
 does for REST) would skip the write, but the catalog deletes every file from the driver, where
@@ -101,17 +104,19 @@ Spark spreads its deletes. That option is an optimization for later, not the fix
 writes nothing (`drop.materialize` off, or `drop.force` after a failed write) leaves nothing to
 purge from: the statement fails, and says why.
 
-**E5. Spark actions that read a table from its metadata file location** (open, stage 2).
-`RewriteTablePathSparkAction` (`rewrite_table_path`) opens the table's current metadata file by its
-location (`newStaticTable(endVersionName, io)`), so it fails on any inline table, inline table
-metadata included, not only on the inline manifest lists errata D4 names. D4 should say so.
-`ExpireSnapshotsSparkAction` and `DeleteReachableFiles` from a table build their static table from
-`TableMetadata`, not from a file. On the inline-manifests branch, though, D35 found that expired
-manifests are missing from what the executors' FileIO serves; on main, manifests are files. To
-confirm under Spark.
+**E5. `rewrite_table_path` reads the table from its metadata file** (confirmed, unsupported:
+errata D4). `RewriteTablePathSparkAction` opens the table's current metadata file by its location
+(`newStaticTable(endVersionName, io)`). On an inline table, inline table metadata as well as inline
+lists, Iceberg's codec check refuses the name (`inline://<table>#<id>.<version> is not a valid
+metadata file`) before the action writes anything; a pointer table's paths rewrite as the
+reference's do (`RewriteTablePathIT`). The message names the location but not why no file is
+there. A clearer one would need an inline location that reads as a metadata file's name, so that
+the FileIO's own refusal ("stored in the catalog, not in a file") is the one Spark meets; that would
+change the synthetic location every inline table's metadata log records, so it is left as is. The
+other actions build their static tables from `TableMetadata`, not from a file (but see E6).
 
 **E6. Spark's `expire_snapshots` failed on an inline-list table and left the expired files**
-(fixed). Spark's expire action keeps the version it expires from, commits the expiry with no
+(fixed, fileio e7bcf2a). Spark's expire action keeps the version it expires from, commits the expiry with no
 cleanup, and then lists that version's files through the metadata tables of a static table over
 it, with the table's FileIO (`newStaticTable(metadata, table.io())`). Iceberg's metadata tables
 that hold their rows in memory (`snapshots`, `history`, `refs`, `metadata_log_entries`,
@@ -128,6 +133,16 @@ metadata files stay in the store. A version the table never held is still no fil
 `TestEarlierVersionsAsStaticTables`, and stage 2's `ProceduresIT`. An inline list's null
 `manifestListLocation()`, which Iceberg allows (an old v1 snapshot has none), reads in Spark's
 `snapshots` table as a null `manifest_list`.
+
+**E7. Spark's purge of an inline table logs an error for each earlier version** (open, cosmetic).
+`DeleteReachableFiles` walks the metadata log of the file it purges from, reading each earlier
+version until one reads (`ReachableFileUtil.findFirstExistentPreviousMetadata`), and logs an
+`ERROR` with a stack trace for each one that does not. The file a drop writes for an inline table
+keeps the table's metadata log, whose entries are `inline://` locations, so a purge logs up to
+`write.metadata.previous-versions-max` (default 100) such errors, then purges every file as it
+should. A pointer table evicted from inline storage does the same while `inline://` entries remain
+in its log. A fix would leave `inline://` entries out of the metadata log of every file the catalog
+writes, which changes the metadata log the differential and rebase oracles compare; not done.
 
 ## Stages
 
@@ -162,40 +177,56 @@ credentials:
 Build the module with `-am` (`mvn verify -pl iceberg-fileio-catalog-runtime -am`). Without it, Maven
 takes the catalog's modules from `~/.m2`, which may be older than the checkout.
 
-**Stage 2: Spark integration tests in the build.** A module `iceberg-fileio-spark-it`, run by
-failsafe in every `mvn verify`, Docker-free: Spark 4.2 `local[2]` in the test JVM, on the fork's
-`iceberg-spark-runtime-4.2` and the stage 1 jar (the packaging users get, not the module's
-classes). The catalog is configured only by properties (`spark.sql.catalog.<name>.catalog-impl`,
-...), over `NamedInMemoryAtomicFileIO`.
+**Stage 2: Spark integration tests in the build (E4, E5, E6, E7). Done.** The module
+`iceberg-fileio-spark-it` runs Spark 4.2 `local[2]` in the test JVM, on the fork's
+`iceberg-spark-runtime-4.2` and the stage 1 jar, which goes on the class path by its file, as an
+application adds it (not the module's classes). Failsafe runs it in every `mvn verify`, with no
+Docker and no credentials, in about three minutes; `-DskipITs` skips it, and
+`-DskipSparkIT` leaves the module out of the reactor (the `spark-it` profile), as the fuzz image's
+offline builds do, whose repository holds no Spark. Build it with `-am`, as the runtime module.
 
-Each scenario runs on the catalog in pointer mode, inline table metadata and inline manifest lists
-(paged at block 4, window 8, so sealing happens), and on a reference: Iceberg's `InMemoryCatalog`,
-loaded the same way. The catalogs must read the same: query results, and the metadata tables
-(history, snapshots, refs, files, manifests, entries, partitions), with locations and ids
-normalized as `TableViews.logical` does. Scenarios, in SQL and the DataFrame API:
+One session holds every catalog, each configured only by properties
+(`spark.sql.catalog.<name>.catalog-impl`, ...), with Kryo as the serializer: FileIOCatalog in
+pointer mode, inline table metadata and inline manifest lists (compacting every few commits, and
+paged at block 4, window 8, so old snapshots are sealed and read back), each over a
+`NamedInMemoryAtomicFileIO` store of its own, and Iceberg's `InMemoryCatalog` as the reference. Each
+FileIOCatalog also has a second name over the same warehouse (`<name>_b`), a second application's
+catalog. A scenario runs on every catalog, and each FileIOCatalog must read as the reference does
+(`Lakes.describe`): query results, every snapshot by time travel, and the metadata tables
+(snapshots, history, refs, files, entries, manifests, partitions, metadata log), with snapshot ids
+as sequence numbers and paths left out. Scenarios, in SQL and the DataFrame API:
 
-- namespaces and DDL: create, CTAS and RTAS (replace transactions), schema and partition evolution,
-  write order, properties, rename, drop, and drop with purge (E4);
-- writes: `INSERT INTO`, static and dynamic `INSERT OVERWRITE`, and `DataFrameWriterV2`'s append
-  and `overwritePartitions`;
-- row-level operations: `MERGE`, `UPDATE` and `DELETE`, copy-on-write and merge-on-read (position
-  deletes on v2, deletion vectors on v3), under both isolation levels;
-- reads: time travel by version, timestamp, branch and tag; incremental reads; and planning on the
-  executors (`read.data-planning-mode=distributed`, so manifests are read from shipped tables);
-- refs and write-audit-publish: branches, tags, `spark.wap.branch`, `cherrypick_snapshot`,
-  `fast_forward`, `publish_changes`;
-- procedures: `expire_snapshots`, `remove_orphan_files`, `rewrite_data_files`,
-  `rewrite_manifests`, `rewrite_position_delete_files`, `rollback_to_snapshot`,
-  `set_current_snapshot`, `register_table`, `add_files`, `create_changelog_view`,
-  `compute_table_stats`, `compute_partition_stats`, and `rewrite_table_path` (E5: expected to
-  fail on inline tables, with a clear error);
-- views: create, replace, alter, drop, show and query them (`SparkCatalog` enables views only
-  for a `ViewCatalog`);
-- streaming: a Structured Streaming sink and a micro-batch source over a few batches;
-- two applications: two catalog names over one warehouse in one session, writers on threads, where
-  conflicts surface as Iceberg's exceptions and the end state is a serial one.
+- `TableLifecycleIT`: namespaces, `CREATE TABLE`, `INSERT INTO`, static and dynamic `INSERT
+  OVERWRITE`, `DataFrameWriterV2`'s append and `overwritePartitions`, schema and partition
+  evolution, write order, properties, CTAS, RTAS, rename; `DROP TABLE ... PURGE`, after which the
+  store holds nothing of the table (E4); a drop that keeps the files, and `register_table` from the
+  metadata file it leaves.
+- `RowLevelIT`: `MERGE`, `UPDATE` and `DELETE`, twice over, copy-on-write and merge-on-read
+  (position deletes on v2, deletion vectors on v3), under both isolation levels.
+- `ReadsIT`: time travel by snapshot id, timestamp, branch and tag, to sealed snapshots included;
+  incremental appends; planning on the executors (`read.data-planning-mode=distributed`, tables
+  shipped by Kryo); a second catalog seeing every commit.
+- `RefsIT`: branches and tags with retention, `spark.wap.branch`, `spark.wap.id`, `fast_forward`,
+  `publish_changes`, `cherrypick_snapshot`, `rollback_to_snapshot`, `set_current_snapshot`.
+- `ProceduresIT`: `rewrite_position_delete_files`, `rewrite_data_files`, `rewrite_manifests`,
+  `expire_snapshots` (E6: an expiry deletes one list file per expired snapshot that has one, none
+  for inline lists, and the rest as the reference), `compute_table_stats`,
+  `compute_partition_stats`, `create_changelog_view`.
+- `OrphanFilesIT`: `remove_orphan_files` listing through the table's FileIO deletes exactly the
+  orphans (FileIOCatalog only: `InMemoryFileIO` cannot list).
+- `RewriteTablePathIT`: a pointer table's paths rewrite as the reference's; an inline table's fail
+  before anything is written (E5).
+- `ViewsIT`: views created, replaced, altered, renamed, dropped, shown and queried, over a view
+  too, with their versions and properties.
+- `StreamingIT`: a file source streamed into a table, and the table read as a micro-batch stream
+  into another, each run three times from its checkpoint.
+- `TwoApplicationsIT`: writers on threads through both of a FileIOCatalog's names: every append
+  lands; updates of one row race, a loser surfaces Iceberg's `ValidationException`, and the table
+  ends as a serial run of the updates that succeeded, alike through both catalogs once each
+  refreshes its cached table (`cache-enabled`, as for any Iceberg catalog).
 
-E4's fix, in the catalog, comes with its failing test here.
+Not covered: `add_files` and `migrate`/`snapshot`, which read source files from a Hadoop file
+system the in-memory store cannot share (stage 3, on real cloud).
 
 **Stage 3: the smoke test, as an application.** A script beside `cloud-runs/run.sh`: a Spark 4.2
 distribution, `spark-sql` and `spark-submit` with `--jars` (the fork's runtime, a cloud bundle, the

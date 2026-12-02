@@ -92,17 +92,22 @@ checking a read branch's snapshot (`AssertRefSnapshotId`) rather than its rows.
 
 ## Deferred Functionality
 
-### D4. `RewriteTablePathUtil` does not handle inline-ML tables
+### D4. Rewriting table paths does not handle inline tables
 
-The path-rewrite migration utility writes a new manifest list file for
-each snapshot, and an inline-ML snapshot has none to rewrite. Rewriting
-the paths of an inline-ML table is unsupported: evict it to pointer mode
-first (a commit through a catalog with `fileio.catalog.inline=false`
-does), which writes its manifest lists to files. The fork's
-`RewriteTablePathUtil` fails fast with `IllegalStateException`
-(`checkSnapshotIsNotInline`, fork 904c23865) on a snapshot without a
-manifest list location, in both `replacePaths` and
-`rewriteManifestList`.
+Spark's `rewrite_table_path` (`RewriteTablePathSparkAction`) opens the
+table's current metadata file by its location, and an inline table's,
+`inline://<table>#<id>.<version>`, names none: Iceberg's codec check on
+the name refuses it (`... is not a valid metadata file`) before the
+action writes anything (docs/ENGINE_INTEGRATION.md E5,
+`RewriteTablePathIT`). Past that, the path-rewrite utility writes a new
+manifest list file for each snapshot, and an inline-ML snapshot has none
+to rewrite: the fork's `RewriteTablePathUtil` fails fast with
+`IllegalStateException` (`checkSnapshotIsNotInline`, fork 904c23865) on a
+snapshot without a manifest list location, in both `replacePaths` and
+`rewriteManifestList`. Rewriting the paths of an inline table is
+unsupported: evict it to pointer mode first (a commit through a catalog
+with `fileio.catalog.inline=false` does), which writes its metadata and
+manifest lists to files.
 
 ### D12. A transaction's other updates conflict on the table's whole version
 
