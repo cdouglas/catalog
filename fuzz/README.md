@@ -11,6 +11,7 @@ jars, and the source as a git bundle mounted at run time, so one image serves an
 ## On the dev box: build and pack
 
     fuzz/image.sh p4c=$HOME/.m2/repository     # or several: p3=<repo> p4c=<repo>
+    BENCH_CORE_REPO=<repo> fuzz/image.sh p40=<a fork publish>   # bench-core from another
 
 Each `<name>=<repo>` bakes in the fork jars (`1.12.0-atomicio-SNAPSHOT`) of that local Maven
 repository as fork build `<name>`, so a run names the build its commit was tested with (the

@@ -201,7 +201,8 @@ holds the catalog and intentlog-core, -fileio and -azure, with Jackson relocated
 runtime relocates it. It holds nothing of Iceberg, its relocated Guava or the cloud SDKs, and
 declares no dependencies. Its integration tests run in `mvn verify`, with no Docker and no
 credentials:
-- `RuntimeJarIT` checks the jar against the fork's Spark and Flink runtimes in `~/.m2`:
+- `RuntimeJarIT` checks the jar against the fork's Spark and Flink runtimes in the local Maven
+  repository (README "Build"):
   - it holds exactly the four modules' classes, and none the runtime also has;
   - it refers to Jackson only as the runtime relocates it;
   - a link check (`LinkCheck`, from the class files, nothing loaded) finds that every class,
@@ -220,7 +221,7 @@ credentials:
     error in every mode; if one passes, the runtime has stopped relocating Jackson.
 
 Build the module with `-am` (`mvn verify -pl iceberg-fileio-catalog-runtime -am`). Without it, Maven
-takes the catalog's modules from `~/.m2`, which may be older than the checkout.
+takes the catalog's modules from the local Maven repository, which may be older than the checkout.
 
 **Stage 2: Spark integration tests in the build (E4, E5, E6, E7). Done.** The module
 `iceberg-fileio-spark-it` runs Spark 4.2 `local[2]` in the test JVM, on the fork's

@@ -8,6 +8,8 @@
 # Each <name>=<repo> bakes in the fork jars (1.12.0-atomicio-SNAPSHOT) of that local Maven
 # repository as fork build <name>; the last, which HEAD must build with, also seeds the base
 # repository, which an online build of this checkout's HEAD fills with every other dependency.
+# catalog-bench's bench-core comes from BENCH_CORE_REPO (default the last repository: a fork
+# publish holds none, so name the repository bench-core was installed to).
 # Env: IMAGE (default ce-fuzz:latest), PACK=0 to skip packing. The pack is
 # fuzz/build/ce-fuzz-<date>.tar: ctx/ (the build context), fileio.bundle (every local branch),
 # run.sh, queue.sh, README.md.
@@ -51,10 +53,11 @@ last=${!#}; lastrepo=${last#*=}; last=${last%%=*}
 cp -r "$CTX/forks/$last/." "$CTX/base/"
 # The contention driver's shared parts come from catalog-bench's bench-core (../catalog-bench), on
 # no public repository: the last repository's go into the base, and stay there.
-[ -d "$lastrepo/org/catalogbench/bench-core" ] \
-  || { echo "image.sh: no catalog-bench bench-core in $lastrepo (mvn -pl bench-core install)" >&2; exit 1; }
-mkdir -p "$CTX/base/org" && cp -r "$lastrepo/org/catalogbench" "$CTX/base/org/"
-echo "bench-core: $(sha256sum "$lastrepo"/org/catalogbench/bench-core/*/bench-core-*[^s].jar | cut -c1-16), from $lastrepo" \
+bcrepo=${BENCH_CORE_REPO:-$lastrepo}
+[ -d "$bcrepo/org/catalogbench/bench-core" ] \
+  || { echo "image.sh: no catalog-bench bench-core in $bcrepo (mvn -pl bench-core install; BENCH_CORE_REPO)" >&2; exit 1; }
+mkdir -p "$CTX/base/org" && cp -r "$bcrepo/org/catalogbench" "$CTX/base/org/"
+echo "bench-core: $(sha256sum "$bcrepo"/org/catalogbench/bench-core/*/bench-core-*[^s].jar | cut -c1-16), from $bcrepo" \
   | tee -a "$CTX/provenance.txt"
 git -C "$ROOT" archive HEAD | tar -x -C "$CTX/seed"
 # as the invoking user, so that rootful Docker leaves no root-owned files behind; with a hard

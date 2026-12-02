@@ -26,7 +26,8 @@
 # reference catalog and a cleanup of what the run wrote. Results: <outdir>/<store>/summary.txt
 # (a store's directory is started afresh).
 #
-# Needs a Spark 4.2 distribution (SPARK_HOME), the fork's runtime and bundles in ~/.m2, and, for
+# Needs a Spark 4.2 distribution (SPARK_HOME), the fork's runtime and bundles in a local Maven
+# repository (FORK_REPO: default the newest fork publish, ~/.m2/fork/LATEST, else ~/.m2), and, for
 # GCS, Google's Hadoop connector (GCS_CONNECTOR). SCENARIOS (smoke.py's, comma-separated) and
 # PHASES (of: scenarios apps sources; default all) narrow a run; KEEP=1 skips the cleanup. Builds the catalog's runtime jar from this
 # checkout first (SKIP_BUILD=1 to use the one in target/). Credentials are read from ~/work/.cloud
@@ -41,7 +42,8 @@ SPARK_HOME=${SPARK_HOME:-$DIST/spark-4.2.0-bin-hadoop3}
 GCS_CONNECTOR=${GCS_CONNECTOR:-$DIST/gcs-connector-3.1.23-shaded.jar}
 CLOUD=${CLOUD:-$HOME/work/.cloud}
 V=1.12.0-atomicio-SNAPSHOT
-M2=$HOME/.m2/repository/org/apache/iceberg
+FORK_REPO=${FORK_REPO:-$(cat "$HOME/.m2/fork/LATEST" 2>/dev/null || echo "$HOME/.m2/repository")}
+M2=$FORK_REPO/org/apache/iceberg
 RUNTIME=$M2/iceberg-spark-runtime-4.2_2.13/$V/iceberg-spark-runtime-4.2_2.13-$V.jar
 CATALOG=$ROOT/iceberg-fileio-catalog-runtime/target/iceberg-fileio-catalog-runtime-$V.jar
 SQLITE=$HOME/.m2/repository/org/xerial/sqlite-jdbc/3.45.3.0/sqlite-jdbc-3.45.3.0.jar

@@ -176,11 +176,21 @@ root. `mvn test -Dtest=TestProtoActions` runs one class in whichever module
 holds it, and `mvn -pl iceberg-fileio-catalog ...` runs a goal in one module
 (add `-am` to build the modules it depends on).
 
+The build resolves the Iceberg fork's jars (`publishToMavenLocal`) and
+catalog-bench's `bench-core` from a local Maven repository. Where several
+checkouts share a machine, each can have its own, in an untracked
+`.mvn/maven.config`: `-Dmaven.repo.local=<its own>` takes its installs,
+and `-Dmaven.repo.local.tail=<fork>,<shared>` (Maven 3.9) reads, without
+writing, a directory the fork was published to
+(`publishToMavenLocal -Dmaven.repo.local=<dir>`, a new one each time) and
+the shared repository. No checkout's install or publish then rewrites a jar
+another's build is reading.
+
 `mvn test` runs unit tests, the in-memory end-to-end suites and the
 property tests. `mvn verify` adds the runtime jar's checks
 (`iceberg-fileio-catalog-runtime`: it links and runs on the fork's Spark
-and Flink runtimes, which the fork's `publishToMavenLocal` puts in
-`~/.m2`), Spark's and Flink's integration tests (`iceberg-fileio-spark-it`,
+and Flink runtimes, which the fork's `publishToMavenLocal` puts in the
+local repository), Spark's and Flink's integration tests (`iceberg-fileio-spark-it`,
 `iceberg-fileio-flink-it`, left out by `-DskipEngineIT`; see
 [docs/ENGINE_INTEGRATION.md](docs/ENGINE_INTEGRATION.md)) and the cloud integration suites (S3, GCS, ADLS); these need credentials
 or emulators (versitygw, fake-gcs-server, Azurite). On Azurite, which has no Data Lake rename, the ADLS catalog
