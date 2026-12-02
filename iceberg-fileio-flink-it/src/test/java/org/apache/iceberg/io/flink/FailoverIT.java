@@ -116,7 +116,9 @@ class FailoverIT {
           .filter(path -> path.getFileName().toString().equals("_metadata"))
           .map(Path::getParent)
           .filter(dir -> dir.getFileName().toString().startsWith("chk-"))
-          .max(Comparator.comparingInt(dir -> Integer.parseInt(dir.getFileName().toString().substring(4))))
+          .max(
+              Comparator.comparingInt(
+                  dir -> Integer.parseInt(dir.getFileName().toString().substring(4))))
           .map(Path::toString)
           .orElseThrow(() -> new AssertionError("no retained checkpoint under " + checkpoints));
     } catch (IOException e) {
@@ -142,7 +144,9 @@ class FailoverIT {
               assertThat(first.getJobStatus().get().isTerminalState())
                   .as("%s: the first job still runs", kind)
                   .isFalse();
-              assertThat(System.currentTimeMillis()).as("%s: two commits", kind).isLessThan(deadline);
+              assertThat(System.currentTimeMillis())
+                  .as("%s: two commits", kind)
+                  .isLessThan(deadline);
               Thread.sleep(100);
             }
             first.cancel().get();
@@ -155,21 +159,26 @@ class FailoverIT {
             assertSealed(kind);
             JobClient second = start(kind, checkpoints, latestCheckpoint(checkpoints));
             second.getJobExecutionResult().get();
+            List<String> rows =
+                query(
+                    env,
+                    "SELECT count(*), count(DISTINCT id), min(id), max(id) FROM %s WHERE id >= 0",
+                    kind.name("failover", "numbers"));
+            List<String> others =
+                query(
+                    env, "SELECT count(*) FROM %s WHERE id < 0", kind.name("failover", "numbers"));
+            // in every catalog alike, a job that started afresh would append its rows again
+            assertThat(rows)
+                .as("%s: each row once", kind)
+                .containsExactly(String.format("[%d,%d,0,%d]", ROWS, ROWS, ROWS - 1));
+            assertThat(others)
+                .as("%s: the other writers' rows", kind)
+                .containsExactly("[" + OTHERS + "]");
             List<String> lines = new ArrayList<>();
-            lines.add(
-                "rows "
-                    + query(
-                        env,
-                        "SELECT count(*), count(DISTINCT id), min(id), max(id) FROM %s "
-                            + "WHERE id >= 0",
-                        kind.name("failover", "numbers")));
-            lines.add(
-                "others "
-                    + query(
-                        env,
-                        "SELECT count(*) FROM %s WHERE id < 0",
-                        kind.name("failover", "numbers")));
-            assertThat(jobCommits(kind)).as("%s: the second job committed", kind)
+            lines.add("rows " + rows);
+            lines.add("others " + others);
+            assertThat(jobCommits(kind))
+                .as("%s: the second job committed", kind)
                 .isGreaterThan(committedBefore);
             return lines;
           } catch (Exception e) {
