@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -37,7 +38,14 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.CoreOptions;
+import org.apache.flink.configuration.DeploymentOptions;
+import org.apache.flink.configuration.MemorySize;
+import org.apache.flink.configuration.RestOptions;
 import org.apache.flink.configuration.RestartStrategyOptions;
+import org.apache.flink.configuration.TaskManagerOptions;
+import org.apache.flink.runtime.minicluster.MiniCluster;
+import org.apache.flink.runtime.minicluster.MiniClusterConfiguration;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
@@ -161,13 +169,74 @@ final class Flinks {
     }
   }
 
-  /** The environment's configuration: two slots, and no restarts unless a test asks for them. */
+  private static MiniCluster cluster = null;
+
+  /**
+   * The JVM's one Flink cluster, started on first use, to which every job goes: Flink's local
+   * executor otherwise starts and stops a MiniCluster for each job, about a second of every
+   * statement. Eight slots, so that a test's job may run beside the statements it waits for (a
+   * streaming read and the inserts it reads, a maintenance job and the commits it maintains).
+   */
+  private static synchronized void cluster() {
+    if (cluster == null) {
+      Configuration conf = new Configuration();
+      conf.set(RestOptions.BIND_ADDRESS, "127.0.0.1");
+      conf.set(RestOptions.ADDRESS, "127.0.0.1");
+      conf.set(RestOptions.BIND_PORT, "0");
+      conf.set(TaskManagerOptions.MANAGED_MEMORY_SIZE, MemorySize.parse("256m"));
+      // jobs load their classes from the test's class path, which outlives any one job
+      conf.set(CoreOptions.CHECK_LEAKED_CLASSLOADER, false);
+      MiniCluster started =
+          new MiniCluster(
+              new MiniClusterConfiguration.Builder()
+                  .setConfiguration(conf)
+                  .setNumTaskManagers(1)
+                  .setNumSlotsPerTaskManager(8)
+                  .build());
+      try {
+        started.start();
+      } catch (Exception e) {
+        throw new IllegalStateException("cannot start the Flink cluster", e);
+      }
+      Runtime.getRuntime().addShutdownHook(new Thread(started::closeAsync, "flink-cluster-close"));
+      try {
+        OnCluster.install(started.getRestAddress().get());
+      } catch (Exception e) {
+        throw new IllegalStateException("the Flink cluster has no REST address", e);
+      }
+      cluster = started;
+    }
+  }
+
+  /**
+   * Every execution environment a test asks for, its table environments' included, as one that
+   * submits its jobs to the JVM's cluster: Flink's {@code getExecutionEnvironment} makes a local
+   * one, which starts a cluster of its own for each job, unless a context is installed (as Flink's
+   * {@code TestStreamEnvironment} installs one).
+   */
+  private static final class OnCluster extends StreamExecutionEnvironment {
+    static void install(URI rest) {
+      initializeContextEnvironment(
+          conf -> {
+            Configuration remote = new Configuration(conf);
+            remote.set(DeploymentOptions.TARGET, "remote");
+            // as a local environment does: execute() returns when the job has ended
+            remote.set(DeploymentOptions.ATTACHED, true);
+            remote.set(RestOptions.ADDRESS, rest.getHost());
+            remote.set(RestOptions.PORT, rest.getPort());
+            return new StreamExecutionEnvironment(remote);
+          });
+    }
+  }
+
+  /**
+   * A job's configuration: a parallelism of two, and no restarts unless a test asks for them. Its
+   * environment sends the job to the JVM's cluster ({@link #cluster()}).
+   */
   static Configuration configuration() {
+    cluster();
     Configuration conf = new Configuration();
     conf.setString("parallelism.default", "2");
-    conf.setString("taskmanager.numberOfTaskSlots", "4");
-    conf.setString("rest.bind-address", "127.0.0.1");
-    conf.setString("rest.address", "127.0.0.1");
     conf.set(RestartStrategyOptions.RESTART_STRATEGY, "none");
     return conf;
   }
@@ -361,20 +430,26 @@ final class Flinks {
       throw new IllegalStateException(e);
     }
     lines.addAll(sorted(snapshots));
-    table.history().forEach(
-        entry ->
-            lines.add(
-                "history "
-                    + s.apply(entry.snapshotId())
-                    + " parent "
-                    + s.apply(table.snapshot(entry.snapshotId()).parentId())));
+    table
+        .history()
+        .forEach(
+            entry ->
+                lines.add(
+                    "history "
+                        + s.apply(entry.snapshotId())
+                        + " parent "
+                        + s.apply(table.snapshot(entry.snapshotId()).parentId())));
     new TreeMap<>(table.refs())
-        .forEach((ref, r) -> lines.add("ref " + ref + " " + r.type() + " " + s.apply(r.snapshotId())));
+        .forEach(
+            (ref, r) -> lines.add("ref " + ref + " " + r.type() + " " + s.apply(r.snapshotId())));
     // metadata tables have a partition column only if some spec of the table partitions it
     boolean partitioned = !Partitioning.partitionType(table).fields().isEmpty();
     String partition = partitioned ? "`partition`, " : "";
-    sorted(query(env, "SELECT content, %srecord_count, spec_id FROM " + String.format(meta, "files"),
-            partition))
+    sorted(
+            query(
+                env,
+                "SELECT content, %srecord_count, spec_id FROM " + String.format(meta, "files"),
+                partition))
         .forEach(row -> lines.add("file " + row));
     List<String> manifests = new ArrayList<>();
     try (CloseableIterator<Row> it =
@@ -410,10 +485,11 @@ final class Flinks {
       throw new IllegalStateException(e);
     }
     lines.addAll(sorted(manifests));
-    sorted(query(
-            env,
-            "SELECT %srecord_count, file_count FROM " + String.format(meta, "partitions"),
-            partition))
+    sorted(
+            query(
+                env,
+                "SELECT %srecord_count, file_count FROM " + String.format(meta, "partitions"),
+                partition))
         .forEach(row -> lines.add("partition " + row));
     return lines;
   }
@@ -428,7 +504,8 @@ final class Flinks {
       lines.put(kind, scenario.apply(kind));
     }
     for (Kind kind : FILEIO) {
-      assertThat(lines.get(kind)).as("%s, as the reference", kind)
+      assertThat(lines.get(kind))
+          .as("%s, as the reference", kind)
           .containsExactlyElementsOf(lines.get(Kind.REFERENCE));
     }
   }
