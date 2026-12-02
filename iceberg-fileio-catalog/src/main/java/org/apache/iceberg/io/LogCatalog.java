@@ -1396,8 +1396,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      */
     private String writeUpdateMetadata(
         boolean isCreate, TableMetadata metadata, Consumer<String> opened) {
-      TableMetadata file = withManifestListFiles(metadata, opened);
-      boolean exists = isCreate && file.metadataFileLocation() != null;
+      TableMetadata lists = withManifestListFiles(metadata, opened);
+      boolean exists = isCreate && lists.metadataFileLocation() != null;
+      TableMetadata file = exists ? lists : withoutInlineVersions(lists);
       String location = writeNewMetadataIfRequired(isCreate, file);
       if (!exists) {
         opened.accept(location);
@@ -1423,7 +1424,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       java.util.Queue<String> lists = new java.util.concurrent.ConcurrentLinkedQueue<>();
       String location;
       try {
-        TableMetadata file = withManifestListFiles(metadata, lists::add);
+        TableMetadata file = withoutInlineVersions(withManifestListFiles(metadata, lists::add));
         location = writeNewMetadataIfRequired(false, file);
       } catch (RuntimeException e) {
         cleanup.delete(lists);
@@ -1473,6 +1474,46 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       return dir != null
           ? LocationUtil.stripTrailingSlash(dir) + "/" + filename
           : metadata.location() + "/metadata/" + filename;
+    }
+
+    /**
+     * {@code metadata} with a metadata log of files alone, for a metadata file the catalog writes:
+     * the versions the table kept inline ({@code inline://} locations) name no file. A metadata
+     * file's log names the files of the table's earlier versions, which engines read back (Spark's
+     * purge reads each until one reads, logging an error with a stack trace for each that does
+     * not: docs/ENGINE_INTEGRATION.md E7), so the file the catalog writes for a table leaving
+     * inline storage (an eviction, a commit through a writer that does not inline, a drop that
+     * writes the table out) leaves them out: its log names the files the table had before it went
+     * inline, if any, and the files written after it name these. The table's inline versions stay
+     * in its log only while it is inline.
+     */
+    static TableMetadata withoutInlineVersions(TableMetadata metadata) {
+      if (metadata.previousFiles().stream().noneMatch(entry -> isInlineLocation(entry.file()))) {
+        return metadata;
+      }
+      try {
+        com.fasterxml.jackson.databind.node.ObjectNode node =
+            (com.fasterxml.jackson.databind.node.ObjectNode)
+                org.apache.iceberg.util.JsonUtil.mapper()
+                    .readTree(TableMetadataParser.toJson(metadata));
+        com.fasterxml.jackson.databind.node.ArrayNode files =
+            org.apache.iceberg.util.JsonUtil.mapper().createArrayNode();
+        node.get("metadata-log")
+            .forEach(
+                entry -> {
+                  if (!isInlineLocation(entry.get("metadata-file").asText())) {
+                    files.add(entry);
+                  }
+                });
+        node.set("metadata-log", files);
+        return TableMetadataParser.fromJson(metadata.metadataFileLocation(), node);
+      } catch (java.io.IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+    }
+
+    private static boolean isInlineLocation(String location) {
+      return location.startsWith("inline://");
     }
 
     private TableMetadata withManifestListFiles(TableMetadata metadata) {

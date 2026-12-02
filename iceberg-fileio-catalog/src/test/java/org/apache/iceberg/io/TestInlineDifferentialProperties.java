@@ -29,6 +29,7 @@ import net.jqwik.api.Provide;
 import net.jqwik.api.constraints.IntRange;
 import net.jqwik.api.statistics.Statistics;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 
@@ -301,10 +302,16 @@ class TestInlineDifferentialProperties {
         }
       }
     }
+    Table inlineOther = inlineReader.loadTable(TableScript.OTHER);
     TableViews.physical(pointerReader.loadTable(TableScript.OTHER), clockStepped)
         .forEach((key, value) -> expected.put(TableScript.OTHER.name() + ": " + key, value));
-    TableViews.physical(inlineReader.loadTable(TableScript.OTHER), clockStepped)
+    TableViews.physical(inlineOther, clockStepped)
         .forEach((key, value) -> actual.put(TableScript.OTHER.name() + ": " + key, value));
+    if (arms == POINTER) {
+      shorterLogOnceWritten(expected, actual, "", inlineTable, differences);
+      shorterLogOnceWritten(
+          expected, actual, TableScript.OTHER.name() + ": ", inlineOther, differences);
+    }
     java.util.Set<String> keys = new java.util.TreeSet<>(expected.keySet());
     keys.addAll(actual.keySet());
     for (String key : keys) {
@@ -323,4 +330,43 @@ class TestInlineDifferentialProperties {
           + "\ntrace:\n" + trace);
     }
   }
+  /**
+   * A metadata file the inline catalog writes for a table names in its log none of the versions
+   * the table kept inline (docs/ENGINE_INTEGRATION.md E7), so from the first one the inline
+   * catalog writes for a table, its log may be shorter than the pointer catalog's, never longer:
+   * each later version adds one entry to both, trimmed to the same bound. While the inline log is
+   * shorter, the file is the table's metadata or an entry of its log, since a trim drops the
+   * oldest entries first and reaches it only once the log is at the bound, as the pointer
+   * catalog's is. So while the table is inline and its log names only inline versions, the two
+   * are compared as every other item is; otherwise this takes the log's items ({@code prefix}
+   * naming the table) out of both views and records a longer inline log in {@code differences}.
+   */
+  private static void shorterLogOnceWritten(
+      Map<String, String> pointer, Map<String, String> inline, String prefix,
+      Table inlineTable, List<String> differences) {
+    TableMetadata metadata = ((HasTableOperations) inlineTable).operations().current();
+    boolean written = !isInline(metadata.metadataFileLocation())
+        || metadata.previousFiles().stream().anyMatch(entry -> !isInline(entry.file()));
+    Statistics.label("inline table's log names a file").collect(written);
+    if (!written) {
+      return;
+    }
+    int pointerLength = Integer.parseInt(pointer.get(prefix + TableViews.METADATA_LOG_LENGTH));
+    int inlineLength = Integer.parseInt(inline.get(prefix + TableViews.METADATA_LOG_LENGTH));
+    if (inlineLength > pointerLength) {
+      differences.add(String.format(
+          "%smetadata log longer than the pointer catalog's: %d > %d",
+          prefix, inlineLength, pointerLength));
+    }
+    for (String item : TableViews.METADATA_LOG) {
+      pointer.remove(prefix + item);
+      inline.remove(prefix + item);
+    }
+  }
+
+  private static boolean isInline(String location) {
+    return location != null && location.startsWith("inline://");
+  }
+
+
 }

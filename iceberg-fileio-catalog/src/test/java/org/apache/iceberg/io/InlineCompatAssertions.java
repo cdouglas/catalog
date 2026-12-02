@@ -183,9 +183,26 @@ public final class InlineCompatAssertions {
       assertThat(s.manifestListLocation()).doesNotStartWith("inline:");
       assertThat(catalog.io().newInputFile(s.manifestListLocation()).exists()).isTrue();
     }
-    assertThat(TableViews.physical(registered, false)).isEqualTo(TableViews.physical(original, false));
+    // the file's metadata log names the files of the table's earlier versions, and none of the
+    // versions it kept inline (docs/ENGINE_INTEGRATION.md E7); the table is otherwise alike
+    assertThat(metadataLog(registered)).isEqualTo(
+        metadataLog(original).stream().filter(file -> !file.startsWith("inline://")).toList());
+    java.util.Map<String, String> registeredView =
+        new java.util.TreeMap<>(TableViews.physical(registered, false));
+    java.util.Map<String, String> originalView =
+        new java.util.TreeMap<>(TableViews.physical(original, false));
+    registeredView.keySet().removeAll(TableViews.METADATA_LOG);
+    originalView.keySet().removeAll(TableViews.METADATA_LOG);
+    assertThat(registeredView).isEqualTo(originalView);
     registered.newFastAppend().appendFile(files.get(0)).commit();
     assertThat(catalog.dropTable(tableId)).isTrue();
+  }
+
+  private static java.util.List<String> metadataLog(Table table) {
+    return ((BaseTable) table)
+        .operations().current().previousFiles().stream()
+            .map(TableMetadata.MetadataLogEntry::file)
+            .toList();
   }
 
   public static void runLoadTableWithMissingMetadataFile(

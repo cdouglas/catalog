@@ -176,6 +176,95 @@ class TestPurgeFromMetadataLocation {
     }
   }
 
+  /**
+   * A table that kept its versions in files before it went inline: a metadata file the catalog
+   * writes for it at its drop names in its log the files of the first versions, which read, and
+   * none of the inline ones, which do not.
+   */
+  @ParameterizedTest
+  @MethodSource("inlineModes")
+  void aDroppedTablesFileNamesItsEarlierFilesAndNoInlineVersion(LocalCatalogMode mode)
+      throws Exception {
+    Catalog pointer =
+        CatalogUtil.buildIcebergCatalog(
+            "pointer", properties(mode, Map.of("fileio.catalog.inline", "false", "fileio.catalog.inline.manifests", "false")), null);
+    Catalog catalog = CatalogUtil.buildIcebergCatalog("c", properties(mode, Map.of()), null);
+    try {
+      ((SupportsNamespaces) pointer).createNamespace(NS);
+      Table table = pointer.createTable(TABLE, SCHEMA, SPEC);
+      table.newAppend().appendFile(dataFile("f0")).commit();
+      table.newAppend().appendFile(dataFile("f1")).commit();
+      TableMetadata last = ((HasTableOperations) pointer.loadTable(TABLE)).operations().current();
+      List<String> earlier = new java.util.ArrayList<>();
+      last.previousFiles().forEach(entry -> earlier.add(entry.file()));
+      earlier.add(last.metadataFileLocation());
+
+      Table inline = catalog.loadTable(TABLE);
+      for (int i = 0; i < 3; i++) {
+        inline.newAppend().appendFile(dataFile("i" + i)).commit();
+      }
+      Table loaded = catalog.loadTable(TABLE);
+      TableMetadata dropped = ((HasTableOperations) loaded).operations().current();
+      assertThat(dropped.previousFiles())
+          .as("the inline table's log: the files, then inline versions")
+          .anyMatch(entry -> entry.file().startsWith("inline://"));
+      assertThat(catalog.dropTable(TABLE, false)).isTrue();
+
+      // the location of the dropped version reads as the file the drop wrote (E4)
+      TableMetadata file = TableMetadataParser.read(loaded.io(), dropped.metadataFileLocation());
+      assertThat(file.previousFiles())
+          .extracting(TableMetadata.MetadataLogEntry::file)
+          .containsExactlyElementsOf(earlier);
+      assertNamesOnlyFiles(file, loaded.io());
+    } finally {
+      ((AutoCloseable) catalog).close();
+      ((AutoCloseable) pointer).close();
+    }
+  }
+
+  /**
+   * A commit to an inline table through a catalog that does not inline writes the table to a
+   * metadata file, whose log names no inline version: a later purge of the table, now a pointer
+   * table, reads its log as Spark does without meeting a location that names no file.
+   */
+  @ParameterizedTest
+  @MethodSource("inlineModes")
+  void aTableWrittenOutOfInlineStorageNamesNoInlineVersionInItsLog(LocalCatalogMode mode)
+      throws Exception {
+    Catalog catalog = CatalogUtil.buildIcebergCatalog("c", properties(mode, Map.of()), null);
+    Catalog pointer =
+        CatalogUtil.buildIcebergCatalog(
+            "pointer", properties(mode, Map.of("fileio.catalog.inline", "false", "fileio.catalog.inline.manifests", "false")), null);
+    try {
+      populate(catalog);
+      Table table = pointer.loadTable(TABLE);
+      table.newAppend().appendFile(dataFile("out")).commit();
+      TableMetadata written = ((HasTableOperations) pointer.loadTable(TABLE)).operations().current();
+      assertThat(written.metadataFileLocation()).doesNotStartWith("inline://");
+      assertNamesOnlyFiles(TableMetadataParser.read(table.io(), written.metadataFileLocation()),
+          table.io());
+      table.newAppend().appendFile(dataFile("after")).commit();
+
+      purgeAsSparkDoes(pointer, TABLE);
+      assertThat(files(warehouse + "/db/t/")).isEmpty();
+    } finally {
+      ((AutoCloseable) catalog).close();
+      ((AutoCloseable) pointer).close();
+    }
+  }
+
+  /**
+   * Each entry of {@code metadata}'s log reads as a metadata file, as {@code
+   * ReachableFileUtil.metadataFileLocations} reads them, logging an error with a stack trace for
+   * each one that does not (docs/ENGINE_INTEGRATION.md E7).
+   */
+  static void assertNamesOnlyFiles(TableMetadata metadata, FileIO io) {
+    for (TableMetadata.MetadataLogEntry entry : metadata.previousFiles()) {
+      assertThat(entry.file()).as("a metadata log entry").doesNotStartWith("inline://");
+      TableMetadataParser.read(io, entry.file());
+    }
+  }
+
   static List<LocalCatalogMode> inlineModes() {
     return modes().stream().filter(mode -> mode.inlineTM).toList();
   }
@@ -247,6 +336,7 @@ class TestPurgeFromMetadataLocation {
       return;
     }
     TableMetadata metadata = TableMetadataParser.read(io, location);
+    assertNamesOnlyFiles(metadata, io);
     Table staticTable = new BaseTable(new StaticTableOperations(metadata, io), location);
 
     // contentFileDS, manifestDS, manifestListDS, allReachableOtherMetadataFileDS

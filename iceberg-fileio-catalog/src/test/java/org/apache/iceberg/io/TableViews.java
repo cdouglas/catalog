@@ -233,6 +233,15 @@ final class TableViews {
     }
   }
 
+  /** The item of {@link #physical} that is the length of the table's metadata log. */
+  static final String METADATA_LOG_LENGTH = "metadata log length";
+
+  /** The items of {@link #physical} that read the table's metadata log. */
+  static final java.util.Set<String> METADATA_LOG =
+      java.util.Set.of(
+          METADATA_LOG_LENGTH,
+          "metadata table " + org.apache.iceberg.MetadataTableType.METADATA_LOG_ENTRIES);
+
   /**
    * What a reader sees of {@code table}, by item, with snapshots by position: its metadata, every
    * snapshot with its manifest list entry by entry and its changes, every ref with its live files,
@@ -256,7 +265,7 @@ final class TableViews {
     items.put("sort orders", metadata.defaultSortOrderId() + " " + metadata.sortOrders().stream()
         .map(SortOrderParser::toJson).collect(java.util.stream.Collectors.toList()));
     items.put("properties", new TreeMap<>(metadata.properties()).toString());
-    items.put("metadata log length", String.valueOf(metadata.previousFiles().size()));
+    items.put(METADATA_LOG_LENGTH, String.valueOf(metadata.previousFiles().size()));
     statistics(metadata, position, items);
     for (int i = 0; i < snapshots.size(); i++) {
       Snapshot s = snapshots.get(i);
