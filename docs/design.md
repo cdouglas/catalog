@@ -171,7 +171,11 @@ which `TableFields` implements, and which adapts a `TableMetadata` too.
   copied on its first change in a builder. The committed set is kept in
   runs that a build prepends to (LOG.md "The committed set and GC"). So a
   fold costs its records, not the catalog. A load reuses the
-  `InlineSnapshot`s earlier loads made (`LogCatalog.InlineSnapshots`).
+  `InlineSnapshot`s earlier loads made (`LogCatalog.InlineSnapshots`),
+  which the catalog forgets with the pages it read of the table once the
+  table is gone: at its drop through the catalog, and at a load of the
+  newest state it read that holds no inline table of that id (dropped by
+  another writer, or moved to a metadata file).
 - In the test suites (surefire sets `-Dfileio.catalog.replay.check=true`),
   every native apply also runs through the builder on the whole table
   (`InlineDeltaCodec.applyDelta`) and must give the same metadata, or
@@ -1058,7 +1062,7 @@ classes handle this for you; manual codecs require it as a discipline.
 | `TestMemoryCommitProtocol`, `TestAtomicFileCommitProtocol` | jqwik: the testkit's `CommitProtocol` on each provider, over `EntityVersionsMachine` paging its history (the runtime's handling of a machine's pages: puts, deletes, sweeps from stale replicas): faults, compactors and GC records inside commits, stale and P3-breaking reads, delayed appends, and copies of any record that ever landed (I2, I10, I11) |
 | `TestIcebergCoreIssues` | Canaries asserting each Iceberg core issue C1-C30 ([ICEBERG_ISSUES.md](ICEBERG_ISSUES.md)) is absent |
 | `TestSerializableInlineTable` | A table shipped to a worker as Spark and Flink ship one (`SerializableTable`, by Java serialization and Kryo), in pointer and inline modes: the copy, and a copy of each metadata table, reads as the table |
-| `TestWindow`, `TestInlineSnapshotReuse` | Replay's shared lists: a `Window` against `TableMetadata.Builder`'s trim of the metadata log, appending to older lists and changing bounds; a load's reuse of the `InlineSnapshot`s earlier loads made |
+| `TestWindow`, `TestInlineSnapshotReuse` | Replay's shared lists: a `Window` against `TableMetadata.Builder`'s trim of the metadata log, appending to older lists and changing bounds; a load's reuse of the `InlineSnapshot`s earlier loads made, and their release once the table is dropped or leaves inline storage |
 | `CheckpointRoundTrip` | Not a test class: checks a catalog file against `catalog.proto` and its replayed state against a checkpoint of it (I6), and a compaction's checkpoint against a replay of what it replaced (I11); the local suites and the fault and multi-writer fuzzers run it on every write and every stored checkpoint, and other suites use it too |
 | `TestFormatExplorer` | Codec field-number constants against `catalog.proto` both ways; explorer fixtures current |
 | `spec/` (`TestCodecProperties`, `TestInvariantProperties`, `TestCanonicalStateProperty`, `TestVerifyStabilityProperties`, `TestMultiWriterProperties`) | jqwik at the format layer: codec round trip and determinism, well-formedness (references intact, names unique within a parent), builder state through the codec, N1 (every action's verify is stable, S2: an action rejected where its record lands is rejected on every later state, so a late copy of its record never applies), and a multi-writer fuzzer of the commit protocol on one object and on a shared log, with copies of records and late landings |

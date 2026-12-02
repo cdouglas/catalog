@@ -32,12 +32,14 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.catalog.CatalogTransaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * {@link LogCatalog.InlineSnapshots}: a load of an inline-ML table reuses the InlineSnapshots an
@@ -103,6 +105,93 @@ class TestInlineSnapshotReuse {
     assertThat(second.currentSnapshot()).isInstanceOf(InlineSnapshot.class);
     assertThat(first.snapshot(second.currentSnapshot().snapshotId())).isNull();
     readsAsAFreshCatalog(catalog, LocalCatalogMode.APPEND_ML);
+  }
+
+  /**
+   * The table {@code TABLE}, created by {@code writer} with a few appends, its history loaded by
+   * {@code reader} (paged in blocks of 1, so that the reader keeps its pages too); returns its id.
+   */
+  private int loadedHistory(LogCatalog writer, LogCatalog reader) {
+    writer.createNamespace(Namespace.of("ns"));
+    Table table = writer.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
+    for (int i = 0; i < 5; i++) {
+      append(table);
+    }
+    try {
+      writer.log().compact(); // puts the pages
+    } catch (UnsupportedOperationException e) {
+      // a log that replaces itself compacted at each commit
+    }
+    Table read = reader.loadTable(TABLE);
+    read.snapshots().forEach(snapshot -> snapshot.allManifests(read.io()));
+    CatalogState state = reader.log().read().state();
+    int tblId = state.tableId(TABLE);
+    assertThat(state.sealedBlocks(tblId)).as("sealed").isNotEmpty();
+    assertThat(reader.inlineSnapshots().holdsAnythingOf(tblId)).isTrue();
+    return tblId;
+  }
+
+  private LogCatalog paged() {
+    return LocalCatalogMode.APPEND_ML.catalog(io, "mem:///wh", "reuse", Map.of(
+        LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1"));
+  }
+
+  /** A drop of a table releases the snapshots its catalog made of it, and its pages (Bug 159). */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void aDropReleasesWhatTheCatalogKeptOfTheTable(boolean purge) {
+    LogCatalog catalog = paged();
+    int tblId = loadedHistory(catalog, catalog);
+
+    assertThat(catalog.dropTable(TABLE, purge)).isTrue();
+
+    assertThat(catalog.inlineSnapshots().holdsAnythingOf(tblId)).isFalse();
+  }
+
+  /** As {@link #aDropReleasesWhatTheCatalogKeptOfTheTable}, for a catalog transaction's drop. */
+  @Test
+  void aTransactionsDropReleasesWhatTheCatalogKeptOfTheTable() {
+    LogCatalog catalog = paged();
+    int tblId = loadedHistory(catalog, catalog);
+
+    CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+    txn.asCatalog().dropTable(TABLE, true);
+    txn.commitTransaction();
+
+    assertThat(catalog.inlineSnapshots().holdsAnythingOf(tblId)).isFalse();
+  }
+
+  /**
+   * A table another writer drops, or moves out of inline storage, leaves nothing in a catalog
+   * that loaded it once that catalog loads anything from a read in which it is gone (Bug 159).
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void aTableGoneByAnotherWritersCommitLeavesNothingOnTheNextLoad(boolean dropped) {
+    LogCatalog writer = LocalCatalogMode.APPEND_ML.catalog(io, "mem:///wh", "reuse", Map.of(
+        LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1",
+        LogCatalog.INLINE_MAX_UPDATE_SIZE, "4096"));
+    LogCatalog reader = paged();
+    int tblId = loadedHistory(writer, reader);
+    writer.createTable(TableIdentifier.of("ns", "other"), SCHEMA);
+
+    if (dropped) {
+      assertThat(writer.dropTable(TABLE, false)).isTrue();
+    } else {
+      // an update past the inline update size moves the table to a metadata file: random letters,
+      // which compress little
+      java.util.Random random = new java.util.Random(1);
+      StringBuilder big = new StringBuilder();
+      for (int i = 0; i < 16384; i++) {
+        big.append((char) ('a' + random.nextInt(26)));
+      }
+      writer.loadTable(TABLE).updateProperties().set("big", big.toString()).commit();
+      CatalogState state = writer.log().read().state();
+      assertThat(state.isInlineTable(tblId)).as("inline").isFalse();
+    }
+    reader.loadTable(TableIdentifier.of("ns", "other"));
+
+    assertThat(reader.inlineSnapshots().holdsAnythingOf(tblId)).isFalse();
   }
 
   /**

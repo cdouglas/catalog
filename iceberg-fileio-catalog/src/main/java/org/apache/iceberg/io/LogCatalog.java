@@ -432,7 +432,19 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         droppedTables.record(identifier.toString(), metadataLocation(read.state(), identifier), kept);
       }
       purge(identifier, purged);
+      forget(read.state(), identifier);
       return true;
+    }
+  }
+
+  /**
+   * Forgets what the catalog keeps of {@code identifier}, as {@code read} has it, a table this
+   * catalog dropped: the snapshots its loads made and the pages they read (Bug 159).
+   */
+  private void forget(CatalogState read, TableIdentifier identifier) {
+    Integer tblId = read.tableId(identifier);
+    if (tblId != null) {
+      inlineSnapshots.forget(tblId);
     }
   }
 
@@ -914,6 +926,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         read -> mutation(read).renameView(from, to));
   }
 
+  /** The InlineSnapshots its loads made (tests). */
+  InlineSnapshots inlineSnapshots() {
+    return inlineSnapshots;
+  }
+
   /** How this catalog stores table metadata, from its {@code fileio.catalog.inline*} properties. */
   private InlineSettings inlineSettings() {
     return new InlineSettings(
@@ -1269,6 +1286,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * table's operations wrote) as the pointer table's metadata where {@code state} names its file.
      */
     private synchronized void loadFrom(CatalogState state, TableMetadata written) {
+      Replica<CatalogState> newest = log.newest();
+      if (inlineSnapshots != null && newest != null && newest.state() == state) {
+        inlineSnapshots.forgetGone(state);
+      }
       tableIO.current(inlineMetadata(state));
       String metadataFile = state.location(tableId);
       if (metadataFile != null) {
@@ -2721,6 +2742,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   static final class InlineSnapshots {
     private final Map<Integer, TableSnapshots> tables =
         new java.util.concurrent.ConcurrentHashMap<>();
+    // The newest state it forgot the tables gone from (forgetGone), not to look again
+    private volatile java.lang.ref.WeakReference<CatalogState> swept =
+        new java.lang.ref.WeakReference<>(null);
     // Pages read, by name: a page never changes. The most recently used, up to a bound
     private final Map<String, SnapshotPages.Page> pages =
         java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(16, 0.75f, true) {
@@ -2729,6 +2753,43 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             return size() > 256;
           }
         });
+
+    /**
+     * Forgets what it keeps of each table that {@code state}, the newest state its catalog has
+     * read, holds no inline table of: dropped (by any writer), or moved to a metadata file (Bug
+     * 159). Once a state: a load of the same state finds nothing new to forget.
+     */
+    void forgetGone(CatalogState state) {
+      if (swept.get() == state) {
+        return;
+      }
+      swept = new java.lang.ref.WeakReference<>(state);
+      for (Integer tblId : tables.keySet()) {
+        if (!state.isInlineTable(tblId)) {
+          forget(tblId);
+        }
+      }
+    }
+
+    /** Forgets what it keeps of table {@code tblId}: the snapshots it made, the pages it read. */
+    void forget(int tblId) {
+      tables.remove(tblId);
+      synchronized (pages) {
+        pages.values().removeIf(page -> page.tableId == tblId);
+      }
+    }
+
+    /**
+     * Whether it keeps anything of table {@code tblId}: snapshots it made, pages it read (tests).
+     */
+    boolean holdsAnythingOf(int tblId) {
+      if (tables.containsKey(tblId)) {
+        return true;
+      }
+      synchronized (pages) {
+        return pages.values().stream().anyMatch(page -> page.tableId == tblId);
+      }
+    }
 
     /** The pages of {@code sealed}, blocks of table {@code tblId}, read once each. */
     List<SnapshotPages.Page> pages(
@@ -3006,6 +3067,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     // The commit landed: a purge that cannot read or delete a file logs it (Bug 96)
     purged.forEach(this::purge);
+    for (TableChange change : commit.tableChanges()) {
+      if (change.dropped()) {
+        forget(current.state(), change.identifier());
+      }
+    }
     droppedViews.forEach((view, metadata) -> {
       try {
         CatalogUtil.dropViewMetadata(io, metadata);
