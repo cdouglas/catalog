@@ -61,14 +61,24 @@ import org.openjdk.jmh.infra.Blackhole;
 /**
  * How fast replay tests and applies a catalog's records, from a log held in memory.
  *
- * <p>The log is captured once per parameter set and cached under {@code target/replay-bench}: one
+ * <p>The log is a captured workload's, by path ({@code log}: a {@code log.bin} the contention
+ * driver's {@code capture_log} wrote, as {@code IngestFoldBench} reads one), or ReplayBench's own,
+ * which it captures once per parameter set and caches under {@code target/replay-bench}: one
  * writer commits {@code commits} appends ({@code op}: {@code fast} appends, which never merge
  * manifests, or {@code merge} appends, which merge them as Iceberg's defaults say; each of {@code
  * files} files in as many of {@code partitions} partitions, round robin over {@code tables} tables;
  * every {@code expire} commits, when above 0, an expiry of all but the last {@code expire}
  * snapshots) to a catalog that appends to its object and never compacts it, and the log is a
- * checkpoint of the catalog after the tables were created and every record after it. The
- * benchmarks then work
+ * checkpoint of the catalog after the tables were created and every record after it. That capture
+ * commits through a catalog on an in-memory object that every append copies whole, never
+ * compacted, so its cost is quadratic in the log's length (20,000 commits over 1,000 tables
+ * exhausted an 8 GB heap): it suits a few thousand commits, and a larger log is captured by the
+ * contention driver ({@code bench/configs/u1-capture.json}) and given as {@code log}. With {@code
+ * log}, the parameters that shape a capture ({@code commits}, {@code op}, {@code expire}, {@code
+ * last}, {@code files}, {@code partitions}, {@code block}, {@code window}) are unused (the log's
+ * first records fix its encoding and paging); {@code tables} and {@code encoding} must be the
+ * log's (setup checks them), so that they label its results; and {@code mode} must be the
+ * capture's, as setup loads table {@code ns.t0} with it. The benchmarks then work
  * from arrays: {@link #decodeRecords} decodes the records alone, {@link #replay} decodes, tests and
  * applies them onto the checkpoint the log started from, {@link #encodeCheckpoint} and {@link
  * #decodeCheckpoint} code the final state, and {@link #decodeTable} decodes its first table's
@@ -97,23 +107,36 @@ import org.openjdk.jmh.infra.Blackhole;
  * window as replay does ({@link Replay#replayOnto}): decode, judge, apply (which lets the encoding
  * observe the change), and the id added to the committed set. So witness = stageWitness less
  * stageDecode, check (without the witness) = stageCheck less stageWitness, apply = stageReplay
- * less stageCheck; each stage's {@code records} counter is records per second. Judging a record
+ * less stageCheck; each stage's {@code records} counter is records per second. A record replay
+ * rejects (a captured log's conflicts) is in every stage as it is in replay: decoded, its witness
+ * extracted and judged, and not applied. Judging a record
  * without applying the ones before it needs the state each lands on: setup folds the window one
  * record at a time and keeps every state, which share what a record leaves unchanged but copy each
  * catalog-wide map it changes (a few per record, each with an entry per table), so the window's
- * states hold a few times {@code stageRecords} x {@code tables} map entries; {@code stageRecords}
- * 0 takes 1,000,000 / {@code tables} records, or the whole log if shorter (but its first record).
- * {@link #stageReplay} replays onto a
+ * states hold a few times {@code stageRecords} x tables map entries; {@code stageRecords}
+ * 0 takes 1,000,000 / tables records (the tables the log ends with), or the whole log if shorter
+ * (but its first record). Setup prints the window's records applied and rejected, and the heap
+ * in use once it is built. {@link #stageReplay} replays onto a
  * replica that has folded the record before the window, made before each invocation and not
  * timed, so that it owns the maps a record changes, as a replay past its first record does (a fold
- * onto a shared state copies each the first time).
+ * onto a shared state copies each the first time). That record must apply for the replica to own
+ * them: where it does not (a rejected record, or one of the committed set), the window starts after
+ * the first record in it that applies.
+ *
+ * <p>The stage benchmarks run 3 forks of 10 warmup and 10 measured iterations of 5 s each (their
+ * annotations): after 3 warmup iterations of 2 s the cumulative stages were not steady ({@link
+ * #stageCheck} went from 130,000 to 200,000 records/s over its 5 measured iterations). The others
+ * run 1 fork of 3 and 5 iterations of 2 s.
  *
  * <p>Run with the test classpath (after {@code mvn test-compile}):
  *
  * <pre>{@code
  * java -Xmx2g -cp <test classpath> org.openjdk.jmh.Main ReplayBench -p mode=ml,tm -prof gc
- * java -cp <test classpath> org.openjdk.jmh.Main 'ReplayBench.stage' -jvmArgsAppend -Xmx6g \
- *     -p encoding=manifest-window -p tables=100,1000,10000 -p commits=20000 -rf json
+ * java -Xmx1g -cp <test classpath> org.openjdk.jmh.Main 'ReplayBench.stage' \
+ *     -jvmArgsAppend '-Xmx8g -Dorg.slf4j.simpleLogger.defaultLogLevel=warn' \
+ *     -p log=bench/results/captures/u1-capture-<hash>/<UTC start>-r0/log.bin \
+ *     -p tables=10000 -p encoding=manifest-window -p stageRecords=1000 \
+ *     -f 3 -wi 10 -w 5 -i 10 -r 5 -rf json -rff u1-t10000.json
  * }</pre>
  */
 @State(Scope.Benchmark)
@@ -124,6 +147,14 @@ import org.openjdk.jmh.infra.Blackhole;
 @Fork(value = 1, jvmArgsAppend = {"-Xmx2g", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn"})
 public class ReplayBench {
   private static final String CATALOG = "mem:///wh/catalog";
+
+  /**
+   * A captured log to work on: a {@code log.bin} the contention driver's {@code capture_log}
+   * wrote ({@code AtomicFileLog.encode(0L, firstCheckpoint, captured)}); empty, ReplayBench
+   * captures its own from the parameters below.
+   */
+  @Param({""})
+  public String log;
 
   /** Table metadata storage: {@code ml} (inline TM and manifest lists), {@code tm}, {@code pointer}. */
   @Param({"ml"})
@@ -185,8 +216,8 @@ public class ReplayBench {
 
   /**
    * The records the stage benchmarks work on, the log's last: at most all but its first (the
-   * replica {@link #stageReplay} starts from folds that one); 0 takes 1,000,000 / {@code tables}
-   * of them, which bounds the heap the states they land on hold ({@link Stages}).
+   * replica {@link #stageReplay} starts from folds that one); 0 takes 1,000,000 / the tables the
+   * log ends with, which bounds the heap the states they land on hold ({@link Stages}).
    */
   @Param({"0"})
   public int stageRecords;
@@ -213,9 +244,9 @@ public class ReplayBench {
 
   @Setup(Level.Trial)
   public void setup() {
-    LogView log = AtomicFileLog.decode(capturedLog());
-    checkpoint = log.checkpoint().orElseThrow();
-    records = new ArrayList<>(log.records());
+    LogView view = AtomicFileLog.decode(capturedLog());
+    checkpoint = view.checkpoint().orElseThrow();
+    records = new ArrayList<>(view.records());
     finalState = replayAll().builder().build();
     finalCheckpoint = CatalogStateMachine.INSTANCE.encodeCheckpoint(finalState);
 
@@ -256,6 +287,20 @@ public class ReplayBench {
         ? null
         : catalog().loadTable(TableIdentifier.of("ns", "t0"));
     Integer t0 = finalState.tableId(TableIdentifier.of("ns", "t0"));
+    int logTables = finalState.tables().size();
+    String logEncoding = finalState.conflictEncoding().name();
+    if (!log.isEmpty() && (tables != logTables || !encoding.equals(logEncoding))) {
+      // A captured log's results are labelled by these parameters, which must then say what it is
+      throw new IllegalArgumentException(String.format(
+          "tables and encoding must be the log's, which label its results: -p tables=%d"
+              + " -p encoding=%s",
+          logTables, logEncoding));
+    }
+    // What the log holds, which a captured log's, not the parameters, says
+    System.out.printf("ReplayBench log: %s, %d records, %d tables, encoding %s,"
+            + " snapshot block %d window %d%n",
+        log.isEmpty() ? "captured here" : log, records.size(), logTables, logEncoding,
+        finalState.snapshotBlock(), finalState.snapshotWindow());
     System.out.printf(
         "ReplayBench sizes: checkpoint %d B, tail %d records %d B, fresh %d records %d B;"
             + " final checkpoint %d B, t0 %d sealed blocks;"
@@ -264,7 +309,9 @@ public class ReplayBench {
         bytes(freshRecords), finalCheckpoint.length, finalState.sealedBlocks(t0).size(),
         table != null ? Iterables.size(table.snapshots()) : -1,
         // Only inline lists are at hand: the capture's store, which held the files, is gone
-        mode.equals("ml") ? table.currentSnapshot().allManifests(table.io()).size() : -1);
+        mode.equals("ml") && table.currentSnapshot() != null
+            ? table.currentSnapshot().allManifests(table.io()).size()
+            : -1);
   }
 
   private static long bytes(List<byte[]> records) {
@@ -379,9 +426,11 @@ public class ReplayBench {
       if (all < 2) {
         throw new IllegalStateException("The stage benchmarks need a log of two records or more");
       }
+      // The log's tables, not the parameter's: a captured log's are its capture's
+      int tables = bench.finalState.tables().size();
       int size = bench.stageRecords > 0
           ? Math.min(bench.stageRecords, all - 1)
-          : (int) Math.max(1, Math.min(all - 1, STAGE_ENTRIES / Math.max(1, bench.tables)));
+          : (int) Math.max(1, Math.min(all - 1, STAGE_ENTRIES / Math.max(1, tables)));
       int at = all - size;
       CatalogStateMachine machine = CatalogStateMachine.INSTANCE;
       LogEnvelope.Checkpoint envelope = LogEnvelope.decodeCheckpoint(bench.checkpoint);
@@ -395,17 +444,24 @@ public class ReplayBench {
       intentionsBeforePrevious = before.intentionRecords();
       previous = bench.records.get(at - 1);
 
-      // One record at a time, keeping the state each lands on
+      // One record at a time, keeping the state each lands on. The replica stageReplay starts
+      // from owns the maps the record before the window changed only if that record applied: if
+      // it did not (a captured log's rejected record, or a record of the committed set), the
+      // window starts after the first record in it that applies, which becomes `previous`
       records = new ArrayList<>(bench.records.subList(at, all));
       landing = new CatalogState.Builder[size];
       CatalogState state = beforePrevious;
       CommittedSet set = committedBeforePrevious;
       long intentions = intentionsBeforePrevious;
+      boolean owned = false; // whether `previous` applied
+      int skip = 0; // records dropped from the window's start: `previous` and those before it
+      int applied = 0;
+      int rejected = 0;
       for (int i = -1; i < size; i++) {
         byte[] record = i < 0 ? previous : records.get(i);
         if (i >= 0) {
           landing[i] = machine.toBuilder(state);
-          if (i == 0) {
+          if (i == skip) {
             committed = set.toBuilder();
           }
         }
@@ -413,22 +469,55 @@ public class ReplayBench {
         Replay.Result<CatalogState.Builder> folded =
             Replay.replayOnto(machine, machine.toBuilder(state), set.toBuilder(), logId,
                 intentions, List.of(record), id);
-        if (id != null && folded.outcome() != Replay.Outcome.APPLIED) {
-          // A record replay rejects or skips is judged and dropped, and the stages would compare
-          // its judgment with others' apply
+        if (id != null && folded.outcome() == Replay.Outcome.NOT_SEEN) {
+          // A record replay skips unjudged (a retry, or an id at or below the floor) is only
+          // decoded by replay, and the stages would judge it
           throw new IllegalStateException(
-              "Record " + (at + i) + " of the log does not apply: " + folded.outcome());
+              "Record " + (at + i) + " of the log is not judged: a retry, or below the floor");
+        }
+        boolean applies = id != null && folded.outcome() == Replay.Outcome.APPLIED;
+        if (owned && id != null) {
+          // A rejected record (a captured log's conflict) is judged and not applied, in replay
+          // as in the stages
+          if (applies) {
+            applied++;
+          } else {
+            rejected++;
+          }
+        } else if (!owned && applies) {
+          owned = true;
+          if (i >= 0) {
+            previous = record;
+            beforePrevious = state;
+            committedBeforePrevious = set;
+            intentionsBeforePrevious = intentions;
+            skip = i + 1;
+          }
         }
         state = folded.builder().build();
         set = folded.committed().build();
         intentions = folded.intentionRecords();
       }
+      if (!owned || skip >= size) {
+        throw new IllegalStateException(
+            "No record of the window but its last applies: take a larger stageRecords");
+      }
+      if (skip > 0) {
+        records = new ArrayList<>(records.subList(skip, size));
+        landing = java.util.Arrays.copyOfRange(landing, skip, size);
+        size -= skip;
+      }
       if (!java.util.Arrays.equals(
           machine.encodeCheckpoint(state), machine.encodeCheckpoint(bench.finalState))) {
         throw new IllegalStateException("The window's folds end on another state than replay");
       }
-      System.out.printf("ReplayBench stages: the last %d of %d records (%d B)%n", size, all,
-          bytes(records));
+      Runtime runtime = Runtime.getRuntime();
+      System.gc();
+      System.out.printf(
+          "ReplayBench stages: the last %d of %d records (%d B) over %d tables: %d applied,"
+              + " %d rejected, %d of the committed set; heap in use %d MB of %d MB%n",
+          size, all, bytes(records), tables, applied, rejected, size - applied - rejected,
+          (runtime.totalMemory() - runtime.freeMemory()) >> 20, runtime.maxMemory() >> 20);
     }
   }
 
@@ -455,12 +544,22 @@ public class ReplayBench {
     }
   }
 
+  // The stage benchmarks' runs: forks, warmup and measured iterations of STAGE_SECONDS each
+  private static final int STAGE_FORKS = 3;
+  private static final int STAGE_WARMUP = 10;
+  private static final int STAGE_ITERATIONS = 10;
+  private static final int STAGE_SECONDS = 5;
+
   private static final int DECODE = 1;
   private static final int WITNESS = 2;
   private static final int CHECK = 3;
 
   /** Decodes the window's records. */
   @Benchmark
+  @Warmup(iterations = STAGE_WARMUP, time = STAGE_SECONDS)
+  @Measurement(iterations = STAGE_ITERATIONS, time = STAGE_SECONDS)
+  @Fork(value = STAGE_FORKS,
+      jvmArgsAppend = {"-Xmx2g", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn"})
   public void stageDecode(Stages stages, Records counter, Blackhole bh) {
     stages(stages, DECODE, bh);
     counter.records += stages.records.size();
@@ -468,6 +567,10 @@ public class ReplayBench {
 
   /** Decodes the window's records, and extracts each table action's witness where it lands. */
   @Benchmark
+  @Warmup(iterations = STAGE_WARMUP, time = STAGE_SECONDS)
+  @Measurement(iterations = STAGE_ITERATIONS, time = STAGE_SECONDS)
+  @Fork(value = STAGE_FORKS,
+      jvmArgsAppend = {"-Xmx2g", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn"})
   public void stageWitness(Stages stages, Records counter, Blackhole bh) {
     stages(stages, WITNESS, bh);
     counter.records += stages.records.size();
@@ -475,6 +578,10 @@ public class ReplayBench {
 
   /** Decodes the window's records, and judges each where it lands, applying none. */
   @Benchmark
+  @Warmup(iterations = STAGE_WARMUP, time = STAGE_SECONDS)
+  @Measurement(iterations = STAGE_ITERATIONS, time = STAGE_SECONDS)
+  @Fork(value = STAGE_FORKS,
+      jvmArgsAppend = {"-Xmx2g", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn"})
   public void stageCheck(Stages stages, Records counter, Blackhole bh) {
     stages(stages, CHECK, bh);
     counter.records += stages.records.size();
@@ -482,6 +589,10 @@ public class ReplayBench {
 
   /** Replays the window: decodes, judges and applies each record, as replay does. */
   @Benchmark
+  @Warmup(iterations = STAGE_WARMUP, time = STAGE_SECONDS)
+  @Measurement(iterations = STAGE_ITERATIONS, time = STAGE_SECONDS)
+  @Fork(value = STAGE_FORKS,
+      jvmArgsAppend = {"-Xmx2g", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn"})
   public Replay.Result<CatalogState.Builder> stageReplay(
       Stages stages, Replica replica, Records counter) {
     counter.records += stages.records.size();
@@ -553,8 +664,15 @@ public class ReplayBench {
         CommittedSet.of(envelope.committed()).toBuilder(), envelope.logId(), 0, records, null);
   }
 
-  /** The log for these parameters: cached, or captured and cached. */
+  /** The log: the one {@code log} names, or the one for these parameters, cached or captured. */
   private byte[] capturedLog() {
+    if (!log.isEmpty()) {
+      try {
+        return Files.readAllBytes(Path.of(log));
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
     Path cache =
         Path.of("target", "replay-bench",
             String.format("%s-%s-%s-c%d-e%d-t%d-f%d-p%d%s%s.log", mode, encoding, op, commits,

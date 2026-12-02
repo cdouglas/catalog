@@ -1,0 +1,30 @@
+{
+  "label": "u1-capture",
+  "store": "none",
+  "capture_log": true,
+  "capture_format": 5,
+  "mode": "ml",
+  "encoding": "manifest-window",
+  "max_append_count": 1000,
+  "writers": 16,
+  "partitions": 4,
+  "preload_commits": 0,
+  "mix": {
+    "merge_append": 0.85,
+    "fast_append": 0.05,
+    "validated_overwrite": 0.05,
+    "compaction": 0.05
+  },
+  "race_min_wait_ms": 0,
+  "expire_every_s": 0,
+  "warmup_s": 0,
+  "duration_s": 86400,
+  "drain_s": 60,
+  "vary": {
+    "+scale": [
+      {"tables": 100, "max_records": 2000},
+      {"tables": 1000, "max_records": 20000},
+      {"tables": 10000, "max_records": 200000}
+    ]
+  }
+}

@@ -2,7 +2,7 @@
 # Runs the multi-writer contention driver (org.apache.iceberg.io.contention.ContentionBench) over
 # configuration files, writing each run under bench/results/<label>-<hash>/<UTC start>-r<repetition>/.
 #
-#   bench/run.sh [--heap 4g] [--out DIR] [--dry-run] bench/configs/<campaign>.json...
+#   bench/run.sh [--heap 4g] [--out DIR] [--dry-run] [--shard I/N] bench/configs/<campaign>.json...
 #   bench/run.sh --main IngestBench bench/configs/i<n>-*.json...   the ingest benchmark instead
 #   bench/run.sh --build-only        builds and snapshots, and prints the snapshot's directory
 #
@@ -22,6 +22,7 @@ while [ $# -gt 0 ]; do
     --heap) heap="$2"; shift 2 ;;
     --out) mkdir -p "$2"; out=$(cd "$2" && pwd); shift 2 ;;
     --dry-run) args+=(--dry-run); shift ;;
+    --shard) args+=(--shard "$2"); shift 2 ;;
     --build-only) build_only=true; shift ;;
     --main) main="$2"; shift 2 ;;
     *) args+=("$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"); shift ;;
