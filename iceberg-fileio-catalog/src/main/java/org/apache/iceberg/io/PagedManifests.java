@@ -107,9 +107,11 @@ final class PagedManifests implements Serializable {
   // The version of the table whose pages these are
   private volatile int version = -1;
   // The content of the sealed manifests the catalog's last commit that removed some removed, by
-  // path, each until a delete of the manifest
+  // path, each until a delete of the manifest, and the schemas and specs of the version it left,
+  // which regenerate it: the commit may have removed them
   private volatile ConcurrentHashMap<String, InlineMetadataFileIO.Held> retired =
       new ConcurrentHashMap<>();
+  private volatile InlineMetadataFileIO.Served retiredContext = InlineMetadataFileIO.Served.NONE;
   // The catalog's reader of pages; null on a copy, which reads them through its FileIO
   private transient volatile Reader reader;
   // A copy's pages read, the most recently used few
@@ -142,12 +144,29 @@ final class PagedManifests implements Serializable {
 
   /**
    * Keeps {@code content}, that of the sealed manifests a commit of the catalog removed, by path,
-   * in place of what the last such commit removed; nothing if it is empty.
+   * in place of what the last such commit removed, with {@code context}, the schemas and specs of
+   * the version the commit left; nothing if it is empty.
    */
-  void retire(Map<String, InlineMetadataFileIO.Held> content) {
+  void retire(
+      Map<String, InlineMetadataFileIO.Held> content, InlineMetadataFileIO.Served context) {
     if (!content.isEmpty()) {
+      retiredContext = context;
       retired = new ConcurrentHashMap<>(content);
     }
+  }
+
+  /** The content it keeps of the manifest at {@code path} a commit retired; null if none. */
+  InlineMetadataFileIO.Held retiredHeld(String path) {
+    return retired.get(path);
+  }
+
+  /**
+   * The file of the manifest at {@code path} a commit retired, regenerated with the schemas and
+   * specs of the version that commit left; null if it keeps none.
+   */
+  byte[] retiredFile(String path) {
+    InlineMetadataFileIO.Held kept = retired.get(path);
+    return kept != null ? retiredContext.regenerate(kept) : null;
   }
 
   /** Whether it keeps the content of sealed manifests a commit removed. */
@@ -207,15 +226,11 @@ final class PagedManifests implements Serializable {
   }
 
   /**
-   * The content of the manifest at {@code path}: kept as a commit removed it, or from the page that
-   * holds it, which a copy reads through {@code io}; null if no page it indexes holds it, or the
-   * page is gone.
+   * The content of the manifest at {@code path}, from the page that holds it, which a copy reads
+   * through {@code io}; null if no page it indexes holds it, or the page is gone (what a commit
+   * retired: {@link #retiredFile}).
    */
   InlineMetadataFileIO.Held held(String path, FileIO io) {
-    InlineMetadataFileIO.Held kept = retired.get(path);
-    if (kept != null) {
-      return kept;
-    }
     String name = pageOf.get(path);
     PageAt at = name != null ? pages.get(name) : null;
     if (at == null) {

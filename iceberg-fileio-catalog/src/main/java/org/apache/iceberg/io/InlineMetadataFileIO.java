@@ -217,6 +217,19 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     }
 
     /**
+     * The schemas and specs of {@code metadata}, which regenerate content it held: a version a
+     * commit left, whose content that commit's cleanup reads.
+     */
+    static Served context(Map<Integer, Schema> schemas, Map<Integer, PartitionSpec> specs) {
+      return new Served(Map.of(), schemas, specs);
+    }
+
+    /** Its schemas and specs alone, which regenerate what it held. */
+    Served context() {
+      return context(schemas, specs);
+    }
+
+    /**
      * The file of {@code held}, regenerated; null if the table no longer has the schema or spec
      * it was written with, which a commit removing them wrote to its file first.
      */
@@ -271,6 +284,10 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   // (the commit's cleanup) or the operations' next commit: what a cleanup that reads them after
   // the commit reads, here or on a copy shipped to a worker, which takes it along (MD1)
   private volatile Map<String, Held> droppedContent = new ConcurrentHashMap<>();
+  // The schemas and specs of the version that commit left, which regenerate what it dropped: the
+  // commit may have removed them (an expiry's cleanExpiredMetadata, the spec only the manifests
+  // of the snapshots it removed were written with)
+  private volatile Served droppedContext = Served.NONE;
 
   static InlineMetadataFileIO of(FileIO io) {
     return io instanceof DelegateFileIO ? new WithPrefixAndBulk(io) : new InlineMetadataFileIO(io);
@@ -352,9 +369,13 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
 
   /**
    * Serves {@code content} too, by path: what the table's pool dropped as the last commit through
-   * its operations landed, in place of what the commit before dropped. Each goes once deleted.
+   * its operations landed, in place of what the commit before dropped, regenerated with the
+   * schemas and specs of the last load that pooled it, the version the commit left. Each goes once
+   * deleted.
    */
   void droppedContent(Map<String, Held> content) {
+    Served left = pooled;
+    this.droppedContext = left != null ? left.context() : Served.NONE;
     this.droppedContent = new ConcurrentHashMap<>(content);
   }
 
@@ -393,7 +414,49 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     if (content == null) {
       content = droppedContent.get(path);
     }
+    if (content == null) {
+      PagedManifests pages = paged;
+      content = pages != null ? pages.retiredHeld(path) : null;
+    }
     return content;
+  }
+
+  /**
+   * The file of the manifest at {@code path}, regenerated from its content where this holds it:
+   * {@code given} (its entry's), the pool's or a sealed page's, with the table's schemas and
+   * specs; else what the operations' last commit dropped, or a commit of the catalog retired from
+   * sealed pages, with those of the version they left, which that commit may have removed. Null if
+   * none is held, or none regenerates. {@code source}, if given, gets where it came from.
+   */
+  private byte[] regenerated(String path, Held given, String[] source) {
+    Served pool = served;
+    Held content = given;
+    String from = InlineManifests.Counts.SERVED_ENTRY;
+    if (content == null) {
+      content = pool.manifests.get(path);
+      from = InlineManifests.Counts.SERVED_POOL;
+    }
+    PagedManifests pages = paged;
+    if (content == null && pages != null) {
+      content = pages.held(path, io);
+      from = InlineManifests.Counts.SERVED_PAGE;
+    }
+    byte[] file = content != null ? pool.regenerate(content) : null;
+    if (file == null) {
+      Held dropped = droppedContent.get(path);
+      if (dropped != null) {
+        file = droppedContext.regenerate(dropped);
+        from = InlineManifests.Counts.SERVED_DROPPED;
+      }
+    }
+    if (file == null && pages != null) {
+      file = pages.retiredFile(path);
+      from = InlineManifests.Counts.SERVED_DROPPED;
+    }
+    if (source != null) {
+      source[0] = from;
+    }
+    return file;
   }
 
   /**
@@ -503,9 +566,7 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     InlineManifests.Buffers producers = buffers;
     byte[] file = producers != null ? producers.get(manifest.path()) : null;
     if (file == null) {
-      Held content = Held.of(manifest);
-      content = content != null ? content : heldAt(manifest.path());
-      file = content != null ? served.regenerate(content) : null;
+      file = regenerated(manifest.path(), Held.of(manifest), null);
     }
     return file;
   }
@@ -517,28 +578,13 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   private InputFile manifest(String path, Held held) {
     InlineManifests.Buffers producers = buffers;
     byte[] file = producers != null ? producers.get(path) : null;
-    String source = InlineManifests.Counts.SERVED_BUFFER;
+    String[] source = {InlineManifests.Counts.SERVED_BUFFER};
     if (file == null) {
-      Held content = held;
-      source = InlineManifests.Counts.SERVED_ENTRY;
-      if (content == null) {
-        content = served.manifests.get(path);
-        source = InlineManifests.Counts.SERVED_POOL;
-      }
-      if (content == null) {
-        PagedManifests pages = paged;
-        content = pages != null ? pages.held(path, io) : null;
-        source = InlineManifests.Counts.SERVED_PAGE;
-      }
-      if (content == null) {
-        content = droppedContent.get(path);
-        source = InlineManifests.Counts.SERVED_DROPPED;
-      }
-      file = content != null ? served.regenerate(content) : null;
+      file = regenerated(path, held, source);
     }
     InlineManifests.Counts counted = counts;
     if (file != null && counted != null) {
-      counted.add(source);
+      counted.add(source[0]);
     }
     return file != null ? new InMemoryInputFile(path, file) : null;
   }

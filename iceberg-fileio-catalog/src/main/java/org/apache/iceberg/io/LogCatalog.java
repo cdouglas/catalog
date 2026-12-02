@@ -2131,7 +2131,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         Map<String, InlineMetadataFileIO.Held> removing =
             removedSealedContent(read.state(), metadata.changes());
         landed = mut.commit(log);
-        retire(read.state(), removing);
+        retire(read.state(), removing, base);
       } catch (RuntimeException e) {
         // What it wrote ahead of a record that never takes effect: Iceberg's retry writes anew
         cleanup.delete(mut.abandonedFiles());
@@ -2168,12 +2168,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     /**
      * Has the table's page index keep {@code content}, that of the sealed manifests a commit that
-     * landed removed, for the commit's cleanup ({@link PagedManifests#retire}).
+     * landed removed from {@code left}, for the commit's cleanup ({@link PagedManifests#retire}).
      */
-    private void retire(CatalogState state, Map<String, InlineMetadataFileIO.Held> content) {
+    private void retire(
+        CatalogState state, Map<String, InlineMetadataFileIO.Held> content, TableMetadata left) {
       Integer tblId = state.tableId(tableId);
       if (!content.isEmpty() && tblId != null && log.pages() != null) {
-        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content);
+        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content,
+            InlineMetadataFileIO.Served.context(left.schemasById(), left.specsById()));
       }
     }
 
@@ -2192,8 +2194,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       Map<Long, SnapshotPages.SealedBlock> sealed = read.state().sealedBlocks(tblId);
       if (!sealed.isEmpty()) {
         PagedManifests index = inlineSnapshots.pagedManifests(tblId, store);
+        TableMetadata dropping = current();
         index.retire(inlineSnapshots.sealedContent(store, tblId, sealed,
-            read.state().allManifestPrefixes().getOrDefault(tblId, ""), null));
+                read.state().allManifestPrefixes().getOrDefault(tblId, ""), null),
+            InlineMetadataFileIO.Served.context(dropping.schemasById(), dropping.specsById()));
         tableIO.paged(index);
       }
     }
@@ -3933,6 +3937,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   // SupportsCatalogTransaction
 
   /**
+   * The content of the sealed manifests a catalog transaction's expiry removes from a table, and
+   * the schemas and specs of the version it left, which regenerate it for the expiry's cleanup.
+   */
+  private record Retiring(
+      Map<String, InlineMetadataFileIO.Held> content, InlineMetadataFileIO.Served left) {}
+
+  /**
    * Commits a catalog transaction as one record, staged on a fresh read of the log: its namespace
    * changes, table updates, renames and drops, created tables and reads, which replay applies all
    * of where it lands, or none (docs/CATALOG_TRANSACTIONS.md).
@@ -3963,7 +3974,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     Map<TableIdentifier, ViewMetadata> droppedViews = new HashMap<>();
     // The content of the sealed manifests its expiries remove, by table id, which their cleanups
     // read once it lands (INLINE_MANIFESTS.md MD1)
-    Map<Integer, Map<String, InlineMetadataFileIO.Held>> retiring = new HashMap<>();
+    Map<Integer, Retiring> retiring = new HashMap<>();
     try {
       if (!stageTransaction(commit, current, newCatalog, purged, droppedViews, retiring)) {
         return;
@@ -3976,8 +3987,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     // The commit landed: its expiries' cleanups read what they removed, and a purge that cannot
     // read or delete a file logs it (Bug 96)
-    retiring.forEach((tblId, content) ->
-        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content));
+    retiring.forEach((tblId, retired) ->
+        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(retired.content, retired.left));
     purged.forEach(this::purge);
     for (TableChange change : commit.tableChanges()) {
       if (change.dropped()) {
@@ -4008,7 +4019,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       CatalogMutation newCatalog,
       Map<TableIdentifier, Purged> purged,
       Map<TableIdentifier, ViewMetadata> droppedViews,
-      Map<Integer, Map<String, InlineMetadataFileIO.Held>> retiring) {
+      Map<Integer, Retiring> retiring) {
     boolean witness = LogCatalogProperties.txnReadWitness(catalogProperties);
 
     for (TableRead read : commit.reads()) {
@@ -4079,7 +4090,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             : inlineSnapshots.removedContent(log.pages(), current.state(), tblId,
                 updates.updates());
         if (!removing.isEmpty()) {
-          retiring.put(tblId, removing);
+          retiring.put(tblId, new Retiring(removing, InlineMetadataFileIO.Served.context(
+              currentMetadata.schemasById(), currentMetadata.specsById())));
         }
       }
       if (updates != null && !stageJudged(ops, newCatalog, current, change.base(), updates)) {

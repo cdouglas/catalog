@@ -330,6 +330,41 @@ class TestInlineManifestContent {
   }
 
   /**
+   * An expiry that also removes the partition spec its expired manifests were written with
+   * ({@code cleanExpiredMetadata}) cleans up the files only they reach: their content regenerates
+   * with the spec of the version they left, which the table no longer has.
+   */
+  @Test
+  void anExpiryRemovingTheSpecOfItsManifestsCleansUpTheFilesOnlyTheyReach() throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of());
+    DataFile removed = stored(file(0));
+    table.newAppend().appendFile(removed).commit();
+    table.updateSpec().removeField("category").commit();
+    DataFile kept = stored(DataFiles.builder(table.spec())
+        .withPath(WAREHOUSE + "/ns/t/data/kept.parquet")
+        .withFileSizeInBytes(10)
+        .withRecordCount(1)
+        .build());
+    // the overwrite drops the old spec's manifest from the lists that follow it
+    table.newOverwrite().deleteFile(removed).addFile(kept).commit();
+    table.newAppend().appendFile(stored(DataFiles.builder(table.spec())
+        .withPath(WAREHOUSE + "/ns/t/data/more.parquet")
+        .withFileSizeInBytes(10)
+        .withRecordCount(1)
+        .build())).commit();
+    assertThat(manifestFiles()).isEmpty();
+    int oldSpec = SPEC.specId();
+
+    table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+        .cleanExpiredMetadata(true).commit();
+
+    assertThat(table.specs()).as("the old spec, removed").doesNotContainKey(oldSpec);
+    assertThat(io.newInputFile(removed.location()).exists()).as("the removed file").isFalse();
+    assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
+  }
+
+  /**
    * Spark's expire action (ExpireSnapshotsSparkAction) finds the files of the snapshots it removed
    * after its commit and a refresh: through a table of the metadata before the expiry over the
    * table's FileIO, which it ships to executors that read those snapshots' manifests there.
