@@ -155,6 +155,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
   // The InlineSnapshots this catalog's loads of inline tables made, for later loads to reuse
   private final InlineSnapshots inlineSnapshots = new InlineSnapshots();
+  // The inline tables this catalog dropped keeping their files, which their FileIOs read as the
+  // files the drops wrote (docs/ENGINE_INTEGRATION.md E4)
+  private final InlineMetadataFileIO.Dropped droppedTables = new InlineMetadataFileIO.Dropped();
   // The clock the catalog's commits mint their ids from, and compact by; null for the system's
   private LongSupplier clock = null;
   private DoubleSupplier compactionDraws = null;
@@ -400,10 +403,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         return false;
       }
       CatalogMutation mut = mutation(read);
-      TableMetadata dropped;
+      TableMetadata purged;
       String kept = null;
       try {
-        dropped = purge ? purgedVersion(identifier, read) : null;
+        purged = purge ? purgedVersion(identifier, read) : null;
         if (!purge) {
           kept = keptVersion(identifier, read, mut::wroteAhead);
         }
@@ -424,7 +427,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (kept != null) {
         LOG.info("Dropped inline table {}: register {} to bring it back", identifier, kept);
       }
-      purge(identifier, dropped);
+      if (!purge && read.state().isInlineTable(identifier)) {
+        // an engine that purges the table itself reads it from the location it loaded it at
+        droppedTables.record(identifier.toString(), metadataLocation(read.state(), identifier), kept);
+      }
+      purge(identifier, purged);
       return true;
     }
   }
@@ -713,6 +720,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     ops.pinsCommitOnce = pinsCommitOnce;
     ops.snapshotIds = snapshotIds;
     ops.workers = workers;
+    ops.tableIO.readsDropsFrom(droppedTables);
     ops.pinsExpiries = !LogCatalogProperties.expiryMerge(catalogProperties);
     ops.createCondition = createCondition;
     return ops;

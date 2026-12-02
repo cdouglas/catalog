@@ -21,8 +21,12 @@ package org.apache.iceberg.io;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.LongSupplier;
+import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 
 /**
  * The FileIO of a {@link FileIOCatalog} table: its catalog's, except that the synthetic location
@@ -76,10 +80,60 @@ class InlineMetadataFileIO implements FileIO {
     }
   }
 
+  /**
+   * The inline tables a catalog dropped keeping their files, each by the location of the version
+   * its drop removed, with the metadata file the drop wrote that version to ({@link
+   * LogCatalogProperties#DROP_MATERIALIZE}), or none. An engine that purges a table itself after
+   * dropping it, as Spark's {@code DROP TABLE ... PURGE} does on a catalog that is not REST, reads
+   * the location it loaded the table at through the table's FileIO, which reads it as that file
+   * (docs/ENGINE_INTEGRATION.md E4). The engine reads it right after its drop, so a catalog keeps
+   * only its latest drops.
+   */
+  static final class Dropped {
+    private static final int LIMIT = 1024;
+
+    /** A table's drop: the table, the location of the version dropped, and its file, or null. */
+    record Drop(String table, String location, String written) {}
+
+    // by table: the inline location up to its version, inline://<table>#<id>
+    private final Map<String, Drop> drops =
+        Collections.synchronizedMap(
+            new LinkedHashMap<>() {
+              @Override
+              protected boolean removeEldestEntry(Map.Entry<String, Drop> eldest) {
+                return size() > LIMIT;
+              }
+            });
+
+    /** Records that {@code table}'s version at {@code location} was dropped, and its file. */
+    void record(String table, String location, String written) {
+      String key = tableOf(location);
+      if (key != null) {
+        drops.put(key, new Drop(table, location, written));
+      }
+    }
+
+    /** The drop of the table whose version {@code location} names, or null if none was seen. */
+    Drop of(String location) {
+      String key = tableOf(location);
+      return key != null ? drops.get(key) : null;
+    }
+
+    /** {@code inline://<table>#<id>} of {@code inline://<table>#<id>.<version>}, or null. */
+    private static String tableOf(String location) {
+      int hash = location.lastIndexOf('#');
+      int dot = hash < 0 ? -1 : location.indexOf('.', hash);
+      return dot < 0 ? null : location.substring(0, dot);
+    }
+  }
+
   private final FileIO io;
   // The table's current inline metadata, or null if its metadata is in a file: data its
   // operations set on each load, which a copy serialized (by Java or Kryo) keeps as it was
   private volatile Metadata current = null;
+  // The drops of the catalog whose table this is: null in a copy serialized to a worker, which
+  // reads no dropped table's metadata
+  private transient volatile Dropped dropped = null;
 
   static InlineMetadataFileIO of(FileIO io) {
     return io instanceof DelegateFileIO ? new WithPrefixAndBulk(io) : new InlineMetadataFileIO(io);
@@ -94,16 +148,54 @@ class InlineMetadataFileIO implements FileIO {
     this.current = metadata;
   }
 
+  /** Reads the versions {@code drops} names as the files their drops wrote. */
+  void readsDropsFrom(Dropped drops) {
+    this.dropped = drops;
+  }
+
   FileIO delegate() {
     return io;
   }
 
+  /**
+   * An inline location names no object of the store: the table's current one is a file with a
+   * length but no content, a version its catalog dropped is the file the drop wrote it to, and any
+   * other is no file, without asking the store.
+   */
   @Override
   public InputFile newInputFile(String path) {
-    Metadata metadata = path.startsWith("inline://") ? current : null;
-    return metadata != null && metadata.location.equals(path)
-        ? new InlineMetadataFile(path, metadata.length())
-        : io.newInputFile(path);
+    if (!path.startsWith("inline://")) {
+      return io.newInputFile(path);
+    }
+    Metadata metadata = current;
+    boolean isCurrent = metadata != null && metadata.location.equals(path);
+    Dropped drops = dropped;
+    Dropped.Drop drop = drops != null ? drops.of(path) : null;
+    if (drop != null && path.equals(drop.location())) {
+      return drop.written() != null
+          ? io.newInputFile(drop.written())
+          : new Unreadable(
+              path,
+              String.format(
+                  "the catalog dropped %s without writing it to a file (%s is off, or %s dropped "
+                      + "it after its write failed), so nothing here reaches its files",
+                  drop.table(),
+                  LogCatalogProperties.DROP_MATERIALIZE,
+                  LogCatalogProperties.DROP_FORCE));
+    }
+    if (drop != null && isCurrent) {
+      // the table changed after this version was loaded, and the drop removed a later one
+      return new Unreadable(
+          path,
+          String.format(
+              "the catalog dropped %s at a later version, %s, %s",
+              drop.table(),
+              drop.location(),
+              drop.written() != null
+                  ? "which it wrote to " + drop.written()
+                  : "which it wrote to no file"));
+    }
+    return isCurrent ? new InlineMetadataFile(path, metadata.length()) : new NoFile(path);
   }
 
   @Override
@@ -116,9 +208,12 @@ class InlineMetadataFileIO implements FileIO {
     return io.newOutputFile(path);
   }
 
+  /** Deletes {@code path}; an inline location names no file, so there is nothing to delete. */
   @Override
   public void deleteFile(String path) {
-    io.deleteFile(path);
+    if (!path.startsWith("inline://")) {
+      io.deleteFile(path);
+    }
   }
 
   @Override
@@ -134,6 +229,79 @@ class InlineMetadataFileIO implements FileIO {
   @Override
   public void close() {
     io.close();
+  }
+
+  /** An inline location that is no file: neither the table's current version nor a dropped one. */
+  private static final class NoFile implements InputFile {
+    private final String location;
+
+    NoFile(String location) {
+      this.location = location;
+    }
+
+    @Override
+    public long getLength() {
+      throw notFound();
+    }
+
+    @Override
+    public SeekableInputStream newStream() {
+      throw notFound();
+    }
+
+    private NotFoundException notFound() {
+      return new NotFoundException(
+          "No file at %s: a version of an inline table, stored in its catalog", location);
+    }
+
+    @Override
+    public String location() {
+      return location;
+    }
+
+    @Override
+    public boolean exists() {
+      return false;
+    }
+  }
+
+  /**
+   * A version of a dropped table that cannot be read, and why. Asking whether it exists fails too:
+   * an engine asks that only to purge the table, and a purge that found nothing would leave its
+   * files without a word.
+   */
+  private static final class Unreadable implements InputFile {
+    private final String location;
+    private final String why;
+
+    Unreadable(String location, String why) {
+      this.location = location;
+      this.why = why;
+    }
+
+    private NotFoundException unreadable() {
+      return new NotFoundException("Cannot read %s: %s", location, why);
+    }
+
+    @Override
+    public long getLength() {
+      throw unreadable();
+    }
+
+    @Override
+    public SeekableInputStream newStream() {
+      throw unreadable();
+    }
+
+    @Override
+    public String location() {
+      return location;
+    }
+
+    @Override
+    public boolean exists() {
+      throw unreadable();
+    }
   }
 
   /** The table's inline metadata, as a file that has a length but no readable content. */
@@ -192,7 +360,10 @@ class InlineMetadataFileIO implements FileIO {
 
     @Override
     public void deleteFiles(Iterable<String> pathsToDelete) {
-      prefixAndBulk().deleteFiles(pathsToDelete);
+      Iterable<String> files = Iterables.filter(pathsToDelete, path -> !path.startsWith("inline://"));
+      if (!Iterables.isEmpty(files)) {
+        prefixAndBulk().deleteFiles(files);
+      }
     }
   }
 }

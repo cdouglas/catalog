@@ -78,14 +78,28 @@ property and the FileIOs that qualify, and one without atomic operations is clos
 naming the property, the class and the interface it lacks.
 
 **E4. Spark's `DROP TABLE ... PURGE` fails on an inline table and leaves its files** (open, stage
-2). `SparkCatalog.purgeTable` reads the table's metadata file location, then drops the table with
-purge false. If that location `exists()`, it then runs `deleteReachableFiles` from that location.
-For an inline table the location is `inline://<table>#<id>.<version>`. Its `InlineMetadataFile`
-reports that it exists, but its `newStream()` throws `UnsupportedOperationException`. So the drop
-lands, writing the table's metadata to a file (`drop.materialize`), and then the statement fails.
-Every file the table had stays behind. The fix goes in the fork's `SparkCatalog`, following REST:
-it already purges through the catalog (`dropTable(ident, true)`) for REST catalogs that set
-`rest-catalog-purge`.
+2). Spark purges a table itself unless its catalog is a REST catalog with `rest-catalog-purge` set
+(`SparkCatalog` refuses that option for any other catalog). It notes the table's metadata file
+location, drops the table without purge, and then, if that location exists, runs
+`deleteReachableFiles` from it. For an inline table the location is
+`inline://<table>#<id>.<version>`, which exists (its length is known, for metadata tables) but
+cannot be read. The drop has already written the table out to its metadata directory before its
+record (`drop.materialize`, the default), but Spark reads the location it noted, not the file the
+drop wrote. So the statement fails after the drop has landed, and the table's files stay.
+
+The fix is the catalog's, and Spark is unchanged. A table's FileIO reads the location of a version
+its catalog has dropped as the metadata file the drop wrote, and skips deletes of `inline://`
+locations, which name no file. Spark's purge then runs as it does on any catalog it purges itself:
+it reads that file and deletes everything reachable from it, the file included, with its own
+deletes. Since the catalog maps the location by the table's id, Spark purges the version the drop
+removed, even if a writer changed the table after Spark loaded it.
+
+Writing the table out only for Spark to delete it is wasteful. An option in the fork's
+`SparkCatalog` that purges through the catalog (`dropTable(ident, true)`, as `rest-catalog-purge`
+does for REST) would skip the write, but the catalog deletes every file from the driver, where
+Spark spreads its deletes. That option is an optimization for later, not the fix. A drop that
+writes nothing (`drop.materialize` off, or `drop.force` after a failed write) leaves nothing to
+purge from: the statement fails, and says why.
 
 **E5. Spark actions that read a table from its metadata file location** (open, stage 2).
 `RewriteTablePathSparkAction` (`rewrite_table_path`) opens the table's current metadata file by its
@@ -167,7 +181,7 @@ normalized as `TableViews.logical` does. Scenarios, in SQL and the DataFrame API
 - two applications: two catalog names over one warehouse in one session, writers on threads, where
   conflicts surface as Iceberg's exceptions and the end state is a serial one.
 
-E4's fix in the fork's `SparkCatalog` comes with its failing test here.
+E4's fix, in the catalog, comes with its failing test here.
 
 **Stage 3: the smoke test, as an application.** A script beside `cloud-runs/run.sh`: a Spark 4.2
 distribution, `spark-sql` and `spark-submit` with `--jars` (the fork's runtime, a cloud bundle, the
@@ -186,6 +200,8 @@ types; PyIceberg is Python).
 
 1. Runs across several JVMs (stage 3) use real cloud only: no local atomic FileIO.
 2. Spark 4.2 only, not 3.5.
-3. E4 is fixed in the fork's `SparkCatalog`, following its purge through REST catalogs.
+3. E4 is fixed in the catalog, so that Spark's own purge works unchanged (revised 2026-12-01 from
+   a fix in the fork's `SparkCatalog`); purging through the catalog, as REST's option does, is a
+   later optimization.
 4. The Spark integration tests run in every `mvn verify`, beside unit tests of each point of the
    integration that a regression could break (as `TestLoadableByName` and `RuntimeJarIT` do).
