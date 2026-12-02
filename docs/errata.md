@@ -16,7 +16,7 @@ Flink module, `MaintenanceIT`); on stock Iceberg 1.12.0 C2-C37 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
+D32, D34, D35, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -647,28 +647,6 @@ without either noticing.
 
 **Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
 a mixed fleet of engines, or a format change that older readers must survive.
-
-### D35. An expiry that drops more than 4,096 inline manifests may leave data files
-
-Iceberg's expiry cleans up after its commit: it reads the manifests of the
-snapshots it removed, through the table's FileIO, for the data files only they
-reach (`RemoveSnapshots`). Their content left the table's pool when the commit
-landed, so a catalog keeps the content its loads drop from pools, catalog-wide,
-the 4,096 most recently dropped manifests (`LogCatalog.InlineSnapshots`'
-`retiredContent`, MD1). A cleanup whose manifests are gone from that set (an
-expiry that removes more, or other tables' loads in the same catalog pushing
-them out first) cannot read them: Iceberg logs the failure and deletes nothing
-they reach. The data files stay, named by no snapshot, for a GC by listing.
-Nothing a snapshot names is lost. The differential property's comparison of the
-files each catalog holds catches the leak (it catches the set left out
-entirely), but no fuzz schedule drops 4,096 manifests, so none overflows it.
-
-Fix, not built: the table's operations hold the content of the base an expiry
-committed on until its cleanup ends, instead of a bounded catalog-wide set
-(Plan, stage 2).
-
-**Trigger to revisit:** stage 2, or expiries of more than a few thousand
-manifests at once with inline manifests.
 
 ### D36. A catalog keeps every page's manifest content it reads, and ships it
 

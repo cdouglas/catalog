@@ -25,19 +25,29 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.ManifestWriter;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SerializableTable;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.TestHelpers;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.io.CloseableIterable;
@@ -317,6 +327,93 @@ class TestInlineManifestContent {
 
     assertThat(io.newInputFile(removed.location()).exists()).as("the removed file").isFalse();
     assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
+  }
+
+  /**
+   * Spark's expire action (ExpireSnapshotsSparkAction) finds the files of the snapshots it removed
+   * after its commit and a refresh: through a table of the metadata before the expiry over the
+   * table's FileIO, which it ships to executors that read those snapshots' manifests there.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"java", "kryo"})
+  void aShippedTableOfTheMetadataBeforeAnExpiryReadsTheManifestsItRemoved(String serializer)
+      throws Exception {
+    LogCatalog catalog = catalog(Map.of());
+    // the merge takes the manifest that deletes the file out of the current list, so only the
+    // snapshots the expiry removes name it
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
+    DataFile removed = stored(file(0));
+    DataFile kept = stored(file(1));
+    table.newAppend().appendFile(removed).commit();
+    table.newDelete().deleteFile(removed).commit();
+    table.newAppend().appendFile(kept).commit();
+    TableMetadata original = ((HasTableOperations) table).operations().current();
+
+    table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+        .cleanExpiredFiles(false).commit();
+    table.refresh();
+
+    Table before = new BaseTable(new StaticTableOperations(original, table.io()), "before");
+    Table copy = SerializableTable.copyOf(before);
+    Table shipped = serializer.equals("kryo")
+        ? TestSerializableInlineTable.kryoRoundTrip(copy)
+        : TestHelpers.roundTripSerialize(copy);
+    assertThat(added(before)).as("read in the driver").contains(removed.location());
+    assertThat(added(shipped)).as("read where it was shipped").contains(removed.location());
+  }
+
+  /**
+   * An expiry whose snapshot names thousands of inline manifests (more than the 4,096 a catalog
+   * once kept of what pools dropped, catalog-wide) cleans up every data file only they reach.
+   */
+  @Test
+  void anExpiryRemovingThousandsOfInlineManifestsDeletesTheFilesOnlyTheyReach()
+      throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of());
+    DataFile kept = stored(file(0));
+    table.newFastAppend().appendFile(kept).commit();
+    // a branch's snapshot of 4,200 manifests of a file each, named as a producer names them, which
+    // the table's FileIO holds until the commit inlines them
+    String commit = java.util.UUID.randomUUID().toString();
+    List<String> data = new ArrayList<>();
+    AppendFiles append = table.newFastAppend().toBranch("b");
+    for (int i = 0; i < 4200; i++) {
+      DataFile file = stored(file(1 + i));
+      data.add(file.location());
+      ManifestWriter<DataFile> writer = ManifestFiles.write(2, SPEC,
+          table.io().newOutputFile(table.location() + "/metadata/" + commit + "-m" + i + ".avro"),
+          null);
+      try (writer) {
+        writer.add(file);
+      }
+      append.appendManifest(writer.toManifestFile());
+    }
+    append.commit();
+    assertThat(manifestFiles()).as("every manifest inline").isEmpty();
+    long branched = table.refs().get("b").snapshotId();
+    table.manageSnapshots().removeBranch("b").commit();
+
+    // an expiry by id cleans up by reachability: it reads each manifest the snapshot named
+    table.expireSnapshots().expireSnapshotId(branched).commit();
+
+    assertThat(data).as("the files only the expired snapshot's manifests reach")
+        .noneMatch(path -> io.newInputFile(path).exists());
+    assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
+  }
+
+  /** The data files each snapshot of {@code table} holds, read through its FileIO. */
+  private static Set<String> added(Table table) throws IOException {
+    Set<String> files = new TreeSet<>();
+    for (Snapshot snapshot : table.snapshots()) {
+      for (ManifestFile manifest : snapshot.dataManifests(table.io())) {
+        try (ManifestReader<DataFile> reader =
+            ManifestFiles.read(manifest, table.io(), table.specs())) {
+          reader.forEach(file -> files.add(file.location()));
+        }
+      }
+    }
+    return files;
   }
 
   private DataFile stored(DataFile file) throws IOException {

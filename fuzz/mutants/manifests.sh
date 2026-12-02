@@ -17,12 +17,14 @@
 #                them (MD6)
 #   mfheader     the FileIO regenerates a manifest's header from the table's newest schema, not the
 #                one it was written with (MI3: what it serves and writes out is not the writer's file)
-#   mfretired    the content a load drops from the pool is not kept: an expiry's cleanup cannot
-#                read the manifests it removed, and leaves the data files only they reach (errata
-#                D35's set, at its smallest)
+#   mfretired    the content a commit drops from the pool is not kept: an expiry's cleanup cannot
+#                read the manifests it removed, and leaves the data files only they reach (MD1)
+#   mfdropall    every load, not only the commit's own, replaces what the table's FileIO serves of
+#                the content its commit dropped: the refresh an expiry's cleanup starts with
+#                forgets the manifests it removed (MD1)
 #   mfevictfirst a record past the log's bound evicts a table while an update in it holds
 #                content, rather than writing the largest manifests first (MD3)
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfevictfirst"
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -58,9 +60,12 @@ mutant() { # name main-dir test-dir
     mfheader) mutate $M/InlineMetadataFileIO.java \
       "      Schema schema = schemas.get(held.content.schemaId());" \
       "      Schema schema = schemas.get(java.util.Collections.max(schemas.keySet()));" ;;
-    # dropped pools are forgotten at once
-    mfretired) mutate $M/LogCatalog.java \
-      "            inlineSnapshots.retiredContent.put(path, content);" "" ;;
+    # dropped content is forgotten at once
+    mfretired) mutate $M/LogCatalog.java "        tableIO.droppedContent(dropped);" "" ;;
+    # any load replaces the commit's dropped content
+    mfdropall) mutate $M/LogCatalog.java "      if (ownCommit) {
+        Map<String, InlineMetadataFileIO.Held> dropped" "      if (true) {
+        Map<String, InlineMetadataFileIO.Held> dropped" ;;
     # the record's bound evicts with content still inline
     mfevictfirst) mutate $M/CatalogLog.java "      if (mutation.shedLargest()) {" \
       "      if (false && mutation.shedLargest()) {" ;;

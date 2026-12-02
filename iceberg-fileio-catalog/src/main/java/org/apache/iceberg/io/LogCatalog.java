@@ -1336,9 +1336,6 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       this.tableIO = InlineMetadataFileIO.of(io);
       this.tableIO.buffers(inline.manifestContent);
       this.tableIO.counts(inline.manifestCounts);
-      if (inlineSnapshots != null) {
-        this.tableIO.retired(inlineSnapshots.retiredContent::get);
-      }
       this.log = log;
       this.tableId = tableId;
       this.inline = inline;
@@ -1360,9 +1357,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     /**
      * Has the table's FileIO serve the manifests whose content the table's pool holds in {@code
      * state} (INLINE_MANIFESTS.md MD1), whether or not this catalog inlines manifests itself, and
-     * forgets the held manifests the pool now names: their commits landed.
+     * forgets the held manifests the pool now names: their commits landed. If {@code state} is
+     * where a commit through these operations landed ({@code ownCommit}), it also serves what the
+     * pool held before and does not now, which the commit's cleanup reads (an expiry's, the
+     * manifests of the snapshots it removed), until it deletes them or these operations commit
+     * again: what another writer's commit dropped is that writer's to clean up.
      */
-    private void serveHeldManifests(CatalogState state, int tblId) {
+    private void serveHeldManifests(CatalogState state, int tblId, boolean ownCommit) {
       Map<String, ManifestFile> pool = state.manifestPool(tblId);
       InlineManifests.Buffers producers = inline.manifestContent;
       if (producers != null) {
@@ -1375,13 +1376,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           held.put(manifest.path(), content);
         }
       }
-      // What the pool dropped since the last load stays served a while, catalog-wide
-      if (inlineSnapshots != null) {
+      if (ownCommit) {
+        Map<String, InlineMetadataFileIO.Held> dropped = new java.util.HashMap<>();
         tableIO.lastPooled().forEach((path, content) -> {
           if (!held.containsKey(path)) {
-            inlineSnapshots.retiredContent.put(path, content);
+            dropped.put(path, content);
           }
         });
+        tableIO.droppedContent(dropped);
       }
       // Its schemas and specs even with none: a sealed snapshot's manifests come from its page
       // with their content (InlineManifests.contentOf), which they regenerate
@@ -1622,20 +1624,27 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * (Bug 78: an update read a null base) and whose commit creates it.
      */
     private synchronized void loadFrom(CatalogState state) {
-      loadFrom(state, null);
+      loadFrom(state, null, false);
     }
 
     /**
      * As {@link #loadFrom(CatalogState)}, taking {@code written} (the metadata of a file this
      * table's operations wrote) as the pointer table's metadata where {@code state} names its file.
+     * {@code ownCommit}: {@code state} is where a commit through these operations landed, whose
+     * cleanup may read what the table's pool dropped ({@link #serveHeldManifests}).
      */
-    private synchronized void loadFrom(CatalogState state, TableMetadata written) {
+    private synchronized void loadFrom(
+        CatalogState state, TableMetadata written, boolean ownCommit) {
       Replica<CatalogState> newest = log.newest();
       if (inlineSnapshots != null && newest != null && newest.state() == state) {
         inlineSnapshots.forgetGone(state);
       }
       tableIO.current(inlineMetadata(state));
       tableIO.served(InlineMetadataFileIO.Served.NONE);
+      if (ownCommit) {
+        // what the commit before dropped is read no more; an inline table's load sets its own
+        tableIO.droppedContent(Map.of());
+      }
       String metadataFile = state.location(tableId);
       if (metadataFile != null) {
         loaded = true;
@@ -1672,7 +1681,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                     return made;
                   })
                 : inlineTable.loaded(loc, parsed -> wrapInlineManifests(parsed, state)));
-        serveHeldManifests(state, tblId);
+        serveHeldManifests(state, tblId, ownCommit);
         if (inlineSnapshots != null) {
           // A handle's first load is a use of the table; its refreshes and commits touch it
           boolean use = !usedInline;
@@ -1969,7 +1978,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         // write reads on to the log's end) was dropped since, not yet to be created (Bug 92)
         loaded = true;
         try {
-          loadFrom(committed.state(), wrote);
+          loadFrom(committed.state(), wrote, true);
           lastRead = committed;
           return current();
         } catch (NoSuchTableException e) {
@@ -3181,8 +3190,6 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     static final long SNAPSHOT_BYTES = 3072;
     /** The estimate of an entry of a decoded manifest list. */
     static final long LIST_ENTRY_BYTES = 8;
-    /** How many manifests' content left pools lately a catalog keeps. */
-    static final int RETIRED_CONTENT = 4096;
 
     private final Map<Integer, TableSnapshots> tables =
         new java.util.concurrent.ConcurrentHashMap<>();
@@ -3226,18 +3233,6 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       return pagedContent.computeIfAbsent(
           tblId, id -> new java.util.concurrent.ConcurrentHashMap<>());
     }
-
-    // The content of the manifests a table's pool dropped lately, by path, the most recently
-    // dropped up to a bound: a commit's cleanup reads the manifests it dropped (an expiry's, the
-    // files of the snapshots it removed) after the loads of what it committed
-    final Map<String, InlineMetadataFileIO.Held> retiredContent =
-        java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(16, 0.75f, true) {
-          @Override
-          protected boolean removeEldestEntry(
-              Map.Entry<String, InlineMetadataFileIO.Held> eldest) {
-            return size() > RETIRED_CONTENT;
-          }
-        });
 
     /**
      * Forgets what it keeps of each table that {@code state}, the newest state its catalog has

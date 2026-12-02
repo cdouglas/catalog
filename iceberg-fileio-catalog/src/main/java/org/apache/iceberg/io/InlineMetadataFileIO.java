@@ -265,8 +265,11 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   // catalog's for the table, which a copy for a worker takes with it, and adds what the history
   // shipped with it reads there to (PagedSnapshots)
   private volatile Map<String, Held> paged = null;
-  // The content of manifests pools dropped lately, by path: the catalog's; none on a copy
-  private transient volatile java.util.function.Function<String, Held> retired = null;
+  // The content the table's pool dropped as the last commit through its operations landed (an
+  // expiry's: the manifests of the snapshots it removed), by path, until a delete of the manifest
+  // (the commit's cleanup) or the operations' next commit: what a cleanup that reads them after
+  // the commit reads, here or on a copy shipped to a worker, which takes it along (MD1)
+  private volatile Map<String, Held> droppedContent = new ConcurrentHashMap<>();
 
   static InlineMetadataFileIO of(FileIO io) {
     return io instanceof DelegateFileIO ? new WithPrefixAndBulk(io) : new InlineMetadataFileIO(io);
@@ -346,9 +349,25 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     this.paged = content;
   }
 
-  /** Serves the content of manifests pools dropped lately too, as {@code content} finds it. */
-  void retired(java.util.function.Function<String, Held> content) {
-    this.retired = content;
+  /**
+   * Serves {@code content} too, by path: what the table's pool dropped as the last commit through
+   * its operations landed, in place of what the commit before dropped. Each goes once deleted.
+   */
+  void droppedContent(Map<String, Held> content) {
+    this.droppedContent = new ConcurrentHashMap<>(content);
+  }
+
+  /** What {@link #droppedContent(Map)} serves, by path. */
+  Map<String, Held> droppedContent() {
+    return droppedContent;
+  }
+
+  // A manifest a cleanup deletes is read no more: what it dropped goes
+  private void deleted(String path) {
+    Map<String, Held> content = droppedContent;
+    if (!content.isEmpty()) {
+      content.remove(path);
+    }
   }
 
   // The catalog's counts of what it served, or null (a copy serialized to a worker counts none)
@@ -367,8 +386,7 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
       content = pages != null ? pages.get(path) : null;
     }
     if (content == null) {
-      java.util.function.Function<String, Held> dropped = retired;
-      content = dropped != null ? dropped.apply(path) : null;
+      content = droppedContent.get(path);
     }
     return content;
   }
@@ -512,8 +530,7 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
         source = InlineManifests.Counts.SERVED_PAGE;
       }
       if (content == null) {
-        java.util.function.Function<String, Held> dropped = retired;
-        content = dropped != null ? dropped.apply(path) : null;
+        content = droppedContent.get(path);
         source = InlineManifests.Counts.SERVED_DROPPED;
       }
       file = content != null ? served.regenerate(content) : null;
@@ -539,6 +556,7 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     if (path.startsWith("inline://")) {
       return;
     }
+    deleted(path);
     InlineManifests.Buffers producers = buffers;
     if (producers == null || !producers.remove(path)) {
       io.deleteFile(path);
@@ -548,12 +566,13 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   /** The paths of {@code paths} that are files: what is held here is deleted from here. */
   Iterable<String> files(Iterable<String> paths) {
     InlineManifests.Buffers producers = buffers;
-    if (producers == null) {
+    if (producers == null && droppedContent.isEmpty()) {
       return paths;
     }
     java.util.List<String> files = new java.util.ArrayList<>();
     for (String path : paths) {
-      if (!producers.remove(path)) {
+      deleted(path);
+      if (producers == null || !producers.remove(path)) {
         files.add(path);
       }
     }

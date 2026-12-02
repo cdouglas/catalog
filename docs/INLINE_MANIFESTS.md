@@ -88,7 +88,7 @@ whatever its own setting.
 
 | | Decision | Why |
 |---|---|---|
-| MD1 | **Serving.** The table's FileIO (`InlineMetadataFileIO`) answers `newInputFile` for a manifest whose pooled entry has content (by the entry it is given, or by path from what the last load pooled) with the manifest it regenerates, and keeps the headers it made for the load. Beyond the pool, it serves what the catalog's loads read from pages (MD6) and, catalog-wide and bounded (the 4,096 most recent), the content pools dropped lately: an expiry's cleanup reads the manifests of the snapshots it removed after the loads of what it committed. The catalog's own readers go through it too: a drop with purge finds the data files through it. A copy shipped to a worker keeps what the table pooled, and serves what its paged history reads (MD6). | Iceberg reads every manifest through `ManifestFiles.newInputFile`, so its core is unchanged, and a table shipped to executors reads through the same FileIO. |
+| MD1 | **Serving.** The table's FileIO (`InlineMetadataFileIO`) answers `newInputFile` for a manifest whose pooled entry has content (by the entry it is given, or by path from what the last load pooled) with the manifest it regenerates, and keeps the headers it made for the load. Beyond the pool, it serves what the catalog's loads read from pages (MD6) and the content the pool dropped as the last commit through the table's operations landed, each until a delete of the manifest or their next commit: an expiry's cleanup reads the manifests of the snapshots it removed after the commit, through the table's FileIO or, in Spark's expire action, through a copy of it on executors. What another writer's commit dropped is that writer's to clean up. The catalog's own readers go through it too: a drop with purge finds the data files through it. A copy shipped to a worker keeps what the table pooled and its last commit dropped, and serves what its paged history reads (MD6). | Iceberg reads every manifest through `ManifestFiles.newInputFile`, so its core is unchanged, and a table shipped to executors reads through the same FileIO. |
 | MD2 | **Encoding, first version.** The content is the body of the writer's Avro file, verbatim: its blocks, still compressed by the writer's codec, each ending in the file's sync marker; with the format version, the id of the schema the header names, and the codec if it is not deflate (`InlineManifest`). The header (7.8 to 24 KB) is dropped. The regenerated file is the header Iceberg's `ManifestWriter` writes for that format version, content and spec bound to that schema, with the codec and the body's last sync marker, then the body: the writer's file, byte for byte. A writer inlines a manifest only if it regenerates so from the table it commits; an empty manifest (no block, so no sync marker) is a file. | One-file manifests at 16 columns: 580 B per file against Iceberg's 8,416; zstd-19 of the decompressed entries would be 559, and 4 to 13% less across [the measured shapes](#measurements). Verbatim blocks recompress nothing, need no codec of our own, and make a manifest written out (MD4, MD7) its writer's file, whose length its list entry records. Transcoding against the checkpoint halves it, as a second version. |
 | MD3 | **Inline by size.** A commit inlines a new manifest whose body fits `fileio.catalog.inline.manifest.content.max.bytes` (provisionally 64 KiB); a larger one goes to its file as its producer closes it. A record past the inline update size (`fileio.catalog.inline.max.update.size`), or past its log's bound (the segmented log on Append Blobs: SPEC_TM.md "The record's bound"), writes its manifests to their files, largest first (across the record's tables), until it fits, and the table stays inline; only a record still past the log's bound then evicts a table (MD7). | A small commit's manifest is a few hundred bytes to a few KB; a merged manifest is a file. |
 | MD4 | **Per-table budget, by storage move.** When a table's inline content passes `fileio.catalog.inline.manifest.content.table.bytes` (provisionally 256 KiB), the compactor writes its oldest inline manifests to their own paths before its checkpoint. The checkpoint's pool keeps their entries, without content. The path doesn't change, so no table update is needed and old snapshots still read. | Without a bound, the checkpoint grows with tables: 1,000 tables at 140 KB is 140 MB, read by every load. This is the same move inline data's paging makes. |
@@ -143,22 +143,23 @@ whatever its own setting.
   pointer writer writes every inline manifest to its file as served, a schema removal writes its
   manifests first, a fresh catalog reads every snapshot of a paged table, sealed ones through their
   pages, and purges its data files, and an expiry's cleanup deletes a data file only manifests its
-  pool dropped reach.
+  pool dropped reach, also for an expiry of 4,200 manifests, and a copy of the table before an
+  expiry, shipped by Java or Kryo as Spark's expire action ships it, reads them after the commit.
 - **Checks.** On every catalog file a suite writes, `CheckpointRoundTrip.contentProblem`
   regenerates each pooled content whose schema its table has to the length its entry records
   (MI3); on the newest, also to the bytes of the manifest's file where the store has one, and
   finds a file for each content whose schema the table lacks (MI2). The fault fuzzer reads every
   file a snapshot reaches (MI2). The differential property compares, after every step, the data
   files each catalog's storage still holds but those of rejected steps: a cleanup that keeps what
-  the pointer catalog's deletes is a leak (errata D35's failure), one that deletes what it keeps a
-  loss. The fault and race fuzzers fail a run in which a record on the Append Blob log evicted a
+  the pointer catalog's deletes is a leak, one that deletes what it keeps a loss. The fault and race fuzzers fail a run in which a record on the Append Blob log evicted a
   table while an update in it still held content (MD3: `CommitCounts.evictedHoldingContent`).
 - **Calibration** (`fuzz/mutants/manifests.sh`, at `MANIFEST_CONTENT=true` and paging 2/1): a load
   that forgets unlanded producers' manifests (MD5), content taken out of a record without its file
   written (MD3), an eviction or a list file that writes no held manifest (MD7), a schema removal
   that writes none (MD9), page content not kept (MD6), headers from the table's newest schema
   (MI3), a record past the log's bound that evicts before it writes its manifests (MD3), and the
-  dropped pools not kept (errata D35: the differential's files held catch it). Not
+  content a commit dropped not kept, or replaced by any load's, such as the refresh an expiry's
+  cleanup starts with (MD1: the differential's files held catch it). Not
   calibrated: a pooled path taking new content (MI1), which no writer reaches, since a manifest's
   path names its producer's commit.
 
@@ -176,7 +177,7 @@ latency, requests and bytes per operation, and the checkpoint's size.
 | Stage | Work | Done when |
 |---|---|---|
 | 1. Write and serve | MD1, MD2, MD3, MD5, MD6, MD9; MD7 as far as the suites needed (drops, evictions, list files) | the local suites and the differential property green with inline manifests (`-Dfileio.catalog.test.manifest.content=true`) |
-| 2. Bound and page | MD4 (errata D37); MD3 at the log's record bound (done); an expiry's cleanup holding its own base's content, not a bounded catalog-wide set (D35); page content kept within a bound, not for the catalog's life (D36) | the fault and race fuzzers green; MI2 and MI3 mutants caught |
+| 2. Bound and page | MD4 (errata D37); MD3 at the log's record bound (done); an expiry's cleanup holding its own base's content, not a bounded catalog-wide set (done); page content kept within a bound, not for the catalog's life (D36) | the fault and race fuzzers green; MI2 and MI3 mutants caught |
 | 3. Measure | sut-fileio's flag; a campaign at `manifests: store` | numbers for the paper |
 | 4. Transcode | records encoded against the checkpoint's context; real data (TPC-DS from DuckDB, metrics from Iceberg) | bytes against the first version's |
 
