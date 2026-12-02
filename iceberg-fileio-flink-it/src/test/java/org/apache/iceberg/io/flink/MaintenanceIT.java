@@ -37,8 +37,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.function.Supplier;
 import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -75,9 +75,10 @@ class MaintenanceIT {
   }
 
   /**
-   * Runs {@code tasks} in a maintenance job on {@code database.name} of {@code kind} and waits until
-   * nothing is {@code pending} (which says what is); fails if the job does. Until then, it makes up to three commits ({@code commit}
-   * with 0, 1, 2), half a second apart, which a task scheduled on commits sees once the job runs.
+   * Runs {@code tasks} in a maintenance job on {@code database.name} of {@code kind} and waits
+   * until nothing is {@code pending} (which says what is); fails if the job does. Until then, it
+   * makes up to three commits ({@code commit} with 0, 1, 2), half a second apart, which a task
+   * scheduled on commits sees once the job runs.
    */
   private static void maintain(
       Kind kind,
@@ -112,9 +113,7 @@ class MaintenanceIT {
         assertThat(System.currentTimeMillis())
             .as(
                 "%s: maintenance done within three minutes (%d commits), waiting for %s",
-                kind,
-                commits,
-                waiting)
+                kind, commits, waiting)
             .isLessThan(deadline);
         if (commit != null && commits < 3) {
           commit.accept(commits);
@@ -187,23 +186,30 @@ class MaintenanceIT {
       orphans.forEach(orphan -> put(kind, orphan));
       Set<String> before = storeFiles(kind, location + "/");
 
-      // the store records no creation times, so every file is older than any minimum age
+      // The store records no creation times, so every file is older than any minimum age, and a
+      // file a commit wrote and has not yet committed is an orphan to a listing: the job runs on
+      // an interval, and nothing commits as it runs.
       maintain(
           kind,
           "orphans",
           "stock",
-          List.of(DeleteOrphanFiles.builder().minAge(Duration.ZERO).scheduleOnCommitCount(1)),
-          i -> exec(env, "INSERT INTO %s VALUES (%d, 'us')", t, 100 + i),
-          () -> String.join(", ", orphans.stream().filter(orphan -> exists(kind, orphan)).toList()));
+          List.of(
+              DeleteOrphanFiles.builder()
+                  .minAge(Duration.ZERO)
+                  .scheduleOnInterval(Duration.ofMillis(200))),
+          null,
+          () ->
+              String.join(", ", orphans.stream().filter(orphan -> exists(kind, orphan)).toList()));
 
       Set<String> kept = new HashSet<>(before);
       kept.removeAll(orphans);
-      assertThat(storeFiles(kind, location + "/")).as("%s: what was there and is left", kind)
+      assertThat(storeFiles(kind, location + "/"))
+          .as("%s: what was there and is left", kind)
           .containsAll(kept);
       assertThat(reachable(table(kind, "orphans", "stock")))
           .as("%s: every file the table reaches", kind)
           .allMatch(file -> exists(kind, file));
-      assertThat(sorted(query(env, "SELECT id FROM %s WHERE id < 100", t)))
+      assertThat(sorted(query(env, "SELECT id FROM %s", t)))
           .as("%s: the table", kind)
           .containsExactly("[0]", "[1]", "[2]", "[3]", "[4]", "[5]", "[6]", "[7]");
     }
@@ -258,8 +264,8 @@ class MaintenanceIT {
                               kind,
                               t,
                               List.of(
-                                  "SELECT count(*) FROM %s", "[[11]]",
-                                  "SELECT count(*) FROM " + files, "[[1]]")))
+                                  "SELECT count(*) FROM %s",
+                                  "[[11]]", "SELECT count(*) FROM " + files, "[[1]]")))
                       .replaceAll("; $", "");
                 });
             maintain(
@@ -283,8 +289,8 @@ class MaintenanceIT {
                           kind,
                           t,
                           List.of(
-                              "SELECT count(*) FROM %s", "[[14]]",
-                              "SELECT count(*) FROM " + files, "[[4]]"));
+                              "SELECT count(*) FROM %s",
+                              "[[14]]", "SELECT count(*) FROM " + files, "[[4]]"));
                   if (!rows.isEmpty()) {
                     waiting.add(rows);
                   }
