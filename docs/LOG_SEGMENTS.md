@@ -465,7 +465,9 @@ As LOG.md "Testing a provider", per stage:
   - small limits and block limits, Installs ahead, early seals, and copies;
   - appends delayed until after an end;
   - one to three instances with stale catalog objects, each given the prefix, another, or none,
-    with or without a default (D13: the catalog object's prefix must never move), taking
+    with or without a default (D13: the catalog object's prefix must never move), and in two
+    runs of three its own K up to the block limit, and copying or not on its own (writers
+    whose properties differ: each Install's K is the installer's), taking
     requests in stretches drawn from the seed, so one may sleep through several
     checkpoints, retirements and sweeps; the oracle reads its own instance;
   - retirement TTLs of 0, 20 or 200 ms on the schedule's clock, and a store that refuses

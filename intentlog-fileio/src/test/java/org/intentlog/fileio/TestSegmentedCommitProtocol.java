@@ -27,6 +27,8 @@ import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
 import net.jqwik.api.Tuple;
+import net.jqwik.api.constraints.IntRange;
+import net.jqwik.api.statistics.Statistics;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
 import org.intentlog.azure.InMemoryAppendBlobStore;
 import org.intentlog.memory.InMemorySegmentStore;
@@ -39,7 +41,8 @@ import org.intentlog.testkit.CommitProtocol;
  * through AppendBlobSegments), small record limits and block limits (segments end by
  * their limit, by seal frames and at the block limit), Installs ahead, copies near a segment's
  * end, appends delayed until after an end, one to three instances with stale catalog objects, each
- * given its own segment prefix, the default or none (the catalog object's wins: D13), and sweeps
+ * given its own segment prefix, the default or none (the catalog object's wins: D13), its own K
+ * up to the block limit, and copying or not, as writers' properties set them, and sweeps
  * at a retirement TTL of 0. At the drain, every read must read on to the log's end.
  */
 class TestSegmentedCommitProtocol {
@@ -61,6 +64,8 @@ class TestSegmentedCommitProtocol {
       @ForAll("limits") long limit,
       @ForAll("blocks") long extraBlocks,
       @ForAll boolean copies,
+      @ForAll("ownLimits") List<Long> ownLimits,
+      @ForAll @IntRange(min = 0, max = 7) int otherCopiers,
       @ForAll("stores") String stores,
       @ForAll("instances") int instances,
       @ForAll("prefixes") String prefixes,
@@ -69,13 +74,20 @@ class TestSegmentedCommitProtocol {
       @ForAll long seed,
       @ForAll("settings") CommitProtocol.Settings settings,
       @ForAll("schedules") List<CommitProtocol.Cmd> schedule) {
-    run(limit, extraBlocks, copies, stores, instances, prefixes, ttl, listable, seed, settings,
-        schedule);
+    run(limit, extraBlocks, copies, ownLimits, otherCopiers, stores, instances, prefixes, ttl,
+        listable, seed, settings, schedule);
   }
 
-  static void run(long limit, long extraBlocks, boolean copies, String stores, int instances,
-      String prefixes, long ttl, boolean listable, long seed, CommitProtocol.Settings settings,
-      List<CommitProtocol.Cmd> schedule) {
+  /**
+   * A run on segments of {@code limit + extraBlocks} blocks. Each instance's Installs set its own
+   * K, as a writer's properties do ({@code fileio.catalog.log.segment.records}): {@code limit}, or
+   * {@code ownLimits.get(i)} where that is not 0, at most the block limit; and each copies an
+   * append near its segment's end to the next as {@code copies} says, or the other way if bit
+   * {@code i} of {@code otherCopiers} is set.
+   */
+  static void run(long limit, long extraBlocks, boolean copies, List<Long> ownLimits,
+      int otherCopiers, String stores, int instances, String prefixes, long ttl, boolean listable,
+      long seed, CommitProtocol.Settings settings, List<CommitProtocol.Cmd> schedule) {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     SegmentedLogHarness.Segments segments = stores.equals("segments")
         ? SegmentedLogHarness.Segments.of(
@@ -88,8 +100,16 @@ class TestSegmentedCommitProtocol {
     String defaultPrefix = prefixes.equals("configured") ? null : "segments";
     SegmentedLogHarness.Clock clock = new SegmentedLogHarness.Clock();
     List<SegmentedLog> logs = new ArrayList<>();
-    // the writers' instances, then the oracle's
+    // the writers' instances, then the oracle's, which installs nothing
+    long blockLimit = limit + extraBlocks;
     for (int i = 0; i <= instances; i++) {
+      long own = i < instances && ownLimits.get(i) > 0 ? Math.min(ownLimits.get(i), blockLimit)
+          : limit;
+      boolean copying = i < instances && (otherCopiers >> i & 1) == 1 ? !copies : copies;
+      if (i < instances) {
+        Statistics.label("instance K").collect(own == limit ? "the run's" : "its own");
+        Statistics.label("instance copies").collect(copying == copies ? "the run's" : "its own");
+      }
       AtomicFileLog catalog =
           AtomicFileLog.segmented(io, "mem:///log", random.split()::nextLong, false);
       String prefix = switch (prefixes) {
@@ -98,8 +118,8 @@ class TestSegmentedCommitProtocol {
         default -> new String[] {"segments", null, "elsewhere-" + i}[random.nextInt(3)];
       };
       logs.add(new SegmentedLog(catalog, store, prefix, defaultPrefix,
-          SegmentedLog.Options.defaults().withLimit(limit).withRetireTtlMs(ttl)
-              .withClock(clock).withCopies(copies)));
+          SegmentedLog.Options.defaults().withLimit(own).withRetireTtlMs(ttl)
+              .withClock(clock).withCopies(copying)));
     }
     SegmentedLog oracle = logs.remove(instances);
     CommitProtocol.run(new SegmentedLogHarness(io, segments, "mem:///log", "segments",
@@ -147,6 +167,17 @@ class TestSegmentedCommitProtocol {
   @Provide
   Arbitrary<Long> limits() {
     return Arbitraries.of(1L, 2L, 3L, 5L, 1000L);
+  }
+
+  /**
+   * Each instance's own K, where not 0 (the run's), in two runs of three: as writers whose
+   * properties set other limits install segments of other lengths into one log.
+   */
+  @Provide
+  Arbitrary<List<Long>> ownLimits() {
+    return Arbitraries.frequencyOf(
+        Tuple.of(1, Arbitraries.just(List.of(0L, 0L, 0L))),
+        Tuple.of(2, Arbitraries.of(0L, 1L, 2L, 3L, 1000L).list().ofSize(3)));
   }
 
   /** Blocks past K a segment holds: none (K is the block limit), or room for void appends. */
