@@ -701,6 +701,39 @@ files before its checkpoint) is not built.
 
 **Trigger to revisit:** stage 2, or fast-append tables with inline manifests.
 
+### D38. A drop keeping a busy inline table's files may never land
+
+A drop never races a commit to its table: its record names the version its
+writer read, and lands only where the table is still at it
+([DropTable](manual/records/DropTable.md), "Judged by the version"). A commit
+that lands first rejects it, and the drop tries again on a fresh read, up to 5
+times, then throws `ServiceUnavailableException`. A drop that keeps an inline
+table's files first writes the version it drops to the table's metadata
+directory (`fileio.catalog.drop.materialize`): a list file for each inline-ML
+snapshot, every manifest whose content the table holds
+([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) MD7), then a metadata file. A try
+that loses deletes its lists and metadata file, keeps the manifests (their
+paths are their own), and the next try writes all three kinds again. So each
+try's window between its read and its record grows with the table's retained
+history and held content, and a table that takes commits more often than
+that, such as a streaming append target, rejects every try.
+
+Not fixed by a table state that refuses commits while a drop writes the table
+out (dropping, or frozen until a later delete): Iceberg has no such state. Every
+other engine's commit to such a table would fail as a conflict and retry until
+it gave up, and a writer that set it and crashed would leave a table that
+refuses commits with nothing to clear it. A purge writes nothing before its
+record, so it does not starve this way.
+
+Within Iceberg's semantics, a try could write only what earlier tries did not:
+a pooled manifest's content never changes (MI1), nor does an inline-ML
+snapshot's list, so a retry needs only the lists and manifests of the
+snapshots the table gained since. That needs a try's lists kept, not deleted,
+when it loses. Not built.
+
+**Trigger to revisit:** a non-purge drop that throws
+`ServiceUnavailableException` in a benchmark or a deployment.
+
 ### D8. Typed-protobuf encoding for Iceberg structural types (skip JSON serde)
 
 `AddSortOrderUpdate` is encoded structurally (see SPEC_TM.md §"Other
