@@ -304,6 +304,33 @@ enum LocalCatalogMode {
   @SuppressWarnings("unchecked")
   <C extends LogCatalog> C catalog(InMemoryAtomicFileIO io, String warehouse, String name,
       Map<String, String> extra, LongSupplier clockMs, DoubleSupplier draws) {
+    Map<String, String> properties = properties(warehouse, extra);
+    String location = warehouse + "/catalog-" + name;
+    // On a real account, the catalog opens its log from its properties, as a deployment's does
+    boolean onAccount = azureLog && properties.containsKey(LogCatalogProperties.LOG_LOCATION);
+    LogCatalog catalog = sharedLog
+        ? new LogCatalog(name, sharedLog(io, location), io, Maps.newHashMap())
+        : azureLog && !onAccount
+            ? new LogCatalog(name,
+                AzureLogs.open(io, location, azureStore(io, location), location, properties), io,
+                Maps.newHashMap())
+            : new FileIOCatalog(name, location, io, Maps.newHashMap());
+    if (clockMs != null) {
+      catalog.clock(clockMs);
+    }
+    catalog.compactionDraws(draws);
+    // What a commit that failed wrote is deleted on its thread once its outcome is known, not on
+    // the shared pool, so that suites and fuzz runs repeat (their stores' faults are drawn in order)
+    catalog.cleanupExecutor(Runnable::run);
+    catalog.initialize(name, properties);
+    return (C) catalog;
+  }
+
+  /**
+   * This mode's catalog properties over {@code warehouse}, {@code extra} applied last: what {@link
+   * #catalog} initializes its catalog with, and what an engine passes a catalog it loads by name.
+   */
+  Map<String, String> properties(String warehouse, Map<String, String> extra) {
     Map<String, String> properties = Maps.newHashMap();
     properties.put(CatalogProperties.WAREHOUSE_LOCATION, warehouse);
     properties.put(LogCatalogProperties.MAX_APPEND_COUNT, String.valueOf(maxAppendCount));
@@ -329,25 +356,7 @@ enum LocalCatalogMode {
       properties.put(LogCatalogProperties.LOG_CHECKPOINT_RECORDS, String.valueOf(maxAppendCount));
     }
     properties.putAll(extra);
-    String location = warehouse + "/catalog-" + name;
-    // On a real account, the catalog opens its log from its properties, as a deployment's does
-    boolean onAccount = azureLog && properties.containsKey(LogCatalogProperties.LOG_LOCATION);
-    LogCatalog catalog = sharedLog
-        ? new LogCatalog(name, sharedLog(io, location), io, Maps.newHashMap())
-        : azureLog && !onAccount
-            ? new LogCatalog(name,
-                AzureLogs.open(io, location, azureStore(io, location), location, properties), io,
-                Maps.newHashMap())
-            : new FileIOCatalog(name, location, io, Maps.newHashMap());
-    if (clockMs != null) {
-      catalog.clock(clockMs);
-    }
-    catalog.compactionDraws(draws);
-    // What a commit that failed wrote is deleted on its thread once its outcome is known, not on
-    // the shared pool, so that suites and fuzz runs repeat (their stores' faults are drawn in order)
-    catalog.cleanupExecutor(Runnable::run);
-    catalog.initialize(name, properties);
-    return (C) catalog;
+    return properties;
   }
 
   /**
