@@ -152,7 +152,11 @@ table's own log keeps its inline versions while the table is inline. Once the ca
 table to a file, its log is therefore shorter than that of a pointer table that took the same
 commits, by the inline versions it left out, and never longer; the differential oracle
 (`TestInlineDifferentialProperties`) holds it to that, and to the same length while the table is
-inline and its log names only inline versions. Tests:
+inline and its log names only inline versions. Two inline catalogs write a table's files at
+different steps where one pages and the other does not (paging changes what a record holds, so
+when an update is too large to keep inline): either log may then be the shorter, and the
+differential's paged property compares the two logs only while neither table is a file or names
+one in its log. Tests:
 `TestPurgeFromMetadataLocation` (the file a drop writes names exactly the files of the versions
 before the table went inline; a purge as Spark runs it, of an inline table and of one written out
 by a writer that does not inline, reads every entry of the log it walks) and
