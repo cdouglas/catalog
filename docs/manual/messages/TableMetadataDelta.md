@@ -235,7 +235,7 @@ not what makes a merge correct, which is the encoding's to judge:
 | `its base had no row lineage` | the table is v3 where it lands, and the delta was computed before |
 | `it numbers a new schema, spec or sort order on its base` | the builder numbers what it adds by what the table holds |
 | `it removes what it found unused on its base` | a commit since may use the schemas or specs |
-| `its schema is gone`, `its partition spec is gone`, `its sort order is gone`, `its snapshot's schema is gone`, `a manifest's partition spec is gone` | it names one the table no longer has |
+| `its schema is gone`, `its partition spec is gone`, `its sort order is gone`, `its snapshot's schema is gone`, `a manifest's partition spec is gone`, `a manifest's schema is gone` | it names one the table no longer has (a manifest's schema: the one its content was written with, which it regenerates with) |
 | `it sets a ref to a snapshot the table no longer has` | |
 | `a ref it moves to a new snapshot is a tag, or two branches it moves share a chain` | its new snapshots' parents would be ambiguous |
 | `it stages a snapshot, whose branch it does not name` | a staged snapshot's parent is its producer's branch, which the record does not name |

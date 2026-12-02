@@ -344,6 +344,12 @@ final class Landing {
         if (table.spec(manifest.partitionSpecId()) == null) {
           return "a manifest's partition spec is gone";
         }
+        // content regenerates only with the schema it was written with, which a schema change and
+        // an expiry since may have removed (its writer's retry writes the manifest to its file)
+        InlineManifests.Content content = InlineManifests.contentOf(manifest);
+        if (content != null && table.schema(content.schemaId()) == null) {
+          return "a manifest's schema is gone";
+        }
         ManifestFile held = pool.get(manifest.path());
         if (held != null && adds.containsKey(manifest.snapshotId())) {
           return "a manifest it wrote is in the table already";

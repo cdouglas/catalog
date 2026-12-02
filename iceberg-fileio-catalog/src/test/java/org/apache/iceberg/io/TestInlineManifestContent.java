@@ -394,6 +394,49 @@ class TestInlineManifestContent {
   }
 
   /**
+   * A record merged onto a table that, since its writer read it, removed the schema the record's
+   * manifest was written with (a schema change, then an expiry's cleanExpiredMetadata) cannot
+   * take its content there, which would not regenerate: the merge is refused, and its writer's
+   * retry writes the manifest to its file, which every read reads.
+   */
+  @Test
+  void anAppendMergedPastTheRemovalOfItsManifestsSchemaReads() throws IOException {
+    Map<String, String> admitting =
+        Map.of(LogCatalogProperties.CONFLICT_ENCODING, AdmitDeltasEncoding.register());
+    LogCatalog catalog = catalog(admitting);
+    Table table = table(catalog, Map.of());
+    DataFile first = stored(file(0));
+    table.newFastAppend().appendFile(first).commit();
+    // the schema the append's manifest is written with, which no snapshot has
+    table.updateSchema().addColumn("a", Types.LongType.get()).commit();
+    LogCatalog other = catalog(admitting);
+    DataFile second = stored(file(1));
+    DataFile appended = stored(file(2));
+    boolean[] raced = {false};
+    io.injectFaults((location, strategy) -> {
+      if (!raced[0] && location.equals(WAREHOUSE + "/catalog-c")) {
+        raced[0] = true;
+        Table o = other.loadTable(id);
+        o.updateSchema().addColumn("b", Types.LongType.get()).commit();
+        o.newFastAppend().appendFile(second).commit();
+        // both snapshots stay, so the append's parent does: the schema neither has goes
+        o.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(2)
+            .cleanExpiredMetadata(true).commit();
+      }
+      return InMemoryAtomicFileIO.Fault.NONE;
+    });
+
+    table.newFastAppend().appendFile(appended).commit();
+    io.injectFaults((location, strategy) -> InMemoryAtomicFileIO.Fault.NONE);
+
+    assertThat(raced[0]).isTrue();
+    Table read = catalog(Map.of()).loadTable(id);
+    assertThat(read.schemas()).as("the append's schema, removed").doesNotContainKey(1);
+    assertThat(scanned(read)).containsExactlyInAnyOrder(
+        first.location(), second.location(), appended.location());
+  }
+
+  /**
    * Spark's expire action (ExpireSnapshotsSparkAction) finds the files of the snapshots it removed
    * after its commit and a refresh: through a table of the metadata before the expiry over the
    * table's FileIO, which it ships to executors that read those snapshots' manifests there.
