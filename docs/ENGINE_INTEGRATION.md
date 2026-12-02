@@ -170,15 +170,15 @@ alone: those tasks read manifests, never an inline location, which it reads as n
 `ScanTaskParser` reads its rows), and stage 4's `WritesIT`, which reads the metadata tables
 through Flink SQL.
 
-**E9. Flink's orphan-file job logs a warning for each inline manifest list** (open, cosmetic).
-Flink's `DeleteOrphanFiles` lists the files a table reaches (`ListMetadataFiles`), among them each
-snapshot's `manifestListLocation()`, which is null for an inline list (as for an old v1 snapshot
-without a list, which Iceberg allows). Its key selector (`FileUriKeySelector`) fails to parse the
-null, logs a `WARN` with a stack trace ("Uri convert to FileURI error! Uri is null."), and keys it
-as an invalid URI, which matches no listed file. The job deletes exactly the orphans in every mode
-(`MaintenanceIT`), but logs one warning for each inline-list snapshot on each run. A fix would skip
-a null location in `ListMetadataFiles`, an upstream-style change to the fork's Flink module; not
-done.
+**E9. Flink's orphan-file job logged a warning for each inline manifest list** (fixed in the fork:
+ICEBERG_ISSUES.md C37). Flink's `DeleteOrphanFiles` lists the files a table reaches
+(`ListMetadataFiles`), among them each snapshot's `manifestListLocation()`, which is null for an
+inline list (as for an old v1 snapshot without a list, which Iceberg allows). Its key selector
+(`FileUriKeySelector`) could not parse the null, and logged a `WARN` with a stack trace ("Uri
+convert to FileURI error! Uri is null.") for each inline-list snapshot on each run; the job deleted
+exactly the orphans all the same. The listing now skips a snapshot without a manifest list, as
+Iceberg's `ReachableFileUtil.manifestListLocations` does: an upstream-style fix on the fork's
+`core-fixes`, and `MaintenanceIT` asserts the key selector logs no warning.
 
 ## Stages
 
@@ -333,11 +333,12 @@ every catalog, the FileIOCatalogs held to the reference:
   catalog: a job started afresh would append its rows again, in the reference too).
 - `MaintenanceIT`: Flink's `TableMaintenance` with Flink's own coordination as its lock:
   `DeleteOrphanFiles` (listing by prefix through the table's FileIO; FileIOCatalog only) deletes
-  exactly the orphans (E9), run on an interval with nothing written as it runs (the test store
-  records no creation times, so no minimum age keeps a file a commit has written and not yet
-  committed); `RewriteDataFiles`, then `ExpireSnapshots`, each in a checkpointing job, end with one
-  data file and the last two snapshots, every data file left reachable; and `ConvertEqualityDeletes`
-  on a v3 table commits upserts staged on a branch to main as deletion vectors.
+  exactly the orphans, and its listing logs no warning (E9), run on an interval with nothing written
+  as it runs (the test store records no creation times, so no minimum age keeps a file a commit has
+  written and not yet committed); `RewriteDataFiles`, then `ExpireSnapshots`, each in a
+  checkpointing job, end with one data file and the last two snapshots, every data file left
+  reachable; and `ConvertEqualityDeletes` on a v3 table commits upserts staged on a branch to main
+  as deletion vectors.
 - `DynamicSinkIT`: `DynamicIcebergSink` routes a stream to three tables it creates when missing
   and widens halfway through, from two parallel generators, whose creates and schema updates race
   (a loser's commit is refused as a conflict and retried). Its branch creates race too, which

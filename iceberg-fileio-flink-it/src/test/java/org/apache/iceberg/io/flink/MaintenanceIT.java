@@ -54,6 +54,7 @@ import org.apache.iceberg.flink.maintenance.api.ExpireSnapshots;
 import org.apache.iceberg.flink.maintenance.api.MaintenanceTaskBuilder;
 import org.apache.iceberg.flink.maintenance.api.RewriteDataFiles;
 import org.apache.iceberg.flink.maintenance.api.TableMaintenance;
+import org.apache.iceberg.flink.maintenance.operator.FileUriKeySelector;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.flink.Flinks.Kind;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
@@ -158,8 +159,9 @@ class MaintenanceIT {
   /**
    * DeleteOrphanFiles deletes the files under the table's location that none of its snapshots or
    * metadata reaches, listing by prefix through the table's FileIO (its default), and nothing else.
-   * Its list of the table's metadata files holds each snapshot's manifest list location, which an
-   * inline list has none of: E9.
+   * Its list of the table's metadata files skips a snapshot with no manifest list location, as an
+   * inline list has none, without a warning (docs/ICEBERG_ISSUES.md C37: on 1.12.0 its key selector
+   * warned, with a stack trace, of each such snapshot on each run).
    */
   @Test
   void deleteOrphanFilesDeletesExactlyTheOrphans() throws Exception {
@@ -189,17 +191,23 @@ class MaintenanceIT {
       // The store records no creation times, so every file is older than any minimum age, and a
       // file a commit wrote and has not yet committed is an orphan to a listing: the job runs on
       // an interval, and nothing commits as it runs.
-      maintain(
-          kind,
-          "orphans",
-          "stock",
-          List.of(
-              DeleteOrphanFiles.builder()
-                  .minAge(Duration.ZERO)
-                  .scheduleOnInterval(Duration.ofMillis(200))),
-          null,
-          () ->
-              String.join(", ", orphans.stream().filter(orphan -> exists(kind, orphan)).toList()));
+      try (Warnings warnings = Warnings.of(FileUriKeySelector.class)) {
+        maintain(
+            kind,
+            "orphans",
+            "stock",
+            List.of(
+                DeleteOrphanFiles.builder()
+                    .minAge(Duration.ZERO)
+                    .scheduleOnInterval(Duration.ofMillis(200))),
+            null,
+            () ->
+                String.join(
+                    ", ", orphans.stream().filter(orphan -> exists(kind, orphan)).toList()));
+        assertThat(warnings.events())
+            .as("Iceberg issue C37 is back: see docs/ICEBERG_ISSUES.md (%s)", kind)
+            .isEmpty();
+      }
 
       Set<String> kept = new HashSet<>(before);
       kept.removeAll(orphans);

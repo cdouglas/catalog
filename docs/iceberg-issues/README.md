@@ -42,7 +42,9 @@ own, and its tests use C28's and C33's test helpers. C35, added
 applies on `main` at `e70a2efcd0` on its own. C36, added the same day,
 widens C2's check in `ManifestFilterManager` from the first row id to the
 sequence numbers; on `main`, which lacks C2, its change is the cache's
-check itself.
+check itself. C37, added 2026-12-02, is in Iceberg's Flink module (2.3, the
+only one the fork builds); it applies on `main` at `e70a2efcd0` on its
+own.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -82,3 +84,4 @@ check itself.
 | [C34. A JDBC namespace create that loses to a concurrent create fails with UncheckedSQLException](C34.md) | [`584bcfd`](https://github.com/cdouglas/iceberg/commit/584bcfd97b) | don't file: #18759 reports it and PR #18760 fixes it (approved); offer the narrowing to a key violation, with the lost-reply test |
 | [C35. A transaction retried after a conflict counts its delete files twice in the snapshot summary](C35.md) | [`25bebf2`](https://github.com/cdouglas/iceberg/commit/25bebf2c0b) | don't file alone: offer the transaction's path as a test on PR #17986, which carries the fix |
 | [C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers](C36.md) | [`1c38c22`](https://github.com/cdouglas/iceberg/commit/1c38c22dc6) | file alone, with its two tests: a v2 table's equality delete applies to rows a retried transaction added after it |
+| [C37. Flink's orphan-file job warns of each snapshot without a manifest list](C37.md) | [`31a0a67`](https://github.com/cdouglas/iceberg/commit/31a0a67c61) | ready: a PR with the test, on the newest Flink module |

@@ -14,14 +14,16 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C36 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C37 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no
 longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
 `InMemoryCatalog` (on `JdbcCatalog` over SQLite for C28, C33 and C34) that
 asserts the bug is absent, with the message
-"Iceberg issue C*n* is back". Every canary passes against the fork. A
+"Iceberg issue C*n* is back". C37, in Iceberg's Flink module, has its
+canary in the Flink integration tests (`MaintenanceIT`), with the same
+message. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -94,7 +96,11 @@ update's manifest with its first attempt's sequence numbers), which the same
 oracle found that day through the catalog's replay check, reproduces on the
 fork on v2, where an equality delete another writer committed between the
 attempts then applies to rows the transaction added; 1.12.0 has the same
-cache without the fork's C2 check. The
+cache without the fork's C2 check. C37 (Flink's orphan-file job warning
+of each snapshot without a manifest list), which fileio-catalog's Flink
+integration tests found on 2026-12-01, is in Iceberg's Flink module, not
+its core; its file is unchanged on main at `e70a2efcd0`, upstream has no
+report of it, and the fork fixed it on 2026-12-02. The
 Fork column is `atomicio`, which sits on
 `core-perf`, on `core-fixes`.
 
@@ -136,6 +142,7 @@ Fork column is `atomicio`, which sits on
 | C34. A JDBC namespace create that loses to a concurrent create fails with UncheckedSQLException | fixed, `core-fixes` 584bcfd | yes | yes | [#18759](https://github.com/apache/iceberg/issues/18759), open; PR [#18760](https://github.com/apache/iceberg/pull/18760), open and approved, which the fork takes and narrows to an INSERT that failed on the key |
 | C35. A transaction retried after a conflict counts its delete files twice in the snapshot summary | fixed, `core-fixes` 25bebf2 | yes | yes | not reported as such (2026-11-20); the fix is in PR [#17986](https://github.com/apache/iceberg/pull/17986), open, which met it after a failed manifest write |
 | C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers | fixed, `core-fixes` 1c38c22 | yes | yes | not reported (2026-11-20); open PR [#18074](https://github.com/apache/iceberg/pull/18074) keys a related cache by location, not this one |
+| C37. Flink's orphan-file job warns of each snapshot without a manifest list | fixed, `core-fixes` 31a0a67 | yes | yes | not reported (2026-12-02); #15568, #16324 and #17523 change `ListMetadataFiles` for other reasons |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1099,6 +1106,28 @@ from a REST server), where a create that finds the namespace gets
 - **Canary:** `aJdbcNamespaceCreateLosingARaceReportsItExists`: two
   `JdbcCatalog`s on one SQLite database, the second creating the
   namespace between the first's check and its INSERT.
+
+### C37. Flink's orphan-file job warns of each snapshot without a manifest list
+
+Details: [iceberg-issues/C37.md](iceberg-issues/C37.md).
+
+Flink's `DeleteOrphanFiles` lists the files a table's metadata reaches
+(`ListMetadataFiles`), each snapshot's manifest list among them, and emits
+a null for a snapshot without one (a v1 snapshot that names its manifests
+itself, or one whose list a catalog keeps in its own metadata). Its key
+selector then logs a warning with a stack trace for each such snapshot on
+each run. The job deletes exactly the orphans either way.
+
+- **Cause:** no null check; `ReachableFileUtil.manifestListLocations`
+  has one.
+- **Found by:** fileio-catalog's Flink integration tests (`MaintenanceIT`,
+  2026-12-01), on inline-list tables, whose snapshots have no list file.
+- **Fork:** fixed, `core-fixes` 31a0a67: the listing skips a snapshot's
+  missing manifest list.
+- **In fileio-catalog:** nothing to work around.
+- **Canary:** `MaintenanceIT.deleteOrphanFilesDeletesExactlyTheOrphans`
+  (iceberg-fileio-flink-it): the job's key selector logs no warning, in
+  every storage mode.
 
 ## Backports
 
