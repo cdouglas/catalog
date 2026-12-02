@@ -1324,6 +1324,27 @@ public class CatalogState {
     }
 
     /**
+     * Drops the content of the table's pooled manifests at {@code paths}, which their writer wrote
+     * to their files (INLINE_MANIFESTS.md MD4): each keeps its entry and ordinal, as a file. A path
+     * the pool lacks, or holds without content, is passed over.
+     */
+    Builder exportManifests(int tblId, java.util.Collection<String> paths) {
+      PersistentMap<String, ManifestFile> pool = null;
+      for (String path : paths) {
+        Map<String, ManifestFile> current = pool != null ? pool : manifestPool.get(tblId);
+        ManifestFile entry = current != null ? current.get(path) : null;
+        if (entry != null && InlineManifests.contentOf(entry) != null) {
+          pool = (pool != null ? pool : pool(tblId))
+              .plus(path, InlineManifests.withoutContent(entry));
+        }
+      }
+      if (pool != null) {
+        manifestPool.put(tblId, pool);
+      }
+      return this;
+    }
+
+    /**
      * Adds {@code manifest} to the table's pool with the ordinal a checkpoint gave it; the table's
      * counter is set apart ({@link #setNextOrdinal}).
      */

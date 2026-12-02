@@ -161,9 +161,10 @@ inline list (empty for none). On apply:
 - `AddManifestDelta` adds `manifest` to the table's pool, and
   inserts the path in the snapshot's list at `position`, or at the end
   if it is absent. Writers always set it. A pooled path's entry never
-  changes: every list that names the path shares it. A path the pool
-  holds must come with an entry equal to the pool's in every field,
-  which the pool keeps, and a path an update adds more than once with
+  changes but for its content, which an export drops (below): every list
+  that names the path shares it. A path the pool holds must come with an
+  entry equal to the pool's in every field, its content where both hold
+  one, which the pool keeps, and a path an update adds more than once with
   one entry each time; an update (a delta, or the manifest updates a
   full update carries) that adds one with another entry does not apply
   (`pool: restates a pooled manifest`). Writers never send one: a
@@ -194,6 +195,12 @@ inline list (empty for none). On apply:
   manifest a new snapshot's list drops; Bug 82). A full-mode update
   prunes the lists of the snapshots its new metadata lacks the same way.
   So a table's pool holds exactly the manifests its lists name.
+- `ExportManifests` names pooled manifests whose content the writer wrote
+  to their files before the record (INLINE_MANIFESTS.md MD4): after the
+  delta's other updates, each keeps its pool entry without its content, and
+  reads as the file. One the pool no longer holds, or holds without content,
+  is passed over: an export judges nothing, so writers exporting together
+  never conflict, and it changes no table metadata.
 
 The two manifest updates cover every `SnapshotProducer` subclass in Iceberg —
 `FastAppend`, `MergeAppend`, `BaseOverwriteFiles`, `BaseRowDelta`,

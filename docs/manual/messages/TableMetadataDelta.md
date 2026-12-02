@@ -69,6 +69,7 @@ Each update is one `TableMetadataUpdate`, which holds one of:
 |  17 | `remove_statistics`           | RemoveStatistics, oneof `update`          |                    |
 |  18 | `set_partition_statistics`    | SetPartitionStatistics, oneof `update`    |                    |
 |  19 | `remove_partition_statistics` | RemovePartitionStatistics, oneof `update` |                    |
+|  20 | `export_manifests`            | ExportManifests, oneof `update`           |                    |
 
 <!-- end generated -->
 
@@ -76,6 +77,7 @@ Each update is one `TableMetadataUpdate`, which holds one of:
 |---|---|
 | `add_snapshot` | [AddSnapshot](AddSnapshot.md), with its summary and [footprint](CommitFootprint.md) |
 | `add_manifest`, `remove_manifest` | [ManifestUpdates](ManifestUpdates.md): a new snapshot's manifest list |
+| `export_manifests` | [ManifestUpdates](ManifestUpdates.md#exporting-content): pooled manifests whose content went to their files |
 | `set_snapshot_ref`, `remove_snapshots` | [TableUpdates](TableUpdates.md#refs-and-snapshots) |
 | `add_schema`, `set_current_schema`, `remove_schemas` | [TableUpdates](TableUpdates.md#schemas) |
 | `add_partition_spec`, `set_default_partition_spec`, `remove_partition_specs` | [TableUpdates](TableUpdates.md#partition-specs) |
@@ -94,7 +96,8 @@ apply(d, t, next)                     d: the delta, t: the table where its recor
   late := t is past d's base          (a conflict encoding admitted d there)
   pass := []
   for each update u in d.updates, in order:
-    if u is a manifest update:
+    if u is an export:                (applied below)
+    else if u is a manifest update:
       apply pass to t, as one build   (Iceberg's builder: snapshots, refs, schemas, …)
       pass := []
       if u's snapshot is in neither t nor d's earlier updates:
@@ -104,6 +107,7 @@ apply(d, t, next)                     d: the delta, t: the table where its recor
       pass := pass + [u]
   apply pass to t
   drop the lists of the snapshots d removed, and pool entries no list names
+  apply d's exports to the table's pool                                (ManifestUpdates)
   t.last_updated_ms := d.last_updated_ms
   if late: finalize d's late-bound fields on t                         (below)
 ```
@@ -190,7 +194,7 @@ bytes repeat ([how](../README.md#generated-blocks)).
 ### Update order
 
 A writer sends the table updates first, then the manifest updates (each after its snapshot's
-`AddSnapshot`): Iceberg logs main's move to a snapshot the same build added at the snapshot's
+`AddSnapshot`), then any export: Iceberg logs main's move to a snapshot the same build added at the snapshot's
 time, so a snapshot and the ref that moves to it must apply in one pass, as the writer built
 them. Schemas and specs go added, then set current or default, then removed: the builder refuses
 to remove the current schema or default spec, so a replace that swaps them moves the pointer

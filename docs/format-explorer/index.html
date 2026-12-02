@@ -978,7 +978,8 @@
           {"number": 16, "name": "set_statistics", "type": "SetStatistics", "repeated": false, "packed": false, "oneof": "update", "comment": ""},
           {"number": 17, "name": "remove_statistics", "type": "RemoveStatistics", "repeated": false, "packed": false, "oneof": "update", "comment": ""},
           {"number": 18, "name": "set_partition_statistics", "type": "SetPartitionStatistics", "repeated": false, "packed": false, "oneof": "update", "comment": ""},
-          {"number": 19, "name": "remove_partition_statistics", "type": "RemovePartitionStatistics", "repeated": false, "packed": false, "oneof": "update", "comment": ""}
+          {"number": 19, "name": "remove_partition_statistics", "type": "RemovePartitionStatistics", "repeated": false, "packed": false, "oneof": "update", "comment": ""},
+          {"number": 20, "name": "export_manifests", "type": "ExportManifests", "repeated": false, "packed": false, "oneof": "update", "comment": ""}
         ]
       },
       "SetStatistics": {
@@ -1013,6 +1014,18 @@
           {"number": 1, "name": "snapshot_id", "type": "fixed64", "repeated": false, "packed": false, "oneof": null, "comment": "absent: the delta's only new snapshot"},
           {"number": 2, "name": "manifest_path_suffix", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 3, "name": "parent_indices", "type": "uint32", "repeated": true, "packed": true, "oneof": null, "comment": ""}
+        ]
+      },
+      "ExportManifests": {
+        "fields": [
+          {"number": 1, "name": "manifests", "type": "ManifestName", "repeated": true, "packed": true, "oneof": null, "comment": ""}
+        ]
+      },
+      "ManifestName": {
+        "fields": [
+          {"number": 1, "name": "manifest_uuid", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "16 bytes"},
+          {"number": 2, "name": "manifest_number", "type": "int64", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 3, "name": "manifest_path", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": ""}
         ]
       },
       "AddSnapshot": {

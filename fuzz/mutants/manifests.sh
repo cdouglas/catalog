@@ -33,7 +33,12 @@
 #                reach (MD1, MD6)
 #   mftxnkeep    as mfsealedkeep, for an expiry in a catalog transaction, whose cleanup runs once
 #                the transaction commits (MD1, MD6)
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep"
+#   mfbudgetnowrite a commit past its writer's budget exports the table's oldest manifests
+#                without writing their files: their entries name files that are not there (MD4,
+#                MI2)
+#   mfbudgetkeep replay keeps the content an export drops: the table's pool passes its writer's
+#                budget (MD4)
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mfbudgetnowrite mfbudgetkeep"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -73,8 +78,8 @@ mutant() { # name main-dir test-dir
     mfretired) mutate $M/LogCatalog.java "        tableIO.droppedContent(dropped);" "" ;;
     # any load replaces the commit's dropped content
     mfdropall) mutate $M/LogCatalog.java "      if (ownCommit) {
-        Map<String, InlineMetadataFileIO.Held> dropped" "      if (true) {
-        Map<String, InlineMetadataFileIO.Held> dropped" ;;
+        // what left the pool" "      if (true) {
+        // what left the pool" ;;
     # the record's bound evicts with content still inline
     mfevictfirst) mutate $M/CatalogLog.java "      if (mutation.shedLargest()) {" \
       "      if (false && mutation.shedLargest()) {" ;;
@@ -86,5 +91,12 @@ mutant() { # name main-dir test-dir
     # a catalog transaction's commit keeps nothing of its expiries' sealed content
     mftxnkeep) mutate $M/LogCatalog.java "    retiring.forEach((tblId, content) ->
         inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content));" "" ;;
+    # an export's files are never written
+    mfbudgetnowrite) mutate $M/LogCatalog.java \
+      "            InlineManifests.Buffers.write(file.getKey(), file.getValue(), tableIO.delegate());" "" ;;
+    # replay ignores exports
+    mfbudgetkeep) mutate $M/CatalogState.java \
+      "        if (entry != null && InlineManifests.contentOf(entry) != null) {" \
+      "        if (false && entry != null && InlineManifests.contentOf(entry) != null) {" ;;
   esac
 }

@@ -171,10 +171,10 @@ final class TableChange {
       parents.put(add.snapshotId, add.parentSnapshotId);
     }
     for (DeltaUpdate update : action.delta().updates) {
+      // an export changes only where a manifest's content is, which no read sees (MD4)
       boolean snapshotsOnly = update instanceof AddSnapshotUpdate
           || update instanceof SetSnapshotRefUpdate
-          || update instanceof InlineDeltaCodec.AddManifestUpdate
-          || update instanceof InlineDeltaCodec.RemoveManifestUpdate;
+          || InlineDeltaCodec.isManifestUpdate(update);
       blind &= snapshotsOnly;
       validated &= snapshotsOnly;
       if (update instanceof InlineDeltaCodec.RemoveManifestUpdate) {

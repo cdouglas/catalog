@@ -1,8 +1,9 @@
 # Manifest updates
 
-**Updates 12 and 13** of a [TableMetadataDelta](TableMetadataDelta.md) · `message AddManifestDelta`,
-`message RemoveManifestDelta`, `message ManifestFileEntry` in [catalog.proto][proto] · a new
-snapshot's manifest list, as a change of its parent's
+**Updates 12, 13 and 20** of a [TableMetadataDelta](TableMetadataDelta.md) · `message
+AddManifestDelta`, `message RemoveManifestDelta`, `message ManifestFileEntry`, `message
+ExportManifests`, `message ManifestName` in [catalog.proto][proto] · a new snapshot's manifest
+list, as a change of its parent's, and pooled manifests whose content went to their files
 
 An inline-ML table keeps its snapshots' manifest lists in the catalog, not in Avro files: one
 pool of the table's manifests, and for each snapshot a list naming pooled manifests
@@ -15,9 +16,9 @@ nothing, so an append's list costs one entry however many manifests the table ha
 | | |
 |---|---|
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], after the table updates, for each inline-ML snapshot the commit adds; also in `UpdateTableInline.ml_delta` and `CreateTableInline.delta`, beside metadata sent whole |
-| Applies | a new snapshot's list starts as its parent's inline list (empty for none); each `AddManifestDelta` pools its manifest and inserts it in the list; each `RemoveManifestDelta` takes manifests out |
+| Applies | a new snapshot's list starts as its parent's inline list (empty for none); each `AddManifestDelta` pools its manifest and inserts it in the list; each `RemoveManifestDelta` takes manifests out; each `ExportManifests`, after the delta's other updates, drops the content of the pooled manifests it names, which stay pooled as files |
 | Its record's rejections | `pool: restates a pooled manifest`; past its base, `merge: …` (its prefix, or the parent list it removes by index, is not the table's, among others) |
-| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode, or whose `inline_manifest` no writer sends (see its fields); on the version its writer read, names under a prefix not the table's, or a removal by index from a parent list the table lacks or past its end |
+| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode, or whose `inline_manifest` no writer sends (see its fields); an export naming no manifest, one twice, or one by a name in neither form or in both, or by a UUID not of 16 bytes; on the version its writer read, names under a prefix not the table's, or a removal by index from a parent list the table lacks or past its end |
 
 ### Fields
 
@@ -41,8 +42,28 @@ nothing, so an append's list costs one entry however many manifests the table ha
 
 <!-- end generated -->
 
+<!-- generated: fields ExportManifests -->
+
+|   # | Field       | Type                  | catalog.proto says |
+| --: | ----------- | --------------------- | ------------------ |
+|   1 | `manifests` | repeated ManifestName |                    |
+
+<!-- end generated -->
+
+<!-- generated: fields ManifestName -->
+
+|   # | Field             | Type   | catalog.proto says |
+| --: | ----------------- | ------ | ------------------ |
+|   1 | `manifest_uuid`   | bytes  | 16 bytes           |
+|   2 | `manifest_number` | int64  |                    |
+|   3 | `manifest_path`   | string |                    |
+
+<!-- end generated -->
+
 A delta that adds one snapshot leaves `snapshot_id` out of both: absent, it is the delta's only
-new snapshot. Writers always set `position`.
+new snapshot. Writers always set `position`. An export names each manifest as an entry does
+([Names](#names)): by its commit's UUID and number under the table's prefix, or by its path
+whole.
 
 ### The entry
 
@@ -127,10 +148,16 @@ remove(r, d, t)                       r: a RemoveManifestDelta of delta d
   s := r.snapshot_id, or d's only new snapshot if absent
   remove from s's list the manifest whose path ends with r.manifest_path_suffix,
     and those at r.parent_indices in the list of s's parent, as the writer read it
+
+export(x, d, t)                       x: an ExportManifests of delta d, after its other updates
+  for each name n in x.manifests:
+    p := n's path, resolved as an entry's
+    if t.pool holds p with content:   t.pool[p] := t.pool[p] without its content
+                                      else nothing: gone, or exported already
 ```
 
 When the delta's updates are applied, the lists of the snapshots it removes are dropped, and the
-pool keeps exactly the manifests some list names.
+pool keeps exactly the manifests some list names; then its exports apply.
 
 ### Example
 
@@ -178,10 +205,11 @@ offset  bytes                      field                                   value
 
 | | |
 |---|---|
-| Encode, decode | [`ProtoCodec#encodeManifestFileEntry`][ProtoCodec], [`ProtoCodec#decodeManifestFileEntry`][ProtoCodec], [`InlineDeltaCodec#decodeAddManifest`][InlineDeltaCodec], [`InlineDeltaCodec#decodeRemoveManifest`][InlineDeltaCodec] |
-| Apply | [`NativeDelta#apply`][NativeDelta], [`InlineDeltaCodec#resolve`][InlineDeltaCodec] |
+| Encode, decode | [`ProtoCodec#encodeManifestFileEntry`][ProtoCodec], [`ProtoCodec#decodeManifestFileEntry`][ProtoCodec], [`InlineDeltaCodec#decodeAddManifest`][InlineDeltaCodec], [`InlineDeltaCodec#decodeRemoveManifest`][InlineDeltaCodec], [`InlineDeltaCodec#decodeExportManifests`][InlineDeltaCodec] |
+| Write | [`LogCatalog.FileIOTableOperations#budgetExport`][LogCatalog] |
+| Apply | [`NativeDelta#apply`][NativeDelta], [`InlineDeltaCodec#resolve`][InlineDeltaCodec], [`InlineDeltaCodec#exportManifests`][InlineDeltaCodec], [`CatalogState.Builder#exportManifests`][CatalogState] |
 | Judge | [`ProtoCodec.UpdateTableInlineAction#checkResolved`][ProtoCodec], [`Landing#unresolved`][Landing], [`Landing#unmergeable`][Landing] |
-| Tests | [`TestPooledManifests`][TestPooledManifests], [`TestInlineManifestEndToEnd`][TestInlineManifestEndToEnd], [`TestInlineDelta`][TestInlineDelta] |
+| Tests | [`TestPooledManifests`][TestPooledManifests], [`TestInlineManifestEndToEnd`][TestInlineManifestEndToEnd], [`TestInlineDelta`][TestInlineDelta], [`TestInlineManifests`][TestInlineManifests], [`TestInlineManifestContent`][TestInlineManifestContent] |
 
 ## Full description
 
@@ -199,13 +227,27 @@ fails the read.
 
 ### The pool
 
-A pooled path's entry never changes: every list that names the path shares it. An update that
-adds a path the pool holds must bring an entry equal to the pool's in every field, and the pool
-keeps its own; one that adds a path with another entry, or one path twice with two entries, does
+A pooled path's entry never changes but for its content, which an export drops ([Exporting
+content](#exporting-content)): every list that names the path shares it. An update that adds a
+path the pool holds must bring an entry equal to the pool's in every field, its content where
+both hold one, and the pool keeps its own; one that adds a path with another entry, or one path twice with two entries, does
 not apply (`pool: restates a pooled manifest`). Writers never send one: a commit whose lists
 would give a pooled manifest another entry (a first row id, which the first v3 commit gives a
 kept manifest) moves the table to a metadata file instead
 ([UpdateTableLocation](../records/UpdateTableLocation.md)).
+
+### Exporting content
+
+A writer that holds manifests in the catalog keeps each table's pooled content within a budget of
+its own (`fileio.catalog.inline.manifest.content.table.bytes`, 256 KiB by default; no record
+carries it). A commit that would take the table past it first writes the table's oldest held
+manifests, by the sequence number that added each, to their files, as their writers wrote them,
+and its delta names them in an `ExportManifests`: replay drops their content from the pool, and
+they read as files ([INLINE_MANIFESTS.md][INLINE_MANIFESTS] MD4). The commit's own manifests stay
+inline, even past the budget. An export judges nothing: one of a manifest the pool no longer holds,
+or holds without content, is passed over, so writers exporting together never conflict, and a
+later record that brings an exported manifest's entry with its content applies, the pool keeping
+its entry without. An export changes no table metadata, and no conflict encoding reads it.
 
 ### Removing a manifest
 
@@ -231,7 +273,11 @@ its list on the new parent's.
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java
 [InlineDeltaCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/InlineDeltaCodec.java
 [NativeDelta]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/NativeDelta.java
+[LogCatalog]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/LogCatalog.java
+[CatalogState]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/CatalogState.java
 [Landing]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/Landing.java
 [TestPooledManifests]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestPooledManifests.java
 [TestInlineManifestEndToEnd]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestInlineManifestEndToEnd.java
 [TestInlineDelta]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestInlineDelta.java
+[TestInlineManifests]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestInlineManifests.java
+[TestInlineManifestContent]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestInlineManifestContent.java

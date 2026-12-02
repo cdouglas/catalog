@@ -830,13 +830,13 @@ class TestCatalogRaceProperties {
         Kind.DELETE_ALL, true, false, true, List.of(-300L, 0L, 0L, 300L), "concern-vector",
         InMemoryAtomicFileIO.ReadMode.SPLICE, true, true, false, 256, List.of(
             new WriterKnobs(0, 0, false, false, true, false, true, false, every, 0, true, true,
-                true, 0),
+                0, true, 0),
             new WriterKnobs(0, 0, false, false, false, true, true, false,
-                new WriterKnobs.Paging(5, 0), 2, true, false, false, 0),
+                new WriterKnobs.Paging(5, 0), 2, true, false, 0, false, 0),
             new WriterKnobs(0, 0, false, false, true, false, true, true, every, 0, true, false,
-                false, 0),
+                0, false, 0),
             new WriterKnobs(0, 0, false, false, true, false, true, false, every, 0, true, false,
-                false, 0)), 9);
+                0, false, 0)), 9);
   }
 
   /**

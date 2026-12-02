@@ -137,6 +137,20 @@ final class InlineManifests {
     }
   }
 
+  /**
+   * {@code manifest} without its content, if it carries any: its entry as the pool holds a
+   * manifest that is a file (MD4).
+   */
+  static ManifestFile withoutContent(ManifestFile manifest) {
+    if (manifest instanceof ProtoCodec.DecodedManifestFile) {
+      return ((ProtoCodec.DecodedManifestFile) manifest).withoutContent();
+    }
+    if (manifest instanceof WithContent) {
+      return withoutContent(((WithContent) manifest).manifest());
+    }
+    return manifest;
+  }
+
   /** A manifest a writer commits, with its content. */
   static final class WithContent implements ManifestFile {
     private final ManifestFile manifest;
@@ -195,6 +209,8 @@ final class InlineManifests {
     static final String EXPORTED_POINTER = "written for a pointer table";
     /** A commit whose new snapshot has a list file wrote it (MD7). */
     static final String EXPORTED_LIST_FILE = "written for a list file";
+    /** A commit past its writer's budget for the table's content wrote it (MD4). */
+    static final String EXPORTED_BUDGET = "written for the table's budget";
     /** A commit removing the schema it was written with wrote it (MD9). */
     static final String EXPORTED_SCHEMA = "written for a removed schema";
     /** A read was served from a producer's buffer, before its commit landed. */
@@ -243,18 +259,30 @@ final class InlineManifests {
    */
   static final class Buffers {
     private final int maxBytes;
+    // The most content, in bytes of bodies, a table's pool holds after a commit (MD4)
+    private final long tableBytes;
     private final Counts counts;
     private final java.util.concurrent.ConcurrentMap<String, byte[]> files =
         new java.util.concurrent.ConcurrentHashMap<>();
 
     Buffers(int maxBytes, Counts counts) {
+      this(maxBytes, Integer.MAX_VALUE, counts);
+    }
+
+    Buffers(int maxBytes, long tableBytes, Counts counts) {
       this.maxBytes = maxBytes;
+      this.tableBytes = tableBytes;
       this.counts = counts;
     }
 
     /** The largest body a commit inlines. */
     int maxBytes() {
       return maxBytes;
+    }
+
+    /** The most content a table's pool holds after a commit (MD4). */
+    long tableBytes() {
+      return tableBytes;
     }
 
     /** The bytes of the manifest written at {@code path}, if it is held here; else null. */

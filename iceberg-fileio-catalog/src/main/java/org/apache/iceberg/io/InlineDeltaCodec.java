@@ -123,6 +123,13 @@ public class InlineDeltaCodec {
   private static final int SET_PART_STATS_JSON = 1;
   private static final int REMOVE_PART_STATS_SNAPSHOT_ID = 1;
 
+  // Manifests a writer wrote to their files, whose content the pool drops (MD4), by name
+  private static final int UPDATE_EXPORT_MANIFESTS = 20;
+  private static final int EXPORT_MF_MANIFESTS = 1;
+  private static final int MF_NAME_MANIFEST_UUID = 1;
+  private static final int MF_NAME_MANIFEST_NUMBER = 2;
+  private static final int MF_NAME_MANIFEST_PATH = 3;
+
   // SetTableProperties field numbers
   private static final int SET_PROPS_UPDATED = 1;
   private static final int SET_PROPS_REMOVED = 2;
@@ -364,8 +371,7 @@ public class InlineDeltaCodec {
     // The last sequence number of the metadata pending builds, which numbers the next snapshot.
     long lastSequenceNumber = 0L;
     for (DeltaUpdate update : updates) {
-      boolean tableMetadata =
-          !(update instanceof AddManifestUpdate) && !(update instanceof RemoveManifestUpdate);
+      boolean tableMetadata = !isManifestUpdate(update);
       if (tableMetadata) {
         if (pending == null) {
           pending = TableMetadata.buildFrom(current);
@@ -431,6 +437,7 @@ public class InlineDeltaCodec {
     }
     newSnapshots.finish();
     removeSnapshotManifests(catalogBuilder, tableId, removedSnapshots);
+    exportManifests(catalogBuilder, tableId, updates, prefix);
     return current;
   }
 
@@ -446,6 +453,27 @@ public class InlineDeltaCodec {
     if (!removedSnapshots.isEmpty()) {
       catalogBuilder.removeSnapshotManifests(tableId, removedSnapshots);
     }
+  }
+
+  /**
+   * Drops the content of the manifests {@code updates} export ({@link ExportManifestsUpdate}),
+   * named under {@code prefix}, from table {@code tableId}'s pool: after the delta's other updates,
+   * so one the delta drops from the pool is passed over (INLINE_MANIFESTS.md MD4).
+   */
+  static void exportManifests(
+      CatalogState.Builder catalogBuilder, int tableId, List<DeltaUpdate> updates, String prefix) {
+    for (DeltaUpdate update : updates) {
+      if (update instanceof ExportManifestsUpdate) {
+        catalogBuilder.exportManifests(tableId, ((ExportManifestsUpdate) update).paths(prefix));
+      }
+    }
+  }
+
+  /** Whether {@code update} changes the table's manifest lists or pool, not its metadata. */
+  static boolean isManifestUpdate(DeltaUpdate update) {
+    return update instanceof AddManifestUpdate
+        || update instanceof RemoveManifestUpdate
+        || update instanceof ExportManifestsUpdate;
   }
 
   /**
@@ -743,6 +771,7 @@ public class InlineDeltaCodec {
     }
     newSnapshots.finish();
     removeSnapshotManifests(catalogBuilder, tableId, removedSnapshots);
+    exportManifests(catalogBuilder, tableId, decoded.updates, prefix);
   }
 
   /**
@@ -817,7 +846,9 @@ public class InlineDeltaCodec {
     String unresolvedNames(String prefix) {
       boolean names = false;
       for (DeltaUpdate update : updates) {
-        if (update instanceof AddManifestUpdate && relative(((AddManifestUpdate) update).manifest)) {
+        if ((update instanceof AddManifestUpdate && relative(((AddManifestUpdate) update).manifest))
+            || (update instanceof ExportManifestsUpdate
+                && ((ExportManifestsUpdate) update).namesUnderPrefix())) {
           names = true;
           break;
         }
@@ -2204,6 +2235,54 @@ public class InlineDeltaCodec {
   }
 
   /**
+   * Manifests whose content the table's pool holds that the writer wrote to their files before
+   * its record (INLINE_MANIFESTS.md MD4): replay drops their content from the pool, after the
+   * delta's other updates, passing over one the pool no longer holds or holds without content.
+   */
+  public static class ExportManifestsUpdate implements DeltaUpdate {
+    // Each a path whole, or, decoded, a name its table's manifest prefix resolves (relative)
+    final List<String> paths;
+    private final boolean[] relative;
+    // The writer's table's manifest prefix, a name under which it writes as a name; "" decoded
+    public final String pathPrefix;
+
+    /** The writer's: the manifests at {@code paths}, of a table whose prefix is {@code prefix}. */
+    public ExportManifestsUpdate(List<String> paths, String pathPrefix) {
+      this(paths, new boolean[paths.size()], pathPrefix);
+    }
+
+    private ExportManifestsUpdate(List<String> paths, boolean[] relative, String pathPrefix) {
+      this.paths = List.copyOf(paths);
+      this.relative = relative;
+      this.pathPrefix = pathPrefix;
+    }
+
+    /** The paths of the manifests it exports, its names resolved under {@code prefix}. */
+    List<String> paths(String prefix) {
+      List<String> resolved = new ArrayList<>(paths.size());
+      for (int i = 0; i < paths.size(); i++) {
+        resolved.add(relative[i] ? (prefix != null ? prefix : "") + paths.get(i) : paths.get(i));
+      }
+      return resolved;
+    }
+
+    /** Whether it names a manifest by name alone, under its table's prefix. */
+    boolean namesUnderPrefix() {
+      for (boolean name : relative) {
+        if (name) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    @Override
+    public void applyTo(TableMetadata.Builder builder) {
+      // The pool's, not the table metadata's: handled where the delta's manifest updates are
+    }
+  }
+
+  /**
    * Appends AddManifestUpdate/RemoveManifestUpdate entries to a delta for all manifests
    * in a ManifestListDelta from SnapshotProducer.
    *
@@ -2276,14 +2355,25 @@ public class InlineDeltaCodec {
   private static String namesUnder(List<DeltaUpdate> updates) {
     String prefix = null;
     for (DeltaUpdate update : updates) {
+      String under = null;
       if (update instanceof AddManifestUpdate) {
         AddManifestUpdate add = (AddManifestUpdate) update;
         if (IcebergPaths.manifestName(add.pathPrefix, add.manifest.path()) != null) {
-          Preconditions.checkState(
-              prefix == null || prefix.equals(add.pathPrefix),
-              "A delta's manifests are named under two prefixes: %s, %s", prefix, add.pathPrefix);
-          prefix = add.pathPrefix;
+          under = add.pathPrefix;
         }
+      } else if (update instanceof ExportManifestsUpdate) {
+        ExportManifestsUpdate export = (ExportManifestsUpdate) update;
+        for (String path : export.paths) {
+          if (IcebergPaths.manifestName(export.pathPrefix, path) != null) {
+            under = export.pathPrefix;
+          }
+        }
+      }
+      if (under != null) {
+        Preconditions.checkState(
+            prefix == null || prefix.equals(under),
+            "A delta's manifests are named under two prefixes: %s, %s", prefix, under);
+        prefix = under;
       }
     }
     return prefix;
@@ -2511,6 +2601,22 @@ public class InlineDeltaCodec {
         writeLengthDelimited(inner, REMOVE_MF_PARENT_INDICES, packed.toByteArray());
       }
       writeLengthDelimited(out, UPDATE_REMOVE_MANIFEST, inner.toByteArray());
+
+    } else if (update instanceof ExportManifestsUpdate) {
+      ExportManifestsUpdate u = (ExportManifestsUpdate) update;
+      ByteArrayOutputStream inner = new ByteArrayOutputStream();
+      for (String path : u.paths) {
+        ByteArrayOutputStream name = new ByteArrayOutputStream();
+        IcebergPaths.ManifestName named = IcebergPaths.manifestName(u.pathPrefix, path);
+        if (named != null) {
+          writeBytes(name, MF_NAME_MANIFEST_UUID, named.uuid);
+          writeVarint64(name, MF_NAME_MANIFEST_NUMBER, named.number);
+        } else {
+          writeString(name, MF_NAME_MANIFEST_PATH, path);
+        }
+        writeLengthDelimited(inner, EXPORT_MF_MANIFESTS, name.toByteArray());
+      }
+      writeLengthDelimited(out, UPDATE_EXPORT_MANIFESTS, inner.toByteArray());
     }
 
     return out.toByteArray();
@@ -2579,12 +2685,69 @@ public class InlineDeltaCodec {
         return decodeAddManifest(updateBytes, only);
       case UPDATE_REMOVE_MANIFEST:
         return decodeRemoveManifest(updateBytes, only);
+      case UPDATE_EXPORT_MANIFESTS:
+        return decodeExportManifests(updateBytes);
       default:
         // A reader that knows the type would apply it: one that skipped it, applying the rest of
         // the delta, would hold another table (Bug 153 (unknown table update passed))
         throw new ProtoCodec.UndefinedValueException(
             "delta: update type " + updateType + ", which this reader does not know");
     }
+  }
+
+  /**
+   * An ExportManifests: its names, each a ManifestName's uuid and number (a name under the table's
+   * prefix) or path. Names no writer sends (none, one twice, a name in neither form or in both, a
+   * uuid not of 16 bytes) fail the read.
+   */
+  private static ExportManifestsUpdate decodeExportManifests(byte[] bytes) throws IOException {
+    ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+    List<String> paths = new ArrayList<>();
+    List<Boolean> relative = new ArrayList<>();
+    while (in.available() > 0) {
+      int tag = readVarint(in);
+      if (tag >>> 3 != EXPORT_MF_MANIFESTS) {
+        skipField(in, tag & 0x7);
+        continue;
+      }
+      ByteArrayInputStream name = new ByteArrayInputStream(readLengthDelimitedBytes(in));
+      byte[] uuid = null;
+      Long number = null;
+      String path = null;
+      while (name.available() > 0) {
+        int t = readVarint(name);
+        switch (t >>> 3) {
+          case MF_NAME_MANIFEST_UUID:
+            uuid = readLengthDelimitedBytes(name);
+            break;
+          case MF_NAME_MANIFEST_NUMBER:
+            number = readVarint64(name);
+            break;
+          case MF_NAME_MANIFEST_PATH:
+            path = readString(name);
+            break;
+          default:
+            skipField(name, t & 0x7);
+        }
+      }
+      boolean byName = uuid != null || number != null;
+      if (byName == (path != null)
+          || (byName && (uuid == null || number == null || uuid.length != 16 || number < 0))) {
+        throw new ProtoCodec.UndefinedValueException(
+            "delta: an exported manifest's name is not a ManifestName a writer sends");
+      }
+      paths.add(byName ? new IcebergPaths.ManifestName(uuid, number).toString() : path);
+      relative.add(byName);
+    }
+    if (paths.isEmpty() || new HashSet<>(paths).size() != paths.size()) {
+      throw new ProtoCodec.UndefinedValueException(
+          "delta: an export naming no manifest, or one twice");
+    }
+    boolean[] names = new boolean[relative.size()];
+    for (int i = 0; i < names.length; i++) {
+      names[i] = relative.get(i);
+    }
+    return new ExportManifestsUpdate(paths, names, "");
   }
 
   private static AddManifestUpdate decodeAddManifest(byte[] bytes, Long only) throws IOException {

@@ -234,6 +234,89 @@ class TestInlineManifests {
         .hasMessageContaining("inline manifest");
   }
 
+  private static final String PREFIX = "s3://bucket/t/metadata/";
+  private static final String NAMED = PREFIX + "0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b-m3.avro";
+
+  /**
+   * An export (MD4) names a manifest a producer named under the table's prefix by its UUID and
+   * number, and any other by its path, which resolve under the prefix where the record lands.
+   */
+  @Test
+  void anExportRoundTripsItsNames() {
+    String elsewhere = "s3://other/m.avro";
+    InlineDeltaCodec.DecodedDelta decoded = InlineDeltaCodec.decodeDelta(InlineDeltaCodec.encodeDelta(
+        List.of(new InlineDeltaCodec.ExportManifestsUpdate(List.of(NAMED, elsewhere), PREFIX)),
+        1L));
+
+    InlineDeltaCodec.ExportManifestsUpdate export =
+        (InlineDeltaCodec.ExportManifestsUpdate) decoded.updates.get(0);
+    assertThat(export.paths(PREFIX)).containsExactly(NAMED, elsewhere);
+    assertThat(decoded.unresolvedNames(PREFIX)).isNull();
+    assertThat(decoded.unresolvedNames("s3://bucket/u/metadata/")).isNotNull();
+  }
+
+  /** An export naming no manifest, one twice, or a name in no form a writer sends fails the read. */
+  static Stream<Arguments> exportsNoWriterSends() {
+    byte[] uuid = new byte[16];
+    Proto named = new Proto().bytes(1, uuid).varint(2, 3);
+    return Stream.of(
+        Arguments.of("none", new Proto()),
+        Arguments.of("one twice",
+            new Proto().bytes(1, named.toByteArray()).bytes(1, named.toByteArray())),
+        Arguments.of("a name of no form", new Proto().bytes(1, new byte[0])),
+        Arguments.of("a name in both forms", new Proto().bytes(1,
+            new Proto().bytes(1, uuid).varint(2, 3).string(3, "s3://b/m.avro").toByteArray())),
+        Arguments.of("a uuid without a number",
+            new Proto().bytes(1, new Proto().bytes(1, uuid).toByteArray())),
+        Arguments.of("a number without a uuid",
+            new Proto().bytes(1, new Proto().varint(2, 3).toByteArray())),
+        Arguments.of("a uuid of 15 bytes",
+            new Proto().bytes(1, new Proto().bytes(1, new byte[15]).varint(2, 3).toByteArray())));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("exportsNoWriterSends")
+  void anExportNoWriterSendsFailsTheRead(String what, Proto export) {
+    byte[] delta = new Proto()
+        .varint(2, 1)
+        .bytes(1, new Proto().bytes(20, export.toByteArray()).toByteArray())
+        .toByteArray();
+    assertThatThrownBy(() -> InlineDeltaCodec.decodeDelta(delta))
+        .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+        .hasMessageContaining("export");
+  }
+
+  /**
+   * An export drops the content of the pooled entries it names, which keep their entries as
+   * files; it passes over a path the pool lacks or holds without content (another writer's export
+   * landed first, or the manifest left the pool since).
+   */
+  @Test
+  void anExportDropsPooledContentAndPassesOverTheRest() throws IOException {
+    PartitionSpec spec = SPEC.toUnbound().bind(V1);
+    InMemoryOutputFile out = new InMemoryOutputFile(NAMED);
+    ManifestWriter<DataFile> writer = ManifestFiles.write(
+        2, spec, EncryptedFiles.plainAsEncryptedOutput(out), 7L, Map.of());
+    try (ManifestWriter<DataFile> w = writer) {
+      w.add(dataFile(spec, 0));
+    }
+    ManifestFile manifest = writer.toManifestFile();
+    ManifestFile entry = ProtoCodec.decodeManifestFileEntry(ProtoCodec.encodeManifestFileEntry(
+        new InlineManifests.WithContent(manifest, InlineManifests.content(out.toByteArray())),
+        ""), "");
+    CatalogState.Builder builder = CatalogState.builder();
+    builder.addManifestToPool(1, entry);
+
+    builder.exportManifests(1, List.of(NAMED, PREFIX + "gone.avro"));
+    ManifestFile exported = builder.build().manifestPool(1).get(NAMED);
+    assertThat(InlineManifests.contentOf(exported)).isNull();
+    assertThat(CatalogState.Builder.samePoolEntry(exported, entry)).isTrue();
+
+    CatalogState.Builder again = builder.build().toBuilder();
+    again.exportManifests(1, List.of(NAMED));
+    assertThat(again.build().manifestPool(1).get(NAMED)).isSameAs(exported);
+  }
+
   @Test
   void contentOfManyBlocksAndAnUnknownFieldDecodes() throws IOException {
     // uncompressed, 2,000 entries pass Avro's sync interval: several blocks, one sync marker

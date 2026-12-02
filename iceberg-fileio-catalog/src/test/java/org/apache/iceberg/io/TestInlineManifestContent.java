@@ -369,7 +369,9 @@ class TestInlineManifestContent {
   @Test
   void anExpiryRemovingThousandsOfInlineManifestsDeletesTheFilesOnlyTheyReach()
       throws IOException {
-    LogCatalog catalog = catalog(Map.of());
+    // a budget past the branch's content, so every manifest stays inline (MD4)
+    LogCatalog catalog = catalog(
+        Map.of(LogCatalog.INLINE_MANIFEST_CONTENT_TABLE_BYTES, String.valueOf(16 << 20)));
     Table table = table(catalog, Map.of());
     DataFile kept = stored(file(0));
     table.newFastAppend().appendFile(kept).commit();
@@ -400,6 +402,52 @@ class TestInlineManifestContent {
     assertThat(data).as("the files only the expired snapshot's manifests reach")
         .noneMatch(path -> io.newInputFile(path).exists());
     assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
+  }
+
+  /** The bytes of content {@code table}'s pool holds, as its operations last read it. */
+  private int pooledContent(Table table) {
+    int bytes = 0;
+    for (ManifestFile manifest : pool(table)) {
+      InlineManifests.Content content = InlineManifests.contentOf(manifest);
+      bytes += content != null ? content.size() : 0;
+    }
+    return bytes;
+  }
+
+  /**
+   * A writer keeps a table's pooled content within its budget (MD4; errata D37 (no per-table
+   * content bound)): a fast-append table, whose list names every manifest it has (D18), past it
+   * has its oldest held manifests written to their files, which read as the writer wrote them.
+   */
+  @Test
+  void aWriterKeepsATablesContentWithinItsBudget() throws IOException {
+    LogCatalog catalog = catalog(Map.of(LogCatalog.INLINE_MANIFEST_CONTENT_TABLE_BYTES, "1024"));
+    Table table = table(catalog, Map.of());
+    List<String> data = new ArrayList<>();
+    Map<String, byte[]> served = new HashMap<>();
+    int largest = 0;
+    for (int i = 0; i < 24; i++) {
+      DataFile file = file(i);
+      data.add(file.location());
+      int before = pooledContent(table);
+      table.newFastAppend().appendFile(file).commit();
+      largest = Math.max(largest, pooledContent(table) - before);
+      assertThat(pooledContent(table)).as("content after append %s", i)
+          .isLessThanOrEqualTo(Math.max(1024, largest));
+      for (ManifestFile manifest : manifests(table)) {
+        served.putIfAbsent(manifest.path(), bytes(table.io().newInputFile(manifest.path())));
+      }
+    }
+    List<String> written = manifestFiles();
+    assertThat(written).as("the oldest manifests, written").isNotEmpty();
+    for (String path : written) {
+      assertThat(bytes(io.newInputFile(path))).as("%s as served before", path)
+          .isEqualTo(served.get(path));
+    }
+    java.util.Collections.sort(data);
+    assertThat(scanned(table)).isEqualTo(data);
+    LogCatalog reader = catalog(Map.of());
+    assertThat(scanned(reader.loadTable(id))).as("a fresh catalog's read").isEqualTo(data);
   }
 
   // Every snapshot but the newest two sealed, a block each: a page a snapshot

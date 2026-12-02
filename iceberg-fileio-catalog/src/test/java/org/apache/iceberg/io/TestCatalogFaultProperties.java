@@ -1953,7 +1953,10 @@ class TestCatalogFaultProperties {
             InlineManifests.Counts.EXPORTED_SCHEMA, 1.0,
             InlineManifests.Counts.SERVED_DROPPED, 1.0,
             // a record past the Append Blob log's bound: 2-3% at blocks drawn down to 256 B
-            InlineManifests.Counts.SHED_RECORD, 0.8));
+            InlineManifests.Counts.SHED_RECORD, 0.8,
+            // a writer's table content past its budget: 6-7% of runs at budgets of 64 and 512 B
+            // (2026-12-02, 400 tries a property)
+            InlineManifests.Counts.EXPORTED_BUDGET, 2.0));
         if (SEALING_FLOOR > 0) {
           floors.put(InlineManifests.Counts.SERVED_PAGE, 1.0);
         }

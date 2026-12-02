@@ -146,6 +146,17 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
   static final int DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES = 64 * 1024;
 
+  /**
+   * The most content, in bytes of its manifests' bodies, a table's pool holds after a commit of
+   * this catalog: a commit that would pass it first writes the table's oldest held manifests to
+   * their files, and its record drops their content (INLINE_MANIFESTS.md MD4). A writer's own
+   * setting: no record carries it. Default 256 KiB, provisional.
+   */
+  static final String INLINE_MANIFEST_CONTENT_TABLE_BYTES =
+      "fileio.catalog.inline.manifest.content.table.bytes";
+
+  static final int DEFAULT_INLINE_MANIFEST_CONTENT_TABLE_BYTES = 256 * 1024;
+
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(LogCatalog.class);
 
@@ -1019,7 +1030,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           String.valueOf(DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES)));
       Preconditions.checkArgument(
           maxBytes >= 0, "Invalid %s: %s", INLINE_MANIFEST_CONTENT_MAX_BYTES, maxBytes);
-      manifestBuffers = new InlineManifests.Buffers(maxBytes, manifestCounts);
+      long tableBytes = Long.parseLong(catalogProperties.getOrDefault(
+          INLINE_MANIFEST_CONTENT_TABLE_BYTES,
+          String.valueOf(DEFAULT_INLINE_MANIFEST_CONTENT_TABLE_BYTES)));
+      Preconditions.checkArgument(
+          tableBytes >= 0, "Invalid %s: %s", INLINE_MANIFEST_CONTENT_TABLE_BYTES, tableBytes);
+      manifestBuffers = new InlineManifests.Buffers(maxBytes, tableBytes, manifestCounts);
     }
     return manifestBuffers;
   }
@@ -1379,9 +1395,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
       }
       if (ownCommit) {
+        // what left the pool: one still pooled without its content was exported to its file (MD4)
         Map<String, InlineMetadataFileIO.Held> dropped = new java.util.HashMap<>();
         tableIO.lastPooled().forEach((path, content) -> {
-          if (!held.containsKey(path)) {
+          if (!pool.containsKey(path)) {
             dropped.put(path, content);
           }
         });
@@ -1531,6 +1548,62 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
       }
       writeHeldManifests(named.values(), why);
+    }
+
+    /**
+     * What a commit adding {@code updates} to table {@code tblId}, as {@code read} holds it, exports
+     * to keep the table's pool within its writer's budget (INLINE_MANIFESTS.md MD4): its oldest held
+     * manifests, by the sequence number that added each, each written to its file now, as its
+     * writer wrote it, until the pool's content and the commit's together fit; null if they fit
+     * already, or the catalog inlines no content. A manifest that does not regenerate here (its
+     * schema or spec gone, which a commit removing them writes first: MD9) is passed over. Only
+     * what was written is named; what was written stays if the record never lands (its path is its
+     * own, and another writer's export of it writes the same bytes).
+     */
+    private InlineDeltaCodec.ExportManifestsUpdate budgetExport(
+        CatalogState read, int tblId, List<InlineDeltaCodec.DeltaUpdate> updates, String prefix) {
+      InlineManifests.Buffers producers = inline.manifestContent;
+      if (producers == null) {
+        return null;
+      }
+      List<ManifestFile> held = new ArrayList<>();
+      long total = contentBytes(updates);
+      for (ManifestFile entry : read.manifestPool(tblId).values()) {
+        InlineManifests.Content content = InlineManifests.contentOf(entry);
+        if (content != null) {
+          held.add(entry);
+          total += content.size();
+        }
+      }
+      if (total <= producers.tableBytes()) {
+        return null;
+      }
+      held.sort(Comparator.comparingLong(ManifestFile::sequenceNumber)
+          .thenComparing(ManifestFile::path));
+      Map<String, byte[]> files = new java.util.LinkedHashMap<>();
+      for (ManifestFile entry : held) {
+        if (total <= producers.tableBytes()) {
+          break;
+        }
+        byte[] file = tableIO.held(entry);
+        if (file != null) {
+          files.put(entry.path(), file);
+          total -= InlineManifests.contentOf(entry).size();
+        }
+      }
+      if (files.isEmpty()) {
+        return null;
+      }
+      org.apache.iceberg.util.Tasks.foreach(files.entrySet())
+          .stopOnFailure()
+          .throwFailureWhenFinished()
+          .executeWith(
+              workers != null ? workers : org.apache.iceberg.util.ThreadPools.getWorkerPool())
+          .run(file -> {
+            InlineManifests.Buffers.write(file.getKey(), file.getValue(), tableIO.delegate());
+            inline.manifestCounts.add(InlineManifests.Counts.EXPORTED_BUDGET);
+          });
+      return new InlineDeltaCodec.ExportManifestsUpdate(new ArrayList<>(files.keySet()), prefix);
     }
 
     /**
@@ -2321,6 +2394,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             && restatesAManifest(isInline ? proto : null, base, metadata, false, change)) {
           return toFile(mut, metadata, orFile);
         }
+        // the oldest content the table holds, written to its files if the commit would take the
+        // table past its writer's budget (MD4)
+        InlineDeltaCodec.ExportManifestsUpdate export =
+            isInline ? budgetExport(proto, tblId, manifests, prefix) : null;
         if (isInline) {
           // Null if delta encoding cannot express the change (a concurrent replace's id
           // collision, SPEC_TM.md): full mode then.
@@ -2333,6 +2410,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             }
             if (manifests != null) {
               delta.addAll(manifests);
+            }
+            if (export != null) {
+              delta.add(export);
             }
             byte[] deltaBytes =
                 InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
@@ -2363,6 +2443,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         if (manifests != null
             && restatesAManifest(isInline ? proto : null, base, metadata, true, change)) {
           return toFile(mut, metadata, orFile);
+        }
+        if (export != null) {
+          manifests = manifests != null ? new ArrayList<>(manifests) : new ArrayList<>();
+          manifests.add(export);
         }
         // On an inline table, the metadata goes with only the snapshots the version read lacks
         // and its refs' targets, naming those of that version's it drops: replay keeps the rest

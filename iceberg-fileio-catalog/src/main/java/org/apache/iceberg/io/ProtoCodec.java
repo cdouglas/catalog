@@ -2910,6 +2910,19 @@ public class ProtoCodec {
     @Override public ByteBuffer keyMetadata() { return keyMetadata; }
     @Override public Long firstRowId() { return firstRowId; }
     @Override public ManifestFile copy() { return this; }
+
+    /** This entry without its content: the manifest as a file (INLINE_MANIFESTS.md MD4). */
+    DecodedManifestFile withoutContent() {
+      if (inlineContent == null) {
+        return this;
+      }
+      return new DecodedManifestFile(path, length, specId, content.id(), sequenceNumber,
+          minSequenceNumber, snapshotId, addedFilesCount, existingFilesCount, deletedFilesCount,
+          addedRowsCount, existingRowsCount, deletedRowsCount, partitions,
+          keyMetadata != null ? org.apache.iceberg.util.ByteBuffers.toByteArray(keyMetadata)
+              : null,
+          firstRowId, relative, null);
+    }
   }
 
   // ============================================================

@@ -659,6 +659,7 @@ message TableMetadataUpdate {
     RemoveStatistics        remove_statistics         = 17;
     SetPartitionStatistics  set_partition_statistics  = 18;
     RemovePartitionStatistics remove_partition_statistics = 19;
+    ExportManifests         export_manifests          = 20;
   }
 }
 
@@ -710,6 +711,24 @@ message RemoveManifestDelta {
   fixed64 snapshot_id             = 1;  // absent: the delta's only new snapshot
   string manifest_path_suffix     = 2;
   repeated uint32 parent_indices  = 3;
+}
+
+// Manifests whose content the table's pool holds that the writer wrote to their
+// files before its record (a writer keeps a table's content within its budget,
+// docs/INLINE_MANIFESTS.md MD4): replay drops their content from the pool, after
+// the delta's other updates, and they read as files. One the pool no longer
+// holds, or holds without content (another writer's export landed first), is
+// passed over. None, or one named twice, fails the read.
+message ExportManifests {
+  repeated ManifestName manifests = 1;
+}
+
+// A manifest's name, as a ManifestFileEntry names it: manifest_uuid and
+// manifest_number under its table's manifest prefix, or manifest_path whole.
+message ManifestName {
+  bytes  manifest_uuid   = 1;  // 16 bytes
+  int64  manifest_number = 2;
+  string manifest_path   = 3;
 }
 
 message AddSnapshot {

@@ -120,6 +120,8 @@ public class TestFormatExplorer {
     delta.put("UPDATE_", "TableMetadataUpdate");
     delta.put("ADD_MF_", "AddManifestDelta");
     delta.put("REMOVE_MF_", "RemoveManifestDelta");
+    delta.put("EXPORT_MF_", "ExportManifests");
+    delta.put("MF_NAME_", "ManifestName");
     delta.put("REMOVE_SCHEMA_", "RemoveSchemas");
     delta.put("REMOVE_SPEC_", "RemovePartitionSpecs");
     delta.put("SET_STATS_", "SetStatistics");

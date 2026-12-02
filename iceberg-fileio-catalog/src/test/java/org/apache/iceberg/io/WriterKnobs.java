@@ -55,6 +55,11 @@ import net.jqwik.api.Tuple;
  *       record limit K its Installs set ({@code fileio.catalog.log.segment.records}, at most the
  *       segments' block limit; 0 keeps the run's), whether it copies an append near its segment's
  *       end to the next ({@code .copies}), and a retirement TTL of 0 ({@code .retire.ttl.ms}).
+ *   <li>{@code contentBudget}: the most manifest content a table's pool holds after its commits
+ *       ({@code fileio.catalog.inline.manifest.content.table.bytes}), 64 B (past it with any held
+ *       manifest and a new one: a run's manifests hold a few files, about 100 B) or 512 B, so
+ *       that a writer that inlines manifests exports its tables' oldest to their files (MD4); 0
+ *       keeps the default, which no run reaches.
  *   <li>{@code mismatched}: its properties name another conflict encoding, other buckets and other
  *       snapshot paging than the catalog's first record set: a writer that opens an existing log
  *       judges, buckets and pages by the log's, whatever its properties say.
@@ -81,6 +86,7 @@ record WriterKnobs(
     int segmentRecords,
     boolean copies,
     boolean retireAtOnce,
+    int contentBudget,
     boolean mismatched,
     long decodedBudget) {
 
@@ -96,13 +102,14 @@ record WriterKnobs(
 
   /** Every knob at its default: what a writer was before the fuzzers drew them. */
   static final WriterKnobs DEFAULTS = new WriterKnobs(
-      0, 0, false, false, true, true, true, true, Paging.EVERY_BLOCK, 0, false, false, false, 0);
+      0, 0, false, false, true, true, true, true, Paging.EVERY_BLOCK, 0, false, false, 0, false,
+      0);
 
   /** These knobs, with properties that name the catalog's own settings: a creating writer's. */
   WriterKnobs matched() {
     return new WriterKnobs(maxUpdateSize, maxAppendSize, objectBasis, readLookup, lazyLoad,
-        memoize, expiryMerge, readWitness, paging, segmentRecords, copies, retireAtOnce, false,
-        decodedBudget);
+        memoize, expiryMerge, readWitness, paging, segmentRecords, copies, retireAtOnce,
+        contentBudget, false, decodedBudget);
   }
 
   /** {@code n} writers', each at {@link #DEFAULTS}. */
@@ -137,6 +144,7 @@ record WriterKnobs(
             .asGeneric(),
         rarely(true),
         rarely(true),
+        Arbitraries.frequency(Tuple.of(2, 0), Tuple.of(1, 64), Tuple.of(1, 512)).asGeneric(),
         rarely(true),
         Arbitraries.frequency(Tuple.of(3, 0L), Tuple.of(1, -1L), Tuple.of(1, 16_384L))
             .asGeneric());
@@ -144,7 +152,7 @@ record WriterKnobs(
         (Integer) v.get(0), (Long) v.get(1), (Boolean) v.get(2), (Boolean) v.get(3),
         (Boolean) v.get(4), (Boolean) v.get(5), (Boolean) v.get(6), (Boolean) v.get(7),
         (Paging) v.get(8), (Integer) v.get(9), (Boolean) v.get(10), (Boolean) v.get(11),
-        (Boolean) v.get(12), (Long) v.get(13)));
+        (Integer) v.get(12), (Boolean) v.get(13), (Long) v.get(14)));
   }
 
   /**
@@ -216,6 +224,9 @@ record WriterKnobs(
       if (retireAtOnce) {
         properties.put(LogCatalogProperties.LOG_RETIRE_TTL_MS, "0");
       }
+    }
+    if (contentBudget > 0) {
+      properties.put(LogCatalog.INLINE_MANIFEST_CONTENT_TABLE_BYTES, String.valueOf(contentBudget));
     }
     if (mismatched) {
       List<String> encodings = LocalCatalogMode.ENCODINGS;
@@ -296,6 +307,9 @@ record WriterKnobs(
     }
     if (azure && retireAtOnce) {
       knobs.add(new String[] {"retire at once", "retire at once"});
+    }
+    if (contentBudget > 0) {
+      knobs.add(new String[] {"content budget", "content budget " + contentBudget + " B"});
     }
     if (mismatched) {
       knobs.add(new String[] {"mismatched settings", "mismatched settings"});

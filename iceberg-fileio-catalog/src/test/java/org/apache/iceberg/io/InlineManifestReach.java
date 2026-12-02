@@ -40,6 +40,7 @@ final class InlineManifestReach {
       InlineManifests.Counts.EXPORTED_POINTER,
       InlineManifests.Counts.EXPORTED_LIST_FILE,
       InlineManifests.Counts.EXPORTED_SCHEMA,
+      InlineManifests.Counts.EXPORTED_BUDGET,
       InlineManifests.Counts.SERVED_BUFFER,
       InlineManifests.Counts.SERVED_ENTRY,
       InlineManifests.Counts.SERVED_POOL,

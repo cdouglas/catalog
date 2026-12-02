@@ -173,7 +173,7 @@ final class NativeDelta {
     String location = baseLocation;
     List<DeltaUpdate> pass = new ArrayList<>();
     for (DeltaUpdate update : delta.updates) {
-      if (!(update instanceof AddManifestUpdate) && !(update instanceof RemoveManifestUpdate)) {
+      if (!InlineDeltaCodec.isManifestUpdate(update)) {
         pass.add(update);
         continue;
       }
@@ -196,7 +196,7 @@ final class NativeDelta {
         ManifestFile resolved = landing.manifest(InlineDeltaCodec.resolve(add.manifest, prefix));
         builder.addManifestToPool(tableId, resolved);
         newSnapshots.addManifest(current, add.snapshotId, resolved.path(), add.position);
-      } else {
+      } else if (update instanceof RemoveManifestUpdate) {
         newSnapshots.removeManifest(current, (RemoveManifestUpdate) update);
       }
     }
@@ -209,6 +209,7 @@ final class NativeDelta {
       builder.removeSnapshotManifests(tableId, removed);
       SnapshotSealing.expire(builder, tableId, removed);
     }
+    InlineDeltaCodec.exportManifests(builder, tableId, delta.updates, prefix);
     return current;
   }
 
@@ -634,7 +635,7 @@ final class NativeDelta {
     long lastSequenceNumber = 0L;
     Set<Long> added = new HashSet<>();
     for (DeltaUpdate update : delta.updates) {
-      if (update instanceof AddManifestUpdate || update instanceof RemoveManifestUpdate) {
+      if (InlineDeltaCodec.isManifestUpdate(update)) {
         if (pending != null) {
           current = pending.discardChanges().build();
           pending = null;

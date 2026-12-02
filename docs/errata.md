@@ -16,7 +16,7 @@ Flink module, `MaintenanceIT`); on stock Iceberg 1.12.0 C2-C37 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
+D32, D34, D35, D36, D37, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -647,19 +647,6 @@ without either noticing.
 
 **Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
 a mixed fleet of engines, or a format change that older readers must survive.
-
-### D37. An inline table's manifest content has no per-table bound
-
-The checkpoint holds the content of every manifest a retained inline snapshot
-names that is not sealed in a page, and every load reads it. A fast-append
-table never merges, so its head list names every manifest it has (D18), and
-the root holds each one's content: 0.6 to 15 KB a manifest in
-[the measured shapes](INLINE_MANIFESTS.md#measurements), against about 60 B
-for its list entry alone. MD4 (`fileio.catalog.inline.manifest.content.table.bytes`,
-provisionally 256 KiB: the compactor writes a table's oldest content to its
-files before its checkpoint) is not built.
-
-**Trigger to revisit:** stage 2, or fast-append tables with inline manifests.
 
 ### D38. A drop keeping a busy inline table's files may never land
 
