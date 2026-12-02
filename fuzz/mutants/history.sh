@@ -1,6 +1,7 @@
 # Calibration of the history oracles (the 2026-11-17 review's A2 and A3; the gap plan's item 1.2;
 # anchors as of its commit): each mutant must fail an oracle. Snapshot paging's mutants need
-# sealed blocks: run the set at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1. Tries below are of the fault
+# sealed blocks: the set runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 unless its launch sets a
+# block. Tries below are of the fault
 # fuzzer's two properties at 2/1, faultyStorageNeverMisreportsACommit's first.
 #
 # importdropblock (a re-inlined table loses its oldest block of history) passed 1,000 tries of
@@ -28,6 +29,7 @@
 # the snapshots behind its line that keep inline lists).
 # The switch sweepstale (garbagePages without its version guard) is in pagefaults.sh, with 2.2's
 # sweeps.
+[ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MUTANTS="importdropblock encodeskipblock encodeleaves withoutneighbour missingempty"
 # A bring-back whose proof is not checked: every writer sends a true proof, so only a writer that
 # lies could tell (it passed 1,000 tries of each, before and after)

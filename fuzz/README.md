@@ -140,4 +140,5 @@ enumerated in order (round cp4-r0's race job ran 200,000 copies of one failing n
 (`mutants/<set>.sh`) names its mutants, its oracles and their tries; each mutant is a code
 change, put back by an exact-text replacement anchored in the code as the set's last commit
 left it (a calibration of an older commit needs the set as it was then), and must fail an
-oracle.
+oracle. A set whose mutants need sealed blocks (drops, history, pagefaults, txns, txnactions)
+runs at `SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1` unless its launch sets a block.

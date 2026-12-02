@@ -4,7 +4,9 @@
 # drop, rename, create) conflicts lands anyway. The rebase oracle's R is one table's record (a
 # table transaction is one action); the fuzzers that race catalog transactions across tables are
 # the fault fuzzer (transactions preempted by another writer's commit) and the race fuzzer
-# (CATALOG_TXN racing a fourth writer's operation). Run at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1.
+# (CATALOG_TXN racing a fourth writer's operation). It runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1
+# unless its launch sets a block.
+[ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MUTANTS="firstactiononly"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties

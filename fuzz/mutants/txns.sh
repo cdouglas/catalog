@@ -1,7 +1,7 @@
 # Calibration of catalog transactions beyond appends (the 2026-11-17 review's A6, and C3's catalog
 # half; the gap plan's item 1.4; anchors as of its commit, renamebeforeuuid's as of Bug 124's, which
-# stages renames after the loop, and of views' stage 2, whose view loop stages its renames alike): each mutant must fail an oracle. Run at
-# SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1. Before the item no fuzzer staged a drop, rename, create or
+# stages renames after the loop, and of views' stage 2, whose view loop stages its renames alike): each mutant must fail an oracle. It runs at
+# SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 unless its launch sets a block. Before the item no fuzzer staged a drop, rename, create or
 # namespace change in a catalog transaction: each mutant passed 300 tries of each fault property
 # and 300/100 of the race fuzzer's. Tries below are the fault fuzzer's,
 # faultyStorageNeverMisreportsACommit's first.
@@ -17,6 +17,7 @@
 # non-purge drop in a transaction whose commit is unknown yet landed, which the registerable check
 # would catch), and renamereplaced (a transaction's rename applied to a table replaced since it was
 # loaded: it needs a drop and a create of the name between the load and the commit).
+[ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MUTANTS="nsdropfirst txnpurgeafter"
 # The plan's "a staged rename applied before the uuid check": a failed check throws before the
 # mutation commits, and the mutation keys a table's updates by the name the transaction read, so

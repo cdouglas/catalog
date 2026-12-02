@@ -4,8 +4,9 @@
 # (stray metadata and list files beside the ones its retry writes); purgeafter reads the history
 # of the version a purge drops only after the drop lands (Bug 94: a compaction after the drop
 # collects the table's pages, and the purge leaves every file). purgeafter needs sealed pages:
-# run the set at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1, where the fault fuzzer's purge check, besides
+# the set runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 (unless its launch sets a block), where the fault fuzzer's purge check, besides
 # the regression, should catch it.
+[ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MUTANTS="dropnowrite dropnodelete purgeafter"
 EQUIVALENT=""
 ORACLES=TestCatalogRegressions,TestCatalogRaceProperties,TestCatalogFaultProperties

@@ -2,7 +2,8 @@
 # and B4; the gap plan's items 2.1 and 2.2; anchors as of its commit): plain-request faults (page
 # puts, other puts, deletes, listings), sweeps from stale replicas (also between a compactor's page
 # puts and its root), the drain, and refs and expiries aimed at the sealing line. Each mutant must
-# fail an oracle. They need sealed blocks: run the set at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1.
+# fail an oracle. They need sealed blocks: the set runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1
+# unless its launch sets a block.
 # Tries below are of the fault fuzzer's two properties at 2/1, faultyStorageNeverMisreportsACommit's
 # first.
 #
@@ -15,6 +16,7 @@
 # faultyStorageNeverMisreportsACommit only: a kept drop whose metadata file's put failed lands, and
 # no metadata file holds the table's last version (a lost reply leaves the file, and a fault on
 # its lists, on Iceberg's worker threads, never fires, so few faults reach it).
+[ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MUTANTS="pageexists putignored sweepstale dropforced"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties
