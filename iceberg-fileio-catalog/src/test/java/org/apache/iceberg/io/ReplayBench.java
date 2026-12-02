@@ -42,6 +42,7 @@ import org.intentlog.LogView;
 import org.intentlog.Replay;
 import org.intentlog.fileio.AtomicFileLog;
 import org.intentlog.wire.LogEnvelope;
+import org.intentlog.wire.UuidV7;
 import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -65,8 +66,8 @@ import org.openjdk.jmh.infra.Blackhole;
  * manifests, or {@code merge} appends, which merge them as Iceberg's defaults say; each of {@code
  * files} files in as many of {@code partitions} partitions, round robin over {@code tables} tables;
  * every {@code expire} commits, when above 0, an expiry of all but the last {@code expire}
- * snapshots) to a catalog that appends to its object and never compacts it, and the log is the
- * object's checkpoint (taken after the tables were created) and every record after it. The
+ * snapshots) to a catalog that appends to its object and never compacts it, and the log is a
+ * checkpoint of the catalog after the tables were created and every record after it. The
  * benchmarks then work
  * from arrays: {@link #decodeRecords} decodes the records alone, {@link #replay} decodes, tests and
  * applies them onto the checkpoint the log started from, {@link #encodeCheckpoint} and {@link
@@ -84,10 +85,35 @@ import org.openjdk.jmh.infra.Blackhole;
  * read, then the table's metadata and manifest lists made). Setup prints the sizes of the
  * checkpoint, the tail and the fresh records.
  *
+ * <p>The stage benchmarks say where a record's replay goes, by subtraction: each works on the same
+ * records, the last {@code stageRecords} of the log (the window), and does one stage more than the
+ * one before it. {@link #stageDecode} decodes each record: its envelope, the runtime's checks of
+ * its id (the committed set, the id's version), its intention, and a delta's payload (which replay
+ * decodes at its first use, in the check or the apply); {@link #stageWitness} also extracts each
+ * table action's conflict witness ({@link ConflictEncoding#witness}) on the state where the record
+ * lands; {@link #stageCheck} instead judges the record there ({@link
+ * ProtoCodec.CatalogIntention#verify}: its well-formedness, then each action's checks, the
+ * encoding's witness and judgment among them), applying nothing; {@link #stageReplay} replays the
+ * window as replay does ({@link Replay#replayOnto}): decode, judge, apply (which lets the encoding
+ * observe the change), and the id added to the committed set. So witness = stageWitness less
+ * stageDecode, check (without the witness) = stageCheck less stageWitness, apply = stageReplay
+ * less stageCheck; each stage's {@code records} counter is records per second. Judging a record
+ * without applying the ones before it needs the state each lands on: setup folds the window one
+ * record at a time and keeps every state, which share what a record leaves unchanged but copy each
+ * catalog-wide map it changes (a few per record, each with an entry per table), so the window's
+ * states hold a few times {@code stageRecords} x {@code tables} map entries; {@code stageRecords}
+ * 0 takes 1,000,000 / {@code tables} records, or the whole log if shorter (but its first record).
+ * {@link #stageReplay} replays onto a
+ * replica that has folded the record before the window, made before each invocation and not
+ * timed, so that it owns the maps a record changes, as a replay past its first record does (a fold
+ * onto a shared state copies each the first time).
+ *
  * <p>Run with the test classpath (after {@code mvn test-compile}):
  *
  * <pre>{@code
  * java -Xmx2g -cp <test classpath> org.openjdk.jmh.Main ReplayBench -p mode=ml,tm -prof gc
+ * java -cp <test classpath> org.openjdk.jmh.Main 'ReplayBench.stage' -jvmArgsAppend -Xmx6g \
+ *     -p encoding=manifest-window -p tables=100,1000,10000 -p commits=20000 -rf json
  * }</pre>
  */
 @State(Scope.Benchmark)
@@ -156,6 +182,14 @@ public class ReplayBench {
   /** The window behind a table's last sequence number a block seals at. */
   @Param({"1024"})
   public int window;
+
+  /**
+   * The records the stage benchmarks work on, the log's last: at most all but its first (the
+   * replica {@link #stageReplay} starts from folds that one); 0 takes 1,000,000 / {@code tables}
+   * of them, which bounds the heap the states they land on hold ({@link Stages}).
+   */
+  @Param({"0"})
+  public int stageRecords;
 
   private byte[] checkpoint;
   private List<byte[]> records;
@@ -312,6 +346,205 @@ public class ReplayBench {
     return CatalogTestSupport.inlineMetadata(finalState, TableIdentifier.of("ns", "t0"));
   }
 
+  // ============================================================
+  // Replay by stage
+  // ============================================================
+
+  /** Most map entries the stage window's states may hold, when stageRecords is 0. */
+  private static final long STAGE_ENTRIES = 1_000_000L;
+
+  /**
+   * The stage benchmarks' window: the last records of the log, each with the state it lands on,
+   * which replay judges it on; and what {@link Replica} folds before each invocation of {@link
+   * #stageReplay}.
+   */
+  @State(Scope.Benchmark)
+  public static class Stages {
+    private List<byte[]> records;
+    // landing[i]: a builder sharing the state records[i] lands on, which the benchmarks only read
+    private CatalogState.Builder[] landing;
+    // The committed set where the window starts, which the benchmarks only read
+    private CommittedSet.Builder committed;
+    // The record before the window, the state and committed set it lands on, and the intention
+    // records before it: what a Replica folds
+    private byte[] previous;
+    private CatalogState beforePrevious;
+    private CommittedSet committedBeforePrevious;
+    private long intentionsBeforePrevious;
+    private java.util.UUID logId;
+
+    @Setup(Level.Trial)
+    public void setup(ReplayBench bench) {
+      int all = bench.records.size();
+      if (all < 2) {
+        throw new IllegalStateException("The stage benchmarks need a log of two records or more");
+      }
+      int size = bench.stageRecords > 0
+          ? Math.min(bench.stageRecords, all - 1)
+          : (int) Math.max(1, Math.min(all - 1, STAGE_ENTRIES / Math.max(1, bench.tables)));
+      int at = all - size;
+      CatalogStateMachine machine = CatalogStateMachine.INSTANCE;
+      LogEnvelope.Checkpoint envelope = LogEnvelope.decodeCheckpoint(bench.checkpoint);
+      logId = envelope.logId();
+      Replay.Result<CatalogState.Builder> before =
+          Replay.replayOnto(machine, machine.decodeCheckpoint(envelope.state()),
+              CommittedSet.of(envelope.committed()).toBuilder(), logId, 0,
+              bench.records.subList(0, at - 1), null);
+      beforePrevious = before.builder().build();
+      committedBeforePrevious = before.committed().build();
+      intentionsBeforePrevious = before.intentionRecords();
+      previous = bench.records.get(at - 1);
+
+      // One record at a time, keeping the state each lands on
+      records = new ArrayList<>(bench.records.subList(at, all));
+      landing = new CatalogState.Builder[size];
+      CatalogState state = beforePrevious;
+      CommittedSet set = committedBeforePrevious;
+      long intentions = intentionsBeforePrevious;
+      for (int i = -1; i < size; i++) {
+        byte[] record = i < 0 ? previous : records.get(i);
+        if (i >= 0) {
+          landing[i] = machine.toBuilder(state);
+          if (i == 0) {
+            committed = set.toBuilder();
+          }
+        }
+        java.util.UUID id = LogEnvelope.decodeRecord(record).id();
+        Replay.Result<CatalogState.Builder> folded =
+            Replay.replayOnto(machine, machine.toBuilder(state), set.toBuilder(), logId,
+                intentions, List.of(record), id);
+        if (id != null && folded.outcome() != Replay.Outcome.APPLIED) {
+          // A record replay rejects or skips is judged and dropped, and the stages would compare
+          // its judgment with others' apply
+          throw new IllegalStateException(
+              "Record " + (at + i) + " of the log does not apply: " + folded.outcome());
+        }
+        state = folded.builder().build();
+        set = folded.committed().build();
+        intentions = folded.intentionRecords();
+      }
+      if (!java.util.Arrays.equals(
+          machine.encodeCheckpoint(state), machine.encodeCheckpoint(bench.finalState))) {
+        throw new IllegalStateException("The window's folds end on another state than replay");
+      }
+      System.out.printf("ReplayBench stages: the last %d of %d records (%d B)%n", size, all,
+          bytes(records));
+    }
+  }
+
+  /**
+   * The replica {@link #stageReplay} replays the window onto: the state before the window's
+   * previous record with that record folded, so that it owns the maps a record changes. Made
+   * before each invocation, untimed.
+   */
+  @State(Scope.Thread)
+  public static class Replica {
+    private CatalogState.Builder builder;
+    private CommittedSet.Builder committed;
+    private long intentions;
+
+    @Setup(Level.Invocation)
+    public void fold(Stages stages) {
+      Replay.Result<CatalogState.Builder> folded =
+          Replay.replayOnto(CatalogStateMachine.INSTANCE, stages.beforePrevious.toBuilder(),
+              stages.committedBeforePrevious.toBuilder(), stages.logId,
+              stages.intentionsBeforePrevious, List.of(stages.previous), null);
+      builder = folded.builder();
+      committed = folded.committed();
+      intentions = folded.intentionRecords();
+    }
+  }
+
+  private static final int DECODE = 1;
+  private static final int WITNESS = 2;
+  private static final int CHECK = 3;
+
+  /** Decodes the window's records. */
+  @Benchmark
+  public void stageDecode(Stages stages, Records counter, Blackhole bh) {
+    stages(stages, DECODE, bh);
+    counter.records += stages.records.size();
+  }
+
+  /** Decodes the window's records, and extracts each table action's witness where it lands. */
+  @Benchmark
+  public void stageWitness(Stages stages, Records counter, Blackhole bh) {
+    stages(stages, WITNESS, bh);
+    counter.records += stages.records.size();
+  }
+
+  /** Decodes the window's records, and judges each where it lands, applying none. */
+  @Benchmark
+  public void stageCheck(Stages stages, Records counter, Blackhole bh) {
+    stages(stages, CHECK, bh);
+    counter.records += stages.records.size();
+  }
+
+  /** Replays the window: decodes, judges and applies each record, as replay does. */
+  @Benchmark
+  public Replay.Result<CatalogState.Builder> stageReplay(
+      Stages stages, Replica replica, Records counter) {
+    counter.records += stages.records.size();
+    return Replay.replayOnto(CatalogStateMachine.INSTANCE, replica.builder, replica.committed,
+        stages.logId, replica.intentions, stages.records, null);
+  }
+
+  /**
+   * Replay's loop ({@link Replay#replayOnto}) over the window, up to stage {@code upTo}: each
+   * record judged on the state it lands on, which nothing changes.
+   */
+  private static void stages(Stages stages, int upTo, Blackhole bh) {
+    CatalogStateMachine machine = CatalogStateMachine.INSTANCE;
+    List<byte[]> records = stages.records;
+    for (int i = 0; i < records.size(); i++) {
+      LogEnvelope.Record record = LogEnvelope.decodeRecord(records.get(i));
+      if (!record.isIntention()) {
+        bh.consume(record); // GC and PageOut records change only the committed set
+        continue;
+      }
+      java.util.UUID id = record.id();
+      if (!stages.committed.mayApply(id) || machine.skips(id) || !UuidV7.isV7(id)) {
+        throw new IllegalStateException("A window record replay would not judge: " + id);
+      }
+      ProtoCodec.CatalogIntention intention = machine.decodeIntention(record.intention());
+      for (ProtoCodec.Action action : intention.actions()) {
+        if (action instanceof ProtoCodec.UpdateTableInlineAction) {
+          ProtoCodec.UpdateTableInlineAction update = (ProtoCodec.UpdateTableInlineAction) action;
+          if (update.deltaBytes != null) {
+            bh.consume(update.table().delta()); // decoded once, for the check and the apply
+          }
+        }
+      }
+      CatalogState.Builder landing = stages.landing[i];
+      if (upTo == WITNESS) {
+        for (ProtoCodec.Action action : intention.actions()) {
+          TableAction table = tableAction(action);
+          if (table != null) {
+            ReplayView view = ReplayView.of(landing, table.tableId());
+            if (view.exists()) {
+              bh.consume(landing.conflictEncoding().witness(table, view));
+            }
+          }
+        }
+      } else if (upTo == CHECK) {
+        bh.consume(intention.verify(landing));
+      }
+      bh.consume(intention);
+    }
+  }
+
+  /** The action as a conflict encoding sees it, if it is a table action the encoding judges. */
+  private static TableAction tableAction(ProtoCodec.Action action) {
+    if (action instanceof ProtoCodec.UpdateTableInlineAction) {
+      return ((ProtoCodec.UpdateTableInlineAction) action).table();
+    } else if (action instanceof ProtoCodec.UpdateTableLocationAction) {
+      return ((ProtoCodec.UpdateTableLocationAction) action).table();
+    } else if (action instanceof ProtoCodec.ReadTableAction) {
+      return ((ProtoCodec.ReadTableAction) action).table();
+    }
+    return null;
+  }
+
   private Replay.Result<CatalogState.Builder> replayAll() {
     LogEnvelope.Checkpoint envelope = LogEnvelope.decodeCheckpoint(checkpoint);
     return Replay.replayOnto(
@@ -343,10 +576,11 @@ public class ReplayBench {
   }
 
   /**
-   * Commits the workload and returns the log: the checkpoint after setup, then every record. The
-   * tables are created by a catalog that replaces its object on every commit, so the log starts
-   * from a checkpoint that holds them; the workload commits through one that appends and never
-   * compacts.
+   * Commits the workload and returns the log: a checkpoint after setup, then every record. One
+   * catalog that appends to its object and never compacts it creates the tables and then commits
+   * the workload; the log's checkpoint is the replay of the object through the last create (a
+   * catalog that replaced its object on every create would write a checkpoint of every table so
+   * far each time, quadratic in {@code tables}).
    */
   private byte[] capture() {
     if (!op.equals("fast") && !op.equals("merge")) {
@@ -359,7 +593,8 @@ public class ReplayBench {
     props.put("fileio.catalog.inline", String.valueOf(!mode.equals("pointer")));
     props.put("fileio.catalog.inline.manifests", String.valueOf(mode.equals("ml")));
     props.put(LogCatalog.LOAD_LAZY, String.valueOf(lazy));
-    props.put(LogCatalogProperties.MAX_APPEND_COUNT, "0");
+    props.put(LogCatalogProperties.MAX_APPEND_COUNT, String.valueOf(Integer.MAX_VALUE));
+    props.put(LogCatalogProperties.MAX_APPEND_SIZE, String.valueOf(Long.MAX_VALUE));
     props.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
     props.put(LogCatalogProperties.RACE_MIN_WAIT_MS, "0");
     props.put(LogCatalogProperties.SNAPSHOT_BLOCK, String.valueOf(block));
@@ -381,9 +616,8 @@ public class ReplayBench {
       }
       builder.create();
     }
+    int created = AtomicFileLog.decode(read(io)).records().size();
 
-    props.put(LogCatalogProperties.MAX_APPEND_COUNT, String.valueOf(Integer.MAX_VALUE));
-    props.put(LogCatalogProperties.MAX_APPEND_SIZE, String.valueOf(Long.MAX_VALUE));
     FileIOCatalog catalog = new FileIOCatalog("c", CATALOG, io, new HashMap<>());
     catalog.initialize("c", props);
     List<Table> handles = new ArrayList<>();
@@ -442,7 +676,25 @@ public class ReplayBench {
       default:
         throw new IllegalArgumentException("Unknown last: " + last);
     }
-    return read(io);
+    // The setup's records folded into the checkpoint, as a compaction after the last create
+    // would write it
+    LogView object = AtomicFileLog.decode(read(io));
+    List<byte[]> all = object.records();
+    LogEnvelope.Checkpoint envelope =
+        LogEnvelope.decodeCheckpoint(object.checkpoint().orElseThrow());
+    Replay.Result<CatalogState.Builder> setupState =
+        Replay.replayOnto(CatalogStateMachine.INSTANCE,
+            CatalogStateMachine.INSTANCE.decodeCheckpoint(envelope.state()),
+            CommittedSet.of(envelope.committed()).toBuilder(), envelope.logId(), 0,
+            all.subList(0, created), null);
+    CatalogState afterSetup = setupState.builder().build();
+    if (!CatalogStateMachine.INSTANCE.pages(afterSetup).isEmpty()) {
+      throw new IllegalStateException("The setup's checkpoint names pages");
+    }
+    byte[] checkpoint =
+        LogEnvelope.encodeCheckpoint(envelope.logId(), setupState.committed().build().bytes(),
+            CatalogStateMachine.INSTANCE.encodeCheckpoint(afterSetup));
+    return AtomicFileLog.encode(checkpoint, new ArrayList<>(all.subList(created, all.size())));
   }
 
   private static byte[] read(InMemoryAtomicFileIO io) {
