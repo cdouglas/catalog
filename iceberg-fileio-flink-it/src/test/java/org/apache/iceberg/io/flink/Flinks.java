@@ -1,0 +1,481 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.iceberg.io.flink;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.RestartStrategyOptions;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.EnvironmentSettings;
+import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.api.TableResult;
+import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.types.Row;
+import org.apache.flink.util.CloseableIterator;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.Partitioning;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.flink.CatalogLoader;
+import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.hadoop.HadoopFileIO;
+import org.apache.iceberg.io.FileInfo;
+import org.apache.iceberg.io.NamedInMemoryAtomicFileIO;
+
+/**
+ * Flink 2.3 in the test JVM: a batch and a streaming table environment, each with every catalog,
+ * created by {@code CREATE CATALOG} from properties alone, as a Flink SQL user creates one. Every
+ * task of a job opens its own catalog from those properties (Flink ships a {@link CatalogLoader},
+ * not a catalog), and a sink ships its table with the FileIO of a catalog it has closed, so the
+ * reference is Iceberg's {@code JdbcCatalog} on SQLite with its files on local disk ({@link
+ * HadoopFileIO}, as Iceberg's own Flink tests keep theirs; Iceberg's {@code InMemoryFileIO} stays
+ * closed in a copy); each FileIOCatalog is over a {@link NamedInMemoryAtomicFileIO} store of its
+ * own, which instances naming it share and a close leaves open.
+ */
+final class Flinks {
+
+  /** A catalog of the environments, by the name Flink knows it by. */
+  enum Kind {
+    REFERENCE("jdbc", false, false),
+    POINTER("pointer", false, false),
+    INLINE("inline", true, false),
+    INLINE_LISTS("lists", true, true);
+
+    final String catalog;
+    final boolean inline;
+    final boolean inlineLists;
+    final String store;
+
+    Kind(String catalog, boolean inline, boolean inlineLists) {
+      this.catalog = catalog;
+      this.inline = inline;
+      this.inlineLists = inlineLists;
+      this.store = "flink-it-" + catalog + "-" + UUID.randomUUID();
+    }
+
+    boolean isFileIOCatalog() {
+      return this != REFERENCE;
+    }
+
+    String warehouse() {
+      return isFileIOCatalog() ? "mem:///" + store : "file:" + DIR + "/" + store;
+    }
+
+    /** {@code database.table} in this catalog, as Flink SQL names it. */
+    String name(String database, String table) {
+      return catalog + "." + database + "." + table;
+    }
+
+    /** The catalog's properties, as {@code CREATE CATALOG ... WITH} gives them. */
+    Map<String, String> properties() {
+      Map<String, String> properties = new LinkedHashMap<>();
+      properties.put("type", "iceberg");
+      properties.put("warehouse", warehouse());
+      if (this == REFERENCE) {
+        properties.put("catalog-impl", "org.apache.iceberg.jdbc.JdbcCatalog");
+        properties.put("uri", "jdbc:sqlite:" + DIR + "/" + store + ".db");
+        properties.put("jdbc.schema-version", "V1");
+        properties.put("io-impl", HadoopFileIO.class.getName());
+        return properties;
+      }
+      properties.put("catalog-impl", "org.apache.iceberg.io.FileIOCatalog");
+      properties.put("io-impl", NamedInMemoryAtomicFileIO.class.getName());
+      properties.put(NamedInMemoryAtomicFileIO.STORE, store);
+      properties.put("fileio.catalog.inline", String.valueOf(inline));
+      properties.put("fileio.catalog.inline.manifests", String.valueOf(inlineLists));
+      // compactions, and old snapshots sealed into pages that loads read back
+      properties.put("fileio.catalog.max.append.count", "3");
+      properties.put("fileio.catalog.snapshot.block", "4");
+      properties.put("fileio.catalog.snapshot.window", "8");
+      properties.put("fileio.catalog.race.retry.min-wait-ms", "0");
+      return properties;
+    }
+
+    /** What Flink ships to every task that opens this catalog. */
+    CatalogLoader loader() {
+      Map<String, String> properties = new HashMap<>(properties());
+      properties.remove("type");
+      return CatalogLoader.custom(
+          catalog,
+          properties,
+          new org.apache.hadoop.conf.Configuration(),
+          properties.get("catalog-impl"));
+    }
+
+    TableLoader tableLoader(String database, String table) {
+      return TableLoader.fromCatalog(loader(), TableIdentifier.of(database, table));
+    }
+  }
+
+  static final List<Kind> FILEIO = List.of(Kind.POINTER, Kind.INLINE, Kind.INLINE_LISTS);
+
+  static final String DIR = directory(System.getProperty("flink.it.dir", "target/flink-it"));
+
+  private static TableEnvironment batch = null;
+  private static StreamTableEnvironment streaming = null;
+  private static final Map<Kind, Catalog> CATALOGS = new EnumMap<>(Kind.class);
+
+  private Flinks() {}
+
+  private static String directory(String dir) {
+    try {
+      return Files.createDirectories(Paths.get(dir)).toAbsolutePath().toString();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /** The environment's configuration: two slots, and no restarts unless a test asks for them. */
+  static Configuration configuration() {
+    Configuration conf = new Configuration();
+    conf.setString("parallelism.default", "2");
+    conf.setString("taskmanager.numberOfTaskSlots", "4");
+    conf.setString("rest.bind-address", "127.0.0.1");
+    conf.setString("rest.address", "127.0.0.1");
+    conf.set(RestartStrategyOptions.RESTART_STRATEGY, "none");
+    return conf;
+  }
+
+  /** A batch table environment with every catalog, made on first use. */
+  static synchronized TableEnvironment batch() {
+    if (batch == null) {
+      batch =
+          TableEnvironment.create(
+              EnvironmentSettings.newInstance()
+                  .inBatchMode()
+                  .withConfiguration(configuration())
+                  .build());
+      createCatalogs(batch);
+    }
+    return batch;
+  }
+
+  /**
+   * A streaming table environment with every catalog, made on first use: Iceberg's sink commits at
+   * each checkpoint, taken every 200 ms, and at the end of a bounded input.
+   */
+  static synchronized StreamTableEnvironment streaming() {
+    if (streaming == null) {
+      StreamExecutionEnvironment env =
+          StreamExecutionEnvironment.getExecutionEnvironment(configuration());
+      env.enableCheckpointing(200);
+      streaming = StreamTableEnvironment.create(env);
+      createCatalogs(streaming);
+    }
+    return streaming;
+  }
+
+  private static void createCatalogs(TableEnvironment env) {
+    for (Kind kind : Kind.values()) {
+      String with =
+          kind.properties().entrySet().stream()
+              .map(e -> "'" + e.getKey() + "'='" + e.getValue() + "'")
+              .collect(Collectors.joining(", "));
+      env.executeSql("CREATE CATALOG " + kind.catalog + " WITH (" + with + ")");
+    }
+  }
+
+  /** Runs a statement and waits for its job, if it has one. */
+  static void exec(TableEnvironment env, String format, Object... args) {
+    TableResult result = env.executeSql(String.format(format, args));
+    try {
+      result.await();
+    } catch (Exception e) {
+      throw new IllegalStateException(String.format(format, args), e);
+    }
+  }
+
+  /** The rows of a query, as text. */
+  static List<String> query(TableEnvironment env, String format, Object... args) {
+    List<String> rows = new ArrayList<>();
+    try (CloseableIterator<Row> it = env.executeSql(String.format(format, args)).collect()) {
+      it.forEachRemaining(row -> rows.add(text(row)));
+    } catch (Exception e) {
+      throw new IllegalStateException(String.format(format, args), e);
+    }
+    return rows;
+  }
+
+  static List<String> sorted(List<String> rows) {
+    List<String> copy = new ArrayList<>(rows);
+    copy.sort(null);
+    return copy;
+  }
+
+  /** A value as text: a row's fields in order, a map's entries by key. */
+  static String text(Object value) {
+    if (value instanceof Row row) {
+      List<String> fields = new ArrayList<>();
+      for (int i = 0; i < row.getArity(); i++) {
+        fields.add(text(row.getField(i)));
+      }
+      return "[" + String.join(",", fields) + "]";
+    }
+    if (value instanceof Map<?, ?> map) {
+      Map<String, String> entries = new TreeMap<>();
+      map.forEach((k, v) -> entries.put(text(k), text(v)));
+      return entries.toString();
+    }
+    return String.valueOf(value);
+  }
+
+  /** Every catalog's own instance, outside Flink, for reading what the jobs left. */
+  static synchronized Catalog catalog(Kind kind) {
+    return CATALOGS.computeIfAbsent(kind, k -> k.loader().loadCatalog());
+  }
+
+  /** The table as its catalog loads it now. */
+  static Table table(Kind kind, String database, String table) {
+    return catalog(kind).loadTable(TableIdentifier.of(database, table));
+  }
+
+  static String metadataLocation(Table table) {
+    return ((HasTableOperations) table).operations().current().metadataFileLocation();
+  }
+
+  /** The snapshots of {@code table}, by sequence number. */
+  static TreeMap<Long, Long> snapshotsBySequence(Table table) {
+    TreeMap<Long, Long> bySeq = new TreeMap<>();
+    for (Snapshot snapshot : table.snapshots()) {
+      bySeq.put(snapshot.sequenceNumber(), snapshot.snapshotId());
+    }
+    return bySeq;
+  }
+
+  /** The summary entries two catalogs committing the same changes must agree on. */
+  private static final Set<String> SUMMARY =
+      Set.of(
+          "added-data-files",
+          "deleted-data-files",
+          "added-delete-files",
+          "removed-delete-files",
+          "added-records",
+          "deleted-records",
+          "added-position-deletes",
+          "removed-position-deletes",
+          "added-equality-deletes",
+          "removed-equality-deletes",
+          "total-records",
+          "total-data-files",
+          "total-delete-files",
+          "total-position-deletes",
+          "total-equality-deletes",
+          "changed-partition-count");
+
+  /**
+   * What a table holds as Flink reads it, in terms every catalog shares: its rows, the rows of each
+   * snapshot it keeps (by {@code snapshot-id}), and its metadata tables ({@code t$snapshots},
+   * {@code t$files}, {@code t$manifests}, {@code t$partitions}, {@code t$history}), with snapshot
+   * ids as sequence numbers and file paths left out (each write names its files afresh).
+   */
+  static List<String> describe(Kind kind, String database, String name) {
+    TableEnvironment env = batch();
+    String t = kind.name(database, name);
+    String meta = kind.catalog + "." + database + ".`" + name + "$%s`";
+    Table table = table(kind, database, name);
+    Map<Long, Long> seq = new HashMap<>();
+    table.snapshots().forEach(s -> seq.put(s.snapshotId(), s.sequenceNumber()));
+    Function<Object, String> s = id -> id == null ? "-" : "s" + seq.get(((Number) id).longValue());
+    List<String> lines = new ArrayList<>();
+    lines.add("format v" + ((HasTableOperations) table).operations().current().formatVersion());
+    lines.add("schema " + table.schema().asStruct());
+    lines.add("spec " + table.spec());
+    lines.add("sort " + table.sortOrder());
+    lines.add("properties " + new TreeMap<>(table.properties()).keySet());
+    lines.add("rows " + sorted(query(env, "SELECT * FROM %s", t)));
+    for (Map.Entry<Long, Long> snapshot : snapshotsBySequence(table).entrySet()) {
+      lines.add(
+          "s"
+              + snapshot.getKey()
+              + " rows "
+              + sorted(
+                  query(
+                      env,
+                      "SELECT * FROM %s /*+ OPTIONS('snapshot-id'='%d') */",
+                      t,
+                      snapshot.getValue())));
+    }
+    List<String> snapshots = new ArrayList<>();
+    try (CloseableIterator<Row> it =
+        env.executeSql(
+                "SELECT snapshot_id, parent_id, operation, summary FROM "
+                    + String.format(meta, "snapshots"))
+            .collect()) {
+      it.forEachRemaining(
+          row -> {
+            Map<String, String> summary = new TreeMap<>();
+            Map<?, ?> all = (Map<?, ?>) row.getField(3);
+            all.forEach(
+                (k, v) -> {
+                  if (SUMMARY.contains(String.valueOf(k))) {
+                    summary.put(String.valueOf(k), String.valueOf(v));
+                  }
+                });
+            snapshots.add(
+                "snapshot "
+                    + s.apply(row.getField(0))
+                    + " parent "
+                    + s.apply(row.getField(1))
+                    + " "
+                    + row.getField(2)
+                    + " "
+                    + summary);
+          });
+    } catch (Exception e) {
+      throw new IllegalStateException(e);
+    }
+    lines.addAll(sorted(snapshots));
+    table.history().forEach(
+        entry ->
+            lines.add(
+                "history "
+                    + s.apply(entry.snapshotId())
+                    + " parent "
+                    + s.apply(table.snapshot(entry.snapshotId()).parentId())));
+    new TreeMap<>(table.refs())
+        .forEach((ref, r) -> lines.add("ref " + ref + " " + r.type() + " " + s.apply(r.snapshotId())));
+    // metadata tables have a partition column only if some spec of the table partitions it
+    boolean partitioned = !Partitioning.partitionType(table).fields().isEmpty();
+    String partition = partitioned ? "`partition`, " : "";
+    sorted(query(env, "SELECT content, %srecord_count, spec_id FROM " + String.format(meta, "files"),
+            partition))
+        .forEach(row -> lines.add("file " + row));
+    List<String> manifests = new ArrayList<>();
+    try (CloseableIterator<Row> it =
+        env.executeSql(
+                "SELECT content, added_snapshot_id, added_data_files_count, "
+                    + "existing_data_files_count, deleted_data_files_count, "
+                    + "added_delete_files_count, existing_delete_files_count, "
+                    + "deleted_delete_files_count, partition_spec_id FROM "
+                    + String.format(meta, "manifests"))
+            .collect()) {
+      it.forEachRemaining(
+          row ->
+              manifests.add(
+                  "manifest "
+                      + row.getField(0)
+                      + " "
+                      + s.apply(row.getField(1))
+                      + " "
+                      + row.getField(2)
+                      + "/"
+                      + row.getField(3)
+                      + "/"
+                      + row.getField(4)
+                      + " "
+                      + row.getField(5)
+                      + "/"
+                      + row.getField(6)
+                      + "/"
+                      + row.getField(7)
+                      + " spec "
+                      + row.getField(8)));
+    } catch (Exception e) {
+      throw new IllegalStateException(e);
+    }
+    lines.addAll(sorted(manifests));
+    sorted(query(
+            env,
+            "SELECT %srecord_count, file_count FROM " + String.format(meta, "partitions"),
+            partition))
+        .forEach(row -> lines.add("partition " + row));
+    return lines;
+  }
+
+  /**
+   * Runs {@code scenario} in every catalog, in order, and requires each FileIOCatalog to read as
+   * the reference does.
+   */
+  static void assertAlike(Function<Kind, List<String>> scenario) {
+    Map<Kind, List<String>> lines = new EnumMap<>(Kind.class);
+    for (Kind kind : Kind.values()) {
+      lines.put(kind, scenario.apply(kind));
+    }
+    for (Kind kind : FILEIO) {
+      assertThat(lines.get(kind)).as("%s, as the reference", kind)
+          .containsExactlyElementsOf(lines.get(Kind.REFERENCE));
+    }
+  }
+
+  /** Where the table's metadata is, by its storage mode in {@code kind}. */
+  static void assertStorage(Kind kind, String database, String name) {
+    if (!kind.isFileIOCatalog()) {
+      return;
+    }
+    Table table = table(kind, database, name);
+    assertThat(metadataLocation(table).startsWith("inline://"))
+        .as("%s.%s inline", database, name)
+        .isEqualTo(kind.inline);
+    if (table.currentSnapshot() != null) {
+      assertThat(table.currentSnapshot().manifestListLocation() == null)
+          .as("%s.%s's list inline", database, name)
+          .isEqualTo(kind.inlineLists);
+    }
+  }
+
+  /**
+   * That {@code kind}'s catalog sealed snapshots into pages, if its tables are inline: what a read
+   * or a walk of an old snapshot then reads through.
+   */
+  static void assertSealed(Kind kind) {
+    if (kind.inline) {
+      assertThat(storeFiles(kind, kind.warehouse() + "/catalog"))
+          .as("%s: snapshot pages", kind)
+          .anyMatch(page -> page.contains("/snap."));
+    }
+  }
+
+  /** The objects under {@code prefix} in {@code kind}'s store. */
+  static Set<String> storeFiles(Kind kind, String prefix) {
+    assertThat(kind.isFileIOCatalog()).as("a store that lists").isTrue();
+    Set<String> files = new TreeSet<>();
+    for (FileInfo info : NamedInMemoryAtomicFileIO.store(kind.store).listPrefix(prefix)) {
+      files.add(info.location());
+    }
+    return files;
+  }
+
+  /** Whether {@code location} is an object of {@code kind}'s store. */
+  static boolean exists(Kind kind, String location) {
+    return kind.isFileIOCatalog()
+        ? NamedInMemoryAtomicFileIO.store(kind.store).newInputFile(location).exists()
+        : new HadoopFileIO(new org.apache.hadoop.conf.Configuration())
+            .newInputFile(location)
+            .exists();
+  }
+}

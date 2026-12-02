@@ -175,6 +175,7 @@
       </activation>
       <modules>
         <module>iceberg-fileio-spark-it</module>
+        <module>iceberg-fileio-flink-it</module>
       </modules>
     </profile>
   </profiles>
