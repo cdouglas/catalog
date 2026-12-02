@@ -23,7 +23,8 @@ The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and th
 `iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
 catalog-transaction API. The cloud SDKs come from `iceberg-{aws,gcp,azure}-bundle`, which it also
 publishes. Related notes: errata S1 (the fork's core changes inline tables need), D4 (no
-`rewrite_table_path` for inline manifest lists).
+`rewrite_table_path` for inline tables), D40 (Spark's purge writes an inline table out to delete
+it).
 
 ## How an engine loads the catalog
 
@@ -103,21 +104,18 @@ Tests: `TestPurgeFromMetadataLocation`, which follows Spark's steps, and stage 2
 
 Writing the table out only for Spark to delete it is wasteful. An option in the fork's
 `SparkCatalog` that purges through the catalog (`dropTable(ident, true)`, as `rest-catalog-purge`
-does for REST) would skip the write, but the catalog deletes every file from the driver, where
-Spark spreads its deletes. That option is an optimization for later, not the fix. A drop that
+does for REST) would skip the write, but the catalog deletes every file from the driver, where Spark
+spreads its deletes. That option is an optimization for later (errata D40), not the fix. A drop that
 writes nothing (`drop.materialize` off, or `drop.force` after a failed write) leaves nothing to
 purge from: the statement fails, and says why.
 
-**E5. `rewrite_table_path` reads the table from its metadata file** (confirmed, unsupported:
+**E5. `rewrite_table_path` reads the table from its metadata file** (unsupported on inline tables:
 errata D4). `RewriteTablePathSparkAction` opens the table's current metadata file by its location
-(`newStaticTable(endVersionName, io)`). On an inline table, inline table metadata as well as inline
-lists, Iceberg's codec check refuses the name (`inline://<table>#<id>.<version> is not a valid
-metadata file`) before the action writes anything; a pointer table's paths rewrite as the
-reference's do (`RewriteTablePathIT`). The message names the location but not why no file is
-there. A clearer one would need an inline location that reads as a metadata file's name, so that
-the FileIO's own refusal ("stored in the catalog, not in a file") is the one Spark meets; that would
-change the synthetic location every inline table's metadata log records, so it is left as is. The
-other actions build their static tables from `TableMetadata`, not from a file (but see E6).
+(`newStaticTable(endVersionName, io)`), and an inline table's, inline table metadata as well as
+inline lists, names none: Iceberg's codec check refuses it before the action writes anything. A
+pointer table's paths rewrite as the reference's do (`RewriteTablePathIT`). The prototype leaves it
+unsupported. The other actions build their static tables from `TableMetadata`, not from a file
+(but see E6).
 
 **E6. Spark's `expire_snapshots` failed on an inline-list table and left the expired files**
 (fixed, fileio e7bcf2a). Spark's expire action keeps the version it expires from, commits the expiry with no
@@ -138,16 +136,27 @@ metadata files stay in the store. A version the table never held is still no fil
 `manifestListLocation()`, which Iceberg allows (an old v1 snapshot has none), reads in Spark's
 `snapshots` table as a null `manifest_list`.
 
-**E7. Spark's purge of an inline table logs an error for each earlier version** (open, cosmetic).
-`DeleteReachableFiles` walks the metadata log of the file it purges from, reading each earlier
-version until one reads (`ReachableFileUtil.findFirstExistentPreviousMetadata`), and logs an
-`ERROR` with a stack trace for each one that does not. The file a drop writes for an inline table
-keeps the table's metadata log, whose entries are `inline://` locations, so a purge logs up to
-`write.metadata.previous-versions-max` (default 100) such errors, then purges every file as it
-should (on real cloud too, stage 3). A pointer table evicted from inline storage does the same
-while `inline://` entries remain in its log. A fix would leave `inline://` entries out of the
-metadata log of every file the catalog writes, which changes the metadata log the differential and
-rebase oracles compare; not done.
+**E7. Spark's purge of an inline table logged an error for each earlier version** (fixed, fileio
+93a8e88). `DeleteReachableFiles` walks the metadata log of the file it purges from, reading each
+earlier version until one reads (`ReachableFileUtil.findFirstExistentPreviousMetadata`), and logs an
+`ERROR` with a stack trace for each one that does not. The file a drop wrote for an inline table
+kept the table's metadata log, whose entries for the versions it kept inline are `inline://`
+locations, which name no file: a purge logged up to `write.metadata.previous-versions-max` (default
+100) such errors, then purged every file as it should. A table evicted from inline storage did the
+same while such entries remained in its log.
+
+A metadata file the catalog writes for a table (at a drop, an eviction, a commit through a writer
+that does not inline) leaves the table's inline versions out of its log, which names only files:
+those the table had before it went inline, if any (`LogCatalog.withoutInlineVersions`). An inline
+table's own log keeps its inline versions while the table is inline. Once the catalog has written a
+table to a file, its log is therefore shorter than that of a pointer table that took the same
+commits, by the inline versions it left out, and never longer; the differential oracle
+(`TestInlineDifferentialProperties`) holds it to that, and to the same length while the table is
+inline and its log names only inline versions. Tests:
+`TestPurgeFromMetadataLocation` (the file a drop writes names exactly the files of the versions
+before the table went inline; a purge as Spark runs it, of an inline table and of one written out
+by a writer that does not inline, reads every entry of the log it walks) and
+`InlineCompatAssertions.runRegisterTableAfterDrop`.
 
 **E8. Flink could not read a metadata table that reads manifests** (fixed). Flink's
 `IcebergSource` ships every split as JSON (`IcebergSourceSplitSerializer`, through Iceberg's
@@ -294,8 +303,7 @@ to 11 of each run's 16 updates failed validation, and the row's balance counted 
 that succeeded; `sources` reads alike on GCS. Nothing in the catalog needed a fix. Two fixes to the
 harness: gcs-connector 3.1.23's vectored reads call a Hadoop method that Hadoop 3.5 (Spark 4.2's)
 changed, so Parquet reads the Hadoop sources unvectored; and `snapshot`'s target is named with its
-catalog (unqualified, it is the source's). E7's errors appear on real cloud as in the build. This is
-the paper plan's f1.
+catalog (unqualified, it is the source's). This is the paper plan's f1.
 
 **Stage 4: Flink integration tests in the build (E8, E9). Done.** The module
 `iceberg-fileio-flink-it` runs one Flink 2.3 MiniCluster in the test JVM, to which every job goes
@@ -348,16 +356,24 @@ every catalog, the FileIOCatalogs held to the reference:
 Not covered: Flink as an application, across JVMs and on real cloud (a JobManager and
 TaskManagers, as stage 3 runs Spark); the Kafka Connect sink, which needs a broker.
 
-**Stage 5, later: Flink on real cloud and the Kafka Connect sink.** Trino and PyIceberg are out of
-scope: neither loads a Java catalog (Trino's Iceberg connector has its own catalog types;
-PyIceberg is Python).
+**Stage 5, later: Flink on real cloud and the Kafka Connect sink.** The sink's tests run against a
+Kafka broker run directly (in the test JVM or as a local process), not in Docker. Trino and
+PyIceberg are out of scope: neither loads a Java catalog (Trino's Iceberg connector has its own
+catalog types; PyIceberg is Python).
 
-## Decisions (2026-12-01)
+## Decisions
+
+Items 1 to 4 were settled on 2026-12-01, 5 to 7 on 2026-12-02.
 
 1. Runs across several JVMs (stage 3) use real cloud only: no local atomic FileIO.
 2. Spark 4.2 only, not 3.5.
 3. E4 is fixed in the catalog, so that Spark's own purge works unchanged (revised 2026-12-01 from
    a fix in the fork's `SparkCatalog`); purging through the catalog, as REST's option does, is a
-   later optimization.
+   later optimization (errata D40).
 4. The Spark integration tests run in every `mvn verify`, beside unit tests of each point of the
    integration that a regression could break (as `TestLoadableByName` and `RuntimeJarIT` do).
+5. The Kafka Connect sink's tests (stage 5) run against a Kafka broker run directly, not in Docker.
+6. E7 and E9 are fixed rather than tracked: E7 in the catalog, E9 in the fork's Flink module
+   (ICEBERG_ISSUES.md C37).
+7. `rewrite_table_path` on inline tables (E5) stays unsupported in the prototype, tracked as errata
+   D4; purging through the catalog (E4's optimization) is left for later, tracked as errata D40.

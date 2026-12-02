@@ -109,6 +109,22 @@ unsupported: evict it to pointer mode first (a commit through a catalog
 with `fileio.catalog.inline=false` does), which writes its metadata and
 manifest lists to files.
 
+### D40. Spark purges an inline table by writing it out, then deleting from the file
+
+Spark's `DROP TABLE ... PURGE` on any catalog but REST notes the table's
+metadata location, drops the table keeping its files, and then deletes
+everything reachable from that location (`SparkCatalog.purgeTable`,
+`deleteReachableFiles`). An inline table has no metadata file, so its drop
+writes one (`drop.materialize`, with a list file for each inline-list
+snapshot), which Spark reads and then deletes with the rest
+(docs/ENGINE_INTEGRATION.md E4). The write exists only for Spark to delete
+it. An option in the fork's `SparkCatalog` that purges through the catalog
+(`dropTable(ident, true)`, as `rest-catalog-purge` does for REST) would
+skip it, but the catalog's purge deletes the table's files from the
+driver, where Spark spreads its deletes over the executors. Left for
+later: the purge is correct as it is, at the cost of one metadata file and
+the inline lists written and deleted.
+
 ### D12. A transaction's other updates conflict on the table's whole version
 
 A catalog transaction's update of an inline table that adds snapshots and
