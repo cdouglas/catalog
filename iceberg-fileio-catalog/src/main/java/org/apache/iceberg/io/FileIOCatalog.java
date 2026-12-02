@@ -56,8 +56,12 @@ public class FileIOCatalog extends LogCatalog {
   private String catalogLocation;
   private SupportsAtomicOperations fileIO;
 
-  @SuppressWarnings("unused") // reflection cstr
-  FileIOCatalog() {
+  /**
+   * The constructor an engine loads the catalog with by name ({@code catalog-impl}: Iceberg's
+   * {@code CatalogUtil} calls a public no-arg one); {@link #initialize} then opens the catalog at
+   * {@code <warehouse>/catalog} in the FileIO {@code io-impl} names.
+   */
+  public FileIOCatalog() {
     super("fileio", Maps.newHashMap());
   }
 
