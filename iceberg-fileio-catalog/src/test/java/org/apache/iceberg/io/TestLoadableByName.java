@@ -19,12 +19,14 @@
 package org.apache.iceberg.io;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
@@ -40,6 +42,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.ViewCatalog;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterEach;
@@ -152,6 +155,41 @@ class TestLoadableByName {
     } finally {
       ((AutoCloseable) writer).close();
       ((AutoCloseable) reader).close();
+    }
+  }
+
+  @Test
+  void aCatalogWithoutAStoreSaysWhichPropertyNamesOne() {
+    Map<String, String> properties = properties(LocalCatalogMode.APPEND);
+    properties.remove(CatalogProperties.FILE_IO_IMPL);
+    assertThatThrownBy(() -> CatalogUtil.buildIcebergCatalog("c", properties, null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(CatalogProperties.FILE_IO_IMPL);
+  }
+
+  /** A FileIO without atomic operations cannot hold the catalog: say so, and close it. */
+  @Test
+  void aStoreWithoutAtomicOperationsIsRefusedAndClosed() {
+    Map<String, String> properties = properties(LocalCatalogMode.APPEND);
+    properties.put(CatalogProperties.FILE_IO_IMPL, PlainFileIO.class.getName());
+    int closed = PlainFileIO.CLOSES.get();
+    assertThatThrownBy(() -> CatalogUtil.buildIcebergCatalog("c", properties, null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(CatalogProperties.FILE_IO_IMPL)
+        .hasMessageContaining(PlainFileIO.class.getName());
+    assertThat(PlainFileIO.CLOSES.get()).isEqualTo(closed + 1);
+  }
+
+  /** A store with no atomic operations, which counts its closes. */
+  public static class PlainFileIO extends InMemoryFileIO {
+    static final AtomicInteger CLOSES = new AtomicInteger();
+
+    public PlainFileIO() {}
+
+    @Override
+    public void close() {
+      CLOSES.incrementAndGet();
+      super.close();
     }
   }
 

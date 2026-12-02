@@ -79,6 +79,29 @@ public class FileIOCatalog extends LogCatalog {
     this.fileIO = fileIO;
   }
 
+  /**
+   * The FileIO {@code io-impl} names, which must support atomic operations: the catalog's log is
+   * an object of it that commits by conditional writes. One that does not is closed and refused.
+   */
+  private static SupportsAtomicOperations loadAtomicFileIO(Map<String, String> properties) {
+    String impl = properties.get(CatalogProperties.FILE_IO_IMPL);
+    Preconditions.checkArgument(
+        !Strings.isNullOrEmpty(impl),
+        "Cannot initialize FileIOCatalog: %s must name a FileIO with atomic operations "
+            + "(org.apache.iceberg.aws.s3.S3FileIO, org.apache.iceberg.gcp.gcs.GCSFileIO, "
+            + "org.apache.iceberg.azure.adlsv2.ADLSFileIO)",
+        CatalogProperties.FILE_IO_IMPL);
+    FileIO io = CatalogUtil.loadFileIO(impl, properties, null);
+    if (io instanceof SupportsAtomicOperations) {
+      return (SupportsAtomicOperations) io;
+    }
+    io.close();
+    throw new IllegalArgumentException(
+        String.format(
+            "Cannot initialize FileIOCatalog: %s=%s has no atomic operations (%s)",
+            CatalogProperties.FILE_IO_IMPL, impl, SupportsAtomicOperations.class.getName()));
+  }
+
   @Override
   protected void openLog(Map<String, String> properties) {
     if (null == catalogLocation) {
@@ -89,13 +112,7 @@ public class FileIOCatalog extends LogCatalog {
       catalogLocation = LocationUtil.stripTrailingSlash(warehouseLocation) + "/catalog";
     }
     if (null == fileIO) {
-      // TODO check warehouseLocation schema?
-      String fileIOImpl =
-          properties.getOrDefault(
-              CatalogProperties.FILE_IO_IMPL, "org.apache.iceberg.gcp.gcs.GCSFileIO");
-
-      // TODO handle this more gracefully; use listings/HadoopCatalog?
-      fileIO = (SupportsAtomicOperations) CatalogUtil.loadFileIO(fileIOImpl, properties, null);
+      fileIO = loadAtomicFileIO(properties);
       closeWithCatalog(fileIO);
     }
     if (LogCatalogProperties.log(properties).equals(LogCatalogProperties.LOG_AZURE_APPEND)) {
