@@ -146,6 +146,27 @@ while `inline://` entries remain in its log. A fix would leave `inline://` entri
 metadata log of every file the catalog writes, which changes the metadata log the differential and
 rebase oracles compare; not done.
 
+**E8. Flink could not read a metadata table that reads manifests** (fixed). Flink's
+`IcebergSource` ships every split as JSON (`IcebergSourceSplitSerializer`, through Iceberg's
+`ScanTaskParser`). The tasks of the metadata tables that read manifests (`files`, `entries`,
+`all_manifests` and their kin) carry the table's FileIO as its class and properties
+(`FileIOParser`), and the reader builds it again with `CatalogUtil.loadFileIO`, through a public
+no-arg constructor. A FileIOCatalog table's FileIO is the catalog's wrapped in
+`InlineMetadataFileIO` (which reads the table's `inline://` metadata location, E6), which had no
+such constructor, so `SELECT ... FROM t$files` failed in every mode, pointer tables included
+("Cannot find constructor for interface FileIO"). Spark ships tasks by Java or Kryo
+serialization, so stage 2 never met it; a JDBC or REST table's FileIO is the configured one, which
+loads by name.
+
+The fix is the catalog's. The wrapper loads by name as Iceberg's `ResolvingFileIO` does: a public
+no-arg constructor, its properties naming the catalog's FileIO
+(`fileio.catalog.table-io.delegate-impl`), and an `initialize` that loads that FileIO with the
+rest of them (and the Hadoop configuration it was given). Such a copy is the catalog's FileIO
+alone: those tasks read manifests, never an inline location, which it reads as no file. Tests:
+`TestMetadataTasksAsJson` (each task of each metadata table, in every mode, shipped through
+`ScanTaskParser` reads its rows), and stage 4's `WritesIT`, which reads the metadata tables
+through Flink SQL.
+
 ## Stages
 
 **Stage 0: loadable by name (E1, E3). Done.** See E1 and E3. The tests' store is

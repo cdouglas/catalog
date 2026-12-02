@@ -25,8 +25,13 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.LongSupplier;
+import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.hadoop.Configurable;
+import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 
 /**
  * The FileIO of a {@link FileIOCatalog} table: its catalog's, except that the synthetic location
@@ -41,8 +46,23 @@ import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
  * the catalog's FileIO; {@link #of} keeps the prefix and bulk operations it supports. A copy
  * serialized to a worker with the table (as Spark and Flink ship one) keeps the length of the
  * metadata the table had when serialized, and no earlier version's.
+ *
+ * <p>A copy may also be built again from its class and {@link #properties()}, which name the
+ * catalog's FileIO ({@link #DELEGATE_IMPL}): Iceberg ships the tasks of the metadata tables that
+ * read manifests ({@code files}, {@code entries}, {@code all_manifests} and their kin) as JSON
+ * ({@code ScanTaskParser}, {@link FileIOParser}), as Flink's {@code IcebergSource} ships every
+ * split, and the reader loads the FileIO by name ({@link CatalogUtil#loadFileIO}), as an engine
+ * loads any FileIO (docs/ENGINE_INTEGRATION.md E8). Such a copy is the catalog's FileIO alone, built
+ * from its properties: those tasks read manifests, never an inline location, which it reads as no
+ * file. Use {@link #of} to wrap a FileIO; the public constructors are for loading by name.
  */
-class InlineMetadataFileIO implements FileIO {
+public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
+
+  /**
+   * The property of {@link #properties()} that names the class of the catalog's FileIO, which a
+   * copy built from its properties loads with the rest of them.
+   */
+  public static final String DELEGATE_IMPL = "fileio.catalog.table-io.delegate-impl";
 
   /**
    * A table's inline metadata: its synthetic location and stored length. The length may be made on
@@ -139,7 +159,10 @@ class InlineMetadataFileIO implements FileIO {
    */
   static final int EARLIER_VERSIONS = 8;
 
-  private final FileIO io;
+  // the catalog's FileIO; null only in a copy loaded by name until its initialize
+  private FileIO io;
+  // the Hadoop configuration a copy loaded by name passes to the FileIO it loads
+  private transient Object conf = null;
   // The table's current inline metadata, or null if its metadata is in a file: data its
   // operations set on each load, which a copy serialized (by Java or Kryo) keeps as it was
   private volatile Metadata current = null;
@@ -156,6 +179,14 @@ class InlineMetadataFileIO implements FileIO {
 
   private InlineMetadataFileIO(FileIO io) {
     this.io = io;
+  }
+
+  /**
+   * A copy to be loaded by name: {@link #initialize} loads the FileIO its properties name
+   * ({@link #DELEGATE_IMPL}) with the rest of them.
+   */
+  public InlineMetadataFileIO() {
+    this.io = null;
   }
 
   /**
@@ -261,14 +292,43 @@ class InlineMetadataFileIO implements FileIO {
     }
   }
 
+  /** The catalog's FileIO's properties, and its class ({@link #DELEGATE_IMPL}). */
   @Override
   public Map<String, String> properties() {
-    return io.properties();
+    Map<String, String> properties = Maps.newHashMap(io.properties());
+    properties.put(DELEGATE_IMPL, io.getClass().getName());
+    return ImmutableMap.copyOf(properties);
   }
 
+  /**
+   * In a copy loaded by name, loads the FileIO {@link #DELEGATE_IMPL} names with the other
+   * properties; otherwise initializes the catalog's FileIO with them.
+   */
   @Override
   public void initialize(Map<String, String> properties) {
-    io.initialize(properties);
+    Map<String, String> delegateProperties = Maps.newHashMap(properties);
+    String impl = delegateProperties.remove(DELEGATE_IMPL);
+    if (io != null) {
+      io.initialize(delegateProperties);
+      return;
+    }
+    Preconditions.checkArgument(
+        impl != null, "Cannot load %s: no %s", getClass().getName(), DELEGATE_IMPL);
+    FileIO delegate = CatalogUtil.loadFileIO(impl, delegateProperties, conf);
+    if (this instanceof DelegateFileIO && !(delegate instanceof DelegateFileIO)) {
+      delegate.close();
+      throw new IllegalArgumentException(
+          String.format(
+              "Cannot load %s: %s has no prefix and bulk operations (%s)",
+              getClass().getName(), impl, DelegateFileIO.class.getName()));
+    }
+    this.io = delegate;
+  }
+
+  /** Keeps a Hadoop configuration for the FileIO a copy loaded by name loads. */
+  @Override
+  public void setConf(Object newConf) {
+    this.conf = newConf;
   }
 
   @Override
@@ -382,11 +442,16 @@ class InlineMetadataFileIO implements FileIO {
   }
 
   /** For a catalog FileIO with prefix and bulk operations, which this passes on. */
-  private static final class WithPrefixAndBulk extends InlineMetadataFileIO
+  public static final class WithPrefixAndBulk extends InlineMetadataFileIO
       implements DelegateFileIO {
 
     private WithPrefixAndBulk(FileIO io) {
       super(io);
+    }
+
+    /** A copy to be loaded by name, as {@link InlineMetadataFileIO#InlineMetadataFileIO()}. */
+    public WithPrefixAndBulk() {
+      super();
     }
 
     private DelegateFileIO prefixAndBulk() {
