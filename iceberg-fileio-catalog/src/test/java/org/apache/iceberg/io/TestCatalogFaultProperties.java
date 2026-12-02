@@ -373,13 +373,18 @@ class TestCatalogFaultProperties {
     return WriterKnobs.arbitrary(3);
   }
 
-  /** Each writer's mode: one for all, a quarter of the time, else each its own. */
+  /**
+   * Each writer's mode: one for all, a quarter of the time, else each its own. Without edge cases,
+   * which jqwik mixes into most tries otherwise (lists of one mode: the writers of 58% of tries
+   * shared one, 2026-12-01).
+   */
   @Provide
   Arbitrary<List<LocalCatalogMode>> modes() {
     Arbitrary<LocalCatalogMode> mode = Arbitraries.of(LocalCatalogMode.fileModes());
     return Arbitraries.frequencyOf(
         Tuple.of(1, mode.map(m -> List.of(m, m, m))),
-        Tuple.of(3, mode.list().ofSize(3)));
+        Tuple.of(3, mode.list().ofSize(3)))
+        .withoutEdgeCases();
   }
 
   /**
