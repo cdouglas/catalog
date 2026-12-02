@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -201,11 +202,9 @@ final class ContentionRun {
   private long startNanos;
   private BufferedWriter ops;
   // With capture_log: the checkpoint the catalog object was created with, and every record its
-  // writes landed after it, in the order they landed. A later replace's checkpoint is the replay of
-  // the records before it (I11), so of a replace only its records are kept.
+  // writes landed after it, in the order they landed
   private byte[] firstCheckpoint = null;
-  private final List<byte[]> captured = new ArrayList<>();
-  private long capturedBytes = 0;
+  private final Capture captured = new Capture();
   // captured's size, for the run's thread to read (max_records)
   private final AtomicLong capturedRecords = new AtomicLong();
 
@@ -278,11 +277,65 @@ final class ContentionRun {
       }
       records = view.records();
     }
-    for (byte[] record : records) {
-      captured.add(record);
-      capturedBytes += record.length;
+    captured.landed(strategy != AtomicOutputFile.Strategy.APPEND, records);
+    capturedRecords.set(captured.records().size());
+  }
+
+  /**
+   * The records the catalog object's writes landed after its first checkpoint, each once, in the
+   * order they landed. A replace's checkpoint is the replay of the records before it (I11), so of a
+   * replace only its records are kept, and of those only the ones the log did not hold already: a
+   * compaction sent again after it lost to appends carries the records that beat it in front of its
+   * own, as they were written, and those landed (and were kept) as the appends they were. An
+   * append is kept whatever it holds: a copy it lands (a resend of a write whose outcome was
+   * unknown) is in the log, and replay skips it there.
+   */
+  static final class Capture {
+    private final List<byte[]> records = new ArrayList<>();
+    private long bytes = 0;
+    private long copies = 0;
+
+    /** Keeps the records a write landed: an append's record, or a replace's records. */
+    void landed(boolean replace, List<byte[]> written) {
+      int copied = replace ? copiedTail(written) : 0;
+      copies += copied;
+      for (byte[] record : written.subList(copied, written.size())) {
+        records.add(record);
+        bytes += record.length;
+      }
     }
-    capturedRecords.set(captured.size());
+
+    /**
+     * The number of a replace's first records that are the log's last, byte for byte: the records
+     * a compaction sent again copied in front of its own (the appends that beat it, which are the
+     * log's tail where it lands, as it is conditioned on the version they made).
+     */
+    private int copiedTail(List<byte[]> written) {
+      for (int k = Math.min(written.size(), records.size()); k > 0; k--) {
+        int from = records.size() - k;
+        boolean same = true;
+        for (int i = 0; i < k && same; i++) {
+          same = Arrays.equals(written.get(i), records.get(from + i));
+        }
+        if (same) {
+          return k;
+        }
+      }
+      return 0;
+    }
+
+    List<byte[]> records() {
+      return records;
+    }
+
+    long bytes() {
+      return bytes;
+    }
+
+    /** The records replaces copied from the log's tail, which {@link #records} holds once. */
+    long copies() {
+      return copies;
+    }
   }
 
   /** Whether the captured log holds the records the run stops at ({@code max_records}). */
@@ -352,9 +405,12 @@ final class ContentionRun {
       // The log as one catalog object that was never compacted: the first checkpoint and every
       // record after it
       store.onWrite(null);
-      Files.write(dir.resolve("log.bin"), AtomicFileLog.encode(0L, firstCheckpoint, captured));
-      summary.put("captured_records", captured.size());
-      summary.put("captured_record_bytes", capturedBytes);
+      Files.write(dir.resolve("log.bin"),
+          AtomicFileLog.encode(0L, firstCheckpoint, captured.records()));
+      summary.put("captured_records", captured.records().size());
+      summary.put("captured_record_bytes", captured.bytes());
+      // records compactions sent again copied from the log, captured once
+      summary.put("captured_copies", captured.copies());
       if (config.longValue("max_records") > 0) {
         // else duration_s ended it first
         summary.put("reached_max_records", capturedEnough());
