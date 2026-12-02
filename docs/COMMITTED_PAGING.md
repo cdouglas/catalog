@@ -626,7 +626,11 @@ puts its pages. The schedule then runs other steps before the PageOut lands
 at a later position q: commits with stamps drawn into the paged block, GC
 records that cut it, another compactor's PageOut of the same block (the same
 page, put again), and duplicates. Or the PageOut never lands: the compactor
-crashes after the put. They also inject:
+crashes after the put. In half the runs the writers, a writer that preempts
+another and the compactor are processes configured apart, each with its own
+retention, A, T, reads and compaction rule, so one may seal what another's A
+keeps (the oracles bound the floor by the clocks that compacted less each one's
+own A). They also inject:
 - copies of records whose ids are paged;
 - pages that are missing, whose get fails, whose put lands with its reply
   lost, or that are deleted while a writer looks;

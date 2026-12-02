@@ -88,7 +88,10 @@ import org.intentlog.wire.UuidV7;
  * prefilled with records stamped over the recent past, so that its committed set spans blocks. In
  * runs that page the committed set ({@link Settings#paging}: an admission window A of 0 or 100
  * ms, and a threshold T of 0 or {@value #SMALL_THRESHOLD_BYTES} bytes), compactors and writers page
- * the oldest blocks but the newest older than A while the inline set is larger than T; a
+ * the oldest blocks but the newest older than A while the inline set is larger than T. In half the
+ * runs the processes are configured apart ({@link Settings#own}): the writers' commits, a commit
+ * that preempts another and the compactor each may take another retention, A, T, reads and
+ * compaction rule, as processes whose properties differ do; a
  * compaction is also split around
  * its PageOuts, its pages put at one step ({@link Step#SPLIT}) and its PageOuts landed at a later
  * one, or never: it crashed after the puts ({@link Step#LAND}); orphaned pages are swept at any
@@ -113,10 +116,11 @@ import org.intentlog.wire.UuidV7;
  *       any other error) did not; an error follows an injected fault; a commit nothing raced, on a
  *       log that did not fail, commits (the solo rule, which a writer minting at or below the
  *       floor breaks); and a commit is rejected beyond the floor only if its stamp is A older than
- *       some clock that compacted, and after every step the floor is the horizon or at most the
- *       latest clock that compacted less A. A whole compaction with no fault seals exactly what
- *       the paging rule, run here on the set after its GC, seals: while the inline set is larger
- *       than T, the oldest block, if it is not the newest and its top is at or below the
+ *       some clock that compacted (that process's A), and after every step the floor is the
+ *       horizon or at most some clock that compacted less its process's A. A whole compaction
+ *       with no fault seals exactly what the paging rule, run here on the set after its GC with
+ *       the compactor's retention, A and T, seals: while the inline set is larger than T, the
+ *       oldest block, if it is not the newest and its top is at or below the
  *       compactor's clock less A (the gap plan's B7). Each rejection and unknown outcome is
  *       justified by the log as it is after the commit (versions and marks only grow, so a
  *       justification at the moment of rejection still holds there): a conflict only if the
@@ -346,6 +350,8 @@ public final class CommitProtocol {
     final boolean faults;
     final long retentionMs;
     final long compactorAheadMs;
+    // Records past which a log that keeps checkpoints apart compacts (-1: never)
+    final int maxRecords;
     final CompactionPolicy policy;
     final String policyName;
     /** Whether compactions page the committed set. */
@@ -372,10 +378,24 @@ public final class CommitProtocol {
      * limits: drawn from the seed's next bit.
      */
     final boolean compactAfter;
+    /**
+     * How each process's runtime departs from the settings above ({@link #own}), as processes
+     * configured apart do: eight bits a {@link Role}, 0 for a run whose runtimes all take them.
+     */
+    final long roles;
 
     /** {@code admissionMs} is the admission window of a run that pages; -1 if it does not. */
     public Settings(int writers, boolean faults, long retentionMs, long compactorAheadMs,
         int maxRecords, long admissionMs, int prefill, long seed) {
+      this(writers, faults, retentionMs, compactorAheadMs, maxRecords, admissionMs, prefill, seed,
+          0L);
+    }
+
+    /** As above, each process's runtime departing from them as {@code roles} says. */
+    public Settings(int writers, boolean faults, long retentionMs, long compactorAheadMs,
+        int maxRecords, long admissionMs, int prefill, long seed, long roles) {
+      this.roles = roles;
+      this.maxRecords = maxRecords;
       this.writers = writers;
       this.faults = faults;
       this.retentionMs = retentionMs;
@@ -395,13 +415,51 @@ public final class CommitProtocol {
 
     /** A runtime's configuration in this run, at {@code retentionMs}, on {@code clock}. */
     RuntimeConfig config(long retention, LongSupplier clock) {
+      return config(new Own(retention, admissionMs, thresholdBytes, tailReads, compactAfter),
+          clock);
+    }
+
+    /** The runtime of {@code role}'s configuration, on {@code clock}. */
+    RuntimeConfig config(Role role, LongSupplier clock) {
+      return config(own(role), clock);
+    }
+
+    private RuntimeConfig config(Own own, LongSupplier clock) {
       Random draws = new Random(seed ^ 0x2545F4914F6CDD1DL);
       RuntimeConfig config =
-          new RuntimeConfig(4, 3, 0L, 0L, retention, policy.withDraws(draws::nextDouble),
+          new RuntimeConfig(4, 3, 0L, 0L, own.retentionMs(), policy.withDraws(draws::nextDouble),
               Duration.ZERO, clock)
-              .withTailReads(tailReads)
-              .withCompactionAfterCommit(compactAfter);
-      return paging ? config.withPaging(admissionMs, thresholdBytes) : config;
+              .withTailReads(own.tailReads())
+              .withCompactionAfterCommit(own.compactAfter());
+      return paging ? config.withPaging(own.admissionMs(), own.thresholdBytes()) : config;
+    }
+
+    /**
+     * {@code role}'s own settings: those above, but where its bits of {@link #roles} say otherwise
+     * (bit 0: another retention, of {@link #RETENTIONS} by bits 1 and 2; bit 3, in a run that
+     * pages: the other admission window of 0 and 100 ms; bit 4, in a run that pages: the other
+     * threshold of 0 and {@value #SMALL_THRESHOLD_BYTES} bytes; bit 5: the other reads; bit 6:
+     * compactions with commits or after them, the other way).
+     */
+    Own own(Role role) {
+      long bits = roles >>> (8 * role.ordinal());
+      return new Own(
+          (bits & 1) == 0 ? retentionMs : RETENTIONS.get((int) (bits >>> 1 & 3)),
+          paging && (bits & 8) != 0 ? (admissionMs == 0 ? 100L : 0L) : admissionMs,
+          paging && (bits & 16) != 0 ? (thresholdBytes == 0 ? SMALL_THRESHOLD_BYTES : 0L)
+              : thresholdBytes,
+          (bits & 32) != 0 ? !tailReads : tailReads,
+          (bits & 64) != 0 ? !compactAfter : compactAfter);
+    }
+
+    /** Whether some process's runtime departs from the run's settings. */
+    boolean mixed() {
+      for (Role role : Role.values()) {
+        if (!own(role).equals(own(Role.WRITERS))) {
+          return true;
+        }
+      }
+      return false;
     }
 
     @Override
@@ -412,7 +470,34 @@ public final class CommitProtocol {
           policyName, compactAfter ? "after commits" : "with them",
           paging ? ", paging (A = " + admissionMs + " ms, T = " + thresholdBytes + " B)" : "",
           tailReads ? "tail reads" : "whole reads",
-          prefill > 0 ? ", prefilled with " + prefill + " records (seed " + seed + ")" : "");
+          prefill > 0 ? ", prefilled with " + prefill + " records (seed " + seed + ")" : "")
+          + (roles == 0 ? "" : String.format(", writers %s, racer %s, compactor %s",
+              own(Role.WRITERS), own(Role.RACER), own(Role.COMPACTOR)));
+    }
+  }
+
+  /**
+   * The processes of a run, each with its own runtime: the writers' commits, a commit that preempts
+   * another (another process), and the compactor's compactions on a log that keeps checkpoints
+   * apart.
+   */
+  enum Role {
+    WRITERS,
+    RACER,
+    COMPACTOR
+  }
+
+  /** The retentions a process's runtime may take apart from the run's. */
+  static final List<Long> RETENTIONS = List.of(NO_GC, 0L, 50L, 200L);
+
+  /** A process's own settings ({@link Settings#own}). */
+  record Own(long retentionMs, long admissionMs, long thresholdBytes, boolean tailReads,
+      boolean compactAfter) {
+    @Override
+    public String toString() {
+      return String.format("(retention %s, A %d ms, T %d B, %s reads, compact %s)",
+          retentionMs == NO_GC ? "none" : retentionMs + " ms", admissionMs, thresholdBytes,
+          tailReads ? "tail" : "whole", compactAfter ? "after commits" : "with them");
     }
   }
 
@@ -420,19 +505,30 @@ public final class CommitProtocol {
    * Settings drawn: 2 or 3 writers, GC off or at retention 0, 50 or 200 ms, compaction policies,
    * paging or not (at an admission window of 0, or of 100 ms in two runs of three: at 0 no ceiling
    * binds, as a block that is not the newest ends below the newest id; and at a threshold of 0 or
-   * {@value #SMALL_THRESHOLD_BYTES} bytes), a log prefilled or not, and tail reads or whole ones.
+   * {@value #SMALL_THRESHOLD_BYTES} bytes), a log prefilled or not, and tail reads or whole ones;
+   * and in half the runs, processes configured apart ({@link Settings#own}): each departs from
+   * those in some of them.
    */
   public static Arbitrary<Settings> settings() {
+    // Without edge cases, which jqwik mixes into most tries otherwise (0 and all bits set)
+    Arbitrary<Long> roles = Arbitraries.frequencyOf(
+        Tuple.of(1, Arbitraries.just(0L)),
+        Tuple.of(1, Arbitraries.longs().between(0L, (1L << 24) - 1)))
+        .withoutEdgeCases();
     return Combinators.combine(
-            Arbitraries.integers().between(2, 3),
-            Arbitraries.of(true, false),
-            Arbitraries.of(NO_GC, NO_GC, 0L, 50L, 200L),
-            Arbitraries.of(0L, 0L, 1_000L),
-            Arbitraries.of(-1, 0, 2, 5),
-            Arbitraries.of(-1L, -1L, 0L, 100L, 100L),
-            Arbitraries.of(0, 24, 48, 48),
-            Arbitraries.longs())
-        .as(Settings::new);
+            Combinators.combine(
+                    Arbitraries.integers().between(2, 3),
+                    Arbitraries.of(true, false),
+                    Arbitraries.of(NO_GC, NO_GC, 0L, 50L, 200L),
+                    Arbitraries.of(0L, 0L, 1_000L),
+                    Arbitraries.of(-1, 0, 2, 5),
+                    Arbitraries.of(-1L, -1L, 0L, 100L, 100L),
+                    Arbitraries.of(0, 24, 48, 48),
+                    Arbitraries.longs())
+                .as(Settings::new),
+            roles)
+        .as((s, r) -> new Settings(s.writers, s.faults, s.retentionMs, s.compactorAheadMs,
+            s.maxRecords, s.paging ? s.admissionMs : -1L, s.prefill, s.seed, r));
   }
 
   // A commit's first write fails a third of the time, its second a fifth; later writes succeed.
@@ -704,8 +800,9 @@ public final class CommitProtocol {
     // The oracle's reads: of its own instance of the log, where the harness has instances
     private final LogRuntime<State, Builder, Txn> oracle;
     private int splitCount = 0;
-    // The latest clock any compaction, split or commit ran on: no block above it less A is sealed
-    private long sealingClock = Long.MIN_VALUE;
+    // The latest clock any compaction, split or commit ran on, less the admission window A of the
+    // process that ran it: no block above it is sealed
+    private long sealingCeiling = Long.MIN_VALUE;
     // The context of the last step of maintenance, once it has run
     private Context lastMaintenance = null;
     // Whether a page request met a fault since the compaction step began
@@ -723,11 +820,11 @@ public final class CommitProtocol {
       this.harness = harness;
       this.settings = settings;
       this.runtime = new LogRuntime<>(harness.log(), MACHINE,
-          settings.config(settings.retentionMs, () -> writerClock));
+          settings.config(Role.WRITERS, () -> writerClock));
       this.compactor = new LogRuntime<>(harness.log(), MACHINE,
-          settings.config(settings.retentionMs, () -> now + settings.compactorAheadMs));
+          settings.config(Role.COMPACTOR, () -> now + settings.compactorAheadMs));
       this.racer = new LogRuntime<>(harness.log(), MACHINE,
-          settings.config(settings.retentionMs, () -> writerClock));
+          settings.config(Role.RACER, () -> writerClock));
       this.oracle = new LogRuntime<>(harness.oracleLog(), MACHINE,
           settings.config(settings.retentionMs, () -> writerClock));
       this.faultDraws = new Random(settings.seed ^ 0x6A09E667F3BCC909L);
@@ -746,6 +843,7 @@ public final class CommitProtocol {
       harness.hook(this);
       Statistics.label("settings").collect(
           (settings.retentionMs == NO_GC ? "no gc" : "gc") + (settings.paging ? ", paging" : ""));
+      Statistics.label("processes").collect(settings.mixed() ? "configured apart" : "alike");
     }
 
     /**
@@ -993,17 +1091,18 @@ public final class CommitProtocol {
       }
       if (whole) {
         trace.append("  compact\n");
-        sealingClock = Math.max(sealingClock, now + settings.compactorAheadMs);
+        sealed(now + settings.compactorAheadMs, Role.COMPACTOR);
         compacted = compactor.compact();
         Statistics.label("steps").collect("compact");
         return true;
       }
       long clock = now + settings.compactorAheadMs;
-      if (settings.retentionMs >= clock) {
+      long retention = settings.own(Role.COMPACTOR).retentionMs();
+      if (retention >= clock) {
         return false;
       }
-      trace.append("  GC record at ").append(clock - settings.retentionMs).append('\n');
-      harness.log().append(LogEnvelope.encodeAdvanceHorizon(clock - settings.retentionMs), null);
+      trace.append("  GC record at ").append(clock - retention).append('\n');
+      harness.log().append(LogEnvelope.encodeAdvanceHorizon(clock - retention), null);
       Statistics.label("steps").collect("GC record");
       return true;
     }
@@ -1175,7 +1274,8 @@ public final class CommitProtocol {
       // after it applied and before it learns so, and its lookup reads the page. So too in a run
       // whose writers compact after their commits: on one object, that request is the compaction's
       // replace, which the next writer's append makes lose (and be sent again with its record).
-      boolean afterWrite = (settings.paging || settings.compactAfter) && cmd.d < 4;
+      boolean afterWrite = (settings.paging || settings.own(Role.WRITERS).compactAfter())
+          && cmd.d < 4;
       int preemptAt = afterWrite ? -1 : cmd.d < 8 ? -1 : (cmd.d - 8) % 4;
       boolean compacts = harness.log().capabilities().separateCheckpoints();
       Writer other = null;
@@ -1220,9 +1320,9 @@ public final class CommitProtocol {
       long stamp = stamp(region, pick);
       long clockBefore = writerClock;
       writerClock = stamp;
-      sealingClock = Math.max(sealingClock, stamp);
-      trace.append(String.format("w%d commit %s, stamp %s %d%n", w.id, txn.tag(), region, stamp));
       boolean top = commits.isEmpty();
+      sealed(stamp, top ? Role.WRITERS : Role.RACER);
+      trace.append(String.format("w%d commit %s, stamp %s %d%n", w.id, txn.tag(), region, stamp));
       if (top) {
         CommitTrace.open(); // the runtime's events, for the compactions' statistics
       }
@@ -1323,11 +1423,11 @@ public final class CommitProtocol {
       check(outcome == Outcome.COMMITTED || raced || ctx.preempted || ctx.faulted,
           "%s, which nothing raced, was %s%s", txn.tag(), outcome, reason);
       // The floor passed its id: a block holding it was sealed, which no compaction does within
-      // A of its clock, and its id is at or above its stamp
-      check(!beyondFloor || stamp <= sealingClock - settings.admissionMs,
-          "%s, stamped %d, was rejected beyond the floor, though no clock that compacted was A ="
-              + " %d ms past it (the latest, %d)", txn.tag(), stamp, settings.admissionMs,
-          sealingClock);
+      // A of its clock (its process's A), and its id is at or above its stamp
+      check(!beyondFloor || stamp <= sealingCeiling,
+          "%s, stamped %d, was rejected beyond the floor, though no clock that compacted was its"
+              + " process's A past it (the latest such ceiling, %d)", txn.tag(), stamp,
+          sealingCeiling);
     }
 
     /**
@@ -1456,6 +1556,14 @@ public final class CommitProtocol {
     }
 
     /**
+     * Records that {@code role}'s process may compact at {@code clock}: it seals no block whose top
+     * is above its clock less its admission window A.
+     */
+    private void sealed(long clock, Role role) {
+      sealingCeiling = Math.max(sealingCeiling, clock - settings.own(role).admissionMs());
+    }
+
+    /**
      * The gap plan's B7: a whole compaction that met no fault, and that no delayed append raced,
      * sealed exactly what the paging rule seals, run here apart from the runtime's loop on {@code
      * before} (the set as the step began) after the compaction's GC: while the inline set is
@@ -1467,15 +1575,16 @@ public final class CommitProtocol {
      */
     private void checkPaging(CommittedSet before, CommittedSet after) {
       long clock = now + settings.compactorAheadMs;
+      Own own = settings.own(Role.COMPACTOR);
       CommittedSet set = before;
-      if (settings.retentionMs < clock) {
-        set = set.toBuilder().advanceHorizon(clock - settings.retentionMs).build();
+      if (own.retentionMs() < clock) {
+        set = set.toBuilder().advanceHorizon(clock - own.retentionMs()).build();
       }
-      long ceiling = settings.admissionMs >= clock ? -1L : clock - settings.admissionMs;
+      long ceiling = own.admissionMs() >= clock ? -1L : clock - own.admissionMs();
       List<String> expected = new ArrayList<>();
       String stopped;
       while (true) {
-        if (set.inlineBytes() <= settings.thresholdBytes) {
+        if (set.inlineBytes() <= own.thresholdBytes()) {
           stopped = "the threshold";
           break;
         }
@@ -1493,8 +1602,8 @@ public final class CommitProtocol {
       boolean prefix = harness.appendsMayVoid() && sealed.size() < expected.size()
           && sealed.equals(expected.subList(0, sealed.size()));
       check(sealed.equals(expected) || prefix, "a compaction at %d (A = %d ms, T = %d B) sealed"
-              + " %s, but the paging rule seals %s, stopping at %s", clock, settings.admissionMs,
-          settings.thresholdBytes, sealed, expected, stopped);
+              + " %s, but the paging rule seals %s, stopping at %s", clock, own.admissionMs(),
+          own.thresholdBytes(), sealed, expected, stopped);
       Statistics.label("a compaction's paging stopped at").collect(
           (expected.isEmpty() ? "" : "a seal, then ") + stopped);
     }
@@ -1510,8 +1619,8 @@ public final class CommitProtocol {
         return;
       }
       Replica<State> at = runtime.read();
-      sealingClock = Math.max(sealingClock, now + settings.compactorAheadMs);
-      long ceiling = now + settings.compactorAheadMs - settings.admissionMs;
+      sealed(now + settings.compactorAheadMs, Role.COMPACTOR);
+      long ceiling = now + settings.compactorAheadMs - settings.own(Role.COMPACTOR).admissionMs();
       CommittedSet set = at.committed();
       if (set.sealable(ceiling) == null) {
         return;
@@ -1949,10 +2058,10 @@ public final class CommitProtocol {
       Set<UUID> applied = appliedIds(live.state().history());
       check(horizon <= floor, "%s: the horizon %d is above the floor %d", when, horizon, floor);
       // A floor above the horizon is the top of a block sealed, which no compaction does within A
-      // of its clock (the gap plan's B7)
-      check(floor <= horizon || floor <= sealingClock - settings.admissionMs,
-          "%s: the floor %d is above the horizon %d and above the latest clock that compacted"
-              + " (%d) less A = %d ms", when, floor, horizon, sealingClock, settings.admissionMs);
+      // of its clock, its process's A (the gap plan's B7)
+      check(floor <= horizon || floor <= sealingCeiling,
+          "%s: the floor %d is above the horizon %d and above every clock that compacted less its"
+              + " process's A (at most %d)", when, floor, horizon, sealingCeiling);
       Set<UUID> above = select(applied, Long.MAX_VALUE, floor + 1, Long.MAX_VALUE);
       Set<UUID> inline = set.ids();
       check(inline.equals(above), "%s: the inline ids are not those applied above the floor %d:"
