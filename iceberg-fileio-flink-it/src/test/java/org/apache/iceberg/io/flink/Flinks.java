@@ -102,7 +102,10 @@ final class Flinks {
     }
 
     String warehouse() {
-      return isFileIOCatalog() ? "mem:///" + store : "file:" + DIR + "/" + store;
+      if (!isFileIOCatalog()) {
+        return "file:" + DIR + "/" + store;
+      }
+      return PROCESSES ? S3Emulator.location(store) : "mem:///" + store;
     }
 
     /** {@code database.table} in this catalog, as Flink SQL names it. */
@@ -123,8 +126,12 @@ final class Flinks {
         return properties;
       }
       properties.put("catalog-impl", "org.apache.iceberg.io.FileIOCatalog");
-      properties.put("io-impl", NamedInMemoryAtomicFileIO.class.getName());
-      properties.put(NamedInMemoryAtomicFileIO.STORE, store);
+      if (PROCESSES) {
+        properties.putAll(S3Emulator.properties());
+      } else {
+        properties.put("io-impl", NamedInMemoryAtomicFileIO.class.getName());
+        properties.put(NamedInMemoryAtomicFileIO.STORE, store);
+      }
       properties.put("fileio.catalog.inline", String.valueOf(inline));
       properties.put("fileio.catalog.inline.manifests", String.valueOf(inlineLists));
       // compactions, and old snapshots sealed into pages that loads read back
@@ -155,6 +162,14 @@ final class Flinks {
 
   static final String DIR = directory(System.getProperty("flink.it.dir", "target/flink-it"));
 
+  /**
+   * Whether the jobs run on a cluster of separate processes ({@code -Dflink.it.cluster=processes},
+   * {@link FlinkProcesses}) rather than a MiniCluster in the test JVM; its FileIOCatalogs then keep
+   * their files in an S3 store the processes share ({@link S3Emulator}), where the MiniCluster's
+   * keep theirs in memory. The reference keeps its files on local disk either way.
+   */
+  static final boolean PROCESSES = "processes".equals(System.getProperty("flink.it.cluster"));
+
   private static TableEnvironment batch = null;
   private static StreamTableEnvironment streaming = null;
   private static final Map<Kind, Catalog> CATALOGS = new EnumMap<>(Kind.class);
@@ -169,15 +184,22 @@ final class Flinks {
     }
   }
 
-  private static MiniCluster cluster = null;
+  private static Object cluster = null;
 
   /**
    * The JVM's one Flink cluster, started on first use, to which every job goes: Flink's local
    * executor otherwise starts and stops a MiniCluster for each job, about a second of every
    * statement. Eight slots, so that a test's job may run beside the statements it waits for (a
-   * streaming read and the inserts it reads, a maintenance job and the commits it maintains).
+   * streaming read and the inserts it reads, a maintenance job and the commits it maintains): a
+   * MiniCluster's one TaskManager, or two TaskManagers of four in a cluster of processes.
    */
   private static synchronized void cluster() {
+    if (cluster == null && PROCESSES) {
+      FlinkProcesses started = FlinkProcesses.start(Paths.get(DIR, "cluster"), 2, 4);
+      Runtime.getRuntime().addShutdownHook(new Thread(started::close, "flink-cluster-close"));
+      OnCluster.install(started.rest());
+      cluster = started;
+    }
     if (cluster == null) {
       Configuration conf = new Configuration();
       conf.set(RestOptions.BIND_ADDRESS, "127.0.0.1");
@@ -206,6 +228,11 @@ final class Flinks {
       }
       cluster = started;
     }
+  }
+
+  /** The log files of the cluster's processes, once it has started; none for a MiniCluster. */
+  static synchronized List<java.nio.file.Path> clusterLogs() {
+    return cluster instanceof FlinkProcesses processes ? processes.logs() : List.of();
   }
 
   /**
@@ -552,8 +579,14 @@ final class Flinks {
     return store(kind).newInputFile(location).exists();
   }
 
-  /** {@code kind}'s store: its own in memory, or the reference's local disk. */
+  /**
+   * {@code kind}'s store: its own in memory (or the S3 store the cluster's processes share), or the
+   * reference's local disk.
+   */
   static SupportsPrefixOperations store(Kind kind) {
+    if (kind.isFileIOCatalog() && PROCESSES) {
+      return S3Emulator.io();
+    }
     if (kind.isFileIOCatalog()) {
       return NamedInMemoryAtomicFileIO.store(kind.store);
     }

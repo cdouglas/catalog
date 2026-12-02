@@ -17,7 +17,8 @@ runs it as an application too (stage 3): `spark-submit` with `--jars`, two execu
 Express, S3 Standard, GCS and ADLS, reading as Iceberg's `JdbcCatalog` does. Flink 2.3 runs it in
 the build (stage 4, `iceberg-fileio-flink-it`): SQL and DataStream writes, reads of sealed history,
 a job restored from its checkpoint, Flink's table maintenance and its dynamic sink, in every storage
-mode, reading as Iceberg's `JdbcCatalog` does.
+mode, reading as Iceberg's `JdbcCatalog` does; and (stage 5) the same scenarios on a cluster of
+separate processes over an S3 store.
 
 The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and the extensions) and
 `iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
@@ -193,6 +194,16 @@ exactly the orphans all the same. The listing now skips a snapshot without a man
 Iceberg's `ReachableFileUtil.manifestListLocations` does: an upstream-style fix on the fork's
 `core-fixes`, and `MaintenanceIT` asserts the key selector logs no warning.
 
+**E10. A conditional write to S3 or GCS needed commons-codec** (fixed in the fork, atomicio
+9c3a213320). The fork's `S3Checksum` and `GCSChecksum` computed a write's CRC32C with
+commons-codec's `PureJavaCrc32C`, which Iceberg's runtime jars and cloud bundles leave to the
+engine. Flink's `lib/` has none, so a FileIOCatalog on `S3FileIO` failed its first commit with
+`NoClassDefFoundError`, in the Flink client and in every TaskManager; Spark's `jars/` ships
+commons-codec, which hid it in stage 3. The checksums now use the JDK's `java.util.zip.CRC32C`.
+Found by the Flink scenarios on a cluster of processes over an S3 store (stage 5), whose class path
+is a distribution's; the fork's `TestS3Checksum` and `TestGCSChecksum` check that neither class
+names commons-codec.
+
 ## Stages
 
 **Stage 0: loadable by name (E1, E3). Done.** See E1 and E3. The tests' store is
@@ -358,19 +369,38 @@ every catalog, the FileIOCatalogs held to the reference:
   failed the reference's job on 1.12.0's sink: the fork takes upstream's fix (ICEBERG_ISSUES.md
   "Backports").
 
-Not covered: Flink as an application, across JVMs and on real cloud (a JobManager and
-TaskManagers, as stage 3 runs Spark); the Kafka Connect sink, which needs a broker.
+**Stage 5: Flink across processes in the build, then on real cloud; then the Kafka Connect sink.
+In progress.** With `-Dflink.it.cluster=processes`, stage 4's scenarios run on a Flink cluster of
+separate processes (`FlinkProcesses`), as `start-cluster.sh` starts a standalone session cluster:
+a JobManager and two TaskManagers of four slots, each a JVM started from Flink's entry points
+(`StandaloneSessionClusterEntrypoint`, `TaskManagerRunner`) with the memory settings Flink's scripts
+compute (`BashJavaUtils`), a job's slots spread over both (`taskmanager.load-balance.mode: SLOTS`).
+Their class path is the test's, as a distribution's `lib/` holds Flink, Iceberg's runtime jar, the
+AWS bundle and the stage 1 jar, and (as a job's jar would bring its functions) the tests' classes.
+Jobs go to the cluster over REST, so every job graph, split, record, commit message and checkpoint
+crosses a process boundary, and each process opens its catalogs from their properties alone. The
+FileIOCatalogs keep their files in one S3 store the processes share (`S3Emulator`: versitygw in
+Docker, the S3 suites' emulator at the same tag, with no appends, so each catalog's log commits by
+replace) through `S3FileIO`; the reference keeps its files on local disk, which every process on
+the host reads. Each process logs to a file of its own in `target/flink-it/cluster/`, which
+`Warnings` reads too, so E9's canary holds on the cluster's TaskManagers; a process halts once the
+test JVM that started it is gone. Every scenario passes on it, in about four minutes. It found E10
+on its first run.
 
-**Stage 5, later: Flink on real cloud and the Kafka Connect sink.** The sink's tests run against a
-Kafka broker run directly (in the test JVM or as a local process), not in Docker. Trino and
-PyIceberg are out of scope: neither loads a Java catalog (Trino's Iceberg connector has its own
-catalog types; PyIceberg is Python).
+Next: the process run in every `mvn verify` beside the MiniCluster's; Flink as an application on
+real cloud; Spark's `local-cluster` in the build, as this runs Flink; then the Kafka Connect sink.
+The sink's tests run against a Kafka broker run directly (in the test JVM or as a local process),
+not in Docker. Trino and PyIceberg are out of scope: neither loads a Java catalog (Trino's Iceberg
+connector has its own catalog types; PyIceberg is Python).
 
 ## Decisions
 
-Items 1 to 4 were settled on 2026-12-01, 5 to 7 on 2026-12-02.
+Items 1 to 4 were settled on 2026-12-01 (item 1 revised on 2026-12-02), 5 to 7 on 2026-12-02.
 
-1. Runs across several JVMs (stage 3) use real cloud only: no local atomic FileIO.
+1. Engines also run across several JVMs in the build: a local cluster of processes on an S3 store
+   they share (the S3 suites' emulator, versitygw in Docker), so that what an engine sends between
+   its processes is checked in every build; real cloud (stage 3) checks the stores themselves. No
+   local atomic FileIO is written for it.
 2. Spark 4.2 only, not 3.5.
 3. E4 is fixed in the catalog, so that Spark's own purge works unchanged (revised 2026-12-01 from
    a fix in the fork's `SparkCatalog`); purging through the catalog, as REST's option does, is a
