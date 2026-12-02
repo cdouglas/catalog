@@ -110,10 +110,24 @@ metadata included, not only on the inline manifest lists errata D4 names. D4 sho
 manifests are missing from what the executors' FileIO serves; on main, manifests are files. To
 confirm under Spark.
 
-**E6. An inline manifest list has no location** (to confirm, stage 2). An inline-ML snapshot's
-`manifestListLocation()` is null, as an old v1 snapshot's is, which Iceberg allows. Spark's paths
-that read it are to confirm: the `snapshots` table's `manifest_list` column,
-`ExpireSnapshotsSparkAction`'s list of manifest lists, and `remove_orphan_files`.
+**E6. Spark's `expire_snapshots` failed on an inline-list table and left the expired files**
+(fixed). Spark's expire action keeps the version it expires from, commits the expiry with no
+cleanup, and then lists that version's files through the metadata tables of a static table over
+it, with the table's FileIO (`newStaticTable(metadata, table.io())`). Iceberg's metadata tables
+that hold their rows in memory (`snapshots`, `history`, `refs`, `metadata_log_entries`,
+`partitions`, and `all_manifests` for a snapshot whose manifest list is inline) stand the table's
+metadata file in for those rows and ask its length. The table's FileIO knew only the current
+version, so the version before the expiry was no file. Spark reads only `all_manifests` there, so
+only inline-list tables failed. The expiry had already committed, so the expired snapshots' files
+stayed behind as orphans. Any static table over an earlier inline version failed the same way.
+
+The fix is the catalog's, and Spark is unchanged. A table's FileIO reads the versions its
+operations held just before the current one (`InlineMetadataFileIO.EARLIER_VERSIONS`, 8, for an
+engine's own commit and its retries) as files with their own lengths, as a pointer table's earlier
+metadata files stay in the store. A version the table never held is still no file. Tests:
+`TestEarlierVersionsAsStaticTables`, and stage 2's `ProceduresIT`. An inline list's null
+`manifestListLocation()`, which Iceberg allows (an old v1 snapshot has none), reads in Spark's
+`snapshots` table as a null `manifest_list`.
 
 ## Stages
 

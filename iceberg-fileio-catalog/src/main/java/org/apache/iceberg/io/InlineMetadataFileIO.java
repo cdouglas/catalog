@@ -34,9 +34,13 @@ import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
  * of the metadata's stored length. Iceberg's metadata tables (snapshots, history, refs,
  * partitions, manifests, all_manifests, metadata_log_entries) record the length of the table's
  * metadata file, and failed on an inline table without it. No metadata file is there, so it
- * cannot be opened. Everything else goes to the catalog's FileIO; {@link #of} keeps the prefix and
- * bulk operations it supports. A copy serialized to a worker with the table (as Spark and Flink
- * ship one) keeps the length of the metadata the table had when serialized.
+ * cannot be opened. The versions the table's operations held just before the current one read
+ * so too, each with its own length, as a pointer table's earlier metadata files stay in the store:
+ * an engine reads one as a static table after a commit (Spark's {@code expire_snapshots} lists the
+ * files of the version it expired from; docs/ENGINE_INTEGRATION.md E6). Everything else goes to
+ * the catalog's FileIO; {@link #of} keeps the prefix and bulk operations it supports. A copy
+ * serialized to a worker with the table (as Spark and Flink ship one) keeps the length of the
+ * metadata the table had when serialized, and no earlier version's.
  */
 class InlineMetadataFileIO implements FileIO {
 
@@ -127,10 +131,21 @@ class InlineMetadataFileIO implements FileIO {
     }
   }
 
+  /**
+   * How many versions before the current one read as files. An engine reads the version it held
+   * before its own commit, which the commit's retries may have moved past a version or two (four
+   * retries by default), so this keeps a few: each holds the table as replay had it until its
+   * length is asked for.
+   */
+  static final int EARLIER_VERSIONS = 8;
+
   private final FileIO io;
   // The table's current inline metadata, or null if its metadata is in a file: data its
   // operations set on each load, which a copy serialized (by Java or Kryo) keeps as it was
   private volatile Metadata current = null;
+  // The inline versions the table's operations held before the current one, by location, the
+  // latest last; null in a copy serialized to a worker
+  private transient volatile Map<String, Metadata> earlier = null;
   // The drops of the catalog whose table this is: null in a copy serialized to a worker, which
   // reads no dropped table's metadata
   private transient volatile Dropped dropped = null;
@@ -143,9 +158,39 @@ class InlineMetadataFileIO implements FileIO {
     this.io = io;
   }
 
-  /** Sets the table's current inline metadata, as a load of the table found it. */
-  void current(Metadata metadata) {
+  /**
+   * Sets the table's current inline metadata, as a load of the table found it; the one it
+   * replaces is kept as an earlier version.
+   */
+  synchronized void current(Metadata metadata) {
+    Metadata replaced = current;
+    if (replaced != null && (metadata == null || !replaced.location.equals(metadata.location))) {
+      Map<String, Metadata> versions = earlier;
+      if (versions == null) {
+        versions =
+            Collections.synchronizedMap(
+                new LinkedHashMap<>() {
+                  @Override
+                  protected boolean removeEldestEntry(Map.Entry<String, Metadata> eldest) {
+                    return size() > EARLIER_VERSIONS;
+                  }
+                });
+        this.earlier = versions;
+      }
+      versions.remove(replaced.location);
+      versions.put(replaced.location, replaced);
+    }
     this.current = metadata;
+  }
+
+  /** The table's inline metadata at {@code location}: the current version's, an earlier one's. */
+  private Metadata held(String location) {
+    Metadata metadata = current;
+    if (metadata != null && metadata.location.equals(location)) {
+      return metadata;
+    }
+    Map<String, Metadata> versions = earlier;
+    return versions != null ? versions.get(location) : null;
   }
 
   /** Reads the versions {@code drops} names as the files their drops wrote. */
@@ -158,17 +203,17 @@ class InlineMetadataFileIO implements FileIO {
   }
 
   /**
-   * An inline location names no object of the store: the table's current one is a file with a
-   * length but no content, a version its catalog dropped is the file the drop wrote it to, and any
-   * other is no file, without asking the store.
+   * An inline location names no object of the store: the table's current one, and the versions its
+   * operations held just before, are files with a length but no content, a version its catalog
+   * dropped is the file the drop wrote it to, and any other is no file, without asking the store.
    */
   @Override
   public InputFile newInputFile(String path) {
     if (!path.startsWith("inline://")) {
       return io.newInputFile(path);
     }
-    Metadata metadata = current;
-    boolean isCurrent = metadata != null && metadata.location.equals(path);
+    Metadata metadata = held(path);
+    boolean isHeld = metadata != null;
     Dropped drops = dropped;
     Dropped.Drop drop = drops != null ? drops.of(path) : null;
     if (drop != null && path.equals(drop.location())) {
@@ -183,7 +228,7 @@ class InlineMetadataFileIO implements FileIO {
                   LogCatalogProperties.DROP_MATERIALIZE,
                   LogCatalogProperties.DROP_FORCE));
     }
-    if (drop != null && isCurrent) {
+    if (drop != null && isHeld) {
       // the table changed after this version was loaded, and the drop removed a later one
       return new Unreadable(
           path,
@@ -195,7 +240,7 @@ class InlineMetadataFileIO implements FileIO {
                   ? "which it wrote to " + drop.written()
                   : "which it wrote to no file"));
     }
-    return isCurrent ? new InlineMetadataFile(path, metadata.length()) : new NoFile(path);
+    return isHeld ? new InlineMetadataFile(path, metadata.length()) : new NoFile(path);
   }
 
   @Override
