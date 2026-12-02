@@ -821,7 +821,8 @@ public class FormatExplorerFixtures {
         });
   }
 
-  private static final String ICEBERG_VERSION =
+  // A build of Iceberg, fixed: a summary's bytes do not move with the build that made them
+  static final String ICEBERG_VERSION =
       "Apache Iceberg 1.12.0 (commit 4d7c2f1e9a8b6c5d3e2f1a0b9c8d7e6f5a4b3c2d)";
 
   /** {@code add} with the entries Iceberg and a Spark job put in every snapshot's summary. */

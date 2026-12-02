@@ -142,18 +142,34 @@ class ManualFixtures {
     }
   }
 
-  /** {@code text}, the page at {@code page}, with every generated block computed afresh. */
+  /**
+   * {@code text}, the page at {@code page}, with every generated block computed afresh. Iceberg's
+   * snapshot producers write the build of Iceberg in every summary, which the examples' inline
+   * tables carry gzipped: while it computes them, that is a fixed one, so that the blocks do not move
+   * when the fork is published again.
+   */
   static String fill(Path page, String text) {
-    Matcher m = BLOCK.matcher(text);
-    StringBuilder out = new StringBuilder();
-    while (m.find()) {
-      String content = block(page, m.group(2).trim());
-      // a blank line on each side: Obsidian renders a table directly after a comment as text
-      m.appendReplacement(
-          out, Matcher.quoteReplacement(m.group(1) + "\n" + content + "\n" + m.group(4)));
+    String build = org.apache.iceberg.EnvironmentContext.get().get("iceberg-version");
+    org.apache.iceberg.EnvironmentContext.put(
+        "iceberg-version", FormatExplorerFixtures.ICEBERG_VERSION);
+    try {
+      Matcher m = BLOCK.matcher(text);
+      StringBuilder out = new StringBuilder();
+      while (m.find()) {
+        String content = block(page, m.group(2).trim());
+        // a blank line on each side: Obsidian renders a table directly after a comment as text
+        m.appendReplacement(
+            out, Matcher.quoteReplacement(m.group(1) + "\n" + content + "\n" + m.group(4)));
+      }
+      m.appendTail(out);
+      return out.toString();
+    } finally {
+      if (build != null) {
+        org.apache.iceberg.EnvironmentContext.put("iceberg-version", build);
+      } else {
+        org.apache.iceberg.EnvironmentContext.remove("iceberg-version");
+      }
     }
-    m.appendTail(out);
-    return out.toString();
   }
 
   static String block(Path page, String spec) {
