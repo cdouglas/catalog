@@ -18,7 +18,7 @@ ORACLES=TestInlineDeltaProperties,TestInlineDifferentialProperties,TestFullUpdat
 prepare() {
   # 5,000: statsnoremove fails the delta property at try 384 (C8: ten times the margin)
   tries $1/$T/TestInlineDeltaProperties.java 5000
-  tries $1/$T/TestInlineDifferentialProperties.java 600
+  tries $1/$T/TestInlineDifferentialProperties.java each 600
 }
 
 mutant() { # name main-dir test-dir

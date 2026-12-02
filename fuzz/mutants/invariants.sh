@@ -10,7 +10,7 @@ ORACLES=TestCatalogFaultProperties,TestInlineDifferentialProperties
 
 prepare() {
   tries $1/$T/TestCatalogFaultProperties.java each 1500
-  tries $1/$T/TestInlineDifferentialProperties.java 600
+  tries $1/$T/TestInlineDifferentialProperties.java each 600
 }
 
 mutant() { # name main-dir test-dir
