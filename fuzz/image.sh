@@ -62,7 +62,7 @@ git -C "$ROOT" archive HEAD | tar -x -C "$CTX/seed"
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e MAVEN_CONFIG=/tmp/.m2 \
   --memory "${SEED_MEM:-5g}" --memory-swap "${SEED_MEM:-5g}" -e MAVEN_OPTS=-Xmx1g \
   -v "$CTX/base:/m2" -v "$CTX/seed:/src" -w /src "$BASE_IMAGE" \
-  mvn -B -q -Dmaven.repo.local=/m2 test -DskipSparkIT -DargLine=-Xmx1g -Dsurefire.failIfNoSpecifiedTests=false \
+  mvn -B -q -Dmaven.repo.local=/m2 test -DskipEngineIT -DargLine=-Xmx1g -Dsurefire.failIfNoSpecifiedTests=false \
     -Dtest='TestFootprints,TestInMemorySharedLogContract*'
 rm -rf "$CTX"/base/org/apache/iceberg/iceberg-*/$VERSION "$CTX/seed"
 echo "base: $(du -sh "$CTX/base" | cut -f1), seeded by $(git -C "$ROOT" rev-parse --short HEAD)" \

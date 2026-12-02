@@ -49,7 +49,7 @@ RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
   (cd "$ROOT" && MAVEN_OPTS=-Xmx1g mvn -o -q package -pl iceberg-fileio-catalog-runtime -am \
-    -DskipTests -DskipSparkIT) || { echo "building the runtime jar failed"; exit 1; }
+    -DskipTests -DskipEngineIT) || { echo "building the runtime jar failed"; exit 1; }
 fi
 for f in "$SPARK_HOME/bin/spark-submit" "$RUNTIME" "$CATALOG" "$SQLITE"; do
   [ -e "$f" ] || { echo "missing $f"; exit 1; }

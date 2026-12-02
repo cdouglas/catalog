@@ -184,7 +184,7 @@ takes the catalog's modules from `~/.m2`, which may be older than the checkout.
 `iceberg-spark-runtime-4.2` and the stage 1 jar, which goes on the class path by its file, as an
 application adds it (not the module's classes). Failsafe runs it in every `mvn verify`, with no
 Docker and no credentials, in about three minutes; `-DskipITs` skips it, and
-`-DskipSparkIT` leaves the module out of the reactor (the `spark-it` profile), as the fuzz image's
+`-DskipEngineIT` leaves the module out of the reactor (the `engine-it` profile, which holds every engine's tests), as the fuzz image's
 offline builds do, whose repository holds no Spark. Build it with `-am`, as the runtime module.
 
 One session holds every catalog, each configured only by properties

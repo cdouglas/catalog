@@ -155,7 +155,7 @@ job() {
     {
       echo "$head"
       # shellcheck disable=SC2046
-      MAVEN_OPTS=-Xmx512m ${JOB_TIMEOUT:+timeout -k 120 $JOB_TIMEOUT} mvn -o -B $(repo $FORK) test -DskipSparkIT \
+      MAVEN_OPTS=-Xmx512m ${JOB_TIMEOUT:+timeout -k 120 $JOB_TIMEOUT} mvn -o -B $(repo $FORK) test -DskipEngineIT \
         "-DargLine=-Xmx$HEAP -Djqwik.shrinking.default=$SHRINKING -Djqwik.generation.default=RANDOMIZED
           -Djqwik.shrinking.bounded.seconds=${SHRINK_SECONDS:-1800}
           ${SNAPSHOT_BLOCK:+-Dfileio.catalog.test.snapshot.block=$SNAPSHOT_BLOCK

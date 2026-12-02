@@ -163,14 +163,14 @@
   </build>
 
   <profiles>
-    <!-- Spark's integration tests (docs/ENGINE_INTEGRATION.md, stage 2) run in every build but
-         one that sets skipSparkIT: an offline build whose repository holds no Spark, as the fuzz
-         image's does (fuzz/image.sh, fuzz/ce-fuzz) -->
+    <!-- The engines' integration tests (docs/ENGINE_INTEGRATION.md: Spark, stage 2; Flink,
+         stage 4) run in every build but one that sets skipEngineIT: an offline build whose
+         repository holds no engine, as the fuzz image's does (fuzz/image.sh, fuzz/ce-fuzz) -->
     <profile>
-      <id>spark-it</id>
+      <id>engine-it</id>
       <activation>
         <property>
-          <name>!skipSparkIT</name>
+          <name>!skipEngineIT</name>
         </property>
       </activation>
       <modules>
