@@ -111,11 +111,13 @@ public final class IngestBench {
 
   /**
    * The format of the records this build writes ({@code capture_format}): raise it with a change
-   * to the records' format, so that a run captures its log anew rather than reading one an earlier
-   * format wrote. 4: committed paging's PageOut records and snapshot paging's (the first record
-   * fixes a catalog's paging), since 3 (2026-10-28).
+   * to the records' format, or to what a capture holds, so that a run captures its log anew rather
+   * than reading one an earlier build wrote. 5: a compaction sent again after it lost to appends,
+   * which copies the records that beat it, adds only its own records to the capture (2026-12-02;
+   * format 4's captures hold those records twice); 4: committed paging's PageOut records and
+   * snapshot paging's (the first record fixes a catalog's paging), since 3 (2026-10-28).
    */
-  static final int CAPTURE_FORMAT = 4;
+  static final int CAPTURE_FORMAT = 5;
 
   /** Whether the run ingests a generated trace ({@link LogTrace}) rather than a captured log. */
   private static boolean generated(BenchConfig config) {

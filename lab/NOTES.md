@@ -172,6 +172,14 @@ to tables of one `FileIOCatalog` over an in-memory store whose requests take a p
   encoded and discarded) and `inline_ids_bytes`. The first compaction of a prefilled run seals the
   prefill's blocks older than A at once (35 at 1,000/s: its encode is the run's slowest). Campaign
   `i11-paging`.
+- Captures before `capture_format` 5 (2026-12-02) hold some records twice: a compaction after a
+  commit that lost its race to appends is sent again with the records that beat it copied in
+  front of its own, and the driver kept them both as the appends they were and as the replace's
+  (`cap-i1-57ef34a665cd`: 13,782 of 180,643 records, 7.6%, in runs of 4-19). Replay skips a copy
+  as committed, so those runs' end states and `rejected` stand, but `records`, `record_bytes`,
+  `records_s` and `goodput_s` count every copy (a skip, far cheaper than a fold): their rates are
+  high by up to about the copies' share. The driver's summary has reported `captured_copies`
+  (the copies it left out) since.
 - `i1-ingest` and `i2-compaction` ran before the pass checked `max_ingest_s` per batch: it checked
   at the end of a window (2,000 records), so their slowest runs overran it (1,000 records/s
   prefilled, batch 1: 1,729 s for one window). Their windows are measured alike.

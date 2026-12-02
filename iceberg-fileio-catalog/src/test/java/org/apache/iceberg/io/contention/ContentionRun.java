@@ -169,7 +169,8 @@ final class ContentionRun {
           // the format of the records a captured log holds (IngestBench sets the current one), so
           // a change of format captures anew: 1 before RemoveManifestDelta.parent_indices and
           // CompactSummary.inherits_parent_extra (2026-10-29), 2 before snapshot ids implied and
-          // manifests named by UUID and number
+          // manifests named by UUID and number, 4 before a compaction's copies of the records
+          // that beat it were captured once (IngestBench.CAPTURE_FORMAT)
           + "\"capture_format\": 1"
           + "}";
 
