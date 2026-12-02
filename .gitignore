@@ -27,3 +27,6 @@ lab/lab.duckdb
 lab/_build/
 bench/build/
 lab/__pycache__/
+
+# Python bytecode (the smoke test's script)
+__pycache__/
