@@ -4025,18 +4025,21 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // The content of the sealed manifests its expiries remove, by table id, which their cleanups
     // read once it lands (INLINE_MANIFESTS.md MD1)
     Map<Integer, Retiring> retiring = new HashMap<>();
+    Replica<CatalogState> landed;
     try {
       if (!stageTransaction(commit, current, newCatalog, purged, droppedViews, retiring)) {
         return;
       }
-      newCatalog.commit(log);
+      landed = newCatalog.commit(log);
     } catch (RuntimeException e) {
       cleanup.delete(newCatalog.abandonedFiles());
       throw e;
     }
 
-    // The commit landed: its expiries' cleanups read what they removed, and a purge that cannot
-    // read or delete a file logs it (Bug 96)
+    // The commit landed: the manifests it pooled are no longer its producers', its expiries'
+    // cleanups read what they removed, and a purge that cannot read or delete a file logs it
+    // (Bug 96)
+    forgetLanded(landed.state(), commit);
     retiring.forEach((tblId, retired) ->
         inlineSnapshots.pagedManifests(tblId, log.pages()).retire(retired.content, retired.left));
     purged.forEach(this::purge);
@@ -4053,6 +4056,32 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         LOG.warn("Dropped view {}, but could not delete its metadata file", view, e);
       }
     });
+  }
+
+  /**
+   * Forgets the manifests this catalog's producers wrote that {@code state}, where a catalog
+   * transaction landed, pools for the tables {@code commit} created or changed: their commit
+   * landed (INLINE_MANIFESTS.md MD5), as a table's operations forget theirs when they adopt the
+   * state their commit landed in. One held on would be taken for a manifest not written yet once
+   * another writer wrote it to its file (a commit that moved the table to a metadata file, MD7),
+   * and a delete of it, a purge's, would leave the file.
+   */
+  private void forgetLanded(CatalogState state, CatalogCommit commit) {
+    InlineManifests.Buffers producers = manifestBuffers();
+    if (producers == null) {
+      return;
+    }
+    List<TableIdentifier> tables = new ArrayList<>(commit.createdTables().keySet());
+    for (TableChange change : commit.tableChanges()) {
+      if (!change.dropped()) {
+        tables.add(change.renamedTo() != null ? change.renamedTo() : change.identifier());
+      }
+    }
+    for (TableIdentifier table : tables) {
+      if (state.containsTable(table)) {
+        producers.landed(state.manifestPool(state.tableId(table))::containsKey);
+      }
+    }
   }
 
   /**

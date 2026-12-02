@@ -852,6 +852,34 @@ class TestInlineManifestContent {
   }
 
   /**
+   * A catalog transaction that lands forgets the manifests its producers wrote that it pooled, as a
+   * table's own commit does (MD5). Held on, one that another writer wrote to its file next (a
+   * commit that moved the table to a metadata file, MD7) is taken for one not written yet: a purge
+   * deletes it from the producers' buffers and leaves its file.
+   */
+  @Test
+  void aTransactionsManifestsAreNotHeldOnceItLands() throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    table(catalog, Map.of());
+    org.apache.iceberg.catalog.CatalogTransaction txn = catalog.createTransaction(
+        org.apache.iceberg.catalog.CatalogTransaction.IsolationLevel.SNAPSHOT);
+    txn.asCatalog().loadTable(id).newFastAppend().appendFile(file(0)).commit();
+    txn.commitTransaction();
+    assertThat(manifestFiles()).as("the transaction's manifest, pooled").isEmpty();
+
+    // before the catalog loads the table again, a pointer catalog's commit writes the table's
+    // manifests to their files
+    LogCatalog pointers = LocalCatalogMode.APPEND.catalog(io, WAREHOUSE, "c", Map.of());
+    pointers.loadTable(id).newFastAppend().appendFile(file(1)).commit();
+    List<String> written = manifestFiles();
+    assertThat(written).as("the transaction's manifest and the pointer commit's").hasSize(2);
+
+    assertThat(catalog.dropTable(id, true)).isTrue();
+    assertThat(written).as("the purged table's manifests")
+        .noneMatch(path -> io.newInputFile(path).exists());
+  }
+
+  /**
    * A drop with purge of a paged table, whose writer deletes the table's pages as it compacts after
    * the drop, deletes the files only its sealed snapshots' manifests reach: the purge reads them
    * after the drop, with their pages gone from the store and from a catalog that keeps few.
