@@ -839,7 +839,9 @@ def sources(lake, c):
     """Parquet a Hadoop file system wrote (the store's connector), brought into catalog `c`:
     add_files from a partitioned directory, snapshot and migrate from session-catalog tables. The
     session catalog is a SparkSessionCatalog over `c`'s warehouse (--session-kind), as migrate
-    requires."""
+    requires. A snapshot's target is named in full: unqualified, it is the source's catalog. A
+    migrated table is the session catalog's, read through it: a JdbcCatalog keeps its tables
+    under its own name, so the reference's `c` does not see the session catalog's."""
     base = f"{lake.args.base}/sources/{c}"
     data = lake.spark.createDataFrame(
         [(i, ["eu", "us", "ap"][i % 3], i * 10) for i in range(12)], "id INT, region STRING, qty INT")
@@ -858,7 +860,7 @@ def sources(lake, c):
     lake.sql(f"CREATE TABLE spark_catalog.default.src_snap (id INT, region STRING, qty INT) "
              f"USING parquet LOCATION '{base}/snap'")
     snap = lake.sql(f"CALL {c}.system.snapshot(source_table => 'spark_catalog.default.src_snap', "
-                    "table => 'sources.snap')").first()
+                    f"table => '{c}.sources.snap')").first()
     lake.sql(f"DELETE FROM {c}.sources.snap WHERE id < 3")
     lines.append(f"snapshot {fmt(snap.asDict())}")
     lines.append("source after snapshot " + lake.sorted("SELECT * FROM spark_catalog.default.src_snap"))
@@ -868,10 +870,15 @@ def sources(lake, c):
     lake.sql(f"CREATE TABLE spark_catalog.default.src_mig (id INT, region STRING, qty INT) "
              f"USING parquet LOCATION '{base}/migrate'")
     migrated = lake.sql("CALL spark_catalog.system.migrate('default.src_mig')").first()
-    lake.sql(f"INSERT INTO {c}.default.src_mig VALUES (200, 'ap', 2)")
+    mig = "spark_catalog.default.src_mig"
+    lake.sql(f"INSERT INTO {mig} VALUES (200, 'ap', 2)")
     lines.append(f"migrate {fmt(migrated.asDict())}")
-    lines += lake.describe(f"{c}.default.src_mig")
-    for name in (f"{c}.sources.added", f"{c}.sources.snap", f"{c}.default.src_mig"):
+    lines += lake.describe(mig)
+    if c in FILEIO:
+        # the session catalog's table is a table of `c`'s warehouse
+        lake.check(lake.sorted(f"SELECT * FROM {c}.default.src_mig") == lake.sorted(
+            f"SELECT * FROM {mig}"), f"{c}.default.src_mig reads as {mig}")
+    for name in (f"{c}.sources.added", f"{c}.sources.snap", mig):
         lake.assert_storage(c, name)
         for r in lake.sql(f"SELECT file_path FROM {name}.all_files").collect():
             lake.check(lake.exists(r[0]), f"missing {r[0]}")

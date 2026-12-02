@@ -100,7 +100,10 @@ PY
       JARS=$RUNTIME,$(bundle gcp),$CATALOG,$GCS_CONNECTOR
       CONFS=(--conf spark.hadoop.fs.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem
              --conf spark.hadoop.fs.AbstractFileSystem.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFS
-             --conf spark.hadoop.fs.gs.auth.type=APPLICATION_DEFAULT)
+             --conf spark.hadoop.fs.gs.auth.type=APPLICATION_DEFAULT
+             # the connector's vectored reads call a Hadoop method that Hadoop 3.5 (Spark 4.2's)
+             # changed (VectoredReadUtils.validateRangeRequest), so Parquet reads it unvectored
+             --conf spark.hadoop.parquet.hadoop.vectored.io.enabled=false)
       ;;
     adls)
       eval "$(python3 -I - "$CLOUD" <<'PY'
