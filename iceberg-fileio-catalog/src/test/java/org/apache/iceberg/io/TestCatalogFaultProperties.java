@@ -1478,8 +1478,8 @@ class TestCatalogFaultProperties {
     // The conflict encoding and snapshot paging (block, window) the creating writer's properties
     // name, which the catalog's first record sets: every writer judges and pages by them, whatever
     // its own properties say ({@link WriterKnobs#mismatched})
-    private final ConflictEncodings.Config createdEncoding;
-    private final int[] createdPaging;
+    private ConflictEncodings.Config createdEncoding;
+    private int[] createdPaging;
     // The catalog's shared log, or null if the catalog is one object of the store.
     private final InMemorySharedLog sharedLog;
     // The Append Blobs of the catalog's log, or null if it keeps another log, and the blocks a
@@ -1618,7 +1618,6 @@ class TestCatalogFaultProperties {
         this.azure = null;
       }
       this.writers = new Writer[modes.size()];
-      Map<String, String> created = null;
       for (int i = 0; i < modes.size(); i++) {
         Map<String, String> writerProperties = new HashMap<>(properties);
         writerProperties.put(
@@ -1649,11 +1648,13 @@ class TestCatalogFaultProperties {
             () -> draw), modes.get(i).inlineTM || modes.get(i).inlineML, modes.get(i).inlineML,
             ownLimit);
         if (i == 0) {
-          created = LocalCatalogMode.withTestPaging(writerProperties);
+          Map<String, String> created = LocalCatalogMode.withTestPaging(writerProperties);
+          this.createdEncoding = LogCatalogProperties.conflictEncoding(created);
+          this.createdPaging = LogCatalogProperties.snapshotPaging(created);
         }
+        // Opening the catalog left its settings as the creator's
+        checkSettings(writers[i].catalog.log().read().state(), null);
       }
-      this.createdEncoding = LogCatalogProperties.conflictEncoding(created);
-      this.createdPaging = LogCatalogProperties.snapshotPaging(created);
       // Reading does not depend on a catalog's mode, only on its log.
       this.checker = LocalCatalogMode.readerFor(io, CATALOG_LOCATION)
           .catalog(io, WAREHOUSE, CATALOG_NAME, properties);
@@ -4605,6 +4606,24 @@ class TestCatalogFaultProperties {
       });
     }
 
+    /**
+     * The first record set the creating writer's encoding and paging, which nothing changes: a
+     * writer whose properties name others judges and pages by the log's ({@link
+     * WriterKnobs#mismatched}). A log without a page store pages nothing, from {@code last}, the
+     * state an earlier check read (null if none), on.
+     */
+    private void checkSettings(CatalogState state, CatalogState last) {
+      check(state.conflictEncodingConfig().equals(createdEncoding),
+          "the catalog judges by %s, not %s, which its creator's properties name",
+          state.conflictEncodingConfig(), createdEncoding);
+      boolean pages = state.snapshotBlock() == createdPaging[0]
+          && (createdPaging[0] == 0 || state.snapshotWindow() == createdPaging[1]);
+      check(pages || state.snapshotBlock() == 0 && (last == null || last.snapshotBlock() == 0),
+          "the catalog pages snapshots in blocks of %d, window %d, not %d and %d, which its"
+              + " creator's properties name", state.snapshotBlock(), state.snapshotWindow(),
+          createdPaging[0], createdPaging[1]);
+    }
+
     private Model actual() {
       checkCheckpoints();
       Model tables = new Model();
@@ -4618,19 +4637,7 @@ class TestCatalogFaultProperties {
       for (TableIdentifier id : file.tables()) {
         mostSealed = Math.max(mostSealed, file.sealedBlocks(file.tableId(id)).size());
       }
-      // The first record set the creating writer's encoding and paging, which nothing changes: a
-      // writer whose properties name others judges and pages by the log's (a log without a page
-      // store pages nothing)
-      check(file.conflictEncodingConfig().equals(createdEncoding),
-          "the catalog judges by %s, not %s, which its creator's properties name",
-          file.conflictEncodingConfig(), createdEncoding);
-      boolean pages = file.snapshotBlock() == createdPaging[0]
-          && (createdPaging[0] == 0 || file.snapshotWindow() == createdPaging[1]);
-      check(pages || file.snapshotBlock() == 0 && lastState == null
-              || file.snapshotBlock() == 0 && lastState.snapshotBlock() == 0,
-          "the catalog pages snapshots in blocks of %d, window %d, not %d and %d, which its"
-              + " creator's properties name", file.snapshotBlock(), file.snapshotWindow(),
-          createdPaging[0], createdPaging[1]);
+      checkSettings(file, lastState);
       lastState = file;
       List<TableIdentifier> ids = new ArrayList<>();
       for (Namespace ns : checker.listNamespaces(Namespace.empty())) {
