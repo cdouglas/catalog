@@ -1220,10 +1220,14 @@ class TestRebaseProperties {
   }
 
   /**
-   * Whether {@code reason} rejects a record for its kind, not for what the table holds: one that
-   * is no delta (a full update; a metadata location, a pointer table's update), or that lands on
-   * a pointer table, which only its base admits. A merging encoding says so as a merge's refusal;
-   * concern-vector, which judges such a record whole, as its witness's reason.
+   * Whether {@code reason} rejects a record for its kind or the table's storage, not for what the
+   * table holds: one that is no delta (a full update; a metadata location, a pointer table's
+   * update), that lands on a pointer table, which only its base admits, or whose manifests' names
+   * are under another prefix than the table's, which a table takes only as it returns to inline
+   * storage after leaving it (a twin paging kept inline keeps its prefix: soak p37-im-s, where the
+   * subject's branch append moved the table to a metadata file and its location change brought it
+   * back). A merging encoding says so as a merge's refusal; concern-vector, which judges such a
+   * record whole, as its witness's reason.
    */
   private static boolean byKind(String reason) {
     return BY_KIND.contains(reason);
@@ -1231,6 +1235,7 @@ class TestRebaseProperties {
 
   private static final Set<String> BY_KIND = Set.of(
       "merge: pinned", "merge: a pointer table",
+      "merge: its manifests' names are under another prefix than the table's",
       "whole: full metadata", "whole: a metadata location", "whole: a pointer table");
 
   @Provide
