@@ -56,6 +56,7 @@ import org.apache.iceberg.flink.TableLoader;
 import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.NamedInMemoryAtomicFileIO;
+import org.apache.iceberg.io.SupportsPrefixOperations;
 
 /**
  * Flink 2.3 in the test JVM: a batch and a streaming table environment, each with every catalog,
@@ -462,9 +463,8 @@ final class Flinks {
 
   /** The objects under {@code prefix} in {@code kind}'s store. */
   static Set<String> storeFiles(Kind kind, String prefix) {
-    assertThat(kind.isFileIOCatalog()).as("a store that lists").isTrue();
     Set<String> files = new TreeSet<>();
-    for (FileInfo info : NamedInMemoryAtomicFileIO.store(kind.store).listPrefix(prefix)) {
+    for (FileInfo info : store(kind).listPrefix(prefix)) {
       files.add(info.location());
     }
     return files;
@@ -472,10 +472,16 @@ final class Flinks {
 
   /** Whether {@code location} is an object of {@code kind}'s store. */
   static boolean exists(Kind kind, String location) {
-    return kind.isFileIOCatalog()
-        ? NamedInMemoryAtomicFileIO.store(kind.store).newInputFile(location).exists()
-        : new HadoopFileIO(new org.apache.hadoop.conf.Configuration())
-            .newInputFile(location)
-            .exists();
+    return store(kind).newInputFile(location).exists();
+  }
+
+  /** {@code kind}'s store: its own in memory, or the reference's local disk. */
+  static SupportsPrefixOperations store(Kind kind) {
+    if (kind.isFileIOCatalog()) {
+      return NamedInMemoryAtomicFileIO.store(kind.store);
+    }
+    HadoopFileIO local = new HadoopFileIO(new org.apache.hadoop.conf.Configuration());
+    local.initialize(Map.of());
+    return local;
   }
 }
