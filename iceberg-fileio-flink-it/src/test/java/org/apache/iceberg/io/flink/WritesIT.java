@@ -34,8 +34,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Flink SQL's writes: inserts, static and dynamic overwrites, property changes, and upserts by a
- * primary key, which write equality deletes (no Spark scenario writes them); in batch, where a
- * job commits once at its end, and streaming, where Iceberg's sink commits at checkpoints.
+ * primary key, which write equality deletes (no Spark scenario writes them); in batch, where a job
+ * commits once at its end, and streaming, where Iceberg's sink commits at checkpoints.
  */
 class WritesIT {
 

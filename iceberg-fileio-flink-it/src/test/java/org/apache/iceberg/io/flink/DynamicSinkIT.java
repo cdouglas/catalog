@@ -45,10 +45,10 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
 /**
- * Flink's dynamic sink ({@link DynamicIcebergSink}): records route themselves to tables, which
- * the sink creates when they are missing and whose schemas it evolves when a record brings a new
- * column, from each parallel generator as its records come, so two generators create a table or
- * add its column at once and one of them loses (an {@code AlreadyExistsException}, a {@code
+ * Flink's dynamic sink ({@link DynamicIcebergSink}): records route themselves to tables, which the
+ * sink creates when they are missing and whose schemas it evolves when a record brings a new
+ * column, from each parallel generator as its records come, so two generators create a table or add
+ * its column at once and one of them loses (an {@code AlreadyExistsException}, a {@code
  * CommitFailedException}) and reloads.
  */
 class DynamicSinkIT {

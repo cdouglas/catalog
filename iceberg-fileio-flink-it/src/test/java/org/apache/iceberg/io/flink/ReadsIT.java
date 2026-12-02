@@ -44,10 +44,10 @@ import org.apache.iceberg.Table;
 import org.junit.jupiter.api.Test;
 
 /**
- * Flink's reads of a table deep enough that FileIOCatalog seals its oldest snapshots into pages
- * (a block of 4 behind a window of 8): each snapshot by id, a tag and a branch on sealed
- * snapshots, an incremental range, a time, and a streaming read from an old snapshot, which plans
- * each snapshot after it as it comes.
+ * Flink's reads of a table deep enough that FileIOCatalog seals its oldest snapshots into pages (a
+ * block of 4 behind a window of 8): each snapshot by id, a tag and a branch on sealed snapshots, an
+ * incremental range, a time, and a streaming read from an old snapshot, which plans each snapshot
+ * after it as it comes.
  */
 class ReadsIT {
 
@@ -140,8 +140,7 @@ class ReadsIT {
                                 + "'monitor-interval'='100ms', "
                                 + "'starting-strategy'='INCREMENTAL_FROM_SNAPSHOT_ID', "
                                 + "'start-snapshot-id'='%d') */",
-                            t,
-                            ids.get(4L)),
+                            t, ids.get(4L)),
                         3_000,
                         () -> {
                           for (int i = 0; i < 2; i++) {
