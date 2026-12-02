@@ -1565,6 +1565,9 @@ class TestCatalogFaultProperties {
     // The Append Blobs of the catalog's log, or null if it keeps another log, and the blocks a
     // blob of it holds.
     private final InMemoryAppendBlobStore azure;
+    // Whether its segments' blocks are smaller than AZURE_BLOCK_BYTES: about an append's record,
+    // which a catalog transaction's record of several actions may pass however small each goes
+    private final boolean smallBlocks;
     private int azureBlocks;
     private Model model;
     // The catalog as the last check read it, and the snapshots each table (by UUID) lost since it
@@ -1701,6 +1704,7 @@ class TestCatalogFaultProperties {
           // Budget"), and smaller blocks write records' manifests to files first (MD3)
           azure.limitBlockBytes(blockBytes);
         }
+        this.smallBlocks = small && blockBytes < AZURE_BLOCK_BYTES;
         Statistics.label("Append Blob blocks").collect(
             small ? blockBytes + " B" : "service's");
         // K: the block limit drawn, or segments of a few records, so that the log moves on
@@ -1708,6 +1712,7 @@ class TestCatalogFaultProperties {
             String.valueOf(segmentLimit > 0 ? segmentLimit : AZURE_SEGMENT_RECORDS));
       } else {
         this.azure = null;
+        this.smallBlocks = false;
       }
       this.writers = new Writer[modes.size()];
       for (int i = 0; i < modes.size(); i++) {
@@ -4383,6 +4388,20 @@ class TestCatalogFaultProperties {
         outcome = Outcome.REJECTED; // a stale handle to a table replaced since
         reason = firstLine(e);
         w.handles.clear();
+      } catch (RecordTooLargeException e) {
+        // Past the log's bound with nothing left to write to a file (SPEC_TM.md "The record's
+        // bound"): a catalog transaction's record of several actions, each as small as it goes,
+        // may pass blocks drawn about an append's record; one action's record, a pointer table's
+        // at most, fits any block drawn. It did not land, and cannot (a CleanableFailure).
+        if (cmd.kind == Kind.TXN_COMMIT && smallBlocks) {
+          outcome = Outcome.REJECTED;
+          failure = e;
+        } else if (!topLevel || fired.isEmpty()) {
+          throw unexpected(e);
+        } else {
+          outcome = Outcome.FAILED;
+        }
+        reason = e.getClass().getSimpleName() + ": " + firstLine(e);
       } catch (RuntimeException e) {
         if (!topLevel || fired.isEmpty()) {
           throw unexpected(e);
