@@ -322,6 +322,25 @@ public class CatalogState {
     return entry != null ? entry.version : -1;
   }
 
+  /** The name of table {@code tblId}, or null if there is no such table. */
+  public TableIdentifier tableIdentifier(int tblId) {
+    TblEntry entry = tableById.get(tblId);
+    if (entry == null) {
+      return null;
+    }
+    List<String> levels = new ArrayList<>();
+    for (int cur = entry.namespaceId; cur != ROOT_ID; ) {
+      NsEntry ns = namespaceById.get(cur);
+      if (ns == null) {
+        return null;
+      }
+      levels.add(ns.name);
+      cur = ns.parentId;
+    }
+    Collections.reverse(levels);
+    return TableIdentifier.of(Namespace.of(levels.toArray(new String[0])), entry.name);
+  }
+
   public TblEntry tableEntry(int tblId) {
     return tableById.get(tblId);
   }

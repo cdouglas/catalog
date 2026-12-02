@@ -27,12 +27,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionSpec;
@@ -48,6 +50,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
@@ -100,8 +103,26 @@ class TestMetadataTasksAsJson {
     return LocalCatalogMode.fileModes();
   }
 
+  /**
+   * The modes whose tables' manifest lists are inline, each with snapshot paging or without, and
+   * with a content budget that exports manifests to their files or without.
+   */
+  static Stream<Arguments> inlineListModes() {
+    return LocalCatalogMode.fileModes().stream()
+        .filter(mode -> mode.inlineML)
+        .flatMap(mode -> Stream.of(
+            Arguments.of(mode, false, false),
+            Arguments.of(mode, true, false),
+            Arguments.of(mode, false, true),
+            Arguments.of(mode, true, true)));
+  }
+
   private Catalog catalog(LocalCatalogMode mode) {
-    Map<String, String> properties = Maps.newHashMap(mode.properties(warehouse, Map.of()));
+    return catalog(mode, Map.of());
+  }
+
+  private Catalog catalog(LocalCatalogMode mode, Map<String, String> extra) {
+    Map<String, String> properties = Maps.newHashMap(mode.properties(warehouse, extra));
     properties.put(CatalogProperties.CATALOG_IMPL, FileIOCatalog.class.getName());
     properties.put(CatalogProperties.FILE_IO_IMPL, NamedInMemoryAtomicFileIO.class.getName());
     properties.put(NamedInMemoryAtomicFileIO.STORE, store);
@@ -114,6 +135,16 @@ class TestMetadataTasksAsJson {
         .withFileSizeInBytes(10)
         .withRecordCount(1)
         .withPartitionPath("category=" + category)
+        .build();
+  }
+
+  private static org.apache.iceberg.DeleteFile positionDeletes() {
+    return FileMetadata.deleteFileBuilder(SPEC)
+        .ofPositionDeletes()
+        .withPath("mem:///data/p0-deletes-" + UUID.randomUUID() + ".parquet")
+        .withFileSizeInBytes(10)
+        .withRecordCount(1)
+        .withPartitionPath("category=p0")
         .build();
   }
 
@@ -167,29 +198,109 @@ class TestMetadataTasksAsJson {
       for (int i = 0; i < 4; i++) {
         table.newAppend().appendFile(dataFile("p" + (i % 2))).commit();
       }
-      table
-          .newRowDelta()
-          .addDeletes(
-              FileMetadata.deleteFileBuilder(SPEC)
-                  .ofPositionDeletes()
-                  .withPath("mem:///data/p0-deletes-" + UUID.randomUUID() + ".parquet")
-                  .withFileSizeInBytes(10)
-                  .withRecordCount(1)
-                  .withPartitionPath("category=p0")
-                  .build())
-          .commit();
-      for (MetadataTableType type : READ) {
-        Table metadataTable = MetadataTableUtils.createMetadataTableInstance(table, type);
-        int tasks = 0;
-        try (CloseableIterable<FileScanTask> planned = metadataTable.newScan().planFiles()) {
-          for (FileScanTask task : planned) {
-            FileScanTask shipped = ScanTaskParser.fromJson(ScanTaskParser.toJson(task), true);
-            assertThat(rows(shipped)).as("%s's task %d, shipped as JSON", type, tasks)
-                .containsExactlyElementsOf(rows(task));
-            tasks += 1;
+      table.newRowDelta().addDeletes(positionDeletes()).commit();
+      if (!mode.inlineML) {
+        assertThat(table.io().properties())
+            .as("a table that holds no manifest's content names no catalog")
+            .doesNotContainKey(CatalogReach.TABLE);
+      }
+      readsEachTaskShippedAsJson(table);
+    } finally {
+      ((AutoCloseable) catalog).close();
+    }
+  }
+
+  /** Each task of each metadata table of {@code table}, shipped as JSON, reads its rows. */
+  private static void readsEachTaskShippedAsJson(Table table) throws Exception {
+    readsEachTaskShippedAsJson(table, () -> {});
+  }
+
+  /**
+   * Each task of each metadata table of {@code table}, shipped as JSON, then {@code meanwhile}
+   * run, reads the rows the task read before it; and shipped on again from where it was shipped,
+   * as Flink's checkpoints ship its splits.
+   */
+  private static void readsEachTaskShippedAsJson(Table table, Runnable meanwhile)
+      throws Exception {
+    List<String> shipped = new ArrayList<>();
+    List<List<String>> read = new ArrayList<>();
+    List<String> named = new ArrayList<>();
+    for (MetadataTableType type : READ) {
+      Table metadataTable = MetadataTableUtils.createMetadataTableInstance(table, type);
+      int tasks = 0;
+      try (CloseableIterable<FileScanTask> planned = metadataTable.newScan().planFiles()) {
+        for (FileScanTask task : planned) {
+          shipped.add(ScanTaskParser.toJson(task));
+          read.add(rows(task));
+          named.add(type + "'s task " + tasks);
+          tasks += 1;
+        }
+      }
+      assertThat(tasks).as("tasks of %s", type).isPositive();
+    }
+    meanwhile.run();
+    for (int i = 0; i < shipped.size(); i++) {
+      FileScanTask arrived = ScanTaskParser.fromJson(shipped.get(i), true);
+      assertThat(rows(arrived))
+          .as("%s, shipped as JSON", named.get(i))
+          .containsExactlyElementsOf(read.get(i));
+      assertThat(rows(ScanTaskParser.fromJson(ScanTaskParser.toJson(arrived), true)))
+          .as("%s, shipped as JSON twice", named.get(i))
+          .containsExactlyElementsOf(read.get(i));
+    }
+  }
+
+  /**
+   * A table whose manifests' content the catalog holds (docs/INLINE_MANIFESTS.md), in the table's
+   * pool or, with snapshot paging, in sealed pages: no file has it, and a task shipped as JSON,
+   * whose FileIO is built again from its properties alone, reads those manifests through the
+   * catalog the properties name ({@link CatalogReach}), as the table reads them, and those the
+   * budget exported (MD4) from their files; and again once the table has moved on, past the
+   * version of it the JVM loaded through that catalog, and been renamed since its tasks were
+   * planned: the catalog finds the table by its id.
+   */
+  @ParameterizedTest
+  @MethodSource("inlineListModes")
+  void aTaskShippedAsJsonReadsTheManifestsTheCatalogHolds(
+      LocalCatalogMode mode, boolean paging, boolean budget) throws Exception {
+    Map<String, String> extra = Maps.newHashMap();
+    extra.put(LogCatalog.INLINE_MANIFEST_CONTENT, "true");
+    if (paging) {
+      extra.put(LogCatalogProperties.SNAPSHOT_BLOCK, "2");
+      extra.put(LogCatalogProperties.SNAPSHOT_WINDOW, "1");
+    }
+    if (budget) {
+      // a manifest here holds one file, about 100 B: the budget holds a few
+      extra.put(LogCatalog.INLINE_MANIFEST_CONTENT_TABLE_BYTES, "512");
+    }
+    Catalog catalog = catalog(mode, extra);
+    try {
+      ((SupportsNamespaces) catalog).createNamespace(NS);
+      Table table = catalog.createTable(TABLE, SCHEMA, SPEC);
+      for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 6; i++) {
+          table.newAppend().appendFile(dataFile("p" + (i % 2))).commit();
+        }
+        table.newRowDelta().addDeletes(positionDeletes()).commit();
+        FileIO files = ((InlineMetadataFileIO) table.io()).delegate();
+        java.util.Set<String> held = new java.util.HashSet<>();
+        java.util.Set<String> written = new java.util.HashSet<>();
+        for (org.apache.iceberg.Snapshot snapshot : table.snapshots()) {
+          for (ManifestFile manifest : snapshot.allManifests(table.io())) {
+            (files.newInputFile(manifest.path()).exists() ? written : held).add(manifest.path());
           }
         }
-        assertThat(tasks).as("tasks of %s", type).isPositive();
+        assertThat(held).as("manifests that no file has, in round %d", round).isNotEmpty();
+        if (budget) {
+          assertThat(written).as("manifests exported to their files, in round %d", round)
+              .isNotEmpty();
+        }
+        assertThat(table.io().properties())
+            .as("the table's FileIO names its catalog")
+            .containsKey(CatalogReach.TABLE);
+        // the second round's tasks are read after a rename
+        readsEachTaskShippedAsJson(table, round == 0 ? () -> {} : () ->
+            catalog.renameTable(TABLE, TableIdentifier.of(NS, "renamed")));
       }
     } finally {
       ((AutoCloseable) catalog).close();

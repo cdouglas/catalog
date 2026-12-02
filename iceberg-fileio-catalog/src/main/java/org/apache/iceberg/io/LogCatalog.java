@@ -193,6 +193,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   // every catalog shares
   private java.util.concurrent.Executor cleanupExecutor = null;
   private CommitCleanup cleanup;
+  // How a copy of a table's FileIO built again by name opens this catalog: null until made
+  private volatile java.util.Optional<CatalogReach> reach = null;
   // What the catalog's own parallel work runs on (executeWith): null for Iceberg's worker pool
   private volatile java.util.concurrent.ExecutorService workers = null;
 
@@ -767,6 +769,46 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   }
 
   /**
+   * How a copy of a table's FileIO built again by name opens this catalog ({@link CatalogReach}),
+   * or null if it cannot ({@link #byNameProperties}); made once the catalog is initialized.
+   */
+  private CatalogReach reach() {
+    java.util.Optional<CatalogReach> made = reach;
+    if (made == null) {
+      Map<String, String> byName = byNameProperties();
+      made = byName == null
+          ? java.util.Optional.empty()
+          : java.util.Optional.of(
+              new CatalogReach(getClass().getName(), name(), catalogObjectLocation(), byName));
+      reach = made;
+    }
+    return made.orElse(null);
+  }
+
+  /**
+   * The properties that load this catalog by name ({@code catalog-impl} its class, which has a
+   * public no-arg constructor), or null if none do: a catalog over a log it was given.
+   */
+  protected Map<String, String> byNameProperties() {
+    return null;
+  }
+
+  /**
+   * The FileIO of table {@code tblId} as a fresh read of the catalog has it, with the table's
+   * version there; null if there is no such table: what a copy of the table's FileIO built again
+   * by name reads the manifests the catalog holds the content of through ({@link CatalogReach}).
+   */
+  CatalogReach.Loaded loadTableIO(int tblId) {
+    Replica<CatalogState> read = log.read();
+    TableIdentifier identifier = read.state().tableIdentifier(tblId);
+    if (identifier == null) {
+      return null;
+    }
+    return new CatalogReach.Loaded(
+        read.state().tableVersion(tblId), newTableOps(identifier, read).tableIO);
+  }
+
+  /**
    * Operations on {@code tableIdentifier}: as {@code read} holds it, without refresh, or, if null,
    * as the next refresh finds it.
    */
@@ -782,6 +824,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     ops.snapshotIds = snapshotIds;
     ops.workers = workers;
     ops.tableIO.readsDropsFrom(droppedTables);
+    ops.tableIO.reaches(reach());
     ops.pinsExpiries = !LogCatalogProperties.expiryMerge(catalogProperties);
     ops.createCondition = createCondition;
     return ops;

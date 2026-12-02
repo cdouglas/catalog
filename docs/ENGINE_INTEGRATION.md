@@ -183,11 +183,15 @@ loads by name.
 The fix is the catalog's. The wrapper loads by name as Iceberg's `ResolvingFileIO` does: a public
 no-arg constructor, its properties naming the catalog's FileIO
 (`fileio.catalog.table-io.delegate-impl`), and an `initialize` that loads that FileIO with the
-rest of them (and the Hadoop configuration it was given). Such a copy is the catalog's FileIO
-alone: those tasks read manifests, never an inline location, which it reads as no file. Tests:
+rest of them (and the Hadoop configuration it was given). Such a copy is the catalog's FileIO:
+those tasks read manifests, never an inline location, which it reads as no file. A table whose
+manifests' content the catalog holds (docs/INLINE_MANIFESTS.md) has manifests no file has; its
+FileIO's properties then also name the catalog and the table, and the copy reads those manifests
+through the catalog, which each worker JVM opens once (MD1, `CatalogReach`). Tests:
 `TestMetadataTasksAsJson` (each task of each metadata table, in every mode, shipped through
-`ScanTaskParser` reads its rows), and stage 4's `WritesIT`, which reads the metadata tables
-through Flink SQL.
+`ScanTaskParser` reads its rows; and with manifests' content held, pooled and in sealed pages,
+some exported to files, after the table has moved on and been renamed), and stage 4's
+`WritesIT`, which reads the metadata tables through Flink SQL.
 
 **E9. Flink's orphan-file job logged a warning for each inline manifest list** (fixed in the fork:
 ICEBERG_ISSUES.md C37). Flink's `DeleteOrphanFiles` lists the files a table reaches

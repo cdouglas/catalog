@@ -220,6 +220,11 @@ final class PagedManifests implements Serializable {
     return pages.isEmpty();
   }
 
+  /** Whether a page it indexes holds the content of a manifest. */
+  boolean holdsContent() {
+    return !pageOf.isEmpty();
+  }
+
   /** The names of the pages it indexes. */
   java.util.Set<String> pageNames() {
     return Collections.unmodifiableSet(pages.keySet());

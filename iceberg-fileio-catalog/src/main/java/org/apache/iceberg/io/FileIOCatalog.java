@@ -125,6 +125,32 @@ public class FileIOCatalog extends LogCatalog {
         fileIO);
   }
 
+  /**
+   * Its properties, with its warehouse, and its FileIO's class and properties: what it loads by
+   * name with. Null if its object is not at {@code <warehouse>/catalog}, which no property names,
+   * or its FileIO does not expose its properties, without which it cannot be loaded again.
+   */
+  @Override
+  protected Map<String, String> byNameProperties() {
+    String suffix = "/catalog";
+    if (catalogLocation == null || fileIO == null || !catalogLocation.endsWith(suffix)) {
+      return null;
+    }
+    Map<String, String> ioProperties;
+    try {
+      ioProperties = fileIO.properties();
+    } catch (UnsupportedOperationException e) {
+      return null;
+    }
+    Map<String, String> byName = Maps.newHashMap(ioProperties);
+    byName.putAll(properties());
+    byName.put(
+        CatalogProperties.WAREHOUSE_LOCATION,
+        catalogLocation.substring(0, catalogLocation.length() - suffix.length()));
+    byName.put(CatalogProperties.FILE_IO_IMPL, fileIO.getClass().getName());
+    return byName;
+  }
+
   /** The catalog object's location: {@code <warehouse>/catalog}, unless it was given another. */
   @Override
   protected String catalogObjectLocation() {
