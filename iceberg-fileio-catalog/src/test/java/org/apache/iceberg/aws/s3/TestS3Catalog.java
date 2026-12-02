@@ -195,6 +195,28 @@ public class TestS3Catalog extends CatalogTests<FileIOCatalog> {
     return true;
   }
 
+  /**
+   * The page sweep on this store, from one listing of the catalog's page store ({@link
+   * InlineCompatAssertions#runPageSweep}): in an inline mode that compacts within the test's
+   * commits, so that sealed snapshots have pages.
+   */
+  @Test
+  public void testPageSweep() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        inlineTM() && maxAppendCount() < 8, "pages within a few commits");
+    FileIOCatalog paged =
+        initCatalog(
+            "paged",
+            Map.of("fileio.catalog.snapshot.block", "1", "fileio.catalog.snapshot.window", "1"));
+    try {
+      InlineCompatAssertions.runPageSweep(
+          paged, TABLE, SCHEMA, SPEC, java.util.List.of(FILE_A, FILE_B, FILE_C),
+          requiresNamespaceCreate());
+    } finally {
+      paged.close();
+    }
+  }
+
   @Override
   protected FileIOCatalog catalog() {
     return catalog;

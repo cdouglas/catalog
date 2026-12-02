@@ -237,6 +237,27 @@ public class GCSCatalogTest extends CatalogTests<FileIOCatalog> {
     return true;
   }
 
+  /**
+   * The page sweep on this store, from one listing of the catalog's page store ({@link
+   * InlineCompatAssertions#runPageSweep}), in an inline mode.
+   */
+  @Test
+  public void testPageSweep() throws Exception {
+    // GCS takes no appends: every commit replaces the catalog, so sealed snapshots have pages
+    org.junit.jupiter.api.Assumptions.assumeTrue(inlineTM(), "inline snapshots to page");
+    FileIOCatalog paged =
+        initCatalog(
+            "paged",
+            Map.of("fileio.catalog.snapshot.block", "1", "fileio.catalog.snapshot.window", "1"));
+    try {
+      InlineCompatAssertions.runPageSweep(
+          paged, TABLE, SCHEMA, SPEC, java.util.List.of(FILE_A, FILE_B, FILE_C),
+          requiresNamespaceCreate());
+    } finally {
+      paged.close();
+    }
+  }
+
   @Override
   protected FileIOCatalog catalog() {
     return catalog;

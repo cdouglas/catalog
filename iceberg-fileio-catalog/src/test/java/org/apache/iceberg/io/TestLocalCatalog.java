@@ -126,6 +126,30 @@ public class TestLocalCatalog {
           catalog(), TBL, SCHEMA, requiresNamespaceCreate());
     }
 
+    /**
+     * The page sweep, from one listing of the log's page store ({@link
+     * InlineCompatAssertions#runPageSweep}): in an inline mode that compacts within the test's
+     * commits, so that sealed snapshots have pages.
+     */
+    @Test
+    public void testPageSweep() throws Exception {
+      Assumptions.assumeTrue(
+          mode().inlineTM && mode().maxAppendCount < 8, "pages within a few commits");
+      LogCatalog paged =
+          initCatalog(
+              "paged",
+              Map.of(
+                  LogCatalogProperties.SNAPSHOT_BLOCK, "1",
+                  LogCatalogProperties.SNAPSHOT_WINDOW, "1"));
+      try {
+        InlineCompatAssertions.runPageSweep(
+            paged, TABLE, SCHEMA, SPEC, java.util.List.of(FILE_A, FILE_B, FILE_C),
+            requiresNamespaceCreate());
+      } finally {
+        paged.close();
+      }
+    }
+
     // Inline tables have no metadata.json files to track; use the inline-aware variant.
     @Override
     @Test

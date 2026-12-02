@@ -219,4 +219,59 @@ public final class InlineCompatAssertions {
       }
     }
   }
+
+  /**
+   * The page sweep ({@link LogCatalog#deleteOrphanPages}) from one listing of the log's page
+   * store. {@code paged} pages old snapshots at block 1, window 1 and compacts within a few commits,
+   * so an inline table's commits seal its old snapshots into pages. A copy of one of them under a
+   * block the table never sealed is garbage: the sweep deletes exactly it, and the table still reads
+   * every snapshot from the pages it keeps. On a store whose listing names its objects otherwise
+   * than the page store put them (ADLSFileIO's on Iceberg 1.12.0, container-relative until upstream
+   * #18400), the sweep found nothing to delete.
+   */
+  public static void runPageSweep(
+      LogCatalog paged,
+      TableIdentifier tableId,
+      Schema schema,
+      org.apache.iceberg.PartitionSpec spec,
+      java.util.List<org.apache.iceberg.DataFile> files,
+      boolean createNamespace) {
+    if (createNamespace) {
+      paged.createNamespace(tableId.namespace());
+    }
+    Table table = paged.buildTable(tableId, schema).withPartitionSpec(spec).create();
+    int commits = 8;
+    for (int i = 0; i < commits; i++) {
+      table.newFastAppend().appendFile(files.get(i % files.size())).commit();
+    }
+    org.intentlog.PageStore pages = paged.log().pages();
+    java.util.List<String> sealed = new java.util.ArrayList<>();
+    for (String name : pages.list()) {
+      if (SnapshotPages.parseName(name) != null) {
+        sealed.add(name);
+      }
+    }
+    assertThat(sealed).as("the pages of the sealed snapshots, as the page store lists them")
+        .isNotEmpty();
+
+    String page = sealed.get(0);
+    String[] parts = page.split("\\.", -1);
+    long block = SnapshotPages.parseName(page)[2];
+    String orphan = String.join(".", parts[0], parts[1], parts[2], String.valueOf(block + 1000),
+        parts[4]);
+    pages.put(orphan, pages.get(page).orElseThrow());
+    assertThat(pages.list()).as("the orphan, listed").contains(orphan);
+
+    assertThat(paged.deleteOrphanPages()).as("what the sweep deleted").containsExactly(orphan);
+    assertThat(pages.list()).as("the pages after the sweep")
+        .doesNotContain(orphan)
+        .containsAll(sealed);
+    Table loaded = paged.loadTable(tableId);
+    assertThat(loaded.snapshots()).hasSize(commits);
+    for (org.apache.iceberg.Snapshot snapshot : loaded.snapshots()) {
+      assertThat(snapshot.allManifests(loaded.io())).as("snapshot %s's manifests", snapshot)
+          .isNotEmpty();
+    }
+    assertThat(paged.dropTable(tableId, true)).isTrue();
+  }
 }
