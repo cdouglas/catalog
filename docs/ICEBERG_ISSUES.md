@@ -14,17 +14,17 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C38 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C39 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no
 longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
 `InMemoryCatalog` (on `JdbcCatalog` over SQLite for C28, C33 and C34) that
 asserts the bug is absent, with the message
-"Iceberg issue C*n* is back". C37, in Iceberg's Flink module, has its
-canary in the Flink integration tests (`MaintenanceIT`), with the same
-message. C38's canary is in `TestIcebergCoreIssues`. Every canary passes
-against the fork. A
+"Iceberg issue C*n* is back". C37 and C39, in Iceberg's Flink module, have
+their canaries in the Flink integration tests (`MaintenanceIT`, and
+`DynamicSinkIT` for C39), with the same message. C38's canary is in
+`TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -106,7 +106,11 @@ task rebuilt from JSON leaving its FileIO open), which the same tests found
 on a cluster of processes over an S3 store on 2026-12-02, is in core's task
 parsers, unchanged on main at `e70a2efcd0`; upstream has no report of it,
 and the fork fixed it the same day: a rebuilt task closes the FileIO loaded
-for it. The
+for it. C39 (Flink's operators leaving the catalogs they load open), from
+the same run, is in the Flink module's operators; two unmerged PRs closed
+the dynamic sink's, upstream closed the Sink V2 aggregator's after 1.12.0
+(#18496, which the fork backports), and the fork closes the rest but the
+dynamic sink's serializer cache's, which upstream keeps open by design. The
 Fork column is `atomicio`, which sits on
 `core-perf`, on `core-fixes`.
 
@@ -150,6 +154,7 @@ Fork column is `atomicio`, which sits on
 | C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers | fixed, `core-fixes` 1c38c22 | yes | yes | not reported (2026-11-20); open PR [#18074](https://github.com/apache/iceberg/pull/18074) keys a related cache by location, not this one |
 | C37. Flink's orphan-file job warns of each snapshot without a manifest list | fixed, `core-fixes` 31a0a67 | yes | yes | not reported (2026-12-02); #15568, #16324 and #17523 change `ListMetadataFiles` for other reasons |
 | C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open | fixed, `core-fixes` 867bb74 | yes | yes | not reported (2026-12-02); reports of other unclosed `S3FileIO`s: #7841, #10144, #10145, #11364, #12539 (fixed by #12540), #15898 |
+| C39. Flink's operators leave the catalogs they load open | fixed, `core-fixes` e6411ed | yes | yes | not reported as an issue (2026-12-02); PRs #15275 and #16044 (unmerged) closed the dynamic sink's; #18496 (merged after 1.12.0, backported) the Sink V2 aggregator's; #17437 keeps the serializer cache's open by design |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1162,6 +1167,42 @@ holds a client, and its finalizer warns with the stack that made it.
   three rebuilt files-table tasks, read and closed, must not leave a
   FileIO open each. It fails on 1.12.0 with three open.
 
+### C39. Flink's operators leave the catalogs they load open
+
+Details: [iceberg-issues/C39.md](iceberg-issues/C39.md).
+
+Flink ships a catalog loader to each task, and an operator that needs the
+catalog loads its own when it opens. Many of Iceberg's never close it: the
+dynamic sink's five operators, table maintenance's monitor source,
+`ListMetadataFiles` and `DataFileRewriteCommitter`, and, on the client as
+the job is built, `TriggerManager`, `DeleteOrphanFiles`' builder and
+`FlinkInputFormat`. Each catalog holds its FileIO's clients (or a JDBC
+connection pool) until the garbage collector finds it, and a task that
+restarts loads another.
+
+- **Cause:** no `close`, or one that leaves the catalog; the monitor
+  source's iterator opened the source's loader again for each copy made,
+  replacing its catalog unclosed.
+- **Found by:** fileio-catalog's Flink integration tests on a cluster of
+  processes over an S3 store (2026-12-02): 66 finalizer warnings of
+  catalogs' `S3FileIO`s through these operators (and 12 through the
+  serializer cache), beside C38's 206.
+- **Fork:** fixed, `core-fixes` e6411ed: each operator closes the catalog
+  or table loader it loaded; the monitor source's iterator opens a clone
+  of the loader when first read and the reader closes it; the client-side
+  code loads through a clone it closes, or opens a loader only if it is
+  closed. `8d0339e491`, a cherry-pick of #18496 (below), closes the Sink
+  V2 aggregator's. The dynamic sink's serializer cache keeps its catalog
+  open, as upstream chose (#17437); `CachingTableSupplier`, the sinks'
+  opt-in table refresh, still leaves one per writer.
+- **In fileio-catalog:** nothing to work around. A FileIOCatalog closes
+  the FileIO it loaded when it closes.
+- **Canary:** `DynamicSinkIT` and every `MaintenanceIT` scenario
+  (iceberg-fileio-flink-it): once the job ends, every catalog it loaded is
+  closed, but the serializer cache's (`CountedAtomicFileIO`, which counts
+  the stores the job's FileIOCatalogs loaded and have not closed). On the
+  MiniCluster only.
+
 ## Backports
 
 Upstream fixes merged after 1.12.0 that the fork takes on `core-fixes`,
@@ -1193,6 +1234,14 @@ it.
   Test: `DynamicSinkIT` (iceberg-fileio-flink-it), whose two generators
   create each table at once; it failed in the reference `JdbcCatalog`'s
   job.
+
+- **Flink's Sink V2 aggregator leaves its table loader open**
+  (apache/iceberg #18496, upstream `16bbd8c885`, on `core-fixes` as
+  `8d0339e491` since 2026-12-02; Flink 2.3, the only Flink the fork
+  builds). On 1.12.0, `IcebergWriteAggregator` opens a catalog-backed
+  table loader and never closes it, one of the leaks C39 records; the
+  fork takes upstream's commit for it and fixes the rest in C39's. Test:
+  upstream's, in `TestIcebergCommitter`.
 
 ## Accepted Iceberg Behavior
 

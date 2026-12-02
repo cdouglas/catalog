@@ -45,7 +45,10 @@ sequence numbers; on `main`, which lacks C2, its change is the cache's
 check itself. C37, added 2026-12-02, is in Iceberg's Flink module (2.3, the
 only one the fork builds); it applies on `main` at `e70a2efcd0` on its
 own. C38, added the same day, was written on 1.12.0 (`core-fixes`); the
-parsers and tasks it changes are unchanged on `main` at `e70a2efcd0`.
+parsers and tasks it changes are unchanged on `main` at `e70a2efcd0`. C39,
+added the same day, is in the Flink module (2.3) on 1.12.0 with #18496
+cherry-picked before it; its document proposes splitting it into several
+PRs.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -87,3 +90,4 @@ parsers and tasks it changes are unchanged on `main` at `e70a2efcd0`.
 | [C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers](C36.md) | [`1c38c22`](https://github.com/cdouglas/iceberg/commit/1c38c22dc6) | file alone, with its two tests: a v2 table's equality delete applies to rows a retried transaction added after it |
 | [C37. Flink's orphan-file job warns of each snapshot without a manifest list](C37.md) | [`31a0a67`](https://github.com/cdouglas/iceberg/commit/31a0a67c61) | ready: a PR with the test, on the newest Flink module |
 | [C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open](C38.md) | [`867bb74`](https://github.com/cdouglas/iceberg/commit/867bb7422f) | settle ownership or a shared cache with upstream (C38.md "Fix"), then a PR with its core test |
+| [C39. Flink's operators leave the catalogs they load open](C39.md) | [`e6411ed`](https://github.com/cdouglas/iceberg/commit/e6411edb5f) | split by operator family, one form of close for all (C39.md "Before a PR"); port to 1.20, 2.1 and 2.2 |

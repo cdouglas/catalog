@@ -48,6 +48,8 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.flink.TableLoader;
 import org.apache.iceberg.flink.maintenance.api.ConvertEqualityDeletes;
 import org.apache.iceberg.flink.maintenance.api.DeleteOrphanFiles;
 import org.apache.iceberg.flink.maintenance.api.ExpireSnapshots;
@@ -89,12 +91,16 @@ class MaintenanceIT {
       IntConsumer commit,
       Supplier<String> pending)
       throws Exception {
+    String catalogs = kind.job();
     StreamExecutionEnvironment env =
         StreamExecutionEnvironment.getExecutionEnvironment(Flinks.configuration());
     // as a maintenance job runs: its delete stage deletes at each checkpoint's barrier
     env.enableCheckpointing(200);
     TableMaintenance.Builder maintenance =
-        TableMaintenance.forTable(env, kind.tableLoader(database, name))
+        TableMaintenance.forTable(
+                env,
+                TableLoader.fromCatalog(
+                    kind.jobLoader(catalogs), TableIdentifier.of(database, name)))
             .uidSuffix(kind.catalog + "-" + name)
             .rateLimit(Duration.ofMillis(200))
             .lockCheckDelay(Duration.ofMillis(200));
@@ -128,6 +134,7 @@ class MaintenanceIT {
         job.cancel().get();
       }
     }
+    CountedAtomicFileIO.assertJobClosedItsCatalogs(kind, catalogs);
   }
 
   /** Every data and delete file the table's snapshots reach, and its manifests. */

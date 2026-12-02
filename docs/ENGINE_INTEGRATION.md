@@ -385,8 +385,12 @@ replace) through `S3FileIO`; the reference keeps its files on local disk, which 
 the host reads. Each process logs to a file of its own in `target/flink-it/cluster/`, which
 `Warnings` reads too, so E9's canary holds on the cluster's TaskManagers; a process halts once the
 test JVM that started it is gone. Every scenario passes on it, in about four minutes. It found E10
-on its first run, and its TaskManagers' logs Iceberg issue C38 (a metadata-table split leaves
-the FileIO it loads open; ICEBERG_ISSUES.md), which a MiniCluster on in-memory stores cannot show.
+on its first run, and its TaskManagers' logs Iceberg issues C38 (a metadata-table split leaves
+the FileIO it loads open) and C39 (operators leave the catalogs they load open; ICEBERG_ISSUES.md),
+which a MiniCluster on in-memory stores cannot show: their finalizers warned of the unclosed
+`S3FileIO`s, 284 in one run. The fork fixes both; the same run then warns only of the 11 that the
+dynamic sink's serializer cache keeps open, as upstream chose. C39's canary counts a job's catalogs
+on the MiniCluster instead (`CountedAtomicFileIO`, in `DynamicSinkIT` and `MaintenanceIT`).
 
 Next: the process run in every `mvn verify` beside the MiniCluster's; Flink as an application on
 real cloud; Spark's `local-cluster` in the build, as this runs Flink; then the Kafka Connect sink.

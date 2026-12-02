@@ -112,16 +112,18 @@ class DynamicSinkIT {
   }
 
   private static void run(Kind kind) throws Exception {
+    String job = kind.job();
     StreamExecutionEnvironment env =
         StreamExecutionEnvironment.getExecutionEnvironment(Flinks.configuration());
     env.enableCheckpointing(200);
     env.setParallelism(2);
     DynamicIcebergSink.forInput(env.fromSequence(0, ROWS - 1))
         .generator(new Route())
-        .catalogLoader(kind.loader())
+        .catalogLoader(kind.jobLoader(job))
         .writeParallelism(2)
         .immediateTableUpdate(true)
         .append();
     env.execute("routed into " + kind.catalog + ".routed");
+    CountedAtomicFileIO.assertJobClosedItsCatalogs(kind, job);
   }
 }

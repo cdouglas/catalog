@@ -156,6 +156,32 @@ final class Flinks {
     TableLoader tableLoader(String database, String table) {
       return TableLoader.fromCatalog(loader(), TableIdentifier.of(database, table));
     }
+
+    /**
+     * What Flink ships to every task of one job that opens this catalog, for a job whose catalogs
+     * a test counts ({@link CountedAtomicFileIO#assertJobClosedItsCatalogs}): on the MiniCluster, a
+     * FileIOCatalog's loader whose catalogs keep their files in a {@link CountedAtomicFileIO} of
+     * the job; otherwise, {@link #loader()}.
+     */
+    CatalogLoader jobLoader(String job) {
+      if (!isFileIOCatalog() || PROCESSES) {
+        return loader();
+      }
+      Map<String, String> properties = new HashMap<>(properties());
+      properties.remove("type");
+      properties.put("io-impl", CountedAtomicFileIO.class.getName());
+      properties.put(CountedAtomicFileIO.JOB, job);
+      return CatalogLoader.custom(
+          catalog,
+          properties,
+          new org.apache.hadoop.conf.Configuration(),
+          properties.get("catalog-impl"));
+    }
+
+    /** A name of its own for a job on this catalog, for {@link #jobLoader}. */
+    String job() {
+      return catalog + "-job-" + UUID.randomUUID();
+    }
   }
 
   static final List<Kind> FILEIO = List.of(Kind.POINTER, Kind.INLINE, Kind.INLINE_LISTS);
