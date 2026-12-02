@@ -1,9 +1,9 @@
 # Calibration of inline manifests (docs/INLINE_MANIFESTS.md; anchors as of branch inline-manifests,
 # 2026-12-01, with its counts): each mutant breaks MI2 (every manifest a retained snapshot names
-# resolves) or MI3 (a regenerated manifest is its writer's file), and must fail an oracle. Run it with
-# MANIFEST_CONTENT=true, so the differential property's inline catalogs hold content too (the fault
-# and race fuzzers draw it per writer), and at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1, so sealed pages
-# carry content (mfpaged needs them).
+# resolves) or MI3 (a regenerated manifest is its writer's file), and must fail an oracle. It runs
+# with MANIFEST_CONTENT=true, so the differential property's inline catalogs hold content too (the
+# fault and race fuzzers draw it per writer), and at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1, so sealed
+# pages carry content (mfpaged needs them), unless its launch sets them.
 #   mfbuffers    a load forgets every manifest a producer wrote, also those of commits that have
 #                not landed: Iceberg's retry after a conflict names one nothing holds (MD5)
 #   mfflushlate  a record past the update size takes a manifest's content out without writing its
@@ -45,6 +45,8 @@
 #                pooled: its cleanup leaves the files only the manifests it dropped reach (MD1)
 #   mfschemagone a merge pools a manifest whose content's schema the table removed since its writer
 #                read it: no read regenerates it, and it has no file (MI2)
+[ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
+MANIFEST_CONTENT=${MANIFEST_CONTENT:-true}
 MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
