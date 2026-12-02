@@ -642,6 +642,50 @@ class TestInlineManifestContent {
     assertThat(reader.inlineSnapshots().holdsPagesOf(tblId)).isFalse();
   }
 
+  /**
+   * A manifest whose content two sealed pages hold (an older snapshot's, and a later one's whose
+   * list names it too) reads from the later page once another writer's expiry removes the older
+   * one, in a catalog that read both: round p38-im-r0's faultB2, where a retained snapshot's
+   * manifest had neither a file nor content.
+   */
+  @Test
+  void aManifestTwoPagesHoldReadsFromTheOtherOnceAnExpiryRemovesOne() throws IOException {
+    LogCatalog catalog = catalog(PAGED);
+    // a merge at three manifests: the first is in the first two snapshots' lists, and no later one
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "3"));
+    for (int i = 0; i < 5; i++) {
+      table.newAppend().appendFile(stored(file(i))).commit();
+    }
+    try {
+      catalog.log().compact(); // puts the pages
+    } catch (UnsupportedOperationException e) {
+      // a log that replaces itself compacted at each commit
+    }
+    List<Snapshot> history = new ArrayList<>();
+    table.snapshots().forEach(history::add);
+    String first = history.get(0).allManifests(table.io()).get(0).path();
+    assertThat(history.get(1).allManifests(table.io())).extracting(ManifestFile::path)
+        .contains(first);
+    CatalogState state = catalog.log().read().state();
+    int tblId = state.tableId(id);
+    assertThat(state.sealedBlocks(tblId)).as("the first three snapshots' pages").hasSize(3);
+    assertThat(state.manifestPool(tblId)).doesNotContainKey(first);
+    assertThat(manifestFiles()).isEmpty();
+    LogCatalog reader = catalog(Map.of());
+    assertThat(added(reader.loadTable(id))).as("every page read").hasSize(5);
+
+    table.expireSnapshots().expireSnapshotId(history.get(0).snapshotId())
+        .cleanExpiredFiles(false).commit();
+
+    Table read = reader.loadTable(id);
+    Snapshot second = read.snapshot(history.get(1).snapshotId());
+    assertThat(second.allManifests(read.io())).extracting(ManifestFile::path).contains(first);
+    for (ManifestFile manifest : second.allManifests(read.io())) {
+      assertThat(read.io().newInputFile(manifest).exists()).as(manifest.path()).isTrue();
+    }
+    assertThat(added(read)).hasSize(5);
+  }
+
   /** The manifests' content a Java serialization of {@code value} writes, as objects. */
   private static int contentShipped(Object value) throws IOException {
     int[] content = {0};

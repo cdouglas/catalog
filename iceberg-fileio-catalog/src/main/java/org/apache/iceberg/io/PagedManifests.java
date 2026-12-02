@@ -21,18 +21,23 @@ package org.apache.iceberg.io;
 import java.io.IOException;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.exceptions.NotFoundException;
 
 /**
  * Where the content of a paged table's sealed manifests is (docs/INLINE_MANIFESTS.md MD6): for
- * each manifest with content that the table's pages read so far hold, the page that holds it, and
- * where each such page is. Iceberg holds copies of a page's entries, without their content, so the
+ * each manifest with content that the table's pages read so far hold, a page that holds it (a
+ * manifest is in the page of each sealed snapshot whose list names it), and where each such page
+ * is. Iceberg holds copies of a page's entries, without their content, so the
  * table's FileIO finds a sealed manifest's content by its path here, in the page: one its catalog
  * keeps (within its budget for decoded forms), else read again. It holds no content itself.
  *
@@ -100,8 +105,11 @@ final class PagedManifests implements Serializable {
   }
 
   private final int tableId;
-  // path -> the name of a page that holds its manifest's content
+  // path -> the name of a page that holds its manifest's content, one of those it indexes that do
   private final ConcurrentHashMap<String, String> pageOf = new ConcurrentHashMap<>();
+  // page name -> the paths of the manifests with content it holds: where a path whose page goes
+  // finds another that holds it too (plain lists: Kryo rebuilds no immutable one)
+  private final ConcurrentHashMap<String, ArrayList<String>> pathsOf = new ConcurrentHashMap<>();
   // page name -> where it is
   private final ConcurrentHashMap<String, PageAt> pages = new ConcurrentHashMap<>();
   // The version of the table whose pages these are
@@ -126,16 +134,22 @@ final class PagedManifests implements Serializable {
    * Indexes the manifests with content that {@code page}, named {@code name} and at {@code at},
    * holds, unless it has already.
    */
-  void add(String name, SnapshotPages.Page page, PageAt at) {
-    if (pages.putIfAbsent(name, at) != null) {
+  synchronized void add(String name, SnapshotPages.Page page, PageAt at) {
+    if (pages.containsKey(name)) {
       return;
     }
+    Set<String> held = new LinkedHashSet<>();
     for (List<ManifestFile> list : page.lists.values()) {
       for (ManifestFile manifest : list) {
         if (InlineManifests.contentOf(manifest) != null) {
-          pageOf.putIfAbsent(manifest.path(), name);
+          held.add(manifest.path());
         }
       }
+    }
+    pathsOf.put(name, new ArrayList<>(held));
+    pages.put(name, at);
+    for (String path : held) {
+      pageOf.putIfAbsent(path, name);
     }
     if (reader == null) {
       copyPages().put(name, page);
@@ -202,11 +216,53 @@ final class PagedManifests implements Serializable {
       if (newer <= version) {
         return;
       }
-      pages.keySet().retainAll(live.keySet());
+      Set<String> gone = new HashSet<>(pages.keySet());
+      gone.removeAll(live.keySet());
+      forget(gone);
       pages.replaceAll((name, where) -> where.pending && live.get(name).pending == null
           ? at.apply(live.get(name)) : where);
-      pageOf.values().removeIf(name -> !pages.containsKey(name));
       version = newer;
+    }
+  }
+
+  /**
+   * Forgets the pages {@code gone}: a manifest one of them held reads from another page it indexes
+   * that holds it too, if one does. A read meanwhile finds the one page or the other.
+   */
+  private synchronized void forget(Set<String> gone) {
+    if (gone.isEmpty()) {
+      return;
+    }
+    Set<String> orphaned = new HashSet<>();
+    for (String name : gone) {
+      List<String> paths = pathsOf.get(name);
+      if (paths == null) {
+        continue;
+      }
+      for (String path : paths) {
+        if (name.equals(pageOf.get(path))) {
+          orphaned.add(path);
+        }
+      }
+    }
+    for (Map.Entry<String, ArrayList<String>> entry : pathsOf.entrySet()) {
+      if (orphaned.isEmpty()) {
+        break;
+      }
+      if (!gone.contains(entry.getKey())) {
+        for (String path : entry.getValue()) {
+          if (orphaned.remove(path)) {
+            pageOf.put(path, entry.getKey());
+          }
+        }
+      }
+    }
+    for (String path : orphaned) {
+      pageOf.remove(path);
+    }
+    for (String name : gone) {
+      pages.remove(name);
+      pathsOf.remove(name);
     }
   }
 
@@ -231,27 +287,28 @@ final class PagedManifests implements Serializable {
   }
 
   /**
-   * The content of the manifest at {@code path}, from the page that holds it, which a copy reads
-   * through {@code io}; null if no page it indexes holds it, or the page is gone (what a commit
-   * retired: {@link #retiredFile}).
+   * The content of the manifest at {@code path}, from a page that holds it, which a copy reads
+   * through {@code io}; null if no page it indexes holds it, or each that did is gone (what a
+   * commit retired: {@link #retiredFile}).
    */
   InlineMetadataFileIO.Held held(String path, FileIO io) {
-    String name = pageOf.get(path);
-    PageAt at = name != null ? pages.get(name) : null;
-    if (at == null) {
-      return null;
+    while (true) {
+      String name = pageOf.get(path);
+      PageAt at = name != null ? pages.get(name) : null;
+      if (at == null) {
+        return null;
+      }
+      SnapshotPages.Page page;
+      try {
+        page = page(name, at, io);
+      } catch (SnapshotPages.MissingPage | NotFoundException e) {
+        // collected since, as a manifest file deleted since: another page may hold it still
+        forget(Set.of(name));
+        continue;
+      }
+      ManifestFile manifest = page.manifest(path);
+      return manifest != null ? InlineMetadataFileIO.Held.of(manifest) : null;
     }
-    SnapshotPages.Page page;
-    try {
-      page = page(name, at, io);
-    } catch (SnapshotPages.MissingPage | NotFoundException e) {
-      // collected since: as a manifest file deleted since, it has no content
-      pages.remove(name);
-      pageOf.values().removeIf(name::equals);
-      return null;
-    }
-    ManifestFile manifest = page.manifest(path);
-    return manifest != null ? InlineMetadataFileIO.Held.of(manifest) : null;
   }
 
   private SnapshotPages.Page page(String name, PageAt at, FileIO io) {
