@@ -1118,6 +1118,20 @@ it.
   open. Tests: `testPageSweep` and `testRegisterTable` in the ADLS suites
   on a real account.
 
+- **Flink's dynamic sink fails a job when another writer created its
+  branch** (apache/iceberg #18419, upstream `067db056d0`, on `core-fixes`
+  as `7064b85dd7` since 2026-12-01; its Flink 2.3 commit alone, the only
+  Flink the fork builds, not upstream's backports to 2.2 and 1.20).
+  On 1.12.0, two parallel writers of `DynamicIcebergSink` that both meet
+  a table without its branch both create it (`TableUpdater
+  .findOrCreateBranch`). The loser's table, loaded after the winner's
+  commit, already holds the branch, so its `createBranch` fails at once
+  with `IllegalArgumentException` ("Ref main already exists"), not with
+  the `CommitFailedException` the method retries, and the job fails.
+  Test: `DynamicSinkIT` (iceberg-fileio-flink-it), whose two generators
+  create each table at once; it failed in the reference `JdbcCatalog`'s
+  job.
+
 ## Accepted Iceberg Behavior
 
 The oracles accept these behaviors as Iceberg's semantics, not as
