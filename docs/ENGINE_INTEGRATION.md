@@ -3,8 +3,8 @@
 The goal: an application on a stock engine, Spark first (Spark 4.2 with the fork's Iceberg
 runtime), uses `FileIOCatalog` as it would any Iceberg catalog: configured by properties, with no
 code of its own, in every storage mode (pointer, inline table metadata, inline manifest lists).
-Integration tests in the build keep it working. Stages 0, 1 and 2 are done; stage 3 runs Spark as
-an application, across JVMs, on real cloud.
+Integration tests in the build keep it working. Stages 0 to 3 are done: Spark runs it in the build
+and, as an application across JVMs, on every store on real cloud.
 
 ## Where things stand
 
@@ -12,8 +12,9 @@ The catalog can be loaded by name (`TestLoadableByName`), and the runtime jar
 (`iceberg-fileio-catalog-runtime`) runs it on Iceberg's Spark runtime in a class loader of their
 own, with no Jackson and no other Iceberg modules beside the runtime (`RuntimeCatalogIT`). Spark 4.2
 runs it in the build (stage 2, `iceberg-fileio-spark-it`): SQL, the DataFrame API, procedures,
-views and streaming, in every storage mode, reading as Iceberg's `InMemoryCatalog` does. No engine
-has run it across JVMs or on real cloud yet (stage 3).
+views and streaming, in every storage mode, reading as Iceberg's `InMemoryCatalog` does. Spark
+runs it as an application too (stage 3): `spark-submit` with `--jars`, two executor JVMs, on S3
+Express, S3 Standard, GCS and ADLS, reading as Iceberg's `JdbcCatalog` does.
 
 The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and the extensions) and
 `iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
@@ -38,8 +39,8 @@ runtime jar and names the catalog and its store in the catalog's properties. For
 
 The catalog lives in the object `<warehouse>/catalog`. `io-impl` must name a FileIO with atomic
 operations (`S3FileIO`, `GCSFileIO`, `ADLSFileIO`), and every `fileio.catalog.*` property is passed
-through to the catalog. These settings are what stages 0 and 1 test; Spark itself has not run them
-yet (stages 2 and 3).
+through to the catalog. Stage 3 runs these settings with `spark-submit` on each store, adding only
+the store's credentials.
 
 ## Problems found
 
@@ -140,9 +141,10 @@ version until one reads (`ReachableFileUtil.findFirstExistentPreviousMetadata`),
 `ERROR` with a stack trace for each one that does not. The file a drop writes for an inline table
 keeps the table's metadata log, whose entries are `inline://` locations, so a purge logs up to
 `write.metadata.previous-versions-max` (default 100) such errors, then purges every file as it
-should. A pointer table evicted from inline storage does the same while `inline://` entries remain
-in its log. A fix would leave `inline://` entries out of the metadata log of every file the catalog
-writes, which changes the metadata log the differential and rebase oracles compare; not done.
+should (on real cloud too, stage 3). A pointer table evicted from inline storage does the same
+while `inline://` entries remain in its log. A fix would leave `inline://` entries out of the
+metadata log of every file the catalog writes, which changes the metadata log the differential and
+rebase oracles compare; not done.
 
 ## Stages
 
@@ -226,14 +228,40 @@ as sequence numbers and paths left out. Scenarios, in SQL and the DataFrame API:
   refreshes its cached table (`cache-enabled`, as for any Iceberg catalog).
 
 Not covered: `add_files` and `migrate`/`snapshot`, which read source files from a Hadoop file
-system the in-memory store cannot share (stage 3, on real cloud).
+system the in-memory store cannot share; stage 3 runs them on GCS.
 
-**Stage 3: the smoke test, as an application.** A script beside `cloud-runs/run.sh`: a Spark 4.2
-distribution, `spark-sql` and `spark-submit` with `--jars` (the fork's runtime, a cloud bundle, the
-stage 1 jar), in `local-cluster[2,1,2048]`, which runs two executor JVMs and so catches what one JVM
-hides (serialization, static state, class loaders). It runs against real cloud only (S3 Express,
-GCS, ADLS; pointer and both inline modes), replaying stage 2's scenarios from SQL files plus a short
-streaming job. Results are kept in `cloud-runs/`. This is the paper plan's f1.
+**Stage 3: Spark as an application, on real cloud. Done.** `iceberg-fileio-spark-it/smoke/`:
+`run.sh <outdir> [stores]` builds the runtime jar (unless `SKIP_BUILD=1`) and runs `smoke.py` with
+a Spark 4.2 distribution's `spark-submit`, the jars on `--jars` as an application adds them (the
+fork's Spark runtime, the store's cloud bundle, the stage 1 jar) and each catalog configured by
+`--conf` alone; secrets come from the environment, never the command line. The scenarios run in
+`local-cluster[2,1,2048]`, whose two executor JVMs catch what one JVM hides (serialization, static
+state, class loaders). Each store (S3 Express, S3 Standard, GCS, ADLS) gets a fresh prefix, which a
+cleanup deletes. The catalogs are FileIOCatalog in pointer, inline-TM and inline-ML modes
+(compacting every three records, paged at block 4, window 8) and, as the reference, Iceberg's
+`JdbcCatalog` on SQLite over the same FileIO (an `InMemoryCatalog` holds nothing another JVM can
+read). Each FileIOCatalog must describe as the reference does. What runs:
+
+- stage 2's scenarios, in Python: lifecycle, row-level operations, reads (snapshot pages checked),
+  refs, maintenance procedures, statistics, changelog, orphan files (Iceberg's action, listing by
+  prefix: the procedure refuses a cutoff within a day), `rewrite_table_path`, views, purge,
+  register, streaming;
+- two applications: two `spark-submit`s of two threads each, through catalogs of their own,
+  append to one table (each lost commit retried by Iceberg, so every append must land) and update
+  one row of another under serializable isolation (a loser fails validation); a third application
+  reads both tables as a serial run of the writes that succeeded;
+- on GCS, `sources`: Parquet that Google's Hadoop connector wrote, brought into each catalog by
+  `add_files`, `snapshot` and `migrate` (the session catalog a `SparkSessionCatalog` over the
+  catalog under test).
+
+Results (2026-12-01): on all four stores every scenario reads as the reference in all three modes
+(`rewrite_table_path` refused on inline tables, E5); in the two applications every append landed, 6
+to 11 of each run's 16 updates failed validation, and the row's balance counted exactly the updates
+that succeeded; `sources` reads alike on GCS. Nothing in the catalog needed a fix. Two fixes to the
+harness: gcs-connector 3.1.23's vectored reads call a Hadoop method that Hadoop 3.5 (Spark 4.2's)
+changed, so Parquet reads the Hadoop sources unvectored; and `snapshot`'s target is named with its
+catalog (unqualified, it is the source's). E7's errors appear on real cloud as in the build. This is
+the paper plan's f1.
 
 **Stage 4, later: other engines.** Flink (`iceberg-flink-runtime-2.3`, which the stage 1 jar
 already links against), whose committers look up the last committed checkpoint by walking snapshot

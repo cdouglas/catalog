@@ -11,6 +11,7 @@ provider's env vars to run against the real service instead.
 |---|---|
 | `mvn test` | Unit tests only. No Docker required. |
 | `mvn verify` | Unit + integration. Each provider uses real cloud if its credentials are set; otherwise falls back to an emulator. Docker required for fallback. Also the runtime jar's checks (`iceberg-fileio-catalog-runtime`) and Spark's integration tests (`iceberg-fileio-spark-it`: Spark 4.2 in the test JVM, about three minutes), which need neither: they read the fork's Spark and Flink runtimes from the local Maven repository ([ENGINE_INTEGRATION.md](ENGINE_INTEGRATION.md) stages 1 and 2). `-DskipSparkIT` leaves the Spark module out of the build. |
+| `iceberg-fileio-spark-it/smoke/run.sh <out> [stores]` | Spark as an application on real cloud ([ENGINE_INTEGRATION.md](ENGINE_INTEGRATION.md) stage 3): `spark-submit` of the runtime jar on S3 Express, S3 Standard, GCS and ADLS, every scenario held to a `JdbcCatalog`. Needs a Spark 4.2 distribution and each store's credentials (see the script's header). |
 | `mvn verify -Preal-cloud` | Unit + integration, **real cloud only**. Fails fast if a provider's env vars are missing; no emulator fallback. Tests that would skip due to an emulator gap fail instead. |
 
 The `-Preal-cloud` profile is the right target for CI matrix jobs that

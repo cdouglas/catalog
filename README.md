@@ -79,6 +79,8 @@ iceberg-fileio-catalog-runtime/              the jar an engine loads beside Iceb
                                              relocates it; its tests check it links and runs there
 iceberg-fileio-spark-it/                     Spark 4.2 on the runtime jar, in every storage mode,
                                              against Iceberg's InMemoryCatalog (mvn verify)
+  smoke/                                     Spark as an application on real cloud (run.sh):
+                                             spark-submit, two executor JVMs, every store
 docs/FORMAT.md                               the log format at a glance: where each part is
                                              specified, and what each costs, as measured
 docs/LOG.md                                  the intention log: SPIs, envelope, replay, GC,
