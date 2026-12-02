@@ -365,6 +365,35 @@ class TestInlineManifestContent {
   }
 
   /**
+   * An expiry by a writer that keeps no table inline moves the table to a metadata file, which
+   * names only the files of what it keeps: its cleanup still reads the manifests its pool dropped,
+   * and cleans up the files only they reach.
+   */
+  @Test
+  void anExpiryThatMovesTheTableToAMetadataFileCleansUpTheFilesOnlyItsManifestsReach()
+      throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    // the merge takes the manifest that deletes the file out of the current list, so only the
+    // snapshots the expiry removes name it
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
+    DataFile removed = stored(file(0));
+    DataFile kept = stored(file(1));
+    table.newAppend().appendFile(removed).commit();
+    table.newDelete().deleteFile(removed).commit();
+    table.newAppend().appendFile(kept).commit();
+    assertThat(manifestFiles()).isEmpty();
+    LogCatalog pointer = LocalCatalogMode.APPEND.catalog(io, WAREHOUSE, "c", Map.of());
+
+    pointer.loadTable(id).expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+        .commit();
+
+    CatalogState state = pointer.log().read().state();
+    assertThat(state.isInlineTable(state.tableId(id))).as("inline").isFalse();
+    assertThat(io.newInputFile(removed.location()).exists()).as("the removed file").isFalse();
+    assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
+  }
+
+  /**
    * Spark's expire action (ExpireSnapshotsSparkAction) finds the files of the snapshots it removed
    * after its commit and a refresh: through a table of the metadata before the expiry over the
    * table's FileIO, which it ships to executors that read those snapshots' manifests there.

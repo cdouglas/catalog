@@ -1723,8 +1723,15 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       tableIO.current(inlineMetadata(state));
       tableIO.served(InlineMetadataFileIO.Served.NONE);
       if (ownCommit) {
-        // what the commit before dropped is read no more; an inline table's load sets its own
-        tableIO.droppedContent(Map.of());
+        // What the commit before dropped is read no more: an inline table's load sets what this
+        // one dropped (serveHeldManifests). A commit that moved the table to a metadata file from
+        // inline storage (a writer that keeps no table inline, an update past the inline size)
+        // left all of what its base pooled, whose files the metadata file's version names only
+        // where it still does (MD7): its cleanup reads the rest
+        Replica<CatalogState> base = lastRead;
+        boolean evicted = !state.isInlineTable(tableId)
+            && base != null && base.state().isInlineTable(tableId);
+        tableIO.droppedContent(evicted ? tableIO.lastPooled() : Map.of());
       }
       String metadataFile = state.location(tableId);
       if (metadataFile != null) {
