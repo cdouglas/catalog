@@ -90,6 +90,12 @@ final class ContentionRun {
           + "\"mode\": \"ml\","
           + "\"max_append_count\": 100,"
           + "\"max_append_size\": 16777216,"
+          // snapshot paging (fileio.catalog.snapshot.block, .window; docs/SNAPSHOT_PAGING.md),
+          // fixed by the catalog's first record: a block of snapshot_block sequence numbers seals
+          // into a page snapshot_window behind a table's last; block 0 pages nothing. The
+          // defaults are the catalog's
+          + "\"snapshot_block\": 256,"
+          + "\"snapshot_window\": 1024,"
           // the tables: partitioned by identity on an int column, each created with
           // table_properties (as Iceberg's TableProperties: commit.manifest-merge.enabled,
           // commit.manifest.min-count-to-merge, ...); an operation's table is uniform or Zipf
@@ -156,6 +162,9 @@ final class ContentionRun {
           + "\"expiry_merge\": true,"
           // write every record the catalog's writes landed, in order, to log.bin (IngestBench)
           + "\"capture_log\": false,"
+          // with capture_log, end the run (as at duration_s) once the log holds this many records,
+          // so that a capture's size does not depend on how fast the machine commits (0: none)
+          + "\"max_records\": 0,"
           // the format of the records a captured log holds (IngestBench sets the current one), so
           // a change of format captures anew: 1 before RemoveManifestDelta.parent_indices and
           // CompactSummary.inherits_parent_extra (2026-10-29), 2 before snapshot ids implied and
@@ -167,14 +176,19 @@ final class ContentionRun {
    * Keys added after the first campaign (p5, 2026-10-27), with the value the runs that recorded no
    * such key ran (race_min_wait_ms: p6's, the catalog's default then; race_basis: fixed, the only
    * basis before 2026-11-13; expiry_merge: false, as no expiry merged before 2026-11-17, errata
-   * D17's fix): one at that value is left
+   * D17's fix; snapshot_block and snapshot_window: the catalog's defaults since 2026-11-06, which
+   * every capture in format 4 ran (runs before 2026-11-06 paged no snapshots, and hash alike, as
+   * they did before these keys); max_records: none): one at that value is left
    * out of the hash, so a configuration keeps the hash its earlier runs recorded. Every driver of
    * this package's configurations hashes with them.
    */
   static final Map<String, String> LATER_KEYS =
-      Map.of("expire_older_than_s", "0", "race_min_wait_ms", "20", "expire_retry_num", "-1",
-          "capture_log", "false", "capture_format", "1", "txn_isolation", "serializable",
-          "generate", "", "race_basis", "fixed", "expiry_merge", "false");
+      Map.ofEntries(Map.entry("expire_older_than_s", "0"), Map.entry("race_min_wait_ms", "20"),
+          Map.entry("expire_retry_num", "-1"), Map.entry("capture_log", "false"),
+          Map.entry("capture_format", "1"), Map.entry("txn_isolation", "serializable"),
+          Map.entry("generate", ""), Map.entry("race_basis", "fixed"),
+          Map.entry("expiry_merge", "false"), Map.entry("snapshot_block", "256"),
+          Map.entry("snapshot_window", "1024"), Map.entry("max_records", "0"));
 
   private final BenchConfig config;
   private final Path dir;
@@ -192,6 +206,8 @@ final class ContentionRun {
   private byte[] firstCheckpoint = null;
   private final List<byte[]> captured = new ArrayList<>();
   private long capturedBytes = 0;
+  // captured's size, for the run's thread to read (max_records)
+  private final AtomicLong capturedRecords = new AtomicLong();
 
   ContentionRun(BenchConfig config, Path dir) {
     this.config = config;
@@ -222,6 +238,9 @@ final class ContentionRun {
     props.put("fileio.catalog.race.retry.min-wait-ms", config.string("race_min_wait_ms"));
     props.put(LogCatalogProperties.RACE_BASIS, config.string("race_basis"));
     props.put(LogCatalogProperties.EXPIRY_MERGE, config.string("expiry_merge"));
+    // Every client's, as the encoding: the first commit (the admin's) fixes the catalog's paging
+    props.put(LogCatalogProperties.SNAPSHOT_BLOCK, config.string("snapshot_block"));
+    props.put(LogCatalogProperties.SNAPSHOT_WINDOW, config.string("snapshot_window"));
     String prefix = CatalogProperties.TABLE_DEFAULT_PREFIX;
     props.put(prefix + TableProperties.COMMIT_NUM_RETRIES, config.string("retry_num"));
     props.put(prefix + TableProperties.COMMIT_MIN_RETRY_WAIT_MS, config.string("retry_min_wait_ms"));
@@ -263,6 +282,13 @@ final class ContentionRun {
       captured.add(record);
       capturedBytes += record.length;
     }
+    capturedRecords.set(captured.size());
+  }
+
+  /** Whether the captured log holds the records the run stops at ({@code max_records}). */
+  private boolean capturedEnough() {
+    long max = config.longValue("max_records");
+    return max > 0 && config.bool("capture_log") && capturedRecords.get() >= max;
   }
 
   private static TableIdentifier table(int t) {
@@ -300,7 +326,7 @@ final class ContentionRun {
     measuring.set(true);
     Requests requestsAtStart = Requests.total();
     long cpuAtStart = processCpuNanos();
-    while (System.nanoTime() < endNanos) {
+    while (System.nanoTime() < endNanos && !capturedEnough()) {
       LockSupport.parkNanos(Math.min(endNanos - System.nanoTime(), 100_000_000L));
     }
     stopping.set(true);
@@ -329,6 +355,10 @@ final class ContentionRun {
       Files.write(dir.resolve("log.bin"), AtomicFileLog.encode(0L, firstCheckpoint, captured));
       summary.put("captured_records", captured.size());
       summary.put("captured_record_bytes", capturedBytes);
+      if (config.longValue("max_records") > 0) {
+        // else duration_s ended it first
+        summary.put("reached_max_records", capturedEnough());
+      }
     }
     summary.put("catalog_bytes", catalogBytes().length);
     // every thread's requests and the process's CPU over the measured duration

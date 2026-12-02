@@ -57,17 +57,21 @@ public final class ContentionAccess {
     return CatalogStateMachine.INSTANCE;
   }
 
+  // catalog.proto InlineTable.sealed_blocks (ProtoCodec's INLINE_TBL_SEALED_BLOCKS)
+  private static final int INLINE_TBL_SEALED_BLOCKS = 13;
+
   /**
    * Where the bytes of a catalog checkpoint's state (catalog.proto Checkpoint) go, counting each
    * field's value (not its tag and length): namespaces,
    * pointer-mode tables, namespace properties, and inline tables by field (metadata, manifest pool,
-   * manifest lists, conflict state, the rest), with the pool's entries and the lists' count.
+   * manifest lists, conflict state, sealed snapshot blocks, the rest), with the pool's entries,
+   * the lists' count and the sealed blocks'.
    */
   public static Map<String, Long> checkpointSizes(byte[] state) {
     Map<String, Long> sizes = new LinkedHashMap<>();
     for (String key : List.of("namespaces", "pointer_tables", "namespace_properties",
-        "inline_metadata", "inline_pool", "inline_lists", "inline_conflict", "inline_other",
-        "other", "inline_tables", "pool_entries", "lists")) {
+        "inline_metadata", "inline_pool", "inline_lists", "inline_conflict", "inline_sealed",
+        "inline_other", "other", "inline_tables", "pool_entries", "lists", "sealed_blocks")) {
       sizes.put(key, 0L);
     }
     try {
@@ -123,6 +127,9 @@ public final class ContentionAccess {
         sizes.merge("lists", 1L, Long::sum);
       } else if (field == ProtoCodec.INLINE_TBL_CONFLICT_STATE) {
         sizes.merge("inline_conflict", length, Long::sum);
+      } else if (field == INLINE_TBL_SEALED_BLOCKS) {
+        sizes.merge("inline_sealed", length, Long::sum);
+        sizes.merge("sealed_blocks", 1L, Long::sum);
       } else {
         sizes.merge("inline_other", length, Long::sum);
       }

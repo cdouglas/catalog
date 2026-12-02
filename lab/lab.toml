@@ -128,6 +128,10 @@ retention_s = { path = "config.retention_s", type = "DOUBLE" }
 compact_every = { path = "config.compact_every", type = "INTEGER" }
 capture_hash = "capture.config_hash"
 capture_records = { path = "capture.manifest.summary.captured_records", type = "INTEGER" }
+# the capture's snapshot paging (block 0: none); null for a capture whose configuration has no
+# such key (before 2026-12-02), which ran the catalog's default (256 and 1,024 since 2026-11-06)
+snapshot_block = { path = "capture.manifest.config.snapshot_block", type = "INTEGER" }
+snapshot_window = { path = "capture.manifest.config.snapshot_window", type = "INTEGER" }
 # a generated trace's (LogTrace, under "generate"; bench/results/traces/<label>-<hash>/): its
 # workload (its label), encoding, whether it is the oracle trace, its writers, and the entries it
 # holds; trace_dir names it under bench/results/ (traces/<label>-<hash>), as JMH's log param does
@@ -150,8 +154,11 @@ mode = "table"
 only_finished = true
 
 # Per compaction: the checkpoint's bytes and where they go (committed set; the state's namespaces,
-# tables, properties; inline tables' metadata, manifest pool, manifest lists, conflict state; value
-# bytes, not tags and lengths), the tail it replaced, encode_ms, and decode_ms every decode_every-th.
+# tables, properties; inline tables' metadata, manifest pool, manifest lists, conflict state, sealed
+# snapshot blocks; value bytes, not tags and lengths), the tail it replaced, encode_ms, and
+# decode_ms every decode_every-th; and snapshot paging's pages (snapshot_pages_put and
+# snapshot_page_bytes_put by this compaction, snapshot_pages_dropped since the last, and
+# snapshot_pages and snapshot_page_bytes in the store), all 0 where the capture pages nothing.
 [[facts]]
 name = "compactions"
 runs = "ingest"

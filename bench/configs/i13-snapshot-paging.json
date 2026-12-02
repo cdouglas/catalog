@@ -1,0 +1,33 @@
+{
+  "label": "i13-snapshot-paging",
+  "max_ingest_s": 3600,
+  "batch": 64,
+  "rate": 1000,
+  "prefill": true,
+  "committed": "page",
+  "compact_every": 1000,
+  "capture": {
+    "label": "cap-i13",
+    "encoding": "manifest-window",
+    "writers": 16,
+    "tables": 16,
+    "mix": {
+      "merge_append": 0.85,
+      "fast_append": 0.05,
+      "validated_overwrite": 0.05,
+      "compaction": 0.05
+    },
+    "max_append_count": 1000,
+    "race_min_wait_ms": 0,
+    "duration_s": 14400,
+    "max_records": 1000000,
+    "warmup_s": 5,
+    "drain_s": 10,
+    "expire_every_s": 5,
+    "expire_retain": 10000,
+    "expire_retry_num": 100
+  },
+  "vary": {
+    "capture.snapshot_block": [0, 256]
+  }
+}

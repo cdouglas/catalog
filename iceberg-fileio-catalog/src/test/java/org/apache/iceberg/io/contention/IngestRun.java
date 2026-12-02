@@ -66,6 +66,12 @@ import org.intentlog.wire.UuidV7;
  * page_threshold_bytes}; their pages are encoded and discarded (no store), and replay rejects ids
  * at or below the floor they raise.
  *
+ * <p>Snapshot paging is the capture's ({@code snapshot_block}, {@code snapshot_window}: its first
+ * record fixes it). Where the log pages snapshots, replay seals each table's old snapshots into
+ * blocks, and each compaction puts the pages its checkpoint names that no compaction has put, and
+ * deletes the pages the records since dropped, as a compactor does; the pages are encoded and
+ * discarded, and each compaction's row says how many and how large (and those in the store).
+ *
  * <p>With {@code prefill}, the committed set starts as it is at steady state for the rate: {@code
  * rate} x {@code retention_s} ids, spread over the retention window before the log's first record,
  * which the run's GC records then age out. The measured pass stops after {@code max_ingest_s} of
@@ -363,6 +369,8 @@ final class IngestRun {
       committed = merged.build();
     }
     long intentions = 0;
+    // The snapshot pages stored, by name: put by a compaction, deleted after one once dropped
+    Map<String, Integer> livePages = new HashMap<>();
 
     long totalNanos = 0;
     int compactionCount = 0;
@@ -418,8 +426,24 @@ final class IngestRun {
           committed = committed.pagedOut(seal.record());
           sealed++;
         }
+        // As a compactor puts the pages of the snapshot blocks the state's records sealed before
+        // its checkpoint, which names them (StateMachine#pages), encoded and discarded; and once
+        // its checkpoint has landed, deletes those they dropped. Either way the state then holds
+        // no page's bytes and no dropped page, as a compacting writer's replica does after.
+        Map<String, byte[]> snapshotPages = machine.pages(state);
+        long snapshotPageBytes = 0;
+        for (Map.Entry<String, byte[]> page : snapshotPages.entrySet()) {
+          snapshotPageBytes += page.getValue().length;
+          livePages.put(page.getKey(), page.getValue().length);
+        }
         byte[] stateBytes = machine.encodeCheckpoint(state);
         byte[] encoded = LogEnvelope.encodeCheckpoint(logId, committed.bytes(), stateBytes);
+        machine.pagesPut(state, snapshotPages.keySet());
+        java.util.Collection<String> droppedPages = machine.droppedPages(state);
+        for (String name : droppedPages) {
+          livePages.remove(name);
+        }
+        machine.pagesDeleted(state, droppedPages);
         long encodeNanos = System.nanoTime() - c0;
         compactNanos += encodeNanos;
         compactionCount++;
@@ -436,6 +460,14 @@ final class IngestRun {
           }
           row.put("state_bytes", stateBytes.length);
           ContentionAccess.checkpointSizes(stateBytes).forEach(row::put);
+          // Snapshot paging's pages (docs/SNAPSHOT_PAGING.md): those this compaction put, those
+          // its records dropped, and those its checkpoint names, live in the store
+          row.put("snapshot_pages_put", snapshotPages.size());
+          row.put("snapshot_page_bytes_put", snapshotPageBytes);
+          row.put("snapshot_pages_dropped", droppedPages.size());
+          row.put("snapshot_pages", livePages.size());
+          row.put("snapshot_page_bytes",
+              livePages.values().stream().mapToLong(Integer::longValue).sum());
           row.put("tail_records", sinceCompaction);
           row.put("tail_bytes", tailBytes);
           row.put("encode_ms", encodeNanos / 1e6);
