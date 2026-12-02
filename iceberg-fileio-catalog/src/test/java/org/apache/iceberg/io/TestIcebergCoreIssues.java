@@ -1268,12 +1268,12 @@ class TestIcebergCoreIssues {
   /**
    * C38: a metadata-table task rebuilt from JSON, as Flink ships each split of a files,
    * all-manifests or entries table, loads a FileIO of its own by name (FileIOParser), and nothing
-   * closes it, so a reader left one FileIO open for every split it read (on S3, a client and its
+   * closed it, so a reader left one FileIO open for every split it read (on S3, a client and its
    * connections until a finalizer warns of it). Read three such tasks to their end: the FileIOs
-   * they loaded must not stay open one a task (a fix may close each, or share one).
+   * they loaded must not stay open one a task (the fork's task closes its own; a shared one would
+   * pass too).
    */
   @Test
-  @org.junit.jupiter.api.Disabled("C38 is not fixed on the fork: see docs/ICEBERG_ISSUES.md")
   void metadataTableTasksRebuiltFromJsonLeaveNoFileIOOpenEach() throws IOException {
     InMemoryCatalog catalog = catalog();
     Table table = catalog.createTable(ID, SCHEMA);
