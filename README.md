@@ -195,7 +195,12 @@ suites skip; see [docs/INTEGRATION_TESTING.md](docs/INTEGRATION_TESTING.md).
     operation's catalog writes, and requires the result of a serial run.
     It and `TestCatalogFaultProperties` draw the catalog's log: one
     object, or a shared log, and each writer's create condition
-    (`fileio.catalog.create.condition`).
+    (`fileio.catalog.create.condition`) and its other settings that no
+    record carries (`WriterKnobs`: inline limit, compaction sizes,
+    lookups, loads, checkpoint memo, expiry merges, read witness,
+    committed-set paging, a segmented log's K, copies and retirement TTL,
+    and properties naming another conflict encoding and snapshot paging
+    than the catalog's first record set, which a writer must ignore).
   - `TestInlineDifferentialProperties` runs one schedule of table
     operations on a pointer catalog and an inline one, and requires the
     same results and reads, also of the inline table as a worker it is

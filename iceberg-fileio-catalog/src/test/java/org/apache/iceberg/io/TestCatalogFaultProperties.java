@@ -291,11 +291,12 @@ class TestCatalogFaultProperties {
       @ForAll("clockOffsets") List<Long> clockOffsets,
       @ForAll("segmentLimits") int segmentLimit,
       @ForAll("encodings") String encoding,
+      @ForAll("knobs") List<WriterKnobs> knobs,
       @ForAll("schedules") List<Cmd> schedule) {
     new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, false, strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
         namespaceWriters, clockOffsets,
-        segmentLimit, encoding)
+        segmentLimit, encoding, knobs)
         .execute(schedule);
   }
 
@@ -317,11 +318,12 @@ class TestCatalogFaultProperties {
       @ForAll("clockOffsets") List<Long> clockOffsets,
       @ForAll("segmentLimits") int segmentLimit,
       @ForAll("encodings") String encoding,
+      @ForAll("knobs") List<WriterKnobs> knobs,
       @ForAll("schedules") List<Cmd> schedule) {
     new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, true, strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
         namespaceWriters, clockOffsets,
-        segmentLimit, encoding)
+        segmentLimit, encoding, knobs)
         .execute(schedule);
   }
 
@@ -363,6 +365,12 @@ class TestCatalogFaultProperties {
   @Provide
   Arbitrary<String> encodings() {
     return Arbitraries.of(LocalCatalogMode.ENCODINGS);
+  }
+
+  /** Each writer's own settings, which no record carries ({@link WriterKnobs}). */
+  @Provide
+  Arbitrary<List<WriterKnobs>> knobs() {
+    return WriterKnobs.arbitrary(3);
   }
 
   /** Each writer's mode: one for all, a quarter of the time, else each its own. */
@@ -1378,6 +1386,8 @@ class TestCatalogFaultProperties {
     // encoding can judge where they land; and manifest lists too
     final boolean inline;
     final boolean inlineLists;
+    // The largest inline update it writes (its knobs', or the run's)
+    final int maxUpdateSize;
     final Map<TableIdentifier, Table> handles = new HashMap<>();
     CatalogTransaction txn = null;
     // The tables the open transaction loaded, by the catalog's names they had then
@@ -1402,11 +1412,12 @@ class TestCatalogFaultProperties {
     // stale replica to sweep from (SWEEP)
     Replica<CatalogState> kept = null;
 
-    Writer(int id, LogCatalog catalog, boolean inline, boolean inlineLists) {
+    Writer(int id, LogCatalog catalog, boolean inline, boolean inlineLists, int maxUpdateSize) {
       this.id = id;
       this.catalog = catalog;
       this.inline = inline;
       this.inlineLists = inlineLists;
+      this.maxUpdateSize = maxUpdateSize;
     }
 
     void closeTxn() {
@@ -1457,7 +1468,6 @@ class TestCatalogFaultProperties {
   }
 
   private static final class Run {
-    private final int maxUpdateSize;
     private final boolean faults;
     // whether a writer compacts with a retention of 0, which can leave a commit's outcome unknown
     private final boolean gc;
@@ -1465,6 +1475,11 @@ class TestCatalogFaultProperties {
     private final Writer[] writers;
     private final LogCatalog checker;
     private final Map<String, String> readerProperties;
+    // The conflict encoding and snapshot paging (block, window) the creating writer's properties
+    // name, which the catalog's first record sets: every writer judges and pages by them, whatever
+    // its own properties say ({@link WriterKnobs#mismatched})
+    private final ConflictEncodings.Config createdEncoding;
+    private final int[] createdPaging;
     // The catalog's shared log, or null if the catalog is one object of the store.
     private final InMemorySharedLog sharedLog;
     // The Append Blobs of the catalog's log, or null if it keeps another log, and the blocks a
@@ -1541,14 +1556,19 @@ class TestCatalogFaultProperties {
      * update writes the writer's. Writer {@code i} keeps no committed transaction ids older than
      * its own commit's when it compacts (a retention of 0) if bit {@code i} of {@code gcWriters}
      * is set, else the default 30 minutes, which no run reaches. Writer {@code i} pages the
-     * committed set as it compacts, at an admission window and threshold of 0 (every block below
-     * its own id but the newest), if bit {@code i} of {@code pagingWriters} is set, and its clock is
+     * committed set as it compacts if bit {@code i} of {@code pagingWriters} is set, and its clock is
      * off by {@code clockOffsets.get(i)} ms. Writer {@code i} compacts with its commits past the
      * commit knobs, replacing the catalog instead of appending, if bit {@code i} of {@code
      * fusedWriters} is set, else after them, at its own point past the knobs. Writer {@code i}
      * binds the names it creates by the namespace's version ({@code
      * fileio.catalog.create.condition} namespace) if bit {@code i} of {@code namespaceWriters} is
-     * set, else by name. With a {@code segmentLimit}, the catalog object holds
+     * set, else by name. Writer {@code i} has the settings of {@code knobs.get(i)} besides ({@link
+     * WriterKnobs}): its own inline limit, compaction sizes, lookups, loads, checkpoint memo,
+     * expiry merges, read witness, the admission window and threshold it pages at if it pages
+     * (else 0 and 0, every block below its own id but the newest), on Append Blobs its own K,
+     * copies and retirement TTL, and properties naming another encoding and paging than the
+     * catalog's, but writer 0's, which creates the catalog. With a {@code segmentLimit}, the
+     * catalog object holds
      * at most that many writes, and an append past it fails (Bug 66); on Append Blobs, each
      * segment holds at most that many blocks, its record limit K, else Azure's 50,000 with K
      * {@link #AZURE_SEGMENT_RECORDS}.
@@ -1558,8 +1578,7 @@ class TestCatalogFaultProperties {
         int gcWriters, int pagingWriters,
         int wholeReaders, int fusedWriters, int namespaceWriters, List<Long> clockOffsets,
         int segmentLimit,
-        String encoding) {
-      this.maxUpdateSize = maxUpdateSize;
+        String encoding, List<WriterKnobs> knobs) {
       this.faults = faults;
       this.gc = (gcWriters & ((1 << modes.size()) - 1)) != 0;
       io.failSupersededReads(strictVersions);
@@ -1599,16 +1618,13 @@ class TestCatalogFaultProperties {
         this.azure = null;
       }
       this.writers = new Writer[modes.size()];
+      Map<String, String> created = null;
       for (int i = 0; i < modes.size(); i++) {
         Map<String, String> writerProperties = new HashMap<>(properties);
         writerProperties.put(
             FileIOCatalog.INLINE_TM_CODEC, (gzipWriters >> i & 1) == 1 ? "gzip" : "structural");
         if ((gcWriters >> i & 1) == 1) {
           writerProperties.put(LogCatalogProperties.COMMITTED_RETENTION_MS, "0");
-        }
-        if ((pagingWriters >> i & 1) == 1) {
-          writerProperties.put(LogCatalogProperties.COMMITTED_ADMISSION_MS, "0");
-          writerProperties.put(LogCatalogProperties.COMMITTED_PAGE_THRESHOLD, "0");
         }
         if ((wholeReaders >> i & 1) == 1) { // tail reads off (TAIL_READS.md step 5)
           writerProperties.put(LogCatalogProperties.READ_TAIL, "false");
@@ -1619,14 +1635,25 @@ class TestCatalogFaultProperties {
         if ((namespaceWriters >> i & 1) == 1) { // its creates bind by the namespace's version
           writerProperties.put(LogCatalogProperties.CREATE_CONDITION, "namespace");
         }
+        // Its own settings; the creating writer's properties are the catalog's
+        WriterKnobs own = i == 0 ? knobs.get(i).matched() : knobs.get(i);
+        own.applyTo(writerProperties, (pagingWriters >> i & 1) == 1, azure != null ? azureBlocks : 0);
+        int ownLimit = Integer.parseInt(
+            writerProperties.get(FileIOCatalog.INLINE_MAX_UPDATE_SIZE));
         long offset = clockOffsets.get(i);
         // Each writer compacts after its commits at its own point past the limits: writer 0 at
         // them, the others 0.4 and 0.8 of the limits further on
         double draw = (i * 0.4) % 1.0;
         this.writers[i] = new Writer(i, modes.get(i).catalog(io, WAREHOUSE, CATALOG_NAME,
             writerProperties, offset == 0 ? null : () -> System.currentTimeMillis() + offset,
-            () -> draw), modes.get(i).inlineTM || modes.get(i).inlineML, modes.get(i).inlineML);
+            () -> draw), modes.get(i).inlineTM || modes.get(i).inlineML, modes.get(i).inlineML,
+            ownLimit);
+        if (i == 0) {
+          created = LocalCatalogMode.withTestPaging(writerProperties);
+        }
       }
+      this.createdEncoding = LogCatalogProperties.conflictEncoding(created);
+      this.createdPaging = LogCatalogProperties.snapshotPaging(created);
       // Reading does not depend on a catalog's mode, only on its log.
       this.checker = LocalCatalogMode.readerFor(io, CATALOG_LOCATION)
           .catalog(io, WAREHOUSE, CATALOG_NAME, properties);
@@ -1649,11 +1676,12 @@ class TestCatalogFaultProperties {
       trace.append(String.format(
           "modes %s, max update size %d%s, reads %s, gzip writers %s, gc writers %s,"
               + " paging writers %s, writers creating by namespace %s, clocks off by %s ms,"
-              + " segment limit %d%nseed: %s%n",
+              + " segment limit %d, knobs %s%nseed: %s%n",
           modes, maxUpdateSize, strictVersions ? ", strict versions" : "", reads,
           Integer.toBinaryString(gzipWriters), Integer.toBinaryString(gcWriters),
           Integer.toBinaryString(pagingWriters), Integer.toBinaryString(namespaceWriters),
-          clockOffsets.subList(0, modes.size()), segmentLimit, model));
+          clockOffsets.subList(0, modes.size()), segmentLimit,
+          knobs.subList(0, modes.size()), model));
       Statistics.label("gc writers")
           .collect(Integer.bitCount(gcWriters & ((1 << modes.size()) - 1)));
       Statistics.label("whole readers")
@@ -1667,6 +1695,14 @@ class TestCatalogFaultProperties {
       Statistics.label("clocks off")
           .collect(clockOffsets.subList(0, modes.size()).stream().anyMatch(o -> o != 0));
       Statistics.label("modes").collect(new TreeSet<>(modes).size() == 1 ? "one" : "mixed");
+      Statistics.label("knobs").collect(
+          knobs.subList(0, modes.size()).stream().distinct().count() == 1 ? "one" : "mixed");
+      for (int i = 0; i < modes.size(); i++) {
+        WriterKnobs own = i == 0 ? knobs.get(i).matched() : knobs.get(i);
+        for (String knob : own.labels((pagingWriters >> i & 1) == 1, azure != null)) {
+          Statistics.label("writers' knobs").collect(knob);
+        }
+      }
       Statistics.label("log").collect(
           sharedLog != null ? "shared log" : azure != null ? "Append Blobs" : "one object");
       io.injectFaults(this::onWrite);
@@ -2859,7 +2895,7 @@ class TestCatalogFaultProperties {
               });
         case SET_BIG_PROPERTY:
           // At the default limit, a big property stays well inside it.
-          int scale = Math.min(maxUpdateSize, 8192);
+          int scale = Math.min(w.maxUpdateSize, 8192);
           int size = (int) (scale * new double[] {0.5, 1.2, 3}[cmd.b % 3]);
           String big = randomValue(size);
           return new Op(
@@ -4582,6 +4618,19 @@ class TestCatalogFaultProperties {
       for (TableIdentifier id : file.tables()) {
         mostSealed = Math.max(mostSealed, file.sealedBlocks(file.tableId(id)).size());
       }
+      // The first record set the creating writer's encoding and paging, which nothing changes: a
+      // writer whose properties name others judges and pages by the log's (a log without a page
+      // store pages nothing)
+      check(file.conflictEncodingConfig().equals(createdEncoding),
+          "the catalog judges by %s, not %s, which its creator's properties name",
+          file.conflictEncodingConfig(), createdEncoding);
+      boolean pages = file.snapshotBlock() == createdPaging[0]
+          && (createdPaging[0] == 0 || file.snapshotWindow() == createdPaging[1]);
+      check(pages || file.snapshotBlock() == 0 && lastState == null
+              || file.snapshotBlock() == 0 && lastState.snapshotBlock() == 0,
+          "the catalog pages snapshots in blocks of %d, window %d, not %d and %d, which its"
+              + " creator's properties name", file.snapshotBlock(), file.snapshotWindow(),
+          createdPaging[0], createdPaging[1]);
       lastState = file;
       List<TableIdentifier> ids = new ArrayList<>();
       for (Namespace ns : checker.listNamespaces(Namespace.empty())) {

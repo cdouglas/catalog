@@ -246,6 +246,20 @@ enum LocalCatalogMode {
 
   static final int SNAPSHOT_WINDOW = Integer.getInteger("fileio.catalog.test.snapshot.window", 8);
 
+  /**
+   * {@code properties}, a catalog's, with the snapshot paging the modes create catalogs with where
+   * they set none: what a catalog made from them would create its log with.
+   */
+  static Map<String, String> withTestPaging(Map<String, String> properties) {
+    Map<String, String> paged = Maps.newHashMap();
+    if (SNAPSHOT_BLOCK != null) {
+      paged.put(LogCatalogProperties.SNAPSHOT_BLOCK, String.valueOf(SNAPSHOT_BLOCK));
+      paged.put(LogCatalogProperties.SNAPSHOT_WINDOW, String.valueOf(SNAPSHOT_WINDOW));
+    }
+    paged.putAll(properties);
+    return paged;
+  }
+
   /** This mode's table metadata storage, on a shared log. */
   LocalCatalogMode onSharedLog() {
     return inlineML ? MEMLOG_ML : inlineTM ? MEMLOG_TM : MEMLOG;
