@@ -3,8 +3,8 @@
 The goal: an application on a stock engine, Spark first (Spark 4.2 with the fork's Iceberg
 runtime), uses `FileIOCatalog` as it would any Iceberg catalog: configured by properties, with no
 code of its own, in every storage mode (pointer, inline table metadata, inline manifest lists).
-Integration tests in the build keep it working. Stages 0 to 3 are done: Spark runs it in the build
-and, as an application across JVMs, on every store on real cloud.
+Integration tests in the build keep it working. Stages 0 to 4 are done: Spark runs it in the build
+and, as an application across JVMs, on every store on real cloud; Flink runs it in the build.
 
 ## Where things stand
 
@@ -14,7 +14,10 @@ own, with no Jackson and no other Iceberg modules beside the runtime (`RuntimeCa
 runs it in the build (stage 2, `iceberg-fileio-spark-it`): SQL, the DataFrame API, procedures,
 views and streaming, in every storage mode, reading as Iceberg's `InMemoryCatalog` does. Spark
 runs it as an application too (stage 3): `spark-submit` with `--jars`, two executor JVMs, on S3
-Express, S3 Standard, GCS and ADLS, reading as Iceberg's `JdbcCatalog` does.
+Express, S3 Standard, GCS and ADLS, reading as Iceberg's `JdbcCatalog` does. Flink 2.3 runs it in
+the build (stage 4, `iceberg-fileio-flink-it`): SQL and DataStream writes, reads of sealed history,
+a job restored from its checkpoint, Flink's table maintenance and its dynamic sink, in every storage
+mode, reading as Iceberg's `JdbcCatalog` does.
 
 The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and the extensions) and
 `iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
@@ -167,6 +170,16 @@ alone: those tasks read manifests, never an inline location, which it reads as n
 `ScanTaskParser` reads its rows), and stage 4's `WritesIT`, which reads the metadata tables
 through Flink SQL.
 
+**E9. Flink's orphan-file job logs a warning for each inline manifest list** (open, cosmetic).
+Flink's `DeleteOrphanFiles` lists the files a table reaches (`ListMetadataFiles`), among them each
+snapshot's `manifestListLocation()`, which is null for an inline list (as for an old v1 snapshot
+without a list, which Iceberg allows). Its key selector (`FileUriKeySelector`) fails to parse the
+null, logs a `WARN` with a stack trace ("Uri convert to FileURI error! Uri is null."), and keys it
+as an invalid URI, which matches no listed file. The job deletes exactly the orphans in every mode
+(`MaintenanceIT`), but logs one warning for each inline-list snapshot on each run. A fix would skip
+a null location in `ListMetadataFiles`, an upstream-style change to the fork's Flink module; not
+done.
+
 ## Stages
 
 **Stage 0: loadable by name (E1, E3). Done.** See E1 and E3. The tests' store is
@@ -284,11 +297,59 @@ changed, so Parquet reads the Hadoop sources unvectored; and `snapshot`'s target
 catalog (unqualified, it is the source's). E7's errors appear on real cloud as in the build. This is
 the paper plan's f1.
 
-**Stage 4, later: other engines.** Flink (`iceberg-flink-runtime-2.3`, which the stage 1 jar
-already links against), whose committers look up the last committed checkpoint by walking snapshot
-summaries, which exercises lazy loads and paging; and the Kafka Connect sink. Trino and PyIceberg
-are out of scope: neither loads a Java catalog (Trino's Iceberg connector has its own catalog
-types; PyIceberg is Python).
+**Stage 4: Flink integration tests in the build (E8, E9). Done.** The module
+`iceberg-fileio-flink-it` runs one Flink 2.3 MiniCluster in the test JVM, to which every job goes
+(installed as the context of every execution environment, as Flink's `TestStreamEnvironment` does:
+Flink's local executor would start a cluster for each job), on the fork's
+`iceberg-flink-runtime-2.3` and the stage 1 jar (by its file, as for Spark), with Flink as its
+distribution's `lib/` holds it: the Table API, the planner behind `flink-table-planner-loader`, the
+connectors' base, Hadoop's client (Flink's catalog factory reads a Hadoop configuration for every
+Iceberg catalog), and log4j bound to SLF4J 1. The planner itself (`flink-table-planner_2.12`) would
+bring the Scala Table API, whose Kryo instantiator copies a data file's metric maps without their
+constructors (FLINK-37546: Iceberg's runtime jar overrides it only when ahead of it), so a
+streaming job failed in every catalog. Failsafe runs it in every `mvn verify`, in about three
+minutes; `-DskipEngineIT` leaves it out with Spark's.
+
+Each catalog is created by `CREATE CATALOG ... WITH (...)` from properties alone, as a Flink SQL
+user creates one, and every task of a job opens its own from those properties (Flink ships a
+`CatalogLoader`, not a catalog): FileIOCatalog in pointer, inline-TM and inline-ML modes (paged at
+block 4, window 8), each over a `NamedInMemoryAtomicFileIO` store. The reference is Iceberg's
+`JdbcCatalog` on SQLite with its files on local disk (`HadoopFileIO`, as Iceberg's own Flink tests
+keep theirs): Flink's sink closes its `TableLoader`, and with it the catalog and its FileIO, before
+it ships the table, and Iceberg's `InMemoryFileIO` stays closed in the copy. Scenarios, each in
+every catalog, the FileIOCatalogs held to the reference:
+
+- `WritesIT`: batch and streaming inserts, static and dynamic overwrites, property changes,
+  upserts by primary key (equality deletes, which no Spark scenario writes); and, through
+  `Flinks.describe`, every snapshot by id and the metadata tables, which Flink reads as JSON
+  splits (E8).
+- `ReadsIT`: a table deep enough to seal snapshots into pages, read by snapshot, tag, branch
+  (written to by SQL), incremental range, time, and as a stream from an old snapshot, which plans
+  each snapshot after it as it comes.
+- `FailoverIT`: a DataStream job through `FlinkSink`, cancelled after some of its checkpoints
+  committed, restarted from its retained checkpoint after a dozen other commits sealed its own:
+  the committer's recovery walk (`SinkUtil.getMaxCommittedCheckpointId`, through
+  `table.snapshot(parentId)`) reads the sealed snapshots, and each row lands once (in every
+  catalog: a job started afresh would append its rows again, in the reference too).
+- `MaintenanceIT`: Flink's `TableMaintenance` with Flink's own coordination as its lock:
+  `DeleteOrphanFiles` (listing by prefix through the table's FileIO; FileIOCatalog only) deletes
+  exactly the orphans (E9), run on an interval with nothing written as it runs (the test store
+  records no creation times, so no minimum age keeps a file a commit has written and not yet
+  committed); `RewriteDataFiles`, then `ExpireSnapshots`, each in a checkpointing job, end with one
+  data file and the last two snapshots, every data file left reachable; and `ConvertEqualityDeletes`
+  on a v3 table commits upserts staged on a branch to main as deletion vectors.
+- `DynamicSinkIT`: `DynamicIcebergSink` routes a stream to three tables it creates when missing
+  and widens halfway through, from two parallel generators, whose creates and schema updates race
+  (a loser's commit is refused as a conflict and retried). Its branch creates race too, which
+  failed the reference's job on 1.12.0's sink: the fork takes upstream's fix (ICEBERG_ISSUES.md
+  "Backports").
+
+Not covered: Flink as an application, across JVMs and on real cloud (a JobManager and
+TaskManagers, as stage 3 runs Spark); the Kafka Connect sink, which needs a broker.
+
+**Stage 5, later: Flink on real cloud and the Kafka Connect sink.** Trino and PyIceberg are out of
+scope: neither loads a Java catalog (Trino's Iceberg connector has its own catalog types;
+PyIceberg is Python).
 
 ## Decisions (2026-12-01)
 
