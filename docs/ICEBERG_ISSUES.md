@@ -150,7 +150,8 @@ Each fix carries an upstream-style test in iceberg-core, and the issue's
 workarounds here are gone.
 
 1. Rebase `core-fixes` onto the new release first. Drop each fix that
-   upstream merged, and record the release here. A fix that upstream
+   upstream merged, and record the release here, and each backport
+   ("Backports") the release has. A fix that upstream
    merged comes out empty or conflicts. Before dropping it, check that
    its tests and its canary in `TestIcebergCoreIssues` pass on the new
    release without it.
@@ -1098,6 +1099,24 @@ from a REST server), where a create that finds the namespace gets
 - **Canary:** `aJdbcNamespaceCreateLosingARaceReportsItExists`: two
   `JdbcCatalog`s on one SQLite database, the second creating the
   namespace between the first's check and its INSERT.
+
+## Backports
+
+Upstream fixes merged after 1.12.0 that the fork takes on `core-fixes`,
+as cherry-picks of upstream's commits. They are not issues of this list:
+upstream found and fixed them. A rebase onto a release that has one drops
+it.
+
+- **ADLSFileIO's listing names objects relative to their container**
+  (apache/iceberg #18400, upstream `834441b960`, on `core-fixes` as
+  `4b30f7ad41` since 2026-12-01). On 1.12.0, `listPrefix` returned each
+  object's path in its container, not its `abfs[s]://` location. A list
+  of the catalog's page store then named no page, so the page sweep
+  (`deleteOrphanPages`) deleted nothing, and a caller that registered the
+  newest metadata file it listed (`InlineCompatAssertions
+  .runRegisterTableAfterDrop` in the ADLS suites) got a path it could not
+  open. Tests: `testPageSweep` and `testRegisterTable` in the ADLS suites
+  on a real account.
 
 ## Accepted Iceberg Behavior
 
