@@ -83,21 +83,21 @@ import org.intentlog.wire.LogEnvelope;
  *
  * <p>The operations are namespace creates (of nested namespaces too, which create their parents),
  * drops and property changes; table creates, drops, renames and property changes; appends and
- * deletes of every row, which Iceberg retries on a conflict as it does a property change (unlike
- * a schema change); and view creates (of the names tables take: the two kinds share a namespace's
+ * deletes of every row, which Iceberg retries on a conflict as it does a property change (unlike a
+ * schema change); and view creates (of the names tables take: the two kinds share a namespace's
  * names, docs/VIEWS.md), drops, renames, property changes and replaces, which Iceberg's view
- * updates retry on a conflict too. They run on a small universe of names, from a generated catalog state; each
- * writer has its own catalog mode, binds the names it creates by name or by the namespace's
- * version, as drawn ({@code fileio.catalog.create.condition}), and has its own settings that no
- * record carries ({@link WriterKnobs}: its inline limit, compaction sizes, lookups, loads,
+ * updates retry on a conflict too. They run on a small universe of names, from a generated catalog
+ * state; each writer has its own catalog mode, binds the names it creates by name or by the
+ * namespace's version, as drawn ({@code fileio.catalog.create.condition}), and has its own settings
+ * that no record carries ({@link WriterKnobs}: its inline limit, compaction sizes, lookups, loads,
  * checkpoint memo, expiry merges, read witness, paging, on Append Blobs its K, copies and
  * retirement TTL, and properties naming another encoding and paging than the catalog's, which it
- * must ignore); on Append Blobs, the race's
- * segments may take small blocks, so that some records are over the log's bound and their inline
- * updates go to metadata files (the serial runs' do not). A result is a return value or an
- * exception's class; the
- * catalog's state is its namespaces with their properties and its tables with theirs (a table
- * created carries its creator's name) and their live data files.
+ * must ignore); on Append Blobs, the race's segments may take small blocks, so that some records
+ * are over the log's bound and their inline updates go to metadata files, in the race and in the
+ * serial runs it is compared with, whose writers have the race's blocks and settings. A result is a
+ * return value or an exception's class; the catalog's state is its namespaces with their properties
+ * and its tables with theirs (a table created carries its creator's name) and their live data
+ * files.
  *
  * <p>Generation is random, never exhaustive: jqwik (1.9) multiplies its parameters' exhaustive
  * counts unchecked, and this product (3e20) wraps to a negative count, below any tries, so at
@@ -244,8 +244,8 @@ class TestCatalogRaceProperties {
     // ago, 5 ms later at each reading: its ids are older than the race's, in blocks of their own
     // that a writer that pages seals in the race.
     long[] past = {System.currentTimeMillis() - 60_000L};
-    setup.apply(base.catalog(io, WAREHOUSE, "c",
-        Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding), () -> past[0] += 5));
+    Map<String, String> setupProps = Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+    setup.apply(base.catalog(io, WAREHOUSE, "c", setupProps, () -> past[0] += 5));
     Statistics.label("encoding").collect(encoding);
     if (catalogLog == LocalCatalogMode.Log.AZURE && blockBytes > 0) {
       // The race's writers open the log on segments of small blocks, on which some of their
@@ -254,16 +254,20 @@ class TestCatalogRaceProperties {
     }
     // In the race, each writer's clock is off as drawn: its commits may be retried, but end alike
     // Writers A, B, C and D bind the names they create by the namespace's version where their bit
-    // of namespaceWriters is set, else by name, and each has its own settings (WriterKnobs)
-    LogCatalog writerA = modeA.catalog(io, WAREHOUSE, "c",
-        own(propsA, encoding, namespaceWriters, knobs, 0, modeA), clock(clockOffsets.get(0)));
+    // of namespaceWriters is set, else by name, and each has its own settings (WriterKnobs), in the
+    // race and in its serial runs
+    List<Map<String, String>> writerProps = List.of(
+        own(propsA, encoding, namespaceWriters, knobs, 0, modeA),
+        own(props, encoding, namespaceWriters, knobs, 1, modeB),
+        own(props, encoding, namespaceWriters, knobs, 2, modeC),
+        own(props, encoding, namespaceWriters, knobs, 3, modeD));
+    LogCatalog writerA =
+        modeA.catalog(io, WAREHOUSE, "c", writerProps.get(0), clock(clockOffsets.get(0)));
     List<LogCatalog> writers = List.of(
-        modeB.catalog(io, WAREHOUSE, "c", own(props, encoding, namespaceWriters, knobs, 1, modeB),
-            clock(clockOffsets.get(1))),
-        modeC.catalog(io, WAREHOUSE, "c", own(props, encoding, namespaceWriters, knobs, 2, modeC),
-            clock(clockOffsets.get(2))));
-    LogCatalog writerD = modeD.catalog(io, WAREHOUSE, "c",
-        own(props, encoding, namespaceWriters, knobs, 3, modeD), clock(clockOffsets.get(3)));
+        modeB.catalog(io, WAREHOUSE, "c", writerProps.get(1), clock(clockOffsets.get(1))),
+        modeC.catalog(io, WAREHOUSE, "c", writerProps.get(2), clock(clockOffsets.get(2))));
+    LogCatalog writerD =
+        modeD.catalog(io, WAREHOUSE, "c", writerProps.get(3), clock(clockOffsets.get(3)));
     Statistics.label("writers creating by namespace").collect(Integer.bitCount(namespaceWriters));
     Statistics.label("knobs").collect(knobs.stream().distinct().count() == 1 ? "one" : "mixed");
     for (int i = 0; i < knobs.size(); i++) {
@@ -511,8 +515,8 @@ class TestCatalogRaceProperties {
         for (boolean aFirst : mayGoFirst && serialOp != null && !dFirst
             ? new boolean[] {false, true} : new boolean[] {false}) {
           String[] serial = new String[racers.size()];
-          String[] run = serialRun(setup, base, serialOp, modeA, racers, racerModes, before,
-              props, serial, d, modeD, dFirst, raceAgain != null, aFirst,
+          String[] run = serialRun(setup, base, setupProps, serialOp, modeA, racers, racerModes,
+              before, writerProps, serial, d, modeD, dFirst, raceAgain != null, aFirst,
               catalogLog == LocalCatalogMode.Log.AZURE ? blockBytes : 0);
           String described = outcomes(excluded ? raceA : run[0], serial, d, run[2], run[3]);
           boolean matches = race.equals(described) && raceState.equals(run[1]);
@@ -618,47 +622,50 @@ class TestCatalogRaceProperties {
   }
 
   /**
-   * A serial run on a copy of {@code setup}: the racers that ran before A's writes, then A unless
-   * it is null, with D, if any, just before it ({@code dFirst}) or just after, then A's second
-   * commit through its handle ({@code again}, if A's operation succeeded), then the rest. If
-   * {@code aFirst}, A runs before the racers that ran before its writes instead (D then after
-   * them). Fills {@code results} with the racers' results; returns A's result, the catalog's
-   * state, D's result and that of A's second commit. On Append Blobs, its writers' segments take
-   * the race's blocks ({@code blockBytes}, 0: the service's), so a record over the race's bound
-   * is over the serial run's too.
+   * A serial run on a copy of {@code setup}, its catalog created with the race's {@code
+   * setupProps}: the racers that ran before A's writes, then A unless it is null, with D, if any,
+   * just before it ({@code dFirst}) or just after, then A's second commit through its handle
+   * ({@code again}, if A's operation succeeded), then the rest. If {@code aFirst}, A runs before
+   * the racers that ran before its writes instead (D then after them). Each writer has its
+   * properties in the race ({@code writerProps}: A's, B's, C's, D's), so it sends the records it
+   * would there; and on Append Blobs, its segments take the race's blocks ({@code blockBytes}, 0:
+   * the service's), so a record over the race's bound is over the serial run's too. Fills {@code
+   * results} with the racers' results; returns A's result, the catalog's state, D's result and
+   * that of A's second commit.
    */
-  private static String[] serialRun(Setup setup, LocalCatalogMode base, Op a,
-      LocalCatalogMode modeA, List<Op> racers, List<LocalCatalogMode> racerModes, int before,
-      Map<String, String> props, String[] results, Op d, LocalCatalogMode modeD, boolean dFirst,
-      boolean again, boolean aFirst, int blockBytes) {
+  private static String[] serialRun(Setup setup, LocalCatalogMode base,
+      Map<String, String> setupProps, Op a, LocalCatalogMode modeA, List<Op> racers,
+      List<LocalCatalogMode> racerModes, int before, List<Map<String, String>> writerProps,
+      String[] results, Op d, LocalCatalogMode modeD, boolean dFirst, boolean again,
+      boolean aFirst, int blockBytes) {
     InMemoryAtomicFileIO serialIo = new InMemoryAtomicFileIO();
-    setup.apply(base.catalog(serialIo, WAREHOUSE, "c", Map.of()));
+    setup.apply(base.catalog(serialIo, WAREHOUSE, "c", setupProps));
     if (blockBytes > 0) {
       LocalCatalogMode.azureStore(serialIo, CATALOG).limitBlockBytes(blockBytes);
     }
     Table[] handle = {null};
     String resultA = !aFirst || a == null ? null
-        : a.run(modeA.catalog(serialIo, WAREHOUSE, "c", props), "A", handle);
+        : a.run(modeA.catalog(serialIo, WAREHOUSE, "c", writerProps.get(0)), "A", handle);
     for (int k = 0; k < before; k++) {
       results[k] = racers.get(k).run(
-          racerModes.get(k).catalog(serialIo, WAREHOUSE, "c", props), name(k));
+          racerModes.get(k).catalog(serialIo, WAREHOUSE, "c", writerProps.get(k + 1)), name(k));
     }
     String resultD = null;
     if (d.kind != null && dFirst) {
-      resultD = d.run(modeD.catalog(serialIo, WAREHOUSE, "c", props), "D");
+      resultD = d.run(modeD.catalog(serialIo, WAREHOUSE, "c", writerProps.get(3)), "D");
     }
     if (!aFirst) {
       resultA = a == null ? null
-          : a.run(modeA.catalog(serialIo, WAREHOUSE, "c", props), "A", handle);
+          : a.run(modeA.catalog(serialIo, WAREHOUSE, "c", writerProps.get(0)), "A", handle);
     }
     if (d.kind != null && !dFirst) {
-      resultD = d.run(modeD.catalog(serialIo, WAREHOUSE, "c", props), "D");
+      resultD = d.run(modeD.catalog(serialIo, WAREHOUSE, "c", writerProps.get(3)), "D");
     }
     String resultAgain = again && handle[0] != null && resultA.startsWith("ok")
         ? Op.again(handle[0], "A") : null;
     for (int k = before; k < racers.size(); k++) {
       results[k] = racers.get(k).run(
-          racerModes.get(k).catalog(serialIo, WAREHOUSE, "c", props), name(k));
+          racerModes.get(k).catalog(serialIo, WAREHOUSE, "c", writerProps.get(k + 1)), name(k));
     }
     return new String[] {resultA, state(serialIo), resultD, resultAgain};
   }
@@ -764,6 +771,32 @@ class TestCatalogRaceProperties {
     aRaceEndsAsASerialRun(fileModeA, fileModeB, fileModeC, storage, catalogLog, setup, a, b, c,
         gc, paging, clockOffsets, encoding, reads, recordingReads, tailReads, compactAfter,
         fileModeA, new Op(null, 0, 0), false, 0, blockBytes, knobs);
+  }
+
+  /**
+   * Soak p37-im-s-3's race job (shard 4, seed -7114311956982526856): on Append Blobs of 256 B
+   * blocks (a record bound of 239 B), B, a serializable catalog transaction that pins its reads
+   * (no read witness), appends to a.u and scans a.u and a.t just before A's write. Its record, its
+   * updates evicted to metadata files, is 232 B: each read is the table's id and version, 6 B.
+   * Serially, the same B on the default settings names the branch it read in each, 12 B, and its
+   * record is 244 B, over the bound. B commits in the race and is RecordTooLargeException
+   * serially, unless the serial run's writers are the race's, with their own settings.
+   */
+  @Example
+  void aSerialRunsWritersSettingsAreTheRaces() {
+    WriterKnobs.Paging every = WriterKnobs.Paging.EVERY_BLOCK;
+    aTransactionRaceEndsAsASerialRun(LocalCatalogMode.APPEND, LocalCatalogMode.COMPACT_ML,
+        LocalCatalogMode.APPEND, LocalCatalogMode.Log.AZURE, 1, 31, Kind.CATALOG_TXN,
+        Kind.DELETE_ALL, true, false, true, List.of(-300L, 0L, 0L, 300L), "concern-vector",
+        InMemoryAtomicFileIO.ReadMode.SPLICE, true, true, false, 256, List.of(
+            new WriterKnobs(0, 0, false, false, true, false, true, false, every, 0, true, true,
+                true),
+            new WriterKnobs(0, 0, false, false, false, true, true, false,
+                new WriterKnobs.Paging(5, 0), 2, true, false, false),
+            new WriterKnobs(0, 0, false, false, true, false, true, true, every, 0, true, false,
+                false),
+            new WriterKnobs(0, 0, false, false, true, false, true, false, every, 0, true, false,
+                false)));
   }
 
   /**
