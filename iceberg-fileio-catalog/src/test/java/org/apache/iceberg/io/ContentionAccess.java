@@ -40,6 +40,39 @@ public final class ContentionAccess {
     return catalog.log().counts();
   }
 
+  /**
+   * What {@code catalog} did with manifests' content (docs/INLINE_MANIFESTS.md), as it goes: how
+   * many manifests it inlined, wrote to their files and why, and how many reads it served from
+   * content, by where from; keyed for a column name. The supplier holds the counts, not the
+   * catalog.
+   */
+  public static java.util.function.Supplier<Map<String, Long>> inlineManifestCounts(
+      LogCatalog catalog) {
+    InlineManifests.Counts counts = catalog.inlineManifestCounts();
+    return () -> {
+      Map<String, Long> keyed = new java.util.TreeMap<>();
+      counts.all().forEach((what, n) -> keyed.merge(
+          MANIFEST_COUNT_KEYS.getOrDefault(what, what.replaceAll("[^a-z]+", "_")), n, Long::sum));
+      return keyed;
+    };
+  }
+
+  /** The key of each count (InlineManifests.Counts) for a driver's records. */
+  static final Map<String, String> MANIFEST_COUNT_KEYS = Map.ofEntries(
+      Map.entry(InlineManifests.Counts.INLINED, "inlined"),
+      Map.entry(InlineManifests.Counts.WRITTEN_THROUGH, "written_through"),
+      Map.entry(InlineManifests.Counts.SHED, "shed_update_size"),
+      Map.entry(InlineManifests.Counts.SHED_RECORD, "shed_record_size"),
+      Map.entry(InlineManifests.Counts.EXPORTED_POINTER, "exported_pointer"),
+      Map.entry(InlineManifests.Counts.EXPORTED_LIST_FILE, "exported_list_file"),
+      Map.entry(InlineManifests.Counts.EXPORTED_BUDGET, "exported_budget"),
+      Map.entry(InlineManifests.Counts.EXPORTED_SCHEMA, "exported_schema"),
+      Map.entry(InlineManifests.Counts.SERVED_BUFFER, "served_buffer"),
+      Map.entry(InlineManifests.Counts.SERVED_ENTRY, "served_entry"),
+      Map.entry(InlineManifests.Counts.SERVED_POOL, "served_pool"),
+      Map.entry(InlineManifests.Counts.SERVED_PAGE, "served_page"),
+      Map.entry(InlineManifests.Counts.SERVED_DROPPED, "served_dropped"));
+
   /** A fresh read of {@code catalog}'s log. */
   public static Replica<CatalogState> read(LogCatalog catalog) {
     return catalog.log().read();

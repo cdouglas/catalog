@@ -131,6 +131,25 @@ class TestInlineManifestContent {
     return current.allManifests(((HasTableOperations) table).operations().io());
   }
 
+  /**
+   * The contention driver reads the counts as they go (ContentionAccess), each path under a key
+   * of its own.
+   */
+  @Test
+  void aDriverReadsEachCountUnderAKeyOfItsOwn() throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of());
+    java.util.function.Supplier<Map<String, Long>> counts =
+        ContentionAccess.inlineManifestCounts(catalog);
+    table.newFastAppend().appendFile(file(0)).commit();
+    assertThat(counts.get()).containsEntry("inlined", 1L);
+    assertThat(ContentionAccess.MANIFEST_COUNT_KEYS.keySet())
+        .containsExactlyInAnyOrderElementsOf(InlineManifestReach.PATHS);
+    assertThat(java.util.Set.copyOf(ContentionAccess.MANIFEST_COUNT_KEYS.values()))
+        .hasSize(InlineManifestReach.PATHS.size())
+        .allMatch(key -> key.matches("[a-z_]+"));
+  }
+
   @Test
   void appendsAreInlineAndReadEverywhere() throws IOException {
     LogCatalog catalog = catalog(Map.of());
