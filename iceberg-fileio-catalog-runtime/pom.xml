@@ -1,0 +1,312 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one
+  or more contributor license agreements.  See the NOTICE file
+  distributed with this work for additional information
+  regarding copyright ownership.  The ASF licenses this file
+  to you under the Apache License, Version 2.0 (the
+  "License"); you may not use this file except in compliance
+  with the License.  You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing,
+  software distributed under the License is distributed on an
+  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  KIND, either express or implied.  See the License for the
+  specific language governing permissions and limitations
+  under the License.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>org.apache.iceberg</groupId>
+    <artifactId>iceberg-fileio-catalog-parent</artifactId>
+    <version>1.12.0-atomicio-SNAPSHOT</version>
+  </parent>
+
+  <artifactId>iceberg-fileio-catalog-runtime</artifactId>
+  <name>FileIOCatalog runtime</name>
+  <description>
+    The catalog as an engine loads it beside Iceberg's runtime jar (iceberg-spark-runtime,
+    iceberg-flink-runtime): the catalog and its intention log in one jar, Jackson relocated as
+    Iceberg's runtime relocates it, and nothing of Iceberg, its relocated Guava or the cloud SDKs,
+    which the runtime and its cloud bundles provide (docs/ENGINE_INTEGRATION.md, stage 1).
+  </description>
+
+  <properties>
+    <!-- The runtimes the jar links against (Spark's is the one its catalog runs on in the tests),
+         and a cloud bundle -->
+    <spark.runtime.artifact>iceberg-spark-runtime-4.2_2.13</spark.runtime.artifact>
+    <flink.runtime.artifact>iceberg-flink-runtime-2.3</flink.runtime.artifact>
+    <slf4j.version>2.0.18</slf4j.version>
+    <asm.version>9.7.1</asm.version>
+    <!-- -DskipTests or -DskipITs skips the integration tests and the copies they read -->
+    <skipTests>false</skipTests>
+    <skipITs>${skipTests}</skipITs>
+  </properties>
+
+  <dependencies>
+    <!-- What the jar holds: these modules' classes, none of their dependencies -->
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-fileio-catalog</artifactId>
+      <version>${project.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.intentlog</groupId>
+      <artifactId>intentlog-core</artifactId>
+      <version>${project.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.intentlog</groupId>
+      <artifactId>intentlog-fileio</artifactId>
+      <version>${project.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>org.intentlog</groupId>
+      <artifactId>intentlog-azure</artifactId>
+      <version>${project.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+
+    <!-- The tests: they read the jars as files, and run the catalog in a class loader of its own -->
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-api</artifactId>
+      <version>${iceberg.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-core</artifactId>
+      <version>${iceberg.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-bundled-guava</artifactId>
+      <version>${iceberg.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.ow2.asm</groupId>
+      <artifactId>asm</artifactId>
+      <version>${asm.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.assertj</groupId>
+      <artifactId>assertj-core</artifactId>
+      <version>${assertj.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- The module's own jar is empty; made anew on every build, or shade would take the jar it
+           shaded last time as the module's classes, and keep their stale copies over the modules'
+           fresh ones -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <configuration>
+          <forceCreation>true</forceCreation>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.6.0</version>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals>
+              <goal>shade</goal>
+            </goals>
+            <configuration>
+              <createDependencyReducedPom>true</createDependencyReducedPom>
+              <dependencyReducedPomLocation>${project.build.directory}/dependency-reduced-pom.xml</dependencyReducedPomLocation>
+              <artifactSet>
+                <includes>
+                  <include>org.apache.iceberg:iceberg-fileio-catalog</include>
+                  <include>org.intentlog:intentlog-core</include>
+                  <include>org.intentlog:intentlog-fileio</include>
+                  <include>org.intentlog:intentlog-azure</include>
+                </includes>
+              </artifactSet>
+              <relocations>
+                <!-- As iceberg-spark-runtime and iceberg-flink-runtime relocate it: the catalog
+                     passes Jackson's types to Iceberg's parsers (TableMetadataParser,
+                     SnapshotRefParser, JsonUtil), whose signatures there take the relocated ones -->
+                <relocation>
+                  <pattern>com.fasterxml.jackson</pattern>
+                  <shadedPattern>org.apache.iceberg.shaded.com.fasterxml.jackson</shadedPattern>
+                </relocation>
+              </relocations>
+              <transformers>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+              </transformers>
+              <filters>
+                <filter>
+                  <artifact>*:*</artifact>
+                  <excludes>
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
+                    <exclude>META-INF/MANIFEST.MF</exclude>
+                  </excludes>
+                </filter>
+              </filters>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
+      <!-- The jars the integration tests read: the runtime and a cloud bundle the shaded jar must
+           link against, and the plain modules' jars, which must not (the checks' controls) -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.7.0</version>
+        <executions>
+          <execution>
+            <id>runtime-check-jars</id>
+            <phase>pre-integration-test</phase>
+            <goals>
+              <goal>copy</goal>
+            </goals>
+            <configuration>
+              <skip>${skipITs}</skip>
+              <outputDirectory>${project.build.directory}/runtime-check</outputDirectory>
+              <stripVersion>true</stripVersion>
+              <!-- the modules' jars are snapshots this build has just made -->
+              <overWriteSnapshots>true</overWriteSnapshots>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>org.apache.iceberg</groupId>
+                  <artifactId>${spark.runtime.artifact}</artifactId>
+                  <version>${iceberg.version}</version>
+                  <destFileName>runtime.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.apache.iceberg</groupId>
+                  <artifactId>${flink.runtime.artifact}</artifactId>
+                  <version>${iceberg.version}</version>
+                  <destFileName>flink-runtime.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.apache.iceberg</groupId>
+                  <artifactId>iceberg-azure-bundle</artifactId>
+                  <version>${iceberg.version}</version>
+                  <destFileName>azure-bundle.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.slf4j</groupId>
+                  <artifactId>slf4j-api</artifactId>
+                  <version>${slf4j.version}</version>
+                  <destFileName>slf4j-api.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.intentlog</groupId>
+                  <artifactId>intentlog-fileio</artifactId>
+                  <version>${project.version}</version>
+                  <classifier>tests</classifier>
+                  <type>test-jar</type>
+                  <destFileName>intentlog-fileio-tests.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.apache.iceberg</groupId>
+                  <artifactId>iceberg-fileio-catalog</artifactId>
+                  <version>${project.version}</version>
+                  <outputDirectory>${project.build.directory}/runtime-check/plain</outputDirectory>
+                  <destFileName>iceberg-fileio-catalog.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.intentlog</groupId>
+                  <artifactId>intentlog-core</artifactId>
+                  <version>${project.version}</version>
+                  <outputDirectory>${project.build.directory}/runtime-check/plain</outputDirectory>
+                  <destFileName>intentlog-core.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.intentlog</groupId>
+                  <artifactId>intentlog-fileio</artifactId>
+                  <version>${project.version}</version>
+                  <outputDirectory>${project.build.directory}/runtime-check/plain</outputDirectory>
+                  <destFileName>intentlog-fileio.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.intentlog</groupId>
+                  <artifactId>intentlog-azure</artifactId>
+                  <version>${project.version}</version>
+                  <outputDirectory>${project.build.directory}/runtime-check/plain</outputDirectory>
+                  <destFileName>intentlog-azure.jar</destFileName>
+                </artifactItem>
+              </artifactItems>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <configuration>
+          <skipITs>${skipITs}</skipITs>
+          <includes>
+            <include>**/*IT.java</include>
+          </includes>
+          <argLine>${argLine}</argLine>
+          <systemPropertyVariables>
+            <runtime.jar>${project.build.directory}/${project.build.finalName}.jar</runtime.jar>
+            <runtime.check.dir>${project.build.directory}/runtime-check</runtime.check.dir>
+            <runtime.test.classes>${project.build.testOutputDirectory}</runtime.test.classes>
+          </systemPropertyVariables>
+        </configuration>
+        <executions>
+          <execution>
+            <id>integration-test</id>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

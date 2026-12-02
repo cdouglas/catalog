@@ -10,7 +10,7 @@ provider's env vars to run against the real service instead.
 | Command | What runs |
 |---|---|
 | `mvn test` | Unit tests only. No Docker required. |
-| `mvn verify` | Unit + integration. Each provider uses real cloud if its credentials are set; otherwise falls back to an emulator. Docker required for fallback. |
+| `mvn verify` | Unit + integration. Each provider uses real cloud if its credentials are set; otherwise falls back to an emulator. Docker required for fallback. Also the runtime jar's checks (`iceberg-fileio-catalog-runtime`), which need neither: they read the fork's Spark and Flink runtimes from the local Maven repository ([ENGINE_INTEGRATION.md](ENGINE_INTEGRATION.md) stage 1). |
 | `mvn verify -Preal-cloud` | Unit + integration, **real cloud only**. Fails fast if a provider's env vars are missing; no emulator fallback. Tests that would skip due to an emulator gap fail instead. |
 
 The `-Preal-cloud` profile is the right target for CI matrix jobs that

@@ -37,6 +37,7 @@
     <module>intentlog-fileio</module>
     <module>intentlog-azure</module>
     <module>iceberg-fileio-catalog</module>
+    <module>iceberg-fileio-catalog-runtime</module>
   </modules>
 
   <properties>

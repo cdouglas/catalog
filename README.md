@@ -74,6 +74,9 @@ iceberg-fileio-catalog/                      the catalog module (Maven), under s
   main/java/.../ProtoCodec.java              wire encoding for catalog
   main/java/.../InlineDeltaCodec.java        wire encoding for TM/ML deltas
   main/proto/catalog.proto                   protobuf schema
+iceberg-fileio-catalog-runtime/              the jar an engine loads beside Iceberg's runtime: the
+                                             catalog and its log, Jackson relocated as the runtime
+                                             relocates it; its tests check it links and runs there
 docs/FORMAT.md                               the log format at a glance: where each part is
                                              specified, and what each costs, as measured
 docs/LOG.md                                  the intention log: SPIs, envelope, replay, GC,
@@ -86,6 +89,8 @@ docs/design.md                               invariants, conflict matrix, best p
 docs/errata.md                               current shortcuts, gaps, known unknowns
 docs/COMPAT.md                               cloud-store x commit-mode x inline-mode results
 docs/INTEGRATION_TESTING.md                  running the suites on emulators or real cloud
+docs/ENGINE_INTEGRATION.md                   engines (Spark first): how one loads the catalog, what
+                                             broke, and the stages that test it
 docs/ICEBERG_ISSUES.md                       Iceberg core bugs the fuzzers found, and their fixes
 docs/iceberg-issues/                         one document per Iceberg issue, for upstream reports
 docs/format-explorer/                        byte-level viewer of catalog files
@@ -166,9 +171,12 @@ holds it, and `mvn -pl iceberg-fileio-catalog ...` runs a goal in one module
 (add `-am` to build the modules it depends on).
 
 `mvn test` runs unit tests, the in-memory end-to-end suites and the
-property tests. `mvn verify` adds the cloud integration suites (S3, GCS,
-ADLS); these need credentials or emulators (versitygw, fake-gcs-server,
-Azurite). On Azurite, which has no Data Lake rename, the ADLS catalog
+property tests. `mvn verify` adds the runtime jar's checks
+(`iceberg-fileio-catalog-runtime`: it links and runs on the fork's Spark
+and Flink runtimes, which the fork's `publishToMavenLocal` puts in
+`~/.m2`; see [docs/ENGINE_INTEGRATION.md](docs/ENGINE_INTEGRATION.md))
+and the cloud integration suites (S3, GCS, ADLS); these need credentials
+or emulators (versitygw, fake-gcs-server, Azurite). On Azurite, which has no Data Lake rename, the ADLS catalog
 suites skip; see [docs/INTEGRATION_TESTING.md](docs/INTEGRATION_TESTING.md).
 
 ## Testing

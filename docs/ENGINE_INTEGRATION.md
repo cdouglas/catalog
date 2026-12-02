@@ -1,63 +1,93 @@
 # Engine integration: Spark first
 
-A plan, started 2026-12-01; nothing in it is built yet. The goal: an application on a
-stock engine, Spark first (Spark 4.2 with the fork's Iceberg runtime), uses `FileIOCatalog` as
-it would any Iceberg catalog: configured by properties, with no code of its own, in every storage
-mode (pointer, inline table metadata, inline manifest lists). Integration tests in the build keep
-it working.
+The goal: an application on a stock engine, Spark first (Spark 4.2 with the fork's Iceberg
+runtime), uses `FileIOCatalog` as it would any Iceberg catalog: configured by properties, with no
+code of its own, in every storage mode (pointer, inline table metadata, inline manifest lists).
+Integration tests in the build keep it working. Stages 0 and 1 are done; stages 2 and 3 run Spark
+itself.
 
 ## Where things stand
 
-No engine has loaded the catalog. Every suite, fuzzer and benchmark drives it through Iceberg's
-API in one JVM: `CatalogTests`, the fault and race fuzzers, and catalog-bench, whose archetypes
-model Spark's and Flink's commits but not the engines themselves. `TestSerializableInlineTable`
-ships an inline table the way Spark and Flink ship one (`SerializableTable`, by Java serialization
-and by Kryo), but no engine has read the result.
+The catalog can be loaded by name (`TestLoadableByName`), and the runtime jar
+(`iceberg-fileio-catalog-runtime`) runs it on Iceberg's Spark runtime in a class loader of their
+own, with no Jackson and no other Iceberg modules beside the runtime (`RuntimeCatalogIT`). No
+engine has run it yet. Every other suite, fuzzer and benchmark drives the catalog through Iceberg's
+API in one JVM, on the catalog's own classes. catalog-bench's archetypes model Spark's and Flink's
+commits but not the engines themselves.
 
-The fork's `publishToMavenLocal` already builds `iceberg-spark-runtime-4.2_2.13` (and the
-extensions) with the fork's core, its S3, GCS and ADLS FileIOs, and the catalog-transaction API;
-the cloud SDKs come from `iceberg-{aws,gcp,azure}-bundle`, which are also published. Related
-notes: errata S1 (the fork's core changes inline tables need), D4 (no `rewrite_table_path` for
-inline manifest lists).
+The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and the extensions) and
+`iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
+catalog-transaction API. The cloud SDKs come from `iceberg-{aws,gcp,azure}-bundle`, which it also
+publishes. Related notes: errata S1 (the fork's core changes inline tables need), D4 (no
+`rewrite_table_path` for inline manifest lists).
 
-## What will break: found by reading the code (2026-12-01)
+## How an engine loads the catalog
 
-Each item gets a failing test before its fix (verify, then fix, then document).
+Beside Iceberg's runtime jar and the cloud bundle for its store, the engine loads the catalog's
+runtime jar and names the catalog and its store in the catalog's properties. For Spark:
 
-**E1. The catalog cannot be loaded by name.** Iceberg loads a `catalog-impl` through its public
-no-arg constructor (`CatalogUtil.loadCatalog` uses `DynConstructors.impl`, which calls
-`getConstructor`). `FileIOCatalog`'s no-arg constructor is package-private, so every engine fails
-when it initializes the catalog: Spark's `SparkCatalog`, Flink's `CatalogLoader`, the Kafka Connect
-sink. No test loads the catalog through `CatalogUtil`.
+```
+--jars iceberg-spark-runtime-4.2_2.13-<v>.jar,iceberg-aws-bundle-<v>.jar,iceberg-fileio-catalog-runtime-<v>.jar
+--conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+--conf spark.sql.catalog.lake=org.apache.iceberg.spark.SparkCatalog
+--conf spark.sql.catalog.lake.catalog-impl=org.apache.iceberg.io.FileIOCatalog
+--conf spark.sql.catalog.lake.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+--conf spark.sql.catalog.lake.warehouse=s3://<bucket>/<path>
+--conf spark.sql.catalog.lake.fileio.catalog.inline=true
+```
 
-**E2. Jackson is relocated.** Iceberg's runtime jars (Spark's and Flink's alike) relocate
-`com.fasterxml.jackson` to `org.apache.iceberg.shaded.com.fasterxml.jackson`, and the runtime's
-parsers take the relocated types (`javap` on the published runtime:
+The catalog lives in the object `<warehouse>/catalog`. `io-impl` must name a FileIO with atomic
+operations (`S3FileIO`, `GCSFileIO`, `ADLSFileIO`), and every `fileio.catalog.*` property is passed
+through to the catalog. These settings are what stages 0 and 1 test; Spark itself has not run them
+yet (stages 2 and 3).
+
+## Problems found
+
+Each was found by reading the code, then confirmed by a failing test before its fix (verify, then
+fix, then document).
+
+**E1. The catalog could not be loaded by name** (fixed, fileio 7a551ae). Iceberg loads a
+`catalog-impl` through its public no-arg constructor: `CatalogUtil.loadCatalog` uses
+`DynConstructors.impl`, which calls `getConstructor`. `FileIOCatalog`'s was package-private, so
+every engine failed to initialize the catalog ("Cannot find constructor for interface Catalog"):
+Spark's `SparkCatalog`, Flink's `CatalogLoader`, the Kafka Connect sink. `TestLoadableByName`
+checks what a loader needs:
+- a public concrete class with a public no-arg constructor;
+- a catalog loaded with a Hadoop `Configuration`, as Spark passes one, that is a
+  `SupportsNamespaces` and a `ViewCatalog` (what `SparkCatalog` needs for namespaces and views);
+- in every mode on one object, a catalog built from its properties alone that keeps its tables
+  as they ask, while a second catalog built the same way reads what the first committed.
+
+**E2. Jackson is relocated** (fixed by the runtime jar, stage 1). Iceberg's runtime jars (Spark's
+and Flink's alike) relocate `com.fasterxml.jackson` to
+`org.apache.iceberg.shaded.com.fasterxml.jackson`. The runtime's parsers take the relocated types:
 `TableMetadataParser.toJson(TableMetadata, shaded JsonGenerator)`,
-`SnapshotRefParser.fromJson(shaded JsonNode)`, `JsonUtil.mapper()` returning a shaded
-`ObjectMapper`). The catalog calls these with plain Jackson types: `StructuralInlineMetadataCodec`,
-`InlineDeltaCodec` (lambdas passed to `JsonUtil.generate`), `InlineStatisticsParser` and
-`TableChange`. On the runtime, each call fails with `NoSuchMethodError`, or the lambda fails to
-link, in the inline modes and wherever a commit builds a `TableChange`. Jackson is the only library
-the catalog's main code shares with those relocations: its other imports are the Azure SDK and
-Iceberg's relocated Guava. The codecs are hand-written, so there is no protobuf runtime to clash.
+`SnapshotRefParser.fromJson(shaded JsonNode)`, and `JsonUtil.mapper()`, which returns a shaded
+`ObjectMapper`. The catalog uses Jackson's own types (`StructuralInlineMetadataCodec`,
+`InlineDeltaCodec`, `InlineStatisticsParser`, `TableChange`). On the runtime it fails in every
+mode, as it initializes: `LogCatalog.initialize` reaches `InlineMetadataCodecs`, whose classes name
+Jackson's types, so it fails with `NoClassDefFoundError` whether or not any table is inline.
+Jackson is the only library the catalog's main code shares with those relocations: its other
+imports are the Azure SDK and Iceberg's relocated Guava, and its codecs are hand-written, so it has
+no protobuf runtime to clash.
 
-**E3. The FileIO defaults to GCS and is cast blind.** With no `io-impl`, the catalog loads
-`GCSFileIO` (a TODO in `openLog`). A FileIO without atomic operations, such as `HadoopFileIO`,
-which an engine might pass, fails with a bare `ClassCastException`. Both should fail with a message
-that names the property.
+**E3. The FileIO defaulted to GCS and was cast blind** (fixed, fileio 218c779). With no `io-impl`,
+the catalog loaded `GCSFileIO`, whatever the warehouse. A FileIO without atomic operations, such as
+`HadoopFileIO`, failed with a bare `ClassCastException`. Now a missing `io-impl` fails naming the
+property and the FileIOs that qualify, and one without atomic operations is closed and refused,
+naming the property, the class and the interface it lacks.
 
-**E4. Spark's `DROP TABLE ... PURGE` fails on an inline table and leaves its files.**
-`SparkCatalog.purgeTable` reads the table's metadata file location, then drops the table with purge
-false. If that location `exists()`, it then runs `deleteReachableFiles` from that location. For an
-inline table, the location is `inline://<table>#<id>.<version>`. Its `InlineMetadataFile` reports
-that it exists, but its `newStream()` throws `UnsupportedOperationException`. So the drop lands (and
-a non-purge drop writes the table's metadata to a file, `drop.materialize`), and then the statement
-fails. Every file the table had stays behind. Possible fixes: the fork's `SparkCatalog` purges
-through the catalog when the catalog purges itself, as it already does for REST catalogs that set
-`rest-catalog-purge`; or the catalog reports a location Spark can read. To decide.
+**E4. Spark's `DROP TABLE ... PURGE` fails on an inline table and leaves its files** (open, stage
+2). `SparkCatalog.purgeTable` reads the table's metadata file location, then drops the table with
+purge false. If that location `exists()`, it then runs `deleteReachableFiles` from that location.
+For an inline table the location is `inline://<table>#<id>.<version>`. Its `InlineMetadataFile`
+reports that it exists, but its `newStream()` throws `UnsupportedOperationException`. So the drop
+lands, writing the table's metadata to a file (`drop.materialize`), and then the statement fails.
+Every file the table had stays behind. The fix goes in the fork's `SparkCatalog`, following REST:
+it already purges through the catalog (`dropTable(ident, true)`) for REST catalogs that set
+`rest-catalog-purge`.
 
-**E5. Spark actions that read a table from its metadata file location.**
+**E5. Spark actions that read a table from its metadata file location** (open, stage 2).
 `RewriteTablePathSparkAction` (`rewrite_table_path`) opens the table's current metadata file by its
 location (`newStaticTable(endVersionName, io)`), so it fails on any inline table, inline table
 metadata included, not only on the inline manifest lists errata D4 names. D4 should say so.
@@ -66,28 +96,49 @@ metadata included, not only on the inline manifest lists errata D4 names. D4 sho
 manifests are missing from what the executors' FileIO serves; on main, manifests are files. To
 confirm under Spark.
 
+**E6. An inline manifest list has no location** (to confirm, stage 2). An inline-ML snapshot's
+`manifestListLocation()` is null, as an old v1 snapshot's is, which Iceberg allows. Spark's paths
+that read it are to confirm: the `snapshots` table's `manifest_list` column,
+`ExpireSnapshotsSparkAction`'s list of manifest lists, and `remove_orphan_files`.
+
 ## Stages
 
-**Stage 0: loadable by name (E1, E3).** Make the no-arg constructor public. A missing or
-non-atomic `io-impl` fails with a message that names the property. Test:
-`CatalogUtil.buildIcebergCatalog(name, properties, conf)` makes a working catalog from each
-`LocalCatalogMode`'s properties, over an in-memory atomic store named by a property (stage 2's
-store).
+**Stage 0: loadable by name (E1, E3). Done.** See E1 and E3. The tests' store is
+`NamedInMemoryAtomicFileIO` (intentlog-fileio's test jar), which an engine loads by name
+(`io-impl`). Every instance whose `in-memory-atomic.store` names the same store shares it, and a
+copy made by Java serialization finds it again by name.
 
-**Stage 1: a runtime jar (E2).** A module `iceberg-fileio-catalog-runtime` (maven-shade): the
-catalog with intentlog-core, -fileio and -azure, Jackson relocated as Iceberg's runtime relocates
-it, and nothing of Iceberg, its relocated Guava or the cloud SDKs. It is one jar, since Spark's and
-Flink's runtimes relocate alike (Flink 2.3's checked 2026-12-01). A link check in the build: every
-class, method and field the jar references must resolve in the fork's Spark runtime plus a cloud
-bundle (a bytecode pass, no Spark), so a relocation the jar misses fails at build time and not in
-an application.
+**Stage 1: a runtime jar (E2). Done.** The module `iceberg-fileio-catalog-runtime` (maven-shade)
+holds the catalog and intentlog-core, -fileio and -azure, with Jackson relocated as Iceberg's
+runtime relocates it. It holds nothing of Iceberg, its relocated Guava or the cloud SDKs, and
+declares no dependencies. Its integration tests run in `mvn verify`, with no Docker and no
+credentials:
+- `RuntimeJarIT` checks the jar against the fork's Spark and Flink runtimes in `~/.m2`:
+  - it holds exactly the four modules' classes, and none the runtime also has;
+  - it refers to Jackson only as the runtime relocates it;
+  - a link check (`LinkCheck`, from the class files, nothing loaded) finds that every class,
+    field, method and lambda it refers to resolves on the Spark runtime and on the Flink runtime,
+    with the Azure bundle, SLF4J and the JDK;
+  - the check's control: the plain catalog jar does not link there, at the calls that pass Jackson
+    types to Iceberg's parsers.
+- `RuntimeCatalogIT` runs the catalog from the jar on the Spark runtime, in a class loader holding
+  only the jar, the runtime, the store and SLF4J: no Azure SDK, since the catalog on one object
+  needs none.
+  - The catalog is loaded by name, with the loader as the thread's, as an engine runs a job.
+  - In each storage mode (with compactions, and snapshots sealed into pages), `RuntimeScenario`
+    drives the API: commits of every kind, refs, an expiry, a second catalog's load, metadata
+    tables read row by row, and a table shipped by Java serialization.
+  - Its canary runs the same scenario on the plain jars, which must fail with a Jackson linkage
+    error in every mode; if one passes, the runtime has stopped relocating Jackson.
+
+Build the module with `-am` (`mvn verify -pl iceberg-fileio-catalog-runtime -am`). Without it, Maven
+takes the catalog's modules from `~/.m2`, which may be older than the checkout.
 
 **Stage 2: Spark integration tests in the build.** A module `iceberg-fileio-spark-it`, run by
-failsafe, Docker-free: Spark 4.2 `local[2]` in the test JVM, on the fork's
+failsafe in every `mvn verify`, Docker-free: Spark 4.2 `local[2]` in the test JVM, on the fork's
 `iceberg-spark-runtime-4.2` and the stage 1 jar (the packaging users get, not the module's
 classes). The catalog is configured only by properties (`spark.sql.catalog.<name>.catalog-impl`,
-...). Its store is in memory, shared across the JVM's threads by name: tasks are serialized even in
-local mode, so the test FileIO serializes as the store's name.
+...), over `NamedInMemoryAtomicFileIO`.
 
 Each scenario runs on the catalog in pointer mode, inline table metadata and inline manifest lists
 (paged at block 4, window 8, so sealing happens), and on a reference: Iceberg's `InMemoryCatalog`,
@@ -116,29 +167,25 @@ normalized as `TableViews.logical` does. Scenarios, in SQL and the DataFrame API
 - two applications: two catalog names over one warehouse in one session, writers on threads, where
   conflicts surface as Iceberg's exceptions and the end state is a serial one.
 
+E4's fix in the fork's `SparkCatalog` comes with its failing test here.
+
 **Stage 3: the smoke test, as an application.** A script beside `cloud-runs/run.sh`: a Spark 4.2
 distribution, `spark-sql` and `spark-submit` with `--jars` (the fork's runtime, a cloud bundle, the
 stage 1 jar), in `local-cluster[2,1,2048]`, which runs two executor JVMs and so catches what one JVM
-hides (serialization, static state, class loaders). It runs against real cloud (S3 Express, GCS,
-ADLS; pointer and both inline modes), replaying stage 2's scenarios from SQL files plus a short
+hides (serialization, static state, class loaders). It runs against real cloud only (S3 Express,
+GCS, ADLS; pointer and both inline modes), replaying stage 2's scenarios from SQL files plus a short
 streaming job. Results are kept in `cloud-runs/`. This is the paper plan's f1.
 
-**Stage 4, later: other engines.** Flink (`iceberg-flink-runtime-2.3`), whose committers look up
-the last committed checkpoint by walking snapshot summaries, which exercises lazy loads and paging;
-and the Kafka Connect sink. Trino and PyIceberg are out of scope: neither loads a Java catalog
-(Trino's Iceberg connector has its own catalog types; PyIceberg is Python).
+**Stage 4, later: other engines.** Flink (`iceberg-flink-runtime-2.3`, which the stage 1 jar
+already links against), whose committers look up the last committed checkpoint by walking snapshot
+summaries, which exercises lazy loads and paging; and the Kafka Connect sink. Trino and PyIceberg
+are out of scope: neither loads a Java catalog (Trino's Iceberg connector has its own catalog
+types; PyIceberg is Python).
 
-## Decisions open
+## Decisions (2026-12-01)
 
-1. **A store for runs across several JVMs.** Stage 2's in-memory store serves one JVM. Stage 3
-   could use real cloud only, or also a local atomic FileIO on a POSIX file system (conditional
-   writes by a per-object lock and rename), which would let the smoke test and demos run without
-   cloud, at the price of a new FileIO with its own case for atomicity. Proposed: real cloud only
-   for now.
-2. **Spark versions.** 4.2 only (the fork's default), or 3.5 as well (still widely deployed;
-   publishing needs `-DsparkVersions=3.5,4.2`). Proposed: 4.2, and 3.5 in stage 3 only.
-3. **E4's fix.** The fork's `SparkCatalog` purging through catalogs that purge themselves (an
-   upstreamable change, since REST already has one), or a change in the catalog. Proposed: the
-   fork.
-4. **When stage 2 runs.** In every `mvn verify` (Spark adds minutes and a large classpath), or
-   only under a profile. Proposed: every `verify`, where the cloud suites already run.
+1. Runs across several JVMs (stage 3) use real cloud only: no local atomic FileIO.
+2. Spark 4.2 only, not 3.5.
+3. E4 is fixed in the fork's `SparkCatalog`, following its purge through REST catalogs.
+4. The Spark integration tests run in every `mvn verify`, beside unit tests of each point of the
+   integration that a regression could break (as `TestLoadableByName` and `RuntimeJarIT` do).
