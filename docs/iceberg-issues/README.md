@@ -44,7 +44,8 @@ widens C2's check in `ManifestFilterManager` from the first row id to the
 sequence numbers; on `main`, which lacks C2, its change is the cache's
 check itself. C37, added 2026-12-02, is in Iceberg's Flink module (2.3, the
 only one the fork builds); it applies on `main` at `e70a2efcd0` on its
-own.
+own. C38, added the same day, has no fix yet: its document sets out the
+options.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -85,3 +86,4 @@ own.
 | [C35. A transaction retried after a conflict counts its delete files twice in the snapshot summary](C35.md) | [`25bebf2`](https://github.com/cdouglas/iceberg/commit/25bebf2c0b) | don't file alone: offer the transaction's path as a test on PR #17986, which carries the fix |
 | [C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers](C36.md) | [`1c38c22`](https://github.com/cdouglas/iceberg/commit/1c38c22dc6) | file alone, with its two tests: a v2 table's equality delete applies to rows a retried transaction added after it |
 | [C37. Flink's orphan-file job warns of each snapshot without a manifest list](C37.md) | [`31a0a67`](https://github.com/cdouglas/iceberg/commit/31a0a67c61) | ready: a PR with the test, on the newest Flink module |
+| [C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open](C38.md) | not fixed | settle the fix with upstream (C38.md "Fix"), then a PR with a test in core |

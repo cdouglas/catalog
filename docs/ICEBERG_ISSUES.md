@@ -16,14 +16,16 @@ before a PR.
 
 Upstream fixed C1. The fork fixes C2 to C37 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no
-longer work around any of them.
+longer work around any of them. C38 is not fixed yet; nothing in the
+project works around it.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
 `InMemoryCatalog` (on `JdbcCatalog` over SQLite for C28, C33 and C34) that
 asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, in Iceberg's Flink module, has its
 canary in the Flink integration tests (`MaintenanceIT`), with the same
-message. Every canary passes against the fork. A
+message. C38's canary is in `TestIcebergCoreIssues`, `@Disabled` until the
+fork fixes it. Every other canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -100,7 +102,11 @@ cache without the fork's C2 check. C37 (Flink's orphan-file job warning
 of each snapshot without a manifest list), which fileio-catalog's Flink
 integration tests found on 2026-12-01, is in Iceberg's Flink module, not
 its core; its file is unchanged on main at `e70a2efcd0`, upstream has no
-report of it, and the fork fixed it on 2026-12-02. The
+report of it, and the fork fixed it on 2026-12-02. C38 (a metadata-table
+task rebuilt from JSON leaving its FileIO open), which the same tests found
+on a cluster of processes over an S3 store on 2026-12-02, is in core's task
+parsers, unchanged on main at `e70a2efcd0`; upstream has no report of it,
+and its fix is to settle (C38's document). The
 Fork column is `atomicio`, which sits on
 `core-perf`, on `core-fixes`.
 
@@ -143,6 +149,7 @@ Fork column is `atomicio`, which sits on
 | C35. A transaction retried after a conflict counts its delete files twice in the snapshot summary | fixed, `core-fixes` 25bebf2 | yes | yes | not reported as such (2026-11-20); the fix is in PR [#17986](https://github.com/apache/iceberg/pull/17986), open, which met it after a failed manifest write |
 | C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers | fixed, `core-fixes` 1c38c22 | yes | yes | not reported (2026-11-20); open PR [#18074](https://github.com/apache/iceberg/pull/18074) keys a related cache by location, not this one |
 | C37. Flink's orphan-file job warns of each snapshot without a manifest list | fixed, `core-fixes` 31a0a67 | yes | yes | not reported (2026-12-02); #15568, #16324 and #17523 change `ListMetadataFiles` for other reasons |
+| C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open | not fixed | yes | yes | not reported (2026-12-02); reports of other unclosed `S3FileIO`s: #7841, #10144, #10145, #11364, #12539 (fixed by #12540), #15898 |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1128,6 +1135,33 @@ each run. The job deletes exactly the orphans either way.
 - **Canary:** `MaintenanceIT.deleteOrphanFilesDeletesExactlyTheOrphans`
   (iceberg-fileio-flink-it): the job's key selector logs no warning, in
   every storage mode.
+
+### C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open
+
+Details: [iceberg-issues/C38.md](iceberg-issues/C38.md).
+
+Flink ships each split of a files, all-manifests or entries table as JSON,
+the table's FileIO as its class name and properties. The task parsers load
+a new FileIO by name for each task they rebuild, and nothing closes it: not
+the task, not its rows' iterable, not Flink's reader. Each split read
+leaves a FileIO open until the garbage collector finds it; an `S3FileIO`
+holds a client, and its finalizer warns with the stack that made it.
+
+- **Cause:** `FilesTableTaskParser`, `AllManifestsTableTaskParser` and
+  `ManifestEntriesTableTaskParser` call `FileIOParser.fromJson` and hand
+  the FileIO to a task that never closes it (since 1.7.0, PR #10735).
+- **Found by:** fileio-catalog's Flink integration tests on a cluster of
+  processes over an S3 store (docs/ENGINE_INTEGRATION.md stage 5,
+  2026-12-02): 206 finalizer warnings from the TaskManagers in one run.
+- **Fork:** not fixed. The options (the rebuilt task owns and closes its
+  FileIO; the parsers share FileIOs; Flink's reader closes it) are in
+  C38's document.
+- **In fileio-catalog:** nothing to work around. `InlineMetadataFileIO`
+  closes the delegate it loads, so a fix reaches the S3 client.
+- **Canary:** `TestIcebergCoreIssues.metadataTableTasksRebuiltFromJsonLeaveNoFileIOOpenEach`:
+  three rebuilt files-table tasks, read and closed, must not leave a
+  FileIO open each. `@Disabled` until the fork's fix; it fails on the
+  fork and on 1.12.0 with three open.
 
 ## Backports
 

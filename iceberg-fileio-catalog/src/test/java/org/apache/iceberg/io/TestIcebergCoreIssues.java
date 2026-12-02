@@ -1265,6 +1265,74 @@ class TestIcebergCoreIssues {
         .isEqualTo(append.sequenceNumber());
   }
 
+  /**
+   * C38: a metadata-table task rebuilt from JSON, as Flink ships each split of a files,
+   * all-manifests or entries table, loads a FileIO of its own by name (FileIOParser), and nothing
+   * closes it, so a reader left one FileIO open for every split it read (on S3, a client and its
+   * connections until a finalizer warns of it). Read three such tasks to their end: the FileIOs
+   * they loaded must not stay open one a task (a fix may close each, or share one).
+   */
+  @Test
+  @org.junit.jupiter.api.Disabled("C38 is not fixed on the fork: see docs/ICEBERG_ISSUES.md")
+  void metadataTableTasksRebuiltFromJsonLeaveNoFileIOOpenEach() throws IOException {
+    InMemoryCatalog catalog = catalog();
+    Table table = catalog.createTable(ID, SCHEMA);
+    for (int i = 0; i < 3; i++) {
+      table.newFastAppend().appendFile(file("f" + i)).commit(); // a manifest each
+    }
+    Table files = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.FILES);
+
+    CountedFileIO.OPEN.set(0);
+    int tasks = 0;
+    int rows = 0;
+    try (org.apache.iceberg.io.CloseableIterable<FileScanTask> planned =
+        files.newScan().planFiles()) {
+      for (FileScanTask task : planned) {
+        String json =
+            org.apache.iceberg.ScanTaskParser.toJson(task)
+                .replace(
+                    '"' + org.apache.iceberg.inmemory.InMemoryFileIO.class.getName() + '"',
+                    '"' + CountedFileIO.class.getName() + '"');
+        FileScanTask shipped = org.apache.iceberg.ScanTaskParser.fromJson(json, true);
+        try (org.apache.iceberg.io.CloseableIterable<StructLike> read =
+            shipped.asDataTask().rows()) {
+          for (StructLike ignored : read) {
+            rows++;
+          }
+        }
+        tasks++;
+      }
+    }
+
+    assertThat(tasks).as("a task a manifest").isEqualTo(3);
+    assertThat(rows).as("a data file a manifest").isEqualTo(3);
+    assertThat(CountedFileIO.OPEN.get()).as(BACK, "C38").isLessThanOrEqualTo(1);
+  }
+
+  /** The tables' in-memory FileIO, counting its instances that are open, loaded by name. */
+  public static class CountedFileIO extends org.apache.iceberg.inmemory.InMemoryFileIO {
+    static final java.util.concurrent.atomic.AtomicInteger OPEN =
+        new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicBoolean open =
+        new java.util.concurrent.atomic.AtomicBoolean();
+
+    @Override
+    public void initialize(Map<String, String> properties) {
+      super.initialize(properties);
+      if (open.compareAndSet(false, true)) {
+        OPEN.incrementAndGet();
+      }
+    }
+
+    @Override
+    public void close() {
+      if (open.compareAndSet(true, false)) {
+        OPEN.decrementAndGet();
+      }
+      super.close();
+    }
+  }
+
   /** An equality delete file of one row, unpartitioned, named {@code name}. */
   private static DeleteFile equalityDeletes(String name) {
     return FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
