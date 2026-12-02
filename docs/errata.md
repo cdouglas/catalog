@@ -15,8 +15,8 @@ none of them. `TestIcebergCoreIssues` asserts each is absent (C37, in Iceberg's
 Flink module, `MaintenanceIT`); on stock Iceberg 1.12.0 C2-C37 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
-Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30,
-D31, D32, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
+Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
+D32, D34, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -647,45 +647,6 @@ without either noticing.
 
 **Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
 a mixed fleet of engines, or a format change that older readers must survive.
-
-### D34. A record over the log's bound evicts an inline-manifest table whole
-
-Two bounds shrink an inline update, and only one of them keeps the table
-inline. An update larger than `fileio.catalog.inline.max.update.size`
-(4,190,208 B) writes the new manifests it inlines to their files, largest
-first, until it fits, and the table stays inline
-([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) MD3; `LogCatalog`'s
-`dropLargestContent`). A record larger than its log stores (only the segmented
-log on Append Blobs bounds one, at about 4 MiB: `CatalogLog.commit`) sends its
-largest inline update to a metadata file (`CatalogMutation.evictLargest`), as
-it did before inline manifests. That eviction writes the table out as a
-pointer table's (MD7): every manifest whose content the table holds, for
-every retained inline snapshot, sealed ones included, then a list file per
-inline-ML snapshot, then the metadata file. So where writing a manifest or two
-to files would have brought the record under the bound, it costs:
-
-- a PUT per held manifest of the table's history, besides the list files and
-  metadata file any eviction writes;
-- the table's held content: its next commit through an inline writer
-  re-inlines it, but its old manifests stay files;
-- for a catalog transaction whose delta was built on a version of its table
-  older than its read, the commit: such an update cannot go to a metadata
-  file, so the transaction fails as a conflict.
-
-One update alone rarely meets the bound, since the update size is set below
-it. A record meets it with several tables' updates (a catalog transaction), or
-views beside a large update. The fuzzers count such evictions
-(`CommitCounts.evictedHoldingContent`, statistic "evictions holding manifests'
-content"): 4 of about 350 race-fuzzer runs on the Append Blob log, on 256 and
-512 B blocks; none in the fault fuzzer's.
-
-Fix, not built: each table's operations register with the mutation how to
-restage their update without its largest inline manifest, and the commit's fit
-loop sheds the record's largest manifest, across its tables, before it evicts
-any (INLINE_MANIFESTS.md Plan, stage 2).
-
-**Trigger to revisit:** stage 2, or catalog transactions on the segmented log
-with inline manifests.
 
 ### D35. An expiry that drops more than 4,096 inline manifests may leave data files
 

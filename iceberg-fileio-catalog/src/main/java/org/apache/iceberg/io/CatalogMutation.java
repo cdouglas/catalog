@@ -144,6 +144,8 @@ public class CatalogMutation {
   private final Map<TableIdentifier, Eviction> evictions;
   // The bytes of manifests' content each staged inline update or create holds (INLINE_MANIFESTS.md)
   private final Map<TableIdentifier, Long> inlineContent = Maps.newHashMap();
+  // How each inline update or create holding manifests' content writes its largest to its file
+  private final Map<TableIdentifier, Shedding> sheddings = Maps.newHashMap();
   // The files the evictions so far wrote, each with the eviction that deletes them
   private final List<Map.Entry<Eviction, List<String>>> evicted;
   // Views created, updated (each with its whole metadata), dropped and renamed (docs/VIEWS.md).
@@ -619,6 +621,8 @@ public class CatalogMutation {
     inlineTableImports.remove(tableId);
     inlineTableDeltaUpdates.remove(tableId);
     evictions.remove(tableId);
+    inlineContent.remove(tableId);
+    sheddings.remove(tableId);
     tableDrops.add(tableId);
     return this;
   }
@@ -808,14 +812,36 @@ public class CatalogMutation {
   }
 
   /**
-   * Records that the inline update or create of {@code table} staged on this transaction holds
-   * {@code bytes} of manifests' content (INLINE_MANIFESTS.md).
+   * How the inline update or create of a table staged on a transaction writes the largest
+   * manifest whose content it holds to its file instead, when the transaction's record is larger
+   * than its log stores ({@link #shedLargest}), as an update past {@code
+   * fileio.catalog.inline.max.update.size} does (INLINE_MANIFESTS.md MD3).
    */
-  CatalogMutation holdingContent(TableIdentifier table, long bytes) {
+  interface Shedding {
+    /** The bytes of the largest manifest's content the update holds; 0 if it holds none. */
+    long largest();
+
+    /**
+     * Writes the manifest whose content is largest to its file and returns the update's bytes
+     * without that content: those of the form staged (a delta; the manifests of a full update or
+     * a create). A write that fails throws.
+     */
+    byte[] shed();
+  }
+
+  /**
+   * Records that the inline update or create of {@code table} staged on this transaction holds
+   * {@code bytes} of manifests' content (INLINE_MANIFESTS.md), which {@code shedding} writes to
+   * files, largest first, if the record must shrink to fit its log; none if {@code bytes} is 0.
+   */
+  CatalogMutation holdingContent(TableIdentifier table, long bytes, Shedding shedding) {
     if (bytes > 0) {
+      Preconditions.checkArgument(shedding != null, "No shedding of %s's content", table);
       inlineContent.put(table, bytes);
+      sheddings.put(table, shedding);
     } else {
       inlineContent.remove(table);
+      sheddings.remove(table);
     }
     return this;
   }
@@ -824,6 +850,48 @@ public class CatalogMutation {
   boolean holdsInlineContent() {
     inlineContent.keySet().removeIf(table -> !stagedInline(table));
     return !inlineContent.isEmpty();
+  }
+
+  /**
+   * Writes the largest manifest whose content an inline update or create of this transaction
+   * holds to its file, across its tables, and stages that update without the content ({@link
+   * Shedding}): for a record larger than its log stores ({@link CatalogLog#commit}), which writes
+   * manifests before it sends any table to a metadata file ({@link #evictLargest}), since each is
+   * one write and its table stays inline. The update still applies on the version it was built on,
+   * so this holds for a catalog transaction's delta built behind its read too. Returns false if no
+   * update holds content.
+   */
+  boolean shedLargest() {
+    sheddings.keySet().removeIf(table -> !stagedInline(table));
+    TableIdentifier largest = null;
+    long largestBytes = 0;
+    for (Map.Entry<TableIdentifier, Shedding> e : sheddings.entrySet()) {
+      long bytes = e.getValue().largest();
+      if (bytes > 0 && (largest == null || evictsBefore(bytes, e.getKey(), largestBytes, largest))) {
+        largest = e.getKey();
+        largestBytes = bytes;
+      }
+    }
+    if (largest == null) {
+      return false;
+    }
+    byte[] staged = sheddings.get(largest).shed();
+    if (inlineTableDeltaUpdates.containsKey(largest)) {
+      inlineTableDeltaUpdates.put(largest, staged);
+    } else if (inlineTableCreateDeltas.containsKey(largest)) {
+      inlineTableCreateDeltas.put(largest, staged);
+    } else {
+      Preconditions.checkState(inlineTableUpdateMlDeltas.containsKey(largest),
+          "No manifests staged for %s", largest);
+      inlineTableUpdateMlDeltas.put(largest, staged);
+    }
+    long left = inlineContent.getOrDefault(largest, 0L) - largestBytes;
+    if (left > 0) {
+      inlineContent.put(largest, left);
+    } else {
+      inlineContent.remove(largest);
+    }
+    return true;
   }
 
   /**

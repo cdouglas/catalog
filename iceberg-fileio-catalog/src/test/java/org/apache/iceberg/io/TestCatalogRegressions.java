@@ -7245,7 +7245,12 @@ public class TestCatalogRegressions {
       txn.asCatalog().loadTable(mixed).newFastAppend().appendFile(dataFile("a"))
           .set("big", bigValue(2 * BLOCK)).commit();
       other.loadTable(mixed).newFastAppend().appendFile(dataFile("b")).commit();
-      Set<String> before = metadataDirectory(io, table.location());
+      Set<String> before = new HashSet<>(metadataDirectory(io, table.location()));
+      // the append's manifest, which its producer wrote: a file, or held until the commit, which
+      // writes it to its file before it finds the update must go to a metadata file (MD3)
+      if (catalog.inlineManifestBuffers() != null) {
+        before.addAll(catalog.inlineManifestBuffers().paths());
+      }
 
       assertThatThrownBy(txn::commitTransaction)
           .isInstanceOf(CommitFailedException.class)
@@ -7255,6 +7260,152 @@ public class TestCatalogRegressions {
       assertThat(dataFiles(read)).as("b kept")
           .containsExactly("mem:///data/b.parquet", "mem:///data/x.parquet");
       assertThat(metadataDirectory(io, table.location())).isSubsetOf(before);
+    }
+
+    // A record over the bound that holds manifests' content writes the largest of them to its file
+    // first, across its tables, and evicts a table only once it holds none (INLINE_MANIFESTS.md
+    // MD3), as an update past fileio.catalog.inline.max.update.size does: a manifest written is one
+    // PUT, and its table stays inline, where an eviction writes every manifest the table holds
+
+    /** A catalog that inlines manifests' content, on segments of blocks of {@code bytes}. */
+    private LogCatalog withContent(InMemoryAtomicFileIO io, long bytes) {
+      LocalCatalogMode.azureStore(io, CATALOG).limitBlockBytes(bytes);
+      return LocalCatalogMode.AZLOG_ML.catalog(io, WAREHOUSE, "c", Map.of(
+          LogCatalogProperties.SNAPSHOT_BLOCK, "0", LogCatalog.INLINE_MANIFEST_CONTENT, "true"));
+    }
+
+    /**
+     * Appends {@code count} files to {@code table}, their paths random letters, which compress
+     * little: the append's manifest holds about 22 bytes of content a file.
+     */
+    private void appendMany(Table table, String name, int count) {
+      java.util.Random random = new java.util.Random(name.hashCode());
+      org.apache.iceberg.AppendFiles append = table.newFastAppend();
+      for (int i = 0; i < count; i++) {
+        StringBuilder path = new StringBuilder(name).append('-');
+        for (int j = 0; j < 32; j++) {
+          path.append((char) ('a' + random.nextInt(26)));
+        }
+        append.appendFile(dataFile(path.toString()));
+      }
+      append.commit();
+    }
+
+    /** The manifests {@code reader}'s catalog pools for {@code id}. */
+    private List<org.apache.iceberg.ManifestFile> pooled(LogCatalog reader, TableIdentifier id) {
+      CatalogState state = reader.log().read().state();
+      return new java.util.ArrayList<>(state.manifestPool(state.tableId(id)).values());
+    }
+
+    /** The manifests {@code catalog} wrote to their files for its records to fit. */
+    private long shed(LogCatalog catalog) {
+      return catalog.inlineManifestCounts().get(InlineManifests.Counts.SHED_RECORD);
+    }
+
+    /** Whether {@code manifest}'s content is pooled, and whether its file exists, as a pair. */
+    private String held(InMemoryAtomicFileIO io, org.apache.iceberg.ManifestFile manifest) {
+      return (InlineManifests.contentOf(manifest) != null ? "content" : "no content")
+          + (io.bytes(manifest.path()) != null ? ", file" : ", no file");
+    }
+
+    @Test
+    void aTransactionOverTheBoundWritesItsLargestManifestRatherThanEvictingATable() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = withContent(io, BLOCK);
+      catalog.createNamespace(mixedNs);
+      catalog.createTable(table("a"), intSchema);
+      catalog.createTable(table("b"), intSchema);
+
+      // each append's record fits in a block; the transaction's, holding both manifests, does not
+      CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      appendMany(txn.asCatalog().loadTable(table("a")), "a", 250);
+      appendMany(txn.asCatalog().loadTable(table("b")), "b", 200);
+      txn.commitTransaction();
+
+      assertThat(catalog.log().counts().evicted()).as("no table evicted").isZero();
+      assertThat(shed(catalog)).as("one manifest written").isEqualTo(1);
+      LogCatalog reader = catalog(io, LocalCatalogMode.AZLOG_ML);
+      assertThat(inline(reader.loadTable(table("a")))).as("a, inline").isTrue();
+      assertThat(inline(reader.loadTable(table("b")))).as("b, inline").isTrue();
+      assertThat(dataFiles(reader.loadTable(table("a")))).hasSize(250);
+      assertThat(dataFiles(reader.loadTable(table("b")))).hasSize(200);
+      assertThat(pooled(reader, table("a"))).as("a's, the larger, written to its file")
+          .singleElement().satisfies(m -> assertThat(held(io, m)).isEqualTo("no content, file"));
+      assertThat(pooled(reader, table("b"))).as("b's, still inline")
+          .singleElement().satisfies(m -> assertThat(held(io, m)).isEqualTo("content, no file"));
+      assertThat(largestBlock(io)).as("the transaction's block").isLessThanOrEqualTo(BLOCK);
+    }
+
+    @Test
+    void aCreateOverTheBoundWritesItsManifestAndIsCreatedInline() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = withContent(io, BLOCK);
+      catalog.createNamespace(mixedNs);
+
+      org.apache.iceberg.Transaction create =
+          catalog.buildTable(mixed, intSchema).createTransaction();
+      appendMany(create.table(), "a", 600);
+      create.commitTransaction();
+
+      assertThat(catalog.log().counts().evicted()).as("not evicted").isZero();
+      assertThat(shed(catalog)).isEqualTo(1);
+      LogCatalog reader = catalog(io, LocalCatalogMode.AZLOG_ML);
+      assertThat(inline(reader.loadTable(mixed))).as("created inline").isTrue();
+      assertThat(dataFiles(reader.loadTable(mixed))).hasSize(600);
+      assertThat(pooled(reader, mixed)).singleElement()
+          .satisfies(m -> assertThat(held(io, m)).isEqualTo("no content, file"));
+    }
+
+    @Test
+    void aPointerTablesUpdateOverTheBoundWritesItsManifestAndComesBackInline() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = withContent(io, BLOCK);
+      catalog.createNamespace(mixedNs);
+      Table table = catalog.buildTable(mixed, intSchema)
+          .withProperty("k", bigValue(2 * BLOCK))
+          .create();
+      assertThat(inline(catalog.loadTable(mixed))).as("created as a pointer table").isFalse();
+
+      // the full update that brings it back inline, with its new snapshot's manifest
+      org.apache.iceberg.Transaction update = table.newTransaction();
+      update.updateProperties().remove("k").commit();
+      appendMany(update.table(), "a", 600);
+      update.commitTransaction();
+
+      assertThat(catalog.log().counts().evicted()).as("only the create").isEqualTo(1);
+      assertThat(shed(catalog)).isEqualTo(1);
+      LogCatalog reader = catalog(io, LocalCatalogMode.AZLOG_ML);
+      assertThat(inline(reader.loadTable(mixed))).as("back inline").isTrue();
+      assertThat(dataFiles(reader.loadTable(mixed))).hasSize(600);
+      assertThat(pooled(reader, mixed)).singleElement()
+          .satisfies(m -> assertThat(held(io, m)).isEqualTo("no content, file"));
+    }
+
+    /**
+     * A delta built on a version of its table older than the transaction's read: written without
+     * a manifest's content, it still applies where it lands, where a metadata file would apply only
+     * on the version it was built on and fail the transaction.
+     */
+    @Test
+    void aDeltaBuiltOnAnOlderVersionWritesItsManifestRatherThanConflicting() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = withContent(io, BLOCK);
+      LogCatalog other = catalog(io, LocalCatalogMode.AZLOG_ML);
+      catalog.createNamespace(mixedNs);
+      catalog.createTable(mixed, intSchema).newFastAppend().appendFile(dataFile("x")).commit();
+      CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      appendMany(txn.asCatalog().loadTable(mixed), "a", 600);
+      other.loadTable(mixed).newFastAppend().appendFile(dataFile("b")).commit();
+
+      txn.commitTransaction();
+
+      assertThat(catalog.log().counts().evicted()).as("not evicted").isZero();
+      assertThat(shed(catalog)).isEqualTo(1);
+      LogCatalog reader = catalog(io, LocalCatalogMode.AZLOG_ML);
+      Table read = reader.loadTable(mixed);
+      assertThat(inline(read)).as("merged inline").isTrue();
+      assertThat(dataFiles(read)).hasSize(602)
+          .contains("mem:///data/b.parquet", "mem:///data/x.parquet");
     }
   }
 

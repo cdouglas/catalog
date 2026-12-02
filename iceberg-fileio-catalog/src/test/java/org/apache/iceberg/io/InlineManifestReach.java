@@ -36,6 +36,7 @@ final class InlineManifestReach {
       InlineManifests.Counts.INLINED,
       InlineManifests.Counts.WRITTEN_THROUGH,
       InlineManifests.Counts.SHED,
+      InlineManifests.Counts.SHED_RECORD,
       InlineManifests.Counts.EXPORTED_POINTER,
       InlineManifests.Counts.EXPORTED_LIST_FILE,
       InlineManifests.Counts.EXPORTED_SCHEMA,

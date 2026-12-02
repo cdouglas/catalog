@@ -956,23 +956,33 @@ Each commit measures its record as the commit loop will
 (`LogRuntime.recordBytes`: the envelope around the encoded intention,
 which is what the loop compares with `LogRuntime.maxRecordBytes`, so the
 two agree to the byte). While the record is over the bound,
-`CatalogLog.commit` sends the largest of its inline updates and creates
-(by the bytes each holds inline) to a metadata file, as an update that
-does not fit in `max.update.size` goes (pointer mode, "Inline → Pointer"
-above), and measures again. The effective inline limit of a single-table
-commit is thus the smaller of `max.update.size` and what the bound leaves
-of the record; a catalog transaction keeps its smaller tables inline.
-A delta that a catalog transaction built on a version of its table older
-than the version its commit staged on goes last: a metadata file applies
-only on the version it was built on, so its eviction fails the
-transaction as a conflict (`CommitFailedException`), as the
-transaction's updates that never fit inline fail on a changed table. A
-record still over the bound with nothing left inline is rejected
+`CatalogLog.commit` first writes the manifests whose content its inline
+updates and creates hold to their files, the largest across its tables
+first, and restages each update without that content
+(`CatalogMutation.shedLargest`; INLINE_MANIFESTS.md MD3), as an update
+that does not fit in `max.update.size` sheds them: each is one write, and
+its table stays inline. Once none holds content, it sends the largest of
+its inline updates and creates (by the bytes each holds inline) to a
+metadata file, as an update that does not fit in `max.update.size` goes
+(pointer mode, "Inline → Pointer" above), and measures again after each
+step. The effective inline limit of a single-table commit is thus the
+smaller of `max.update.size` and what the bound leaves of the record; a
+catalog transaction keeps its smaller tables inline. A delta that a
+catalog transaction built on a version of its table older than the
+version its commit staged on goes last: a metadata file applies only on
+the version it was built on, so its eviction fails the transaction as a
+conflict (`CommitFailedException`), as the transaction's updates that
+never fit inline fail on a changed table. Its manifests go to their files
+like any other's, since the delta still applies where it lands. A record
+still over the bound with nothing left inline is rejected
 (`RecordTooLargeException`, not retried). The files a record's
 evictions wrote are deleted, by the catalog's cleanup, if it does not
-land (a conflict, a rejection), and kept if its outcome is unknown.
-`LogCatalog.reinline` returns false for a record over the bound and
-commits nothing. Evictions count in `CatalogLog.CommitCounts.evicted`.
+land (a conflict, a rejection), and kept if its outcome is unknown; the
+manifests it wrote are their producers', which clean them up as any
+manifest they wrote. `LogCatalog.reinline` returns false for a record
+over the bound and commits nothing. Evictions count in
+`CatalogLog.CommitCounts.evicted`, manifests written in
+`InlineManifests.Counts` ("shed for the record size").
 A record is never fragmented over several appends: that protocol waits
 for records over the bound to turn out common.
 

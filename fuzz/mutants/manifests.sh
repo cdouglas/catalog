@@ -20,7 +20,9 @@
 #   mfretired    the content a load drops from the pool is not kept: an expiry's cleanup cannot
 #                read the manifests it removed, and leaves the data files only they reach (errata
 #                D35's set, at its smallest)
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired"
+#   mfevictfirst a record past the log's bound evicts a table while an update in it holds
+#                content, rather than writing the largest manifests first (MD3)
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfevictfirst"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -59,5 +61,8 @@ mutant() { # name main-dir test-dir
     # dropped pools are forgotten at once
     mfretired) mutate $M/LogCatalog.java \
       "            inlineSnapshots.retiredContent.put(path, content);" "" ;;
+    # the record's bound evicts with content still inline
+    mfevictfirst) mutate $M/CatalogLog.java "      if (mutation.shedLargest()) {" \
+      "      if (false && mutation.shedLargest()) {" ;;
   esac
 }

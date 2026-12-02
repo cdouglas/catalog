@@ -475,9 +475,11 @@ class TestCatalogRaceProperties {
         evicted += w.log().counts().evicted();
         holding += w.log().counts().evictedHoldingContent();
       }
-      // errata D34
-      Statistics.label("evictions holding manifests' content").collect(
-          holding == 0 ? "none" : holding < 3 ? "1-2" : "3 or more");
+      // A record over the log's bound writes manifests' content to files, largest first, before it
+      // evicts any table (INLINE_MANIFESTS.md MD3)
+      if (holding > 0) {
+        throw new AssertionError(holding + " evictions of a record holding manifests' content");
+      }
       Statistics.label("updates evicted for their records to fit").collect(
           (blockBytes > 0 ? blockBytes + " B blocks: " : "the service's blocks: ")
               + (evicted == 0 ? "none" : evicted < 3 ? "1-2" : "3 or more"));

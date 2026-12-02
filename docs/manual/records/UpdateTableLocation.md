@@ -130,8 +130,9 @@ next checkpoint would otherwise carry.
 ### Edge cases
 
 - **The log's bound on a record.** On a log that bounds a record (the segmented log on Append
-  Blobs), a record over the bound sends its largest inline update or create to a metadata file,
-  until it fits: an update becomes this record.
+  Blobs), a record over the bound first writes the manifests whose content its inline updates and
+  creates hold to their files, largest first, then sends its largest inline update or create to a
+  metadata file, until it fits: an update becomes this record.
 - **In a catalog transaction.** An update of a pointer table in a catalog transaction is this
   record, holding the table to the version the transaction first read, under every encoding.
 - **A dropped table.** A table dropped since the read rejects the record, `table: gone`, and its

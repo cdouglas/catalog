@@ -90,7 +90,7 @@ whatever its own setting.
 |---|---|---|
 | MD1 | **Serving.** The table's FileIO (`InlineMetadataFileIO`) answers `newInputFile` for a manifest whose pooled entry has content (by the entry it is given, or by path from what the last load pooled) with the manifest it regenerates, and keeps the headers it made for the load. Beyond the pool, it serves what the catalog's loads read from pages (MD6) and, catalog-wide and bounded (the 4,096 most recent), the content pools dropped lately: an expiry's cleanup reads the manifests of the snapshots it removed after the loads of what it committed. The catalog's own readers go through it too: a drop with purge finds the data files through it. A copy shipped to a worker keeps what the table pooled, and serves what its paged history reads (MD6). | Iceberg reads every manifest through `ManifestFiles.newInputFile`, so its core is unchanged, and a table shipped to executors reads through the same FileIO. |
 | MD2 | **Encoding, first version.** The content is the body of the writer's Avro file, verbatim: its blocks, still compressed by the writer's codec, each ending in the file's sync marker; with the format version, the id of the schema the header names, and the codec if it is not deflate (`InlineManifest`). The header (7.8 to 24 KB) is dropped. The regenerated file is the header Iceberg's `ManifestWriter` writes for that format version, content and spec bound to that schema, with the codec and the body's last sync marker, then the body: the writer's file, byte for byte. A writer inlines a manifest only if it regenerates so from the table it commits; an empty manifest (no block, so no sync marker) is a file. | One-file manifests at 16 columns: 580 B per file against Iceberg's 8,416; zstd-19 of the decompressed entries would be 559, and 4 to 13% less across [the measured shapes](#measurements). Verbatim blocks recompress nothing, need no codec of our own, and make a manifest written out (MD4, MD7) its writer's file, whose length its list entry records. Transcoding against the checkpoint halves it, as a second version. |
-| MD3 | **Inline by size.** A commit inlines a new manifest whose body fits `fileio.catalog.inline.manifest.content.max.bytes` (provisionally 64 KiB); a larger one goes to its file as its producer closes it. A record past the inline update size (`fileio.catalog.inline.max.update.size`) writes its manifests to their files, largest first, until it fits, and the table stays inline. | A small commit's manifest is a few hundred bytes to a few KB; a merged manifest is a file. |
+| MD3 | **Inline by size.** A commit inlines a new manifest whose body fits `fileio.catalog.inline.manifest.content.max.bytes` (provisionally 64 KiB); a larger one goes to its file as its producer closes it. A record past the inline update size (`fileio.catalog.inline.max.update.size`), or past its log's bound (the segmented log on Append Blobs: SPEC_TM.md "The record's bound"), writes its manifests to their files, largest first (across the record's tables), until it fits, and the table stays inline; only a record still past the log's bound then evicts a table (MD7). | A small commit's manifest is a few hundred bytes to a few KB; a merged manifest is a file. |
 | MD4 | **Per-table budget, by storage move.** When a table's inline content passes `fileio.catalog.inline.manifest.content.table.bytes` (provisionally 256 KiB), the compactor writes its oldest inline manifests to their own paths before its checkpoint. The checkpoint's pool keeps their entries, without content. The path doesn't change, so no table update is needed and old snapshots still read. | Without a bound, the checkpoint grows with tables: 1,000 tables at 140 KB is 140 MB, read by every load. This is the same move inline data's paging makes. |
 | MD5 | **Writing.** For tables with inline manifests, the FileIO buffers every output Iceberg names as a manifest (`<commit uuid>-m<N>.avro`, `SnapshotProducer.newManifestOutputFile`). At commit, the catalog inlines each new manifest the snapshot's list names and the pool lacks, or writes it as MD3 says. A buffer lasts until the producer's cleanup deletes it (`cleanUncommitted`, through the FileIO) or its commit lands, so Iceberg's retries reuse it. A buffer past the per-record size writes through to storage. | Iceberg's producers are unchanged: they write manifests and clean up after themselves as on any catalog. |
 | MD6 | **Snapshot paging.** A sealed block's pool copies the content of the manifests its lists name (the page writes its entries whole). A catalog keeps what the pages of a table it read hold, by path, and every FileIO of the table serves it; a copy shipped to a worker takes it along (the snapshots a load already made go as copies of their entries, without content), and adds what its own paged history reads there. A brought-back snapshot's entries carry content, and restatement compares content too. | Old snapshots read their manifests from their block. Replay still never reads a page. Iceberg holds copies of the entries, without content, so serving is by path. |
@@ -115,8 +115,9 @@ whatever its own setting.
   run with them; a fuzz round sets it with `MANIFEST_CONTENT=true`.
 - **The fuzzers draw it per writer.** The fault fuzzer has each writer with inline lists inline
   manifests or not, at the default body limit or one drawn from 32 to 256 B, around its
-  manifests' sizes, which sends some to their files; its small update limits and small Append
-  Blob blocks move manifests between content and files (MD3) and evict tables (MD7). The race
+  manifests' sizes, which sends some to their files; its small update limits and Append Blob
+  blocks (2,048, 512 or 256 B) move manifests between content and files (MD3) and evict tables
+  (MD7). The race
   fuzzer draws it for each of its writers and the setup's.
 - **Schedules reach the rare paths.** A quarter of the fault fuzzer's schedules hold a table's
   turnover, each command with its own faults and preemption: one writer appends, adds a column,
@@ -130,7 +131,8 @@ whatever its own setting.
   inlines, the share that took each path (`InlineManifestReach`). A floor fails the property when
   a path's share falls below about a third of what it reached when measured, judged once the
   floor expects 3 runs (at least 100): the fault fuzzer's inlining, the pool, writing through, a
-  pointer table, a buffer, a removed schema, a dropped pool and, at paging, a page; the race
+  pointer table, a buffer, a removed schema, a dropped pool, a record past the log's bound and,
+  at paging, a page; the race
   fuzzer's inlining; the differential's inlining, the pool, a pointer table, a list file, a
   removed schema and a dropped pool. Serving from an entry's own content is never reached:
   Iceberg passes copies without it.
@@ -149,12 +151,14 @@ whatever its own setting.
   file a snapshot reaches (MI2). The differential property compares, after every step, the data
   files each catalog's storage still holds but those of rejected steps: a cleanup that keeps what
   the pointer catalog's deletes is a leak (errata D35's failure), one that deletes what it keeps a
-  loss.
+  loss. The fault and race fuzzers fail a run in which a record on the Append Blob log evicted a
+  table while an update in it still held content (MD3: `CommitCounts.evictedHoldingContent`).
 - **Calibration** (`fuzz/mutants/manifests.sh`, at `MANIFEST_CONTENT=true` and paging 2/1): a load
   that forgets unlanded producers' manifests (MD5), content taken out of a record without its file
   written (MD3), an eviction or a list file that writes no held manifest (MD7), a schema removal
   that writes none (MD9), page content not kept (MD6), headers from the table's newest schema
-  (MI3), and the dropped pools not kept (errata D35: the differential's files held catch it). Not
+  (MI3), a record past the log's bound that evicts before it writes its manifests (MD3), and the
+  dropped pools not kept (errata D35: the differential's files held catch it). Not
   calibrated: a pooled path taking new content (MI1), which no writer reaches, since a manifest's
   path names its producer's commit.
 
@@ -172,7 +176,7 @@ latency, requests and bytes per operation, and the checkpoint's size.
 | Stage | Work | Done when |
 |---|---|---|
 | 1. Write and serve | MD1, MD2, MD3, MD5, MD6, MD9; MD7 as far as the suites needed (drops, evictions, list files) | the local suites and the differential property green with inline manifests (`-Dfileio.catalog.test.manifest.content=true`) |
-| 2. Bound and page | MD4 (errata D37); MD3 at the log's record bound, where an eviction now writes all of a table's content rather than the largest manifests first (D34); an expiry's cleanup holding its own base's content, not a bounded catalog-wide set (D35); page content kept within a bound, not for the catalog's life (D36) | the fault and race fuzzers green; MI2 and MI3 mutants caught |
+| 2. Bound and page | MD4 (errata D37); MD3 at the log's record bound (done); an expiry's cleanup holding its own base's content, not a bounded catalog-wide set (D35); page content kept within a bound, not for the catalog's life (D36) | the fault and race fuzzers green; MI2 and MI3 mutants caught |
 | 3. Measure | sut-fileio's flag; a campaign at `manifests: store` | numbers for the paper |
 | 4. Transcode | records encoded against the checkpoint's context; real data (TPC-DS from DuckDB, metrics from Iceberg) | bytes against the first version's |
 

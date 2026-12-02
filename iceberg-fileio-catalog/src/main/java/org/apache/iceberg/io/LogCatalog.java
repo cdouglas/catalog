@@ -1442,10 +1442,27 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     /**
      * Takes the content out of the update in {@code updates} that inlines the largest manifest,
-     * writing the manifest to its file: a record past the update size inlines the manifests that
-     * fit, largest out first (INLINE_MANIFESTS.md MD3). False if none inlines one.
+     * writing the manifest to its file: a record past the update size, or past its log's bound,
+     * inlines the manifests that fit, largest out first (INLINE_MANIFESTS.md MD3), counting each
+     * as {@code why}. False if none inlines one.
      */
-    private boolean dropLargestContent(List<InlineDeltaCodec.DeltaUpdate> updates) {
+    private boolean dropLargestContent(List<InlineDeltaCodec.DeltaUpdate> updates, String why) {
+      int largest = largestContent(updates);
+      if (largest < 0) {
+        return false;
+      }
+      InlineDeltaCodec.AddManifestUpdate add =
+          (InlineDeltaCodec.AddManifestUpdate) updates.get(largest);
+      InlineManifests.WithContent manifest = (InlineManifests.WithContent) add.manifest;
+      inline.manifestContent.flush(manifest.path(), tableIO.delegate());
+      inline.manifestCounts.add(why);
+      updates.set(largest, new InlineDeltaCodec.AddManifestUpdate(
+          add.snapshotId, manifest.manifest(), add.pathPrefix, add.position));
+      return true;
+    }
+
+    /** The index in {@code updates} of the update inlining the largest manifest; -1 if none. */
+    private static int largestContent(List<InlineDeltaCodec.DeltaUpdate> updates) {
       int largest = -1;
       int size = -1;
       for (int i = 0; i < updates.size(); i++) {
@@ -1458,17 +1475,37 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           }
         }
       }
-      if (largest < 0) {
-        return false;
+      return largest;
+    }
+
+    /**
+     * How the update staged as {@code updates}, which {@code encode} encodes as it is staged, writes
+     * its largest manifest's content to its file, if its record is larger than the log stores
+     * ({@link CatalogMutation#shedLargest}); null if it holds no content. Its own copy of {@code
+     * updates}, so the form staged on another read of the catalog is the one first built.
+     */
+    private CatalogMutation.Shedding shedding(
+        List<InlineDeltaCodec.DeltaUpdate> updates,
+        java.util.function.Function<List<InlineDeltaCodec.DeltaUpdate>, byte[]> encode) {
+      if (contentBytes(updates) == 0) {
+        return null;
       }
-      InlineDeltaCodec.AddManifestUpdate add =
-          (InlineDeltaCodec.AddManifestUpdate) updates.get(largest);
-      InlineManifests.WithContent manifest = (InlineManifests.WithContent) add.manifest;
-      inline.manifestContent.flush(manifest.path(), tableIO.delegate());
-      inline.manifestCounts.add(InlineManifests.Counts.SHED);
-      updates.set(largest, new InlineDeltaCodec.AddManifestUpdate(
-          add.snapshotId, manifest.manifest(), add.pathPrefix, add.position));
-      return true;
+      List<InlineDeltaCodec.DeltaUpdate> own = new java.util.ArrayList<>(updates);
+      return new CatalogMutation.Shedding() {
+        @Override
+        public long largest() {
+          int largest = largestContent(own);
+          return largest < 0 ? 0 : InlineManifests.contentOf(
+              ((InlineDeltaCodec.AddManifestUpdate) own.get(largest)).manifest).size();
+        }
+
+        @Override
+        public byte[] shed() {
+          Preconditions.checkState(
+              dropLargestContent(own, InlineManifests.Counts.SHED_RECORD), "No content to shed");
+          return encode.apply(own);
+        }
+      };
     }
 
     /**
@@ -2144,7 +2181,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         byte[] metadataBytes = inline.codec.encode(rewriteInlineSnapshotsForFullEncode(metadata));
         while (manifestBytes != null
             && metadataBytes.length + manifestBytes.length > inline.maxUpdateSize
-            && dropLargestContent(manifests)) {
+            && dropLargestContent(manifests, InlineManifests.Counts.SHED)) {
           manifestBytes = InlineDeltaCodec.encodeDelta(manifests, metadata.lastUpdatedMillis());
         }
         if (metadataBytes.length + (manifestBytes != null ? manifestBytes.length : 0)
@@ -2153,10 +2190,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           if (manifestBytes != null) {
             byte[] sent = manifestBytes;
             long content = contentBytes(manifests);
+            long millis = metadata.lastUpdatedMillis();
             return mut -> mut.createTableInlineWithManifests(
                     tableId, metadataBytes, inline.codec.tag(), sent)
                 .evictable(tableId, eviction(true, metadata))
-                .holdingContent(tableId, content);
+                .holdingContent(tableId, content, shedding(
+                    manifests, updates -> InlineDeltaCodec.encodeDelta(updates, millis)));
           }
           return mut -> mut.createTableInline(tableId, metadataBytes, inline.codec.tag())
               .evictable(tableId, eviction(true, metadata));
@@ -2230,7 +2269,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             }
             byte[] deltaBytes =
                 InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
-            while (deltaBytes.length > inline.maxUpdateSize && dropLargestContent(delta)) {
+            while (deltaBytes.length > inline.maxUpdateSize
+                && dropLargestContent(delta, InlineManifests.Counts.SHED)) {
               deltaBytes = InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
             }
             if (deltaBytes.length <= inline.maxUpdateSize) {
@@ -2240,7 +2280,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
               }
               mut.updateTableInlineDelta(tableId, deltaBytes);
               mut.bringingBack(tableId, back);
-              mut.holdingContent(tableId, contentBytes(delta));
+              mut.holdingContent(tableId, contentBytes(delta), shedding(delta,
+                  updates -> InlineDeltaCodec.encodeDelta(
+                      updates, metadata.lastUpdatedMillis(), base)));
               evictable(mut, metadata, orFile);
               return true;
             }
@@ -2287,7 +2329,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                 : InlineDeltaCodec.encodeDelta(manifests, metadata.lastUpdatedMillis());
         while (manifestBytes != null
             && fullBytes.length + manifestBytes.length > inline.maxUpdateSize
-            && dropLargestContent(manifests)) {
+            && dropLargestContent(manifests, InlineManifests.Counts.SHED)) {
           manifestBytes = InlineDeltaCodec.encodeDelta(manifests, metadata.lastUpdatedMillis());
         }
         if (fullBytes.length + (manifestBytes != null ? manifestBytes.length : 0)
@@ -2312,7 +2354,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           if (imported != null) {
             mut.importingBlocks(tableId, imported.put(log.pages(), tblId));
           }
-          mut.holdingContent(tableId, contentBytes(manifests));
+          mut.holdingContent(tableId, contentBytes(manifests), shedding(manifests,
+              updates -> InlineDeltaCodec.encodeDelta(updates, metadata.lastUpdatedMillis())));
           evictable(mut, metadata, orFile);
           return true;
         }

@@ -292,13 +292,14 @@ class TestCatalogFaultProperties {
       @ForAll("contentLimits") int contentLimit,
       @ForAll("clockOffsets") List<Long> clockOffsets,
       @ForAll("segmentLimits") int segmentLimit,
+      @ForAll("blockBytes") int blockBytes,
       @ForAll("encodings") String encoding,
       @ForAll("knobs") List<WriterKnobs> knobs,
       @ForAll("schedules") List<Cmd> schedule) {
     new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, false, strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
         namespaceWriters, contentWriters, contentLimit, clockOffsets,
-        segmentLimit, encoding, knobs)
+        segmentLimit, blockBytes, encoding, knobs)
         .execute(schedule);
   }
 
@@ -321,13 +322,14 @@ class TestCatalogFaultProperties {
       @ForAll("contentLimits") int contentLimit,
       @ForAll("clockOffsets") List<Long> clockOffsets,
       @ForAll("segmentLimits") int segmentLimit,
+      @ForAll("blockBytes") int blockBytes,
       @ForAll("encodings") String encoding,
       @ForAll("knobs") List<WriterKnobs> knobs,
       @ForAll("schedules") List<Cmd> schedule) {
     new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, true, strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
         namespaceWriters, contentWriters, contentLimit, clockOffsets,
-        segmentLimit, encoding, knobs)
+        segmentLimit, blockBytes, encoding, knobs)
         .execute(schedule);
   }
 
@@ -409,6 +411,17 @@ class TestCatalogFaultProperties {
   @Provide
   Arbitrary<Integer> segmentLimits() {
     return Arbitraries.of(0, 0, 3, 7);
+  }
+
+  /**
+   * The segments' blocks on Append Blobs at an inline limit of 8 KiB or more ({@link
+   * #AZURE_BLOCK_BYTES}), or blocks of about an append's record holding its manifest's content
+   * (a few hundred bytes), so that some such records are over the log's bound and write their
+   * manifests to files first (INLINE_MANIFESTS.md MD3), and above a pointer table's.
+   */
+  @Provide
+  Arbitrary<Integer> blockBytes() {
+    return Arbitraries.of(AZURE_BLOCK_BYTES, AZURE_BLOCK_BYTES, 512, 256);
   }
 
   /**
@@ -1638,7 +1651,8 @@ class TestCatalogFaultProperties {
      * catalog object holds
      * at most that many writes, and an append past it fails (Bug 66); on Append Blobs, each
      * segment holds at most that many blocks, its record limit K, else Azure's 50,000 with K
-     * {@link #AZURE_SEGMENT_RECORDS}.
+     * {@link #AZURE_SEGMENT_RECORDS}; at an inline limit past {@link #AZURE_BLOCK_BYTES}, its
+     * blocks take at most {@code blockBytes}.
      */
     Run(List<LocalCatalogMode> modes, int maxUpdateSize, boolean faults, boolean strictVersions,
         InMemoryAtomicFileIO.ReadMode reads, boolean recordingReads, int gzipWriters,
@@ -1646,6 +1660,7 @@ class TestCatalogFaultProperties {
         int wholeReaders, int fusedWriters, int namespaceWriters, int contentWriters,
         int contentLimit, List<Long> clockOffsets,
         int segmentLimit,
+        int blockBytes,
         String encoding, List<WriterKnobs> knobs) {
       this.faults = faults;
       this.gc = (gcWriters & ((1 << modes.size()) - 1)) != 0;
@@ -1683,11 +1698,11 @@ class TestCatalogFaultProperties {
         boolean small = maxUpdateSize > AZURE_BLOCK_BYTES;
         if (small) {
           // The record's bound, not the inline limit, evicts big properties (SPEC_TM.md "Size
-          // Budget")
-          azure.limitBlockBytes(AZURE_BLOCK_BYTES);
+          // Budget"), and smaller blocks write records' manifests to files first (MD3)
+          azure.limitBlockBytes(blockBytes);
         }
         Statistics.label("Append Blob blocks").collect(
-            small ? AZURE_BLOCK_BYTES + " B" : "service's");
+            small ? blockBytes + " B" : "service's");
         // K: the block limit drawn, or segments of a few records, so that the log moves on
         properties.put(LogCatalogProperties.LOG_SEGMENT_RECORDS,
             String.valueOf(segmentLimit > 0 ? segmentLimit : AZURE_SEGMENT_RECORDS));
@@ -1915,10 +1930,11 @@ class TestCatalogFaultProperties {
         }
         Statistics.label("updates evicted for their records to fit").collect(
             evicted == 0 ? "none" : evicted < 3 ? "1-2" : "3 or more");
-        // A record's eviction while it held manifests' content, which writing a manifest or two to
-        // their files might have made fit (errata D34)
-        Statistics.label("evictions holding manifests' content").collect(
-            holding == 0 ? "none" : holding < 3 ? "1-2" : "3 or more");
+        // A record over the log's bound writes manifests' content to files, largest first, before it
+        // evicts any table (INLINE_MANIFESTS.md MD3)
+        if (holding > 0) {
+          throw new AssertionError(holding + " evictions of a record holding manifests' content");
+        }
       }
       if (inlining) {
         List<LogCatalog> catalogs = new ArrayList<>();
@@ -1935,7 +1951,9 @@ class TestCatalogFaultProperties {
             InlineManifests.Counts.EXPORTED_POINTER, 2.0,
             InlineManifests.Counts.SERVED_BUFFER, 2.0,
             InlineManifests.Counts.EXPORTED_SCHEMA, 1.0,
-            InlineManifests.Counts.SERVED_DROPPED, 1.0));
+            InlineManifests.Counts.SERVED_DROPPED, 1.0,
+            // a record past the Append Blob log's bound: 2-3% at blocks drawn down to 256 B
+            InlineManifests.Counts.SHED_RECORD, 0.8));
         if (SEALING_FLOOR > 0) {
           floors.put(InlineManifests.Counts.SERVED_PAGE, 1.0);
         }

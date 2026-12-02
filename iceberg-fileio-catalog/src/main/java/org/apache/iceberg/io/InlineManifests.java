@@ -186,6 +186,11 @@ final class InlineManifests {
     static final String WRITTEN_THROUGH = "written through";
     /** A record past the update size wrote a manifest to its file instead of inlining it (MD3). */
     static final String SHED = "shed for the update size";
+    /**
+     * A record past its log's bound wrote a manifest to its file instead of inlining it, before
+     * evicting any table (MD3).
+     */
+    static final String SHED_RECORD = "shed for the record size";
     /** A table written out as a pointer table's (an eviction, a non-purge drop) wrote it (MD7). */
     static final String EXPORTED_POINTER = "written for a pointer table";
     /** A commit whose new snapshot has a list file wrote it (MD7). */

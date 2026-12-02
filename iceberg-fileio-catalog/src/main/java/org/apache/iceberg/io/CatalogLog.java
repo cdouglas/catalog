@@ -158,9 +158,11 @@ public final class CatalogLog {
   /**
    * Commits {@code mutation} on top of the read it was staged on, and returns the read of the log
    * its record landed in. On a log that bounds its records ({@link #maxRecordBytes}), a record
-   * larger than the bound first sends the transaction's inline updates and creates to metadata
-   * files, largest first, until it fits ({@link CatalogMutation#evictLargest}); if the commit then
-   * does not take effect, the files they wrote are deleted.
+   * larger than the bound first writes the manifests whose content its inline updates and creates
+   * hold to their files, largest first ({@link CatalogMutation#shedLargest}), then sends those
+   * updates and creates to metadata files, largest first ({@link CatalogMutation#evictLargest}),
+   * until it fits; if the commit then does not take effect, the files the evictions wrote are
+   * deleted (the manifests are their producers', which clean them up).
    *
    * @throws CommitFailedException if it did not take effect, and never will; or a subclass, or
    *     {@link org.apache.iceberg.exceptions.AlreadyExistsException} or {@link
@@ -209,7 +211,8 @@ public final class CatalogLog {
   }
 
   /**
-   * Evicts {@code mutation}'s inline updates and creates, largest first, while its record is larger
+   * Writes the manifests whose content {@code mutation}'s inline updates and creates hold to their
+   * files, then evicts those updates and creates, largest first each, while its record is larger
    * than the log stores: on a log with no bound, nothing. A record that still does not fit once
    * none is left is sent as it is, and rejected ({@link RecordTooLargeException}).
    */
@@ -219,6 +222,9 @@ public final class CatalogLog {
       return;
     }
     while (runtime.recordBytes(mutation.intention()) > bound) {
+      if (mutation.shedLargest()) {
+        continue;
+      }
       boolean holding = mutation.holdsInlineContent();
       boolean evicted;
       try {
@@ -350,9 +356,9 @@ public final class CatalogLog {
 
     /**
      * The evictions of {@link #evicted} (and the transactions failed for one they could not make)
-     * while an inline update or create of the record still held manifests' content
-     * (INLINE_MANIFESTS.md, errata D34): writing a manifest or two to their files may have made
-     * the record fit with no table leaving inline storage.
+     * while an inline update or create of the record still held manifests' content, which the
+     * record writes to files first ({@link CatalogMutation#shedLargest}): none, but for a fault
+     * in that, which the fuzzers check (INLINE_MANIFESTS.md MD3).
      */
     public long evictedHoldingContent() {
       return evictedHoldingContent.sum();
