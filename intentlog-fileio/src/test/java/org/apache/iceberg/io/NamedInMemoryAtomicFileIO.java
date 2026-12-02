@@ -20,6 +20,7 @@ package org.apache.iceberg.io;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 
@@ -29,9 +30,17 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  * same store reads and writes that one store, which lives as long as the JVM or until {@link
  * #drop}. A copy made by Java serialization (a table shipped to an executor) is the store's name,
  * so it finds the store again in the same JVM. Closing an instance leaves the store to the others.
+ *
+ * <p>As a cloud FileIO does, it refuses a location outside its own scheme ({@code mem:}), and it
+ * deletes in bulk ({@link DelegateFileIO}, as S3FileIO, GCSFileIO and ADLSFileIO are), reporting
+ * the locations it could not delete as a {@link BulkDeletionFailureException}: a path that names
+ * no object of a store, such as an inline table's {@code inline://} location, fails here as it
+ * fails there.
  */
-public class NamedInMemoryAtomicFileIO
-    implements SupportsAtomicOperations, SupportsPrefixOperations {
+public class NamedInMemoryAtomicFileIO implements SupportsAtomicOperations, DelegateFileIO {
+
+  /** The scheme of every location in the store. */
+  public static final String SCHEME = "mem:";
 
   /** The property that names the store. */
   public static final String STORE = "in-memory-atomic.store";
@@ -78,29 +87,55 @@ public class NamedInMemoryAtomicFileIO
     return name == null ? ImmutableMap.of() : ImmutableMap.of(STORE, name);
   }
 
+  /** {@code location}, if it is in the store's scheme; as a cloud FileIO refuses another. */
+  private static String checked(String location) {
+    ValidationException.check(
+        location != null && location.startsWith(SCHEME),
+        "Invalid location for the in-memory store (%s): %s",
+        SCHEME,
+        location);
+    return location;
+  }
+
   @Override
   public InputFile newInputFile(String path) {
-    return io().newInputFile(path);
+    return io().newInputFile(checked(path));
   }
 
   @Override
   public InputFile newInputFile(String path, long length) {
-    return io().newInputFile(path, length);
+    return io().newInputFile(checked(path), length);
   }
 
   @Override
   public OutputFile newOutputFile(String path) {
-    return io().newOutputFile(path);
+    return io().newOutputFile(checked(path));
   }
 
   @Override
   public AtomicOutputFile newOutputFile(InputFile replace) {
+    checked(replace.location());
     return io().newOutputFile(replace);
   }
 
   @Override
   public void deleteFile(String path) {
-    io().deleteFile(path);
+    io().deleteFile(checked(path));
+  }
+
+  @Override
+  public void deleteFiles(Iterable<String> pathsToDelete) {
+    int failed = 0;
+    for (String path : pathsToDelete) {
+      try {
+        deleteFile(path);
+      } catch (RuntimeException e) {
+        failed++;
+      }
+    }
+    if (failed > 0) {
+      throw new BulkDeletionFailureException(failed);
+    }
   }
 
   @Override
@@ -125,12 +160,12 @@ public class NamedInMemoryAtomicFileIO
 
   @Override
   public Iterable<FileInfo> listPrefix(String prefix) {
-    return io().listPrefix(prefix);
+    return io().listPrefix(checked(prefix));
   }
 
   @Override
   public void deletePrefix(String prefix) {
-    io().deletePrefix(prefix);
+    io().deletePrefix(checked(prefix));
   }
 
   @Override

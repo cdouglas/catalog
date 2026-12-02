@@ -29,12 +29,17 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-/** What the engine tests rely on: instances share a store by name, and copies find it again. */
+/**
+ * What the engine tests rely on: instances share a store by name, copies find it again, and it
+ * refuses and deletes locations as a cloud FileIO does.
+ */
 class TestNamedInMemoryAtomicFileIO {
 
   private final String name = "named-" + UUID.randomUUID();
@@ -88,6 +93,33 @@ class TestNamedInMemoryAtomicFileIO {
     assertThatThrownBy(() -> new NamedInMemoryAtomicFileIO().initialize(Map.of()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining(NamedInMemoryAtomicFileIO.STORE);
+  }
+
+  /** As a cloud FileIO refuses a location of another scheme, such as an inline table's. */
+  @Test
+  void aLocationOutsideTheStoreIsRefused() {
+    NamedInMemoryAtomicFileIO io = open();
+    assertThatThrownBy(() -> io.newInputFile("inline://db.t#1.2"))
+        .isInstanceOf(ValidationException.class)
+        .hasMessageContaining("inline://db.t#1.2");
+    assertThatThrownBy(() -> io.deleteFile("inline://db.t#1.2"))
+        .isInstanceOf(ValidationException.class);
+    assertThatThrownBy(() -> io.newOutputFile("s3://bucket/x"))
+        .isInstanceOf(ValidationException.class);
+  }
+
+  /** A bulk delete deletes what it can, and counts what it cannot, as S3FileIO's does. */
+  @Test
+  void aBulkDeleteReportsTheLocationsItCouldNotDelete() {
+    NamedInMemoryAtomicFileIO io = open();
+    write(io, "mem:///d", "1");
+    write(io, "mem:///e", "2");
+    assertThat(io).isInstanceOf(DelegateFileIO.class);
+    assertThatThrownBy(() -> io.deleteFiles(List.of("mem:///d", "inline://db.t#1.2", "mem:///e")))
+        .isInstanceOf(BulkDeletionFailureException.class)
+        .satisfies(e -> assertThat(((BulkDeletionFailureException) e).numberFailedObjects()).isOne());
+    assertThat(io.newInputFile("mem:///d").exists()).isFalse();
+    assertThat(io.newInputFile("mem:///e").exists()).isFalse();
   }
 
   private static void write(FileIO io, String path, String text) {
