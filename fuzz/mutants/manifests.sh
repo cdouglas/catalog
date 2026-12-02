@@ -38,7 +38,14 @@
 #                MI2)
 #   mfbudgetkeep replay keeps the content an export drops: the table's pool passes its writer's
 #                budget (MD4)
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mfbudgetnowrite mfbudgetkeep"
+#   mfdropspec   what a commit dropped regenerates with the table's newest schemas and specs, which
+#                the commit may have removed (an expiry's cleanExpiredMetadata): its cleanup reads
+#                no file, and leaves the data files only those manifests reach (MD1)
+#   mfevictkeep  a commit that moves its table to a metadata file keeps nothing of what its base
+#                pooled: its cleanup leaves the files only the manifests it dropped reach (MD1)
+#   mfschemagone a merge pools a manifest whose content's schema the table removed since its writer
+#                read it: no read regenerates it, and it has no file (MI2)
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -84,16 +91,27 @@ mutant() { # name main-dir test-dir
     mfevictfirst) mutate $M/CatalogLog.java "      if (mutation.shedLargest()) {" \
       "      if (false && mutation.shedLargest()) {" ;;
     # an expiry's commit keeps nothing of its sealed snapshots' content
-    mfsealedkeep) mutate $M/LogCatalog.java "        retire(read.state(), removing);" "" ;;
+    mfsealedkeep) mutate $M/LogCatalog.java "        retire(read.state(), removing, base);" "" ;;
     # a purge keeps nothing of its sealed manifests' content
     mfpurgekeep) mutate $M/LogCatalog.java \
       "      ops.keepSealedContent(); // and their manifests' content, which the purge reads" "" ;;
     # a catalog transaction's commit keeps nothing of its expiries' sealed content
-    mftxnkeep) mutate $M/LogCatalog.java "    retiring.forEach((tblId, content) ->
-        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content));" "" ;;
+    mftxnkeep) mutate $M/LogCatalog.java "    retiring.forEach((tblId, retired) ->
+        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(retired.content, retired.left));" "" ;;
     # an export's files are never written
     mfbudgetnowrite) mutate $M/LogCatalog.java \
       "            InlineManifests.Buffers.write(file.getKey(), file.getValue(), tableIO.delegate());" "" ;;
+    # dropped content regenerates with the newest version's schemas and specs
+    mfdropspec) mutate $M/InlineMetadataFileIO.java \
+      "        file = droppedContext.regenerate(dropped);" "        file = pool.regenerate(dropped);" ;;
+    # an eviction keeps nothing of what its base pooled
+    mfevictkeep) mutate $M/LogCatalog.java \
+      "        tableIO.droppedContent(evicted ? tableIO.lastPooled() : Map.of());" \
+      "        tableIO.droppedContent(Map.of());" ;;
+    # a merge pools content whose schema is gone
+    mfschemagone) mutate $M/Landing.java \
+      "        if (content != null && table.schema(content.schemaId()) == null) {" \
+      "        if (false && content != null && table.schema(content.schemaId()) == null) {" ;;
     # replay ignores exports
     mfbudgetkeep) mutate $M/CatalogState.java \
       "        if (entry != null && InlineManifests.contentOf(entry) != null) {" \
