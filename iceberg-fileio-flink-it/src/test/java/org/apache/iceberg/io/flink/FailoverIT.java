@@ -51,6 +51,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.flink.sink.FlinkSink;
 import org.apache.iceberg.io.flink.Flinks.Kind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Exactly once across a restart: a DataStream job appending through Iceberg's {@link FlinkSink},
@@ -61,6 +62,7 @@ import org.junit.jupiter.api.Test;
  * table.snapshot(parentId)}), so that it commits a restored checkpoint once: through the sealed
  * snapshots, which a load of an inline table reads from their pages.
  */
+@ExtendWith(UnclosedFileIOs.class)
 class FailoverIT {
 
   private static final long ROWS = 2000;

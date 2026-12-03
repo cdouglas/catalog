@@ -25,6 +25,7 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -189,12 +190,26 @@ final class Flinks {
   static final String DIR = directory(System.getProperty("flink.it.dir", "target/flink-it"));
 
   /**
-   * Whether the jobs run on a cluster of separate processes ({@code -Dflink.it.cluster=processes},
-   * {@link FlinkProcesses}) rather than a MiniCluster in the test JVM; its FileIOCatalogs then keep
-   * their files in an S3 store the processes share ({@link S3Emulator}), where the MiniCluster's
-   * keep theirs in memory. The reference keeps its files on local disk either way.
+   * Whether the jobs run on a cluster of separate processes ({@code flink.it.cluster} {@code
+   * processes}, {@link FlinkProcesses}) rather than a MiniCluster in the test JVM ({@code
+   * minicluster}, the default); its FileIOCatalogs then keep their files in an S3 store the
+   * processes share ({@link S3Emulator}), where the MiniCluster's keep theirs in memory. The
+   * reference keeps its files on local disk either way. The build runs both passes, each setting
+   * it (the module's pom).
    */
-  static final boolean PROCESSES = "processes".equals(System.getProperty("flink.it.cluster"));
+  static final boolean PROCESSES = processes(System.getProperty("flink.it.cluster", "minicluster"));
+
+  private static boolean processes(String cluster) {
+    switch (cluster) {
+      case "minicluster":
+        return false;
+      case "processes":
+        return true;
+      default:
+        throw new IllegalArgumentException(
+            "flink.it.cluster is minicluster or processes, not " + cluster);
+    }
+  }
 
   private static TableEnvironment batch = null;
   private static StreamTableEnvironment streaming = null;
@@ -253,6 +268,20 @@ final class Flinks {
         throw new IllegalStateException("the Flink cluster has no REST address", e);
       }
       cluster = started;
+    }
+  }
+
+  /**
+   * Has the test JVM and, on a cluster of processes, each of its processes collect its garbage and
+   * run its finalizers, so that what a job left open and nothing holds logs what its finalizer logs
+   * (an {@code S3FileIO}: that it was not closed, and where it was made).
+   */
+  @SuppressWarnings("removal")
+  static synchronized void collectGarbage() {
+    System.gc();
+    System.runFinalization();
+    if (cluster instanceof FlinkProcesses processes) {
+      processes.collectGarbage(Duration.ofSeconds(30));
     }
   }
 

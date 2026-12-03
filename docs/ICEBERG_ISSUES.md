@@ -1165,7 +1165,9 @@ holds a client, and its finalizer warns with the stack that made it.
   closes the delegate it loads, so the fix reaches the S3 client.
 - **Canary:** `TestIcebergCoreIssues.metadataTableTasksRebuiltFromJsonLeaveNoFileIOOpenEach`:
   three rebuilt files-table tasks, read and closed, must not leave a
-  FileIO open each. It fails on 1.12.0 with three open.
+  FileIO open each. It fails on 1.12.0 with three open. Across processes,
+  the Flink scenarios' process pass fails a test class whose jobs left an
+  `S3FileIO` open (`UnclosedFileIOs`, as for C39).
 
 ### C39. Flink's operators leave the catalogs they load open
 
@@ -1200,8 +1202,11 @@ restarts loads another.
 - **Canary:** `DynamicSinkIT` and every `MaintenanceIT` scenario
   (iceberg-fileio-flink-it): once the job ends, every catalog it loaded is
   closed, but the serializer cache's (`CountedAtomicFileIO`, which counts
-  the stores the job's FileIOCatalogs loaded and have not closed). On the
-  MiniCluster only.
+  the stores the job's FileIOCatalogs loaded and have not closed), on the
+  MiniCluster; on the cluster of processes, every test class: once it has
+  run, the test JVM and each process collect their garbage and run their
+  finalizers, and no `S3FileIO` may warn that it was left open, but the
+  serializer cache's (`UnclosedFileIOs`).
 
 ## Backports
 

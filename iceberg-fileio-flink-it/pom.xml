@@ -31,10 +31,12 @@
   <artifactId>iceberg-fileio-flink-it</artifactId>
   <name>FileIOCatalog on Flink</name>
   <description>
-    Flink 2.3 integration tests (docs/ENGINE_INTEGRATION.md, stage 4): Flink's MiniCluster in the
-    test JVM with the fork's Iceberg Flink runtime and the catalog's runtime jar, the catalog
-    configured by properties alone (CREATE CATALOG), in every storage mode, against Iceberg's
-    JdbcCatalog. Failsafe runs them in every mvn verify; -DskipTests or -DskipITs skips them.
+    Flink 2.3 integration tests (docs/ENGINE_INTEGRATION.md, stages 4 and 5): the fork's Iceberg
+    Flink runtime and the catalog's runtime jar, the catalog configured by properties alone
+    (CREATE CATALOG), in every storage mode, against Iceberg's JdbcCatalog. Failsafe runs them
+    twice in every mvn verify: on Flink's MiniCluster in the test JVM over in-memory stores, then on
+    a cluster of processes over an S3 store in Docker (versitygw). -DskipTests or -DskipITs skips
+    both, -DskipMiniClusterIT the first, -DskipProcessIT the second.
   </description>
   <packaging>jar</packaging>
 
@@ -47,6 +49,8 @@
     <flink.it.heap>2g</flink.it.heap>
     <skipTests>false</skipTests>
     <skipITs>${skipTests}</skipITs>
+    <skipMiniClusterIT>${skipITs}</skipMiniClusterIT>
+    <skipProcessIT>${skipITs}</skipProcessIT>
     <maven.deploy.skip>true</maven.deploy.skip>
     <maven.install.skip>true</maven.install.skip>
   </properties>
@@ -195,7 +199,6 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-failsafe-plugin</artifactId>
         <configuration>
-          <skipITs>${skipITs}</skipITs>
           <includes>
             <include>**/*IT.java</include>
           </includes>
@@ -204,17 +207,43 @@
             <additionalClasspathElement>${project.basedir}/../iceberg-fileio-catalog-runtime/target/iceberg-fileio-catalog-runtime-${project.version}.jar</additionalClasspathElement>
           </additionalClasspathElements>
           <systemPropertyVariables>
-            <flink.it.dir>${project.build.directory}/flink-it</flink.it.dir>
             <flink.it.jvm.opens>${test.jvm.opens}</flink.it.jvm.opens>
           </systemPropertyVariables>
         </configuration>
         <executions>
+          <!-- the scenarios on a MiniCluster in the test JVM, the FileIOCatalogs' stores in memory -->
           <execution>
             <id>integration-test</id>
             <goals>
               <goal>integration-test</goal>
               <goal>verify</goal>
             </goals>
+            <configuration>
+              <skipITs>${skipMiniClusterIT}</skipITs>
+              <systemPropertyVariables>
+                <flink.it.cluster>minicluster</flink.it.cluster>
+                <flink.it.dir>${project.build.directory}/flink-it</flink.it.dir>
+              </systemPropertyVariables>
+            </configuration>
+          </execution>
+          <!-- the same scenarios on a JobManager and two TaskManagers in processes of their own,
+               the FileIOCatalogs' stores in one S3 store in Docker (stage 5); reports apart, in
+               the first's summary file: failsafe adds a later execution's results to the summary an
+               earlier one of the build wrote, and would add them to a stale one of its own -->
+          <execution>
+            <id>processes</id>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+            <configuration>
+              <skipITs>${skipProcessIT}</skipITs>
+              <reportsDirectory>${project.build.directory}/failsafe-reports-processes</reportsDirectory>
+              <systemPropertyVariables>
+                <flink.it.cluster>processes</flink.it.cluster>
+                <flink.it.dir>${project.build.directory}/flink-it-processes</flink.it.dir>
+              </systemPropertyVariables>
+            </configuration>
           </execution>
         </executions>
       </plugin>

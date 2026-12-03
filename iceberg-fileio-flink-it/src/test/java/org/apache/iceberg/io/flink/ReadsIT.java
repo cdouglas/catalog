@@ -42,6 +42,7 @@ import org.apache.flink.types.Row;
 import org.apache.flink.util.CloseableIterator;
 import org.apache.iceberg.Table;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Flink's reads of a table deep enough that FileIOCatalog seals its oldest snapshots into pages (a
@@ -49,6 +50,7 @@ import org.junit.jupiter.api.Test;
  * incremental range, a time, and a streaming read from an old snapshot, which plans each snapshot
  * after it as it comes.
  */
+@ExtendWith(UnclosedFileIOs.class)
 class ReadsIT {
 
   /** The streaming rows of {@code sql} until none has come for {@code quietMs}. */

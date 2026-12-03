@@ -86,7 +86,10 @@ final class Warnings implements AutoCloseable {
     return new Warnings(logged);
   }
 
-  /** What it has logged so far, a line each: the level and the message. */
+  /**
+   * What it has logged so far, one each: the level and the message, with the lines a cluster
+   * process logged after it that continue it (a stack's frames, tab-indented).
+   */
   List<String> events() {
     List<String> all = new ArrayList<>(events);
     // a log that was not there when this opened (the cluster started since) is read whole
@@ -103,10 +106,16 @@ final class Warnings implements AutoCloseable {
     }
     try (InputStream in = Files.newInputStream(log)) {
       in.skipNBytes(from);
+      boolean continuing = false;
       for (String text : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n")) {
         Matcher m = line.matcher(text);
         if (m.matches()) {
           found.add(m.group(1) + " " + m.group(2));
+          continuing = true;
+        } else if (continuing && text.startsWith("\t")) {
+          found.set(found.size() - 1, found.get(found.size() - 1) + "\n" + text);
+        } else {
+          continuing = false;
         }
       }
     } catch (IOException e) {

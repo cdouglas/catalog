@@ -18,7 +18,10 @@
  */
 package org.apache.iceberg.io.flink;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -33,6 +36,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -55,6 +59,7 @@ final class FlinkProcesses implements AutoCloseable {
   private final String classPath;
   private final List<Process> processes = new ArrayList<>();
   private final List<Path> logs = new ArrayList<>();
+  private final List<Path> outs = new ArrayList<>();
   private final URI rest;
 
   private FlinkProcesses(Path dir, int restPort) {
@@ -175,6 +180,56 @@ final class FlinkProcesses implements AutoCloseable {
             .start();
     processes.add(process);
     logs.add(log);
+    outs.add(dir.resolve(name + ".out"));
+  }
+
+  /**
+   * Has each live process collect its garbage and run its finalizers ({@link Child}), and returns
+   * once each has, so that what a finalizer logs is in the process's log.
+   */
+  void collectGarbage(Duration timeout) {
+    String token = UUID.randomUUID().toString();
+    List<Integer> asked = new ArrayList<>();
+    for (int i = 0; i < processes.size(); i++) {
+      Process process = processes.get(i);
+      if (process.isAlive()) {
+        try {
+          OutputStream in = process.getOutputStream();
+          in.write((Child.GC + " " + token + "\n").getBytes(StandardCharsets.UTF_8));
+          in.flush();
+          asked.add(i);
+        } catch (IOException e) {
+          // it exited meanwhile
+        }
+      }
+    }
+    String done = Child.GC_DONE + " " + token;
+    long deadline = System.nanoTime() + timeout.toNanos();
+    for (int i : asked) {
+      while (!contains(outs.get(i), done)) {
+        if (!processes.get(i).isAlive()) {
+          break;
+        }
+        if (System.nanoTime() > deadline) {
+          throw new IllegalStateException(
+              String.format("%s did not collect its garbage in %s", outs.get(i), timeout));
+        }
+        try {
+          Thread.sleep(100);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      }
+    }
+  }
+
+  private static boolean contains(Path file, String text) {
+    try {
+      return Files.exists(file) && Files.readString(file, StandardCharsets.ISO_8859_1).contains(text);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   /**
@@ -266,9 +321,14 @@ final class FlinkProcesses implements AutoCloseable {
 
   /**
    * A cluster process's main: Flink's entry point, in a JVM that halts once the test JVM that
-   * started it is gone, so that a test JVM killed by a timeout leaves no cluster behind.
+   * started it is gone, so that a test JVM killed by a timeout leaves no cluster behind. On a line
+   * {@code gc <token>} on its standard input, it collects its garbage, runs its finalizers, and
+   * prints {@code flink-it-gc-done <token>} ({@link #collectGarbage}).
    */
   public static final class Child {
+    static final String GC = "gc";
+    static final String GC_DONE = "flink-it-gc-done";
+
     private Child() {}
 
     public static void main(String[] args) throws Throwable {
@@ -288,9 +348,29 @@ final class FlinkProcesses implements AutoCloseable {
               "flink-it-parent-watch");
       watch.setDaemon(true);
       watch.start();
+      Thread gc = new Thread(Child::collectOnRequest, "flink-it-gc");
+      gc.setDaemon(true);
+      gc.start();
       Class.forName(args[1])
           .getMethod("main", String[].class)
           .invoke(null, (Object) Arrays.copyOfRange(args, 2, args.length));
+    }
+
+    @SuppressWarnings("removal")
+    private static void collectOnRequest() {
+      try (BufferedReader in =
+          new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+        for (String line = in.readLine(); line != null; line = in.readLine()) {
+          if (line.startsWith(GC + " ")) {
+            System.gc();
+            System.runFinalization();
+            System.out.println(GC_DONE + " " + line.substring(GC.length() + 1));
+            System.out.flush();
+          }
+        }
+      } catch (IOException e) {
+        // the test JVM is gone, and the watch halts this one
+      }
     }
   }
 

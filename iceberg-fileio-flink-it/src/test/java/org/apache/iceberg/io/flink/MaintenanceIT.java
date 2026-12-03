@@ -61,12 +61,14 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.flink.Flinks.Kind;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Flink's table maintenance ({@link TableMaintenance}), as a job of its own beside the writers: a
  * monitor source watches the table and triggers each task on the commits or the interval it is
  * scheduled on, with Flink's own coordination for its lock.
  */
+@ExtendWith(UnclosedFileIOs.class)
 class MaintenanceIT {
 
   private static void put(Kind kind, String location) {

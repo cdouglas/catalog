@@ -43,6 +43,7 @@ import org.apache.iceberg.flink.sink.dynamic.DynamicRecordGenerator;
 import org.apache.iceberg.io.flink.Flinks.Kind;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Flink's dynamic sink ({@link DynamicIcebergSink}): records route themselves to tables, which the
@@ -51,6 +52,7 @@ import org.junit.jupiter.api.Test;
  * its column at once and one of them loses (an {@code AlreadyExistsException}, a {@code
  * CommitFailedException}) and reloads.
  */
+@ExtendWith(UnclosedFileIOs.class)
 class DynamicSinkIT {
 
   private static final long ROWS = 600;

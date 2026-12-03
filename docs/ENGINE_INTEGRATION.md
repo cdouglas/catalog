@@ -371,34 +371,39 @@ every catalog, the FileIOCatalogs held to the reference:
   failed the reference's job on 1.12.0's sink: the fork takes upstream's fix (ICEBERG_ISSUES.md
   "Backports").
 
-**Stage 5: Flink across processes in the build, then on real cloud; then the Kafka Connect sink.
-In progress.** With `-Dflink.it.cluster=processes`, stage 4's scenarios run on a Flink cluster of
-separate processes (`FlinkProcesses`), as `start-cluster.sh` starts a standalone session cluster:
-a JobManager and two TaskManagers of four slots, each a JVM started from Flink's entry points
-(`StandaloneSessionClusterEntrypoint`, `TaskManagerRunner`) with the memory settings Flink's scripts
-compute (`BashJavaUtils`), a job's slots spread over both (`taskmanager.load-balance.mode: SLOTS`).
-Their class path is the test's, as a distribution's `lib/` holds Flink, Iceberg's runtime jar, the
-AWS bundle and the stage 1 jar, and (as a job's jar would bring its functions) the tests' classes.
-Jobs go to the cluster over REST, so every job graph, split, record, commit message and checkpoint
-crosses a process boundary, and each process opens its catalogs from their properties alone. The
-FileIOCatalogs keep their files in one S3 store the processes share (`S3Emulator`: versitygw in
-Docker, the S3 suites' emulator at the same tag, with no appends, so each catalog's log commits by
-replace) through `S3FileIO`; the reference keeps its files on local disk, which every process on
-the host reads. Each process logs to a file of its own in `target/flink-it/cluster/`, which
-`Warnings` reads too, so E9's canary holds on the cluster's TaskManagers; a process halts once the
-test JVM that started it is gone. Every scenario passes on it, in about four minutes. It found E10
-on its first run, and its TaskManagers' logs Iceberg issues C38 (a metadata-table split leaves
-the FileIO it loads open) and C39 (operators leave the catalogs they load open; ICEBERG_ISSUES.md),
-which a MiniCluster on in-memory stores cannot show: their finalizers warned of the unclosed
-`S3FileIO`s, 284 in one run. The fork fixes both; the same run then warns only of the 11 that the
-dynamic sink's serializer cache keeps open, as upstream chose. C39's canary counts a job's catalogs
-on the MiniCluster instead (`CountedAtomicFileIO`, in `DynamicSinkIT` and `MaintenanceIT`).
+**Stage 5: Flink across processes in the build, then on real cloud; then the Kafka Connect sink. In
+progress.** Every `mvn verify` runs stage 4's scenarios twice: on the MiniCluster, then on a Flink
+cluster of separate processes (`FlinkProcesses`; failsafe's execution `processes`, reported in
+`target/failsafe-reports-processes`; `-DskipProcessIT` leaves it out, `-DskipMiniClusterIT` the
+first), as `start-cluster.sh` starts a standalone session cluster: a JobManager and two TaskManagers
+of four slots, each a JVM started from Flink's entry points (`StandaloneSessionClusterEntrypoint`,
+`TaskManagerRunner`) with the memory settings Flink's scripts compute (`BashJavaUtils`), a job's
+slots spread over both (`taskmanager.load-balance.mode: SLOTS`). Their class path is the test's, as
+a distribution's `lib/` holds Flink, Iceberg's runtime jar, the AWS bundle and the stage 1 jar, and
+(as a job's jar would bring its functions) the tests' classes. Jobs go to the cluster over REST, so
+every job graph, split, record, commit message and checkpoint crosses a process boundary, and each
+process opens its catalogs from their properties alone. The FileIOCatalogs keep their files in one
+S3 store the processes share (`S3Emulator`: versitygw in Docker, the S3 suites' emulator at the same
+tag, with no appends, so each catalog's log commits by replace) through `S3FileIO`; the reference
+keeps its files on local disk, which every process on the host reads. Each process logs to a file of
+its own in `target/flink-it-processes/cluster/`, which `Warnings` reads too, so E9's canary holds on
+the cluster's TaskManagers; a process halts once the test JVM that started it is gone. Once each
+test class has run, the test JVM and each process collect their garbage and run their finalizers (a
+process on a line on its standard input), and the class fails if an `S3FileIO` that nothing holds
+was left open, but the dynamic sink's serializer cache's (`UnclosedFileIOs`): C38's and C39's canary
+across processes, calibrated with a job function that leaves an `S3FileIO` open on a TaskManager,
+which it names. Every scenario passes on it, in about four minutes. It found E10 on its first run,
+and its TaskManagers' logs Iceberg issues C38 (a metadata-table split leaves the FileIO it loads
+open) and C39 (operators leave the catalogs they load open; ICEBERG_ISSUES.md), which a MiniCluster
+on in-memory stores cannot show: their finalizers warned of the unclosed `S3FileIO`s, 284 in one
+run. The fork fixes both; the same run then warns only of the 11 that the dynamic sink's serializer
+cache keeps open, as upstream chose. On the MiniCluster, whose stores are in memory, C39's canary
+counts a job's catalogs instead (`CountedAtomicFileIO`, in `DynamicSinkIT` and `MaintenanceIT`).
 
-Next: the process run in every `mvn verify` beside the MiniCluster's; Flink as an application on
-real cloud; Spark's `local-cluster` in the build, as this runs Flink; then the Kafka Connect sink.
-The sink's tests run against a Kafka broker run directly (in the test JVM or as a local process),
-not in Docker. Trino and PyIceberg are out of scope: neither loads a Java catalog (Trino's Iceberg
-connector has its own catalog types; PyIceberg is Python).
+Next: Flink as an application on real cloud; Spark's `local-cluster` in the build, as this runs
+Flink; then the Kafka Connect sink. The sink's tests run against a Kafka broker run directly (in
+the test JVM or as a local process), not in Docker. Trino and PyIceberg are out of scope: neither
+loads a Java catalog (Trino's Iceberg connector has its own catalog types; PyIceberg is Python).
 
 ## Decisions
 
