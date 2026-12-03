@@ -129,19 +129,38 @@ class TestCatalogStateBuilder {
   }
 
   /**
-   * A checkpoint's decode sizes the builder's table maps for the rows it expects: at most the
-   * table ids given out, and at most the rows the rest of the checkpoint can hold, so a catalog
-   * whose tables were mostly dropped (a high next id, few rows) sizes them by its bytes.
+   * A checkpoint's decode sizes the builder's table maps for the table rows the checkpoint holds:
+   * a catalog whose tables were mostly dropped (ids given out far past its rows) and whose few
+   * inline tables are large sizes them for its rows, not for its ids or its bytes; a large one,
+   * for all of its rows.
    */
   @Test
-  void aCheckpointExpectsNoMoreTableRowsThanItsBytesHold() {
-    assertThat(ProtoCodec.expectedRows(1_000, new java.io.ByteArrayInputStream(new byte[120_000])))
-        .isEqualTo(1_000);
-    assertThat(ProtoCodec.expectedRows(
-            1_000_000, new java.io.ByteArrayInputStream(new byte[120_000])))
-        .isEqualTo(10_000);
-    assertThat(ProtoCodec.expectedRows(-5, new java.io.ByteArrayInputStream(new byte[120])))
-        .isZero();
+  void aCheckpointsDecodeExpectsTheTableRowsItHolds() {
+    CatalogState.Builder churned = sample().toBuilder();
+    churned.addInlineTable(4, 1, "big1", 1, new byte[100_000], "s3://w/a/big1/metadata");
+    churned.addInlineTable(5, 1, "big2", 1, new byte[100_000], "s3://w/a/big2/metadata");
+    churned.setNextTableId(1_000_000);
+    CatalogState.Builder decoded = CatalogState.builder();
+    ProtoCodec.decodeCheckpointState(bytes(churned.build()), decoded);
+    assertThat(decoded.tableBucketCapacity()).as("5 tables").isZero();
+    assertThat(decoded.inlineTableBucketCapacity()).as("2 inline tables").isZero();
+
+    CatalogState.Builder large = CatalogState.builder().addNamespace(1, 0, "a", 1);
+    int tables = 4 * SharedMap.BUCKETS * SharedMap.BUCKET_ENTRIES;
+    for (int id = 1; id <= tables; id++) {
+      large.addTable(id, 1, "t" + id, 1, "s3://w/a/t" + id + "/1.metadata.json");
+    }
+    byte[] largeBytes = bytes(large.build());
+    CatalogState.Builder decodedLarge = CatalogState.builder();
+    ProtoCodec.decodeCheckpointState(largeBytes, decodedLarge);
+    assertThat(decodedLarge.tableBucketCapacity())
+        .isEqualTo((int) Math.ceil(tables / (double) SharedMap.BUCKETS / 0.75));
+    assertThat(decodedLarge.inlineTableBucketCapacity()).as("no inline tables").isZero();
+
+    // a checkpoint cut short counts the rows it holds whole, and leaves its failure to the decode
+    int[] cut = ProtoCodec.tableRows(java.util.Arrays.copyOf(largeBytes, largeBytes.length / 2));
+    assertThat(cut[0]).isPositive().isLessThan(tables);
+    assertThat(cut[1]).isZero();
   }
 
   /**

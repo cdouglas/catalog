@@ -518,9 +518,9 @@ public class ProtoCodec {
       List<byte[]> views = new ArrayList<>();
       // The rows as they come, checked against those before them; discarded once read
       CheckpointRows rows = new CheckpointRows();
-      // The pointer tables' rows read, and whether the inline tables' maps are sized
-      int pointerTables = 0;
-      boolean inlineExpected = false;
+      // The builder's maps sized for the table rows, counted before any is read
+      int[] tableRows = tableRows(state);
+      builder.expectTables(tableRows[0] + tableRows[1]).expectInlineTables(tableRows[1]);
       while (in.available() > 0) {
         int tag = readVarint(in);
         int fieldNumber = tag >>> 3;
@@ -546,9 +546,6 @@ public class ProtoCodec {
           case CHECKPOINT_NEXT_TABLE_ID:
             rows.nextTableId = readVarint(in);
             builder.setNextTableId(rows.nextTableId);
-            // Before the rows: their tables are at most the ids given out, and the rows the rest
-            // of the checkpoint can hold
-            builder.expectTables(expectedRows(rows.nextTableId - 1L, in));
             break;
           case CHECKPOINT_NEXT_VIEW_ID:
             rows.nextViewId = readVarint(in);
@@ -571,18 +568,11 @@ public class ProtoCodec {
             break;
           case CHECKPOINT_TABLES:
             decodeTable(readLengthDelimitedBytes(in), builder, conflictStates, rows);
-            pointerTables += 1;
             break;
           case CHECKPOINT_NAMESPACE_PROPERTIES:
             decodeNamespaceProperty(readLengthDelimitedBytes(in), builder, rows);
             break;
           case CHECKPOINT_INLINE_TABLES:
-            if (!inlineExpected) {
-              // After the pointer tables' rows, which come first
-              builder.expectInlineTables(
-                  expectedRows(rows.nextTableId - 1L - pointerTables, in));
-              inlineExpected = true;
-            }
             byte[] inlineTable = readLengthDelimitedBytes(in);
             int inlineId = decodeInlineTable(inlineTable, builder, conflictStates, rows);
             if (inlineTables != null) {
@@ -617,19 +607,62 @@ public class ProtoCodec {
   }
 
   /**
-   * The fewest bytes a checkpoint's table row takes: its tag and length, and its id, version,
-   * namespace id, name and location, each a tag and at least a byte, as every writer writes them.
+   * How many pointer and inline table rows a checkpoint holds, counted from its top-level fields'
+   * tags and lengths before any row is read, to size the builder's maps by: neither the ids given
+   * out nor the bytes say, as most of a catalog's tables may have been dropped and an inline row
+   * may be large. A field the count cannot read ends it, with what it counted: the decode that
+   * follows fails on that field.
    */
-  private static final int MIN_TABLE_ROW_BYTES = 12;
-
-  /**
-   * How many table rows a checkpoint's decode expects of the rest of it, {@code in}, to size the
-   * builder's maps by: at most {@code ids}, the ids given out that a row may hold, and at most
-   * the rows the bytes left can hold, so a catalog whose tables were mostly dropped (or a
-   * malformed checkpoint) sizes them no larger than its bytes.
-   */
-  static int expectedRows(long ids, ByteArrayInputStream in) {
-    return (int) Math.max(0L, Math.min(ids, in.available() / MIN_TABLE_ROW_BYTES));
+  static int[] tableRows(byte[] state) {
+    int[] rows = new int[2];
+    int at = 0;
+    try {
+      while (at < state.length) {
+        long tag = 0;
+        for (int shift = 0; ; shift += 7) {
+          byte b = state[at++];
+          tag |= (long) (b & 0x7F) << shift;
+          if (b >= 0) {
+            break;
+          }
+        }
+        int field = (int) (tag >>> 3);
+        switch ((int) (tag & 0x7)) {
+          case 0:
+            while (state[at++] < 0) {
+              // the varint's bytes
+            }
+            break;
+          case 1:
+            at += 8;
+            break;
+          case 2:
+            long length = 0;
+            for (int shift = 0; ; shift += 7) {
+              byte b = state[at++];
+              length |= (long) (b & 0x7F) << shift;
+              if (b >= 0) {
+                break;
+              }
+            }
+            if (length < 0 || length > state.length - at) {
+              return rows;
+            }
+            at += (int) length;
+            rows[0] += field == CHECKPOINT_TABLES ? 1 : 0;
+            rows[1] += field == CHECKPOINT_INLINE_TABLES ? 1 : 0;
+            break;
+          case 5:
+            at += 4;
+            break;
+          default:
+            return rows;
+        }
+      }
+    } catch (ArrayIndexOutOfBoundsException e) {
+      // a field cut short: the decode fails on it
+    }
+    return rows;
   }
 
   /**

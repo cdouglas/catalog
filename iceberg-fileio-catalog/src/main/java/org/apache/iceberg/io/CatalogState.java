@@ -770,6 +770,16 @@ public class CatalogState {
       return this;
     }
 
+    /** The capacity the buckets of the tables' map take (tests; {@link SharedMap#expect}). */
+    int tableBucketCapacity() {
+      return tableById.bucketCapacity();
+    }
+
+    /** The capacity the buckets of the inline tables' maps take (tests). */
+    int inlineTableBucketCapacity() {
+      return tblInlineMetadata.bucketCapacity();
+    }
+
     public Builder addNamespace(int id, int parentId, String name, int version) {
       return addNamespace(id, parentId, name, version, 0);
     }

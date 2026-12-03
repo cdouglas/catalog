@@ -42,10 +42,10 @@ import java.util.function.BiConsumer;
  * catalog's T tables copies the array and about k T / {@value #BUCKETS} entries of each map it
  * changes, not T: a fold onto a replica of a large catalog costs about what its records change.
  * Consecutive ids land in different buckets, so a checkpoint's decode fills them out of order; it
- * sizes the buckets of its table maps from the ids the checkpoint gave out ({@link #expect}), so
- * none grows as it fills (ReplayBench's reread at 100,000 pointer tables: about 51 ms, 79 before
- * these maps). A persistent map ({@link PersistentMap}, a path copy per change) folds about as fast
- * at 100,000 tables and decodes slower (FoldProfile).
+ * sizes the buckets of its table maps for the table rows the checkpoint holds ({@link #expect}),
+ * so none grows as it fills (ReplayBench's reread at 100,000 pointer tables: about 51 ms, 79
+ * before these maps). A persistent map ({@link PersistentMap}, a path copy per change) folds
+ * about as fast at 100,000 tables and decodes slower (FoldProfile).
  *
  * <p>A map built is read only, and so are a map's views; a change goes through the map. A view of
  * a builder's map is of the map as it is when the view is made: read it before changing the map.
