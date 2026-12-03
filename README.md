@@ -83,6 +83,8 @@ iceberg-fileio-spark-it/                     Spark 4.2 on the runtime jar, in ev
                                              spark-submit, two executor JVMs, every store
 iceberg-fileio-flink-it/                     Flink 2.3 on the runtime jar, in every storage mode,
                                              against Iceberg's JdbcCatalog (mvn verify)
+iceberg-fileio-kafka-connect-it/             Kafka Connect's sink coordinator committing to the
+                                             catalog, through Kafka's mock clients (mvn test)
 docs/FORMAT.md                               the log format at a glance: where each part is
                                              specified, and what each costs, as measured
 docs/LOG.md                                  the intention log: SPIs, envelope, replay, GC,

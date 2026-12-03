@@ -725,6 +725,26 @@ so its decoding into named stamps (build mode's stamp view) has no fixture;
 wrote, all matching their encoding's layout. A scenario of a table under `blind-append` after appends on two branches would
 cover it.
 
+### T11. The Kafka Connect sink runs in no worker
+
+The paper's claims need no run of the sink, so it is not one of
+ENGINE_INTEGRATION.md's engines: no build starts a Connect worker with the
+sink's plugin beside the catalog's runtime jar, and no test talks to a Kafka
+broker. What the catalog decides for the sink is its coordinator's commits,
+which `iceberg-fileio-kafka-connect-it` drives through Kafka's mock clients
+(`TestCoordinatorOnFileIOCatalog`): Iceberg's own `Coordinator` over
+FileIOCatalog, a restarted coordinator finding its offsets in a snapshot the
+catalog has sealed, and a zombie coordinator, raced by its successor, failing
+on its offsets under `lamport`, `manifest-window` and `blind-append`. The
+commits' shape (an append validated by its ancestry, each interval) is in the
+fuzzers (`TableScript`) and in catalog-bench's `kafka_connect` archetype.
+Untested: the plugin's class loading (the sink's distribution with the
+catalog's runtime jar on its plugin path); a broker's transactions and
+rebalances; the workers' writers, which write data files through the
+catalog's FileIO; tables created and evolved by several tasks at once.
+
+**Trigger to revisit:** a benchmark of the sink, or a user who runs it.
+
 ## Known Unknowns
 
 These are pending measurement or validation. None block current work;

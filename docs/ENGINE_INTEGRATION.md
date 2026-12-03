@@ -439,7 +439,12 @@ configuration parsing (decided 2026-12-02).
 
 Next: Spark's `local-cluster` in the build, as this runs Flink. Trino and PyIceberg are out of
 scope: neither loads a Java catalog (Trino's Iceberg connector has its own catalog types; PyIceberg
-is Python); a REST server over the catalog's log would serve both (errata D41).
+is Python); a REST server over the catalog's log would serve both (errata D41). Kafka Connect's sink
+is not one of these engines either (errata T11): `iceberg-fileio-kafka-connect-it` runs its
+coordinator, Iceberg's own `Coordinator`, on FileIOCatalog through Kafka's mock clients in
+`mvn test` (`TestCoordinatorOnFileIOCatalog`): a restarted coordinator finds its offsets in a
+snapshot the catalog has sealed, and a zombie coordinator, raced by its successor, fails on the
+successor's offsets.
 
 ## Decisions
 
