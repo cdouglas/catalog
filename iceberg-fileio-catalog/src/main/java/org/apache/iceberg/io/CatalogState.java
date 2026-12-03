@@ -744,6 +744,32 @@ public class CatalogState {
       return this;
     }
 
+    /**
+     * Sizes the maps that hold an entry per table, pointer or inline (the tables, their lookup,
+     * their encoding states), for about {@code tables} entries, as a checkpoint's decode expects
+     * ({@link SharedMap#expect}): an empty builder's maps then fill without growing.
+     */
+    Builder expectTables(int tables) {
+      tableById.expect(tables);
+      tableLookup.expect(tables);
+      conflictStates.expect(tables);
+      return this;
+    }
+
+    /**
+     * Sizes the maps that hold an entry per inline table (its metadata, manifest prefix, pool,
+     * lists, ordinals) for about {@code tables} entries, as {@link #expectTables} does.
+     */
+    Builder expectInlineTables(int tables) {
+      tblInlineMetadata.expect(tables);
+      tblManifestPrefix.expect(tables);
+      manifestPool.expect(tables);
+      snapshotManifests.expect(tables);
+      poolOrdinals.expect(tables);
+      nextOrdinal.expect(tables);
+      return this;
+    }
+
     public Builder addNamespace(int id, int parentId, String name, int version) {
       return addNamespace(id, parentId, name, version, 0);
     }

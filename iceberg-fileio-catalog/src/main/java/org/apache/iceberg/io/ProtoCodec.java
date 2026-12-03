@@ -518,6 +518,9 @@ public class ProtoCodec {
       List<byte[]> views = new ArrayList<>();
       // The rows as they come, checked against those before them; discarded once read
       CheckpointRows rows = new CheckpointRows();
+      // The pointer tables' rows read, and whether the inline tables' maps are sized
+      int pointerTables = 0;
+      boolean inlineExpected = false;
       while (in.available() > 0) {
         int tag = readVarint(in);
         int fieldNumber = tag >>> 3;
@@ -543,6 +546,9 @@ public class ProtoCodec {
           case CHECKPOINT_NEXT_TABLE_ID:
             rows.nextTableId = readVarint(in);
             builder.setNextTableId(rows.nextTableId);
+            // Before the rows: their tables are at most the ids given out, and the rows the rest
+            // of the checkpoint can hold
+            builder.expectTables(expectedRows(rows.nextTableId - 1L, in));
             break;
           case CHECKPOINT_NEXT_VIEW_ID:
             rows.nextViewId = readVarint(in);
@@ -565,11 +571,18 @@ public class ProtoCodec {
             break;
           case CHECKPOINT_TABLES:
             decodeTable(readLengthDelimitedBytes(in), builder, conflictStates, rows);
+            pointerTables += 1;
             break;
           case CHECKPOINT_NAMESPACE_PROPERTIES:
             decodeNamespaceProperty(readLengthDelimitedBytes(in), builder, rows);
             break;
           case CHECKPOINT_INLINE_TABLES:
+            if (!inlineExpected) {
+              // After the pointer tables' rows, which come first
+              builder.expectInlineTables(
+                  expectedRows(rows.nextTableId - 1L - pointerTables, in));
+              inlineExpected = true;
+            }
             byte[] inlineTable = readLengthDelimitedBytes(in);
             int inlineId = decodeInlineTable(inlineTable, builder, conflictStates, rows);
             if (inlineTables != null) {
@@ -601,6 +614,22 @@ public class ProtoCodec {
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  /**
+   * The fewest bytes a checkpoint's table row takes: its tag and length, and its id, version,
+   * namespace id, name and location, each a tag and at least a byte, as every writer writes them.
+   */
+  private static final int MIN_TABLE_ROW_BYTES = 12;
+
+  /**
+   * How many table rows a checkpoint's decode expects of the rest of it, {@code in}, to size the
+   * builder's maps by: at most {@code ids}, the ids given out that a row may hold, and at most
+   * the rows the bytes left can hold, so a catalog whose tables were mostly dropped (or a
+   * malformed checkpoint) sizes them no larger than its bytes.
+   */
+  static int expectedRows(long ids, ByteArrayInputStream in) {
+    return (int) Math.max(0L, Math.min(ids, in.available() / MIN_TABLE_ROW_BYTES));
   }
 
   /**

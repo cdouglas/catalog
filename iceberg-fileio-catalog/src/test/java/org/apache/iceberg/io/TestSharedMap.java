@@ -71,6 +71,9 @@ class TestSharedMap {
       } else if (op < 77) {
         map.clear();
         model.clear();
+      } else if (op < 79) {
+        // a size hint, which changes no entry, as a checkpoint's decode gives one
+        map.expect(random.nextBoolean() ? random.nextInt(100) : random.nextInt(50_000));
       } else if (op < 90) {
         kept.add(new Kept(map.built(), new HashMap<>(model)));
       } else {
@@ -141,6 +144,37 @@ class TestSharedMap {
     next.share(map.built());
     assertThat(next.get(3)).isEqualTo("changed");
     assertThat(next).doesNotContainKey(4).hasSize(9_999);
+  }
+
+  /**
+   * An empty map told to expect more entries than buckets of HashMap's default size hold makes its
+   * buckets at their share of them (so that a checkpoint's decode never grows one), until it is
+   * built: a builder that continues it makes them at the default size again.
+   */
+  @Test
+  void anExpectationSizesTheBucketsAnEmptyMapMakesUntilItIsBuilt() {
+    SharedMap<Integer, String> map = new SharedMap<>();
+    map.expect(SharedMap.BUCKETS * SharedMap.BUCKET_ENTRIES);
+    assertThat(map.bucketCapacity()).as("what buckets of the default size hold").isZero();
+    map.expect(100_000);
+    int capacity = (int) Math.ceil(100_000 / (double) SharedMap.BUCKETS / 0.75);
+    assertThat(map.bucketCapacity()).isEqualTo(capacity);
+    for (int id = 0; id < 100_000; id++) {
+      map.put(id, "t" + id);
+    }
+    assertThat(map.bucketCapacity()).as("while it fills").isEqualTo(capacity);
+    Map<Integer, String> state = map.built();
+    assertThat(map.bucketCapacity()).as("once built").isZero();
+    assertThat(state).hasSize(100_000).containsEntry(99_999, "t99999");
+
+    SharedMap<Integer, String> filled = new SharedMap<>();
+    filled.put(1, "a");
+    filled.expect(100_000);
+    assertThat(filled.bucketCapacity()).as("a map that is not empty").isZero();
+    SharedMap<Integer, String> cleared = new SharedMap<>();
+    cleared.expect(100_000);
+    cleared.clear();
+    assertThat(cleared.bucketCapacity()).as("cleared").isZero();
   }
 
   @Test

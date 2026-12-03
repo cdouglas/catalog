@@ -41,10 +41,11 @@ import java.util.function.BiConsumer;
  * buckets, and its first change to a bucket copies that bucket. So a record that changes k of a
  * catalog's T tables copies the array and about k T / {@value #BUCKETS} entries of each map it
  * changes, not T: a fold onto a replica of a large catalog costs about what its records change.
- * Consecutive ids land in different buckets, so a checkpoint's decode fills them out of order
- * (ReplayBench's reread at 100,000 pointer tables: about 70 ms, 79 before these maps). A
- * persistent map ({@link PersistentMap}, a path copy per change) folds about as fast at 100,000
- * tables and decodes slower (FoldProfile).
+ * Consecutive ids land in different buckets, so a checkpoint's decode fills them out of order; it
+ * sizes the buckets of its table maps from the ids the checkpoint gave out ({@link #expect}), so
+ * none grows as it fills (ReplayBench's reread at 100,000 pointer tables: about 51 ms, 79 before
+ * these maps). A persistent map ({@link PersistentMap}, a path copy per change) folds about as fast
+ * at 100,000 tables and decodes slower (FoldProfile).
  *
  * <p>A map built is read only, and so are a map's views; a change goes through the map. A view of
  * a builder's map is of the map as it is when the view is made: read it before changing the map.
@@ -53,6 +54,9 @@ import java.util.function.BiConsumer;
 final class SharedMap<K, V> extends AbstractMap<K, V> {
   /** How many buckets a map has: a power of two. */
   static final int BUCKETS = 256;
+
+  /** The entries a {@link HashMap} of its default capacity (16, load 0.75) holds before it grows. */
+  static final int BUCKET_ENTRIES = 12;
 
   private static final int SHIFT = Integer.SIZE - Integer.numberOfTrailingZeros(BUCKETS);
   private static final HashMap<?, ?>[] NO_BUCKETS = new HashMap<?, ?>[BUCKETS];
@@ -66,6 +70,8 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
   private final long[] ownsBucket = new long[BUCKETS / Long.SIZE];
   // The map as a state holds it, while the map is unchanged since
   private Built<K, V> built = null;
+  // The capacity a bucket this map makes takes (0: HashMap's default), while it fills (expect)
+  private int bucketCapacity = 0;
 
   /**
    * The bucket of {@code key}: the top bits of its hash times the golden ratio (Fibonacci
@@ -87,6 +93,27 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
     this.ownsArray = false;
     Arrays.fill(ownsBucket, 0L);
     this.built = map;
+    this.bucketCapacity = 0;
+  }
+
+  /**
+   * Sizes the buckets this empty map makes for about {@code entries} entries in all, as a
+   * checkpoint's decode expects them, so that none grows (rehashing what it holds) as the map
+   * fills; a bucket is made, at that size, by its first entry, so a map that stays empty costs
+   * nothing. Only past what a bucket holds without growing ({@value #BUCKET_ENTRIES} entries on
+   * average); and until the map is {@link #built}, shared or cleared. A map that is not empty
+   * ignores it.
+   */
+  void expect(int entries) {
+    if (size == 0 && entries > BUCKETS * BUCKET_ENTRIES) {
+      // HashMap's own sizing for an expected count, as HashMap.newHashMap (Java 19) does
+      bucketCapacity = (int) Math.ceil(entries / (double) BUCKETS / 0.75);
+    }
+  }
+
+  /** The capacity this map's buckets take (tests): 0 for HashMap's default. */
+  int bucketCapacity() {
+    return bucketCapacity;
   }
 
   /**
@@ -99,6 +126,7 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
       ownsArray = false;
       Arrays.fill(ownsBucket, 0L);
     }
+    bucketCapacity = 0;
     return built;
   }
 
@@ -122,7 +150,8 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
     int word = index / Long.SIZE;
     long bit = 1L << index;
     if (bucket == null || (ownsBucket[word] & bit) == 0) {
-      bucket = bucket == null ? new HashMap<>() : new HashMap<>(bucket);
+      bucket = bucket != null ? new HashMap<>(bucket)
+          : bucketCapacity > 0 ? new HashMap<>(bucketCapacity) : new HashMap<>();
       buckets[index] = bucket;
       ownsBucket[word] |= bit;
     }
@@ -219,6 +248,7 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
       Arrays.fill(ownsBucket, 0L);
       built = null;
     }
+    bucketCapacity = 0;
   }
 
   @Override

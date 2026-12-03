@@ -129,6 +129,22 @@ class TestCatalogStateBuilder {
   }
 
   /**
+   * A checkpoint's decode sizes the builder's table maps for the rows it expects: at most the
+   * table ids given out, and at most the rows the rest of the checkpoint can hold, so a catalog
+   * whose tables were mostly dropped (a high next id, few rows) sizes them by its bytes.
+   */
+  @Test
+  void aCheckpointExpectsNoMoreTableRowsThanItsBytesHold() {
+    assertThat(ProtoCodec.expectedRows(1_000, new java.io.ByteArrayInputStream(new byte[120_000])))
+        .isEqualTo(1_000);
+    assertThat(ProtoCodec.expectedRows(
+            1_000_000, new java.io.ByteArrayInputStream(new byte[120_000])))
+        .isEqualTo(10_000);
+    assertThat(ProtoCodec.expectedRows(-5, new java.io.ByteArrayInputStream(new byte[120])))
+        .isZero();
+  }
+
+  /**
    * A builder shares the maps of the state it continues until it changes them: a state it builds
    * holds the very maps a change left alone, so a fold of a record copies only what the record
    * changed.
