@@ -125,6 +125,94 @@ driver, where Spark spreads its deletes over the executors. Left for
 later: the purge is correct as it is, at the cost of one metadata file and
 the inline lists written and deleted.
 
+### D41. No REST catalog server writes the catalog's log
+
+An engine that reaches catalogs only through Iceberg's REST protocol
+(PyIceberg, Trino's REST catalog, any client whose Iceberg is not Java's)
+cannot use the catalog, since nothing serves it over REST
+(docs/ENGINE_INTEGRATION.md leaves Trino and PyIceberg out for this
+reason). A REST server whose backend is a `LogCatalog` would serve them:
+each call that changes the catalog becomes one intention record appended
+to the log, and the server's replica is its cache of the catalog's state,
+brought up to date before it answers by a tail read (one request where the
+store's reads record their version).
+
+Most of it exists. Iceberg's `CatalogHandlers` (core) implement the REST
+routes over any `Catalog`. A commit there refreshes the table, checks the
+request's requirements against it, applies the updates, commits through
+the backend's `TableOperations`, and on a lost race retries on a fresh
+read. Iceberg's REST fixture server (`RESTCatalogServer`, in open-api's
+test fixtures; the REST compatibility kit runs against it) builds its
+backend from properties (`CATALOG_*` environment variables), so a
+`FileIOCatalog` backend needs no code. The multi-table route
+(`commitTransaction`) becomes one record of every table's updates. Several
+server processes are several writers of one log: no leader, no database,
+and their races are the log's, as any writers' are.
+
+What a first server leaves open:
+
+- **Conflicts.** REST admits a commit when its requirements hold on the
+  table's current metadata and its updates still apply there: an added
+  snapshot's sequence number above the table's last, and on v3 its first
+  row id at or past the table's next (`CatalogHandlers` sends the client
+  a conflict when either fails, and retries only a lost commit). A
+  snapshot added since, on any ref, makes both stale. A record whose
+  witness admits it only where nothing but properties changed since the
+  server read the table never lands where REST would refuse it:
+  properties appear in no requirement and in no update's validity. A
+  property-only commit, which REST applies on any version, needs no
+  witness. A witness more pessimistic than REST costs the server a retry,
+  not the client a conflict: `CatalogHandlers` retries a lost commit on a
+  fresh read and checks the requirements again. A finer witness maps each
+  requirement onto the stamps the encodings keep (a ref's bucket for
+  `assert-ref-snapshot-id`; the schema, specs and sort-order concerns for
+  their requirements; the name binding for `assert-create`), with "no
+  snapshot added since" for an update that adds one; it saves retries
+  under contention. Whether a record can name such a set of stamps today
+  or needs a witness that names concerns is to settle against
+  catalog.proto. A REST client's snapshot carries no footprint, so the
+  merges the encodings make for the fork's producers (an append onto a
+  moved branch) are out of reach: the client assigns the snapshot's
+  sequence number and writes its manifest list.
+- **Manifest lists.** A load returns each snapshot's `manifest-list`
+  location, never the list, and REST has no route that serves one. Iceberg
+  1.12's client plans scans on the server when the load's config says
+  `scan-planning-mode=server` (the server's word wins over the client's),
+  and then reads no list for a scan; but every snapshot producer reads its
+  parent's list to carry its manifests over, as do expiry and the
+  metadata tables. So the server writes an inline-list snapshot's list as
+  a file when a load first returns it (in REST's refs mode, the refs'
+  snapshots), at a name its content fixes, by a conditional create that
+  counts an existing file as written, as pages are put; racing servers
+  write the same bytes. From then on it is an ordinary list file, deleted
+  with its snapshot. The drop's write-out (`drop.materialize`) already
+  writes such lists. A client's own commits write their own list files,
+  which the server keeps as file lists or reads once to pool.
+- **Metadata locations and purges.** A load returns the table's metadata
+  in its body, so an inline table needs no metadata file to be served.
+  Its `metadata-location` is `inline://`, which Iceberg's Java client
+  never opens, but Spark does, to purge: unless the Spark catalog sets
+  `rest-catalog-purge` (default false; the REST config response does not
+  reach it), Spark drops the table and deletes what is reachable from
+  the location it loaded. In the catalog's own process that works (E4):
+  the table's FileIO reads a dropped version's location as the file the
+  drop wrote, through the catalog's map of its recent drops. A REST
+  client's FileIO has no such map. The server can instead return, as the
+  metadata location, a name fixed by the version, and have the drop (or
+  a load, for tools that read the location of a live table) write the
+  version there; a writer that changes the table between a client's load
+  and its drop leaves the client a name that is never written, and the
+  table's files stay. With `rest-catalog-purge`, the server purges as
+  the catalog does (D40).
+- **The rest of a REST server.** Authentication, authorization,
+  credential vending, metrics and events are not the catalog's; Polaris
+  has them.
+
+Besides the engines, it would give the benchmark an arm that separates
+the protocol's cost from the store's: Iceberg's REST client over
+`FileIOCatalog`, beside Polaris over its database (catalog-bench counts a
+REST client's requests already, `CountingRESTClient`).
+
 ### D12. A transaction's other updates conflict on the table's whole version
 
 A catalog transaction's update of an inline table that adds snapshots and
