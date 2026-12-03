@@ -1309,6 +1309,56 @@ class TestIcebergCoreIssues {
     assertThat(CountedFileIO.OPEN.get()).as(BACK, "C38").isLessThanOrEqualTo(1);
   }
 
+  /**
+   * C38, a split cut short: Flink rebuilds a split's tasks from JSON at once and reads them in
+   * turn, so when a read fails (or the job is cancelled while it reads), the split's later tasks are
+   * never read. Rebuild three files-table tasks as one split's, the first of whose manifests is
+   * gone, and read the split as Flink's reader does, closing what it opened: the first read fails,
+   * the others never start, and the FileIOs the tasks loaded must not stay open one a task.
+   */
+  @Test
+  void metadataTableTasksOfASplitWhoseReadFailedLeaveNoFileIOOpenEach() throws IOException {
+    InMemoryCatalog catalog = catalog();
+    Table table = catalog.createTable(ID, SCHEMA);
+    for (int i = 0; i < 3; i++) {
+      table.newFastAppend().appendFile(file("f" + i)).commit(); // a manifest each
+    }
+    Table files = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.FILES);
+
+    CountedFileIO.OPEN.set(0);
+    List<FileScanTask> split = new ArrayList<>();
+    String gone = null;
+    try (org.apache.iceberg.io.CloseableIterable<FileScanTask> planned =
+        files.newScan().planFiles()) {
+      for (FileScanTask task : planned) {
+        gone = gone == null ? task.file().location() : gone;
+        String json =
+            org.apache.iceberg.ScanTaskParser.toJson(task)
+                .replace(
+                    '"' + org.apache.iceberg.inmemory.InMemoryFileIO.class.getName() + '"',
+                    '"' + CountedFileIO.class.getName() + '"');
+        split.add(org.apache.iceberg.ScanTaskParser.fromJson(json, true));
+      }
+    }
+    table.io().deleteFile(gone);
+
+    assertThat(split).as("a task a manifest").hasSize(3);
+    assertThatThrownBy(
+            () -> {
+              for (FileScanTask task : split) {
+                try (org.apache.iceberg.io.CloseableIterator<StructLike> rows =
+                    task.asDataTask().rows().iterator()) {
+                  while (rows.hasNext()) {
+                    rows.next();
+                  }
+                }
+              }
+            })
+        .as("the read of the split's first task")
+        .isInstanceOf(org.apache.iceberg.exceptions.NotFoundException.class);
+    assertThat(CountedFileIO.OPEN.get()).as(BACK, "C38").isLessThanOrEqualTo(1);
+  }
+
   /** The tables' in-memory FileIO, counting its instances that are open, loaded by name. */
   public static class CountedFileIO extends org.apache.iceberg.inmemory.InMemoryFileIO {
     static final java.util.concurrent.atomic.AtomicInteger OPEN =

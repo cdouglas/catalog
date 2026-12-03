@@ -23,7 +23,7 @@ longer work around any of them.
 asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
-`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's canary is in
+`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's canaries are in
 `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
@@ -105,14 +105,14 @@ report of it, and the fork fixed it on 2026-12-02. C38 (a metadata-table
 task rebuilt from JSON leaving its FileIO open), which the same tests found
 on a cluster of processes over an S3 store on 2026-12-02, is in core's task
 parsers, unchanged on main at `e70a2efcd0`; upstream has no report of it,
-and the fork fixed it the same day: a rebuilt task closes the FileIO loaded
-for it. C39 (Flink's operators leaving the catalogs they load open), from
-the same run, is in the Flink module's operators; two unmerged PRs closed
-the dynamic sink's, upstream closed the Sink V2 aggregator's after 1.12.0
-(#18496, which the fork backports), and the fork closes the rest but the
-dynamic sink's serializer cache's, which upstream keeps open by design. The
-Fork column is `atomicio`, which sits on
-`core-perf`, on `core-fixes`.
+and the fork fixed it the same day: a rebuilt task loads a FileIO for each
+read of its rows and closes it when the read ends. C39 (Flink's operators
+leaving the catalogs they load open), from the same run, is in the Flink
+module's operators; two unmerged PRs closed the dynamic sink's, upstream
+closed the Sink V2 aggregator's after 1.12.0 (#18496, which the fork
+backports), and the fork closes the rest but the dynamic sink's serializer
+cache's, which upstream keeps open by design. The Fork column is
+`atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
 |---|---|---|---|---|
@@ -153,7 +153,7 @@ Fork column is `atomicio`, which sits on
 | C35. A transaction retried after a conflict counts its delete files twice in the snapshot summary | fixed, `core-fixes` 25bebf2 | yes | yes | not reported as such (2026-11-20); the fix is in PR [#17986](https://github.com/apache/iceberg/pull/17986), open, which met it after a failed manifest write |
 | C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers | fixed, `core-fixes` 1c38c22 | yes | yes | not reported (2026-11-20); open PR [#18074](https://github.com/apache/iceberg/pull/18074) keys a related cache by location, not this one |
 | C37. Flink's orphan-file job warns of each snapshot without a manifest list | fixed, `core-fixes` 31a0a67 | yes | yes | not reported (2026-12-02); #15568, #16324 and #17523 change `ListMetadataFiles` for other reasons |
-| C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open | fixed, `core-fixes` 867bb74 | yes | yes | not reported (2026-12-02); reports of other unclosed `S3FileIO`s: #7841, #10144, #10145, #11364, #12539 (fixed by #12540), #15898 |
+| C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open | fixed, `core-fixes` 867bb74 and 47c9fb2 | yes | yes | not reported (2026-12-02); reports of other unclosed `S3FileIO`s: #7841, #10144, #10145, #11364, #12539 (fixed by #12540), #15898 |
 | C39. Flink's operators leave the catalogs they load open | fixed, `core-fixes` e6411ed | yes | yes | not reported as an issue (2026-12-02); PRs #15275 and #16044 (unmerged) closed the dynamic sink's; #18496 (merged after 1.12.0, backported) the Sink V2 aggregator's; #17437 keeps the serializer cache's open by design |
 | C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends | fixed, `core-fixes` 0372749 | yes (since 1.7.0) | yes | not reported (2026-12-02); [#15846](https://github.com/apache/iceberg/issues/15846) (open) reaches the same replace with unaligned checkpoints, whose fix, PR [#15913](https://github.com/apache/iceberg/pull/15913) (closed by the stale bot), does not reach this case |
 
@@ -1158,15 +1158,24 @@ holds a client, and its finalizer warns with the stack that made it.
   the FileIO to a task that never closes it (since 1.7.0, PR #10735).
 - **Found by:** fileio-catalog's Flink integration tests on a cluster of
   processes over an S3 store (docs/ENGINE_INTEGRATION.md stage 5,
-  2026-12-02): 206 finalizer warnings from the TaskManagers in one run.
-- **Fork:** fixed, `core-fixes` 867bb74: a task the parsers rebuild owns
-  the FileIO they load for it, and closes it with its rows (its iterable
-  or an iterator of it). A task planned in the process is unchanged.
+  2026-12-02): 206 finalizer warnings from the TaskManagers in one run;
+  then on S3 Express, 8 from two splits whose reads a cancelled
+  maintenance job cut short, which the fork's first commit missed.
+- **Fork:** fixed, `core-fixes` 867bb74 and 47c9fb2: a task the parsers
+  rebuild keeps its FileIO's JSON and loads a FileIO for each read of its
+  rows, closed when the read ends (its iterable or an iterator of it
+  closes, or the rows fail to open); one never read loads none. A task
+  planned in the process is unchanged.
 - **In fileio-catalog:** nothing to work around. `InlineMetadataFileIO`
   closes the delegate it loads, so the fix reaches the S3 client.
 - **Canary:** `TestIcebergCoreIssues.metadataTableTasksRebuiltFromJsonLeaveNoFileIOOpenEach`:
   three rebuilt files-table tasks, read and closed, must not leave a
-  FileIO open each. It fails on 1.12.0 with three open. Across processes,
+  FileIO open each. It fails on 1.12.0 with three open.
+  `metadataTableTasksOfASplitWhoseReadFailedLeaveNoFileIOOpenEach`: three
+  rebuilt as one split's, read as Flink's reader does after the first
+  task's manifest is gone (the first read fails, the others never start),
+  must not either. It fails on 1.12.0 and on 867bb74 alone with three
+  open. Across processes,
   the Flink scenarios' process pass fails a test class whose jobs left an
   `S3FileIO` open (`UnclosedFileIOs`, as for C39).
 
