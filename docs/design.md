@@ -164,11 +164,15 @@ which `TableFields` implements, and which adapts a `TableMetadata` too.
   That the catalog can produce every object a v3 table would have stored
   (metadata, manifest lists) is the compatibility it keeps; producing
   them is not replay's job.
-- `CatalogState` shares what a batch of records leaves alone: a table's
-  manifest pool and lists are persistent maps (`PersistentMap`, a hash
-  array mapped trie), so a change copies the few nodes on its path and
-  building a state copies nothing; a table's conflict-encoding state is
-  copied on its first change in a builder. The committed set is kept in
+- `CatalogState` shares what a batch of records leaves alone: its maps
+  keyed by namespace, table or view are `SharedMap`s, each in 256
+  buckets of HashMaps by key hash, of which a builder continuing a state
+  copies only the buckets it changes (about T / 256 entries a changed
+  map at T tables); a table's manifest pool and lists are persistent
+  maps (`PersistentMap`, a hash array mapped trie), so a change copies
+  the few nodes on its path and building a state copies nothing; a
+  table's conflict-encoding state is copied on its first change in a
+  builder. The committed set is kept in
   runs that a build prepends to (LOG.md "The committed set and GC"). So a
   fold costs its records, not the catalog. A load reuses the
   `InlineSnapshot`s earlier loads made (`LogCatalog.InlineSnapshots`),

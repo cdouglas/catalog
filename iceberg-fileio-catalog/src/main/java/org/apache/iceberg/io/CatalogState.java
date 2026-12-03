@@ -136,11 +136,11 @@ public class CatalogState {
   }
 
   /**
-   * A builder that continues from this state, sharing what it holds: each of its maps until the
-   * builder's first change to it ({@link SharedMap}), a table's manifest lists and a namespace's
+   * A builder that continues from this state, sharing what it holds: each of its maps but the
+   * buckets the builder changes ({@link SharedMap}), a table's manifest lists and a namespace's
    * properties until the builder's first change to them, and inline metadata, which is immutable.
-   * A record changes a few of a catalog's maps, so a fold or a commit that replays it onto this
-   * state copies only those (errata D25).
+   * A record changes a few entries of a few of a catalog's maps, so a fold or a commit that
+   * replays it onto this state copies only their buckets.
    */
   Builder toBuilder() {
     Builder builder = new Builder();
@@ -167,110 +167,6 @@ public class CatalogState {
     builder.snapshotWindow = snapshotWindow;
     builder.conflictStates.share(conflictStates);
     return builder;
-  }
-
-  /**
-   * A builder's map: the map of the state the builder continues, shared until the builder's first
-   * change to it, which copies it. A state takes the map as built: the shared one if unchanged,
-   * else the builder's copy, read only, which the builder copies again before any later change.
-   * Its views are read only: a change goes through the map.
-   */
-  private static final class SharedMap<K, V> extends java.util.AbstractMap<K, V> {
-    private Map<K, V> map = new HashMap<>();
-    private boolean owned = true;
-
-    /** Shares {@code shared}, a state's map, which nothing changes. */
-    void share(Map<K, V> shared) {
-      this.map = shared;
-      this.owned = false;
-    }
-
-    private Map<K, V> writable() {
-      if (!owned) {
-        map = new HashMap<>(map);
-        owned = true;
-      }
-      return map;
-    }
-
-    /** The map as a state holds it, which this builder no longer changes. */
-    Map<K, V> built() {
-      if (owned) {
-        map = Collections.unmodifiableMap(map);
-        owned = false;
-      }
-      return map;
-    }
-
-    @Override
-    public int size() {
-      return map.size();
-    }
-
-    @Override
-    public boolean isEmpty() {
-      return map.isEmpty();
-    }
-
-    @Override
-    public boolean containsKey(Object key) {
-      return map.containsKey(key);
-    }
-
-    @Override
-    public boolean containsValue(Object value) {
-      return map.containsValue(value);
-    }
-
-    @Override
-    public V get(Object key) {
-      return map.get(key);
-    }
-
-    @Override
-    public V getOrDefault(Object key, V defaultValue) {
-      return map.getOrDefault(key, defaultValue);
-    }
-
-    @Override
-    public V put(K key, V value) {
-      return writable().put(key, value);
-    }
-
-    @Override
-    public V remove(Object key) {
-      return map.containsKey(key) ? writable().remove(key) : null;
-    }
-
-    @Override
-    public void putAll(Map<? extends K, ? extends V> other) {
-      if (!other.isEmpty()) {
-        writable().putAll(other);
-      }
-    }
-
-    @Override
-    public void clear() {
-      if (!map.isEmpty()) {
-        map = new HashMap<>();
-        owned = true;
-      }
-    }
-
-    @Override
-    public Set<K> keySet() {
-      return Collections.unmodifiableSet(map.keySet());
-    }
-
-    @Override
-    public java.util.Collection<V> values() {
-      return Collections.unmodifiableCollection(map.values());
-    }
-
-    @Override
-    public Set<Map.Entry<K, V>> entrySet() {
-      return Collections.unmodifiableMap(map).entrySet();
-    }
   }
 
   /** The state of a catalog with no namespaces or tables: a log before its first record. */
@@ -876,18 +772,18 @@ public class CatalogState {
      * Call this after decoding a checkpoint to ensure all lookups are populated.
      */
     public Builder rebuildLookups() {
+      // Straight into the lookups: a map built apart and copied in would hash each key twice more
       namespaceLookup.clear();
-      namespaceLookup.putAll(namespaceLookupOfEntries());
+      namespaceLookupOfEntries(namespaceLookup);
       tableLookup.clear();
-      tableLookup.putAll(tableLookupOfEntries());
+      tableLookupOfEntries(tableLookup);
       viewLookup.clear();
-      viewLookup.putAll(viewLookupOfEntries());
+      viewLookupOfEntries(viewLookup);
       lookupsStale = false;
       return this;
     }
 
-    private Map<Namespace, Integer> namespaceLookupOfEntries() {
-      Map<Namespace, Integer> lookup = new HashMap<>();
+    private <M extends Map<Namespace, Integer>> M namespaceLookupOfEntries(M lookup) {
       for (Integer id : namespaceById.keySet()) {
         if (id != ROOT_ID) {  // the root is not a namespace callers can name
           lookup.put(buildNamespace(id), id);
@@ -896,34 +792,35 @@ public class CatalogState {
       return lookup;
     }
 
-    private Map<TableIdentifier, Integer> tableLookupOfEntries() {
-      Map<TableIdentifier, Integer> lookup = new HashMap<>();
-      for (Map.Entry<Integer, TblEntry> entry : tableById.entrySet()) {
-        Namespace ns = buildNamespace(entry.getValue().namespaceId);
-        lookup.put(TableIdentifier.of(ns, entry.getValue().name), entry.getKey());
-      }
+    private <M extends Map<TableIdentifier, Integer>> M tableLookupOfEntries(M lookup) {
+      Map<Integer, Namespace> namespaces = new HashMap<>();
+      tableById.forEach((id, entry) -> lookup.put(
+          TableIdentifier.of(namespaces.computeIfAbsent(entry.namespaceId, this::buildNamespace),
+              entry.name),
+          id));
       return lookup;
     }
 
-    private Map<TableIdentifier, Integer> viewLookupOfEntries() {
-      Map<TableIdentifier, Integer> lookup = new HashMap<>();
-      for (Map.Entry<Integer, ViewEntry> entry : viewById.entrySet()) {
-        Namespace ns = buildNamespace(entry.getValue().namespaceId);
-        lookup.put(TableIdentifier.of(ns, entry.getValue().name), entry.getKey());
-      }
+    private <M extends Map<TableIdentifier, Integer>> M viewLookupOfEntries(M lookup) {
+      Map<Integer, Namespace> namespaces = new HashMap<>();
+      viewById.forEach((id, entry) -> lookup.put(
+          TableIdentifier.of(namespaces.computeIfAbsent(entry.namespaceId, this::buildNamespace),
+              entry.name),
+          id));
       return lookup;
     }
 
     /** Fails unless the lookups this builder kept are those its entries make. */
     private void checkLookups() {
-      if (!namespaceLookup.equals(namespaceLookupOfEntries())
-          || !tableLookup.equals(tableLookupOfEntries())
-          || !viewLookup.equals(viewLookupOfEntries())) {
+      Map<Namespace, Integer> namespaces = namespaceLookupOfEntries(new HashMap<>());
+      Map<TableIdentifier, Integer> tables = tableLookupOfEntries(new HashMap<>());
+      Map<TableIdentifier, Integer> views = viewLookupOfEntries(new HashMap<>());
+      if (!namespaceLookup.equals(namespaces) || !tableLookup.equals(tables)
+          || !viewLookup.equals(views)) {
         throw new ReplayCheckError(String.format(
             "The lookups a builder kept differ from its entries': namespaces %s, expected %s;"
                 + " tables %s, expected %s; views %s, expected %s",
-            namespaceLookup, namespaceLookupOfEntries(), tableLookup, tableLookupOfEntries(),
-            viewLookup, viewLookupOfEntries()));
+            namespaceLookup, namespaces, tableLookup, tables, viewLookup, views));
       }
     }
 

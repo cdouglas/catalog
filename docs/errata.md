@@ -15,8 +15,8 @@ none of them. `TestIcebergCoreIssues` asserts each is absent (C37, in Iceberg's
 Flink module, `MaintenanceIT`); on stock Iceberg 1.12.0 C2-C37 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
-Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D26, D29, D30, D31,
-D32, T1, T2, T4, T5, T7, T8, U2, U3, U7, U8, U9
+Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30,
+D31, D32, T1, T2, T4, T5, T7, T8, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -531,20 +531,6 @@ fork — at that point the package-peer factory becomes load-bearing
 elsewhere and a typed encoder removes it from the wire format
 altogether. PartitionSpec is the cheaper of the two to lift next if a
 workload motivates it independently.
-
-### D25. A fold copies each table-keyed map a record changes (perf)
-
-A fold onto a replica copies only what its records change (a builder shares
-the state's maps until it changes one, `CatalogState.SharedMap`), but a record
-that changes a table copies each of the state's maps keyed by table that it
-changes, so a fold still grows with the catalog's tables. `FoldProfile` (two
-writers taking turns, 5,000 records after the checkpoint) folds in 0.19 ms at
-300 pointer tables and 0.49 ms at 3,000, and in campaign `tr8y` (E1's 3,000
-tables on `s3x-2026-11`) a fold took 1.0 ms, inside a resend's window of 15 to
-20 ms. Persistent maps would make it logarithmic in the tables.
-
-**Trigger to revisit:** catalogs of tens of thousands of tables, or a fold's
-CPU again a large part of a resend's window.
 
 ## Test Coverage Gaps
 
