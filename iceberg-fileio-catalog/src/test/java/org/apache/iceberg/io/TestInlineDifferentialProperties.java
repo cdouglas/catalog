@@ -255,6 +255,26 @@ class TestInlineDifferentialProperties {
             + " REMOVE_PARTITION_FIELD(1,2,0) BRANCH_APPEND(6,10,5) FAST_APPEND(11,11,2)"));
   }
 
+  /**
+   * A staged snapshot expired in a catalog transaction that appended to its table first is
+   * cleaned up as the pointer catalog's is: the inline catalog's cleanup could not read the
+   * transaction's manifest and kept the staged snapshot's file (Bug 162 (txn cleanup lost its
+   * manifests)); soak p41-im-s's differential failures, shrunk (p41-im-s-2's diff.4 and
+   * p41-im-s-4's diff.2, fileio 8cbb3c4, run with manifests' content).
+   */
+  @Example
+  void aStagedSnapshotExpiredInACatalogTransactionIsCleanedUpAlike() {
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, true, LocalCatalogMode.APPEND_ML, 2048, true, LocalCatalogMode.APPEND, true,
+        schedule("STAGED_APPEND(0,0,0) CATALOG_TXN(1,0,0) FAST_APPEND(0,0,0) FAST_APPEND(0,0,0)"
+            + " EXPIRE_SNAPSHOTS(0,0,2)"));
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, true, LocalCatalogMode.APPEND_ML, 2048, true, LocalCatalogMode.APPEND, true,
+        schedule("STAGED_APPEND(0,0,0) FAST_APPEND(0,0,0) FAST_APPEND(0,0,0) CATALOG_TXN(1,0,0)"
+            + " FAST_APPEND(0,0,0) OVERWRITE_PARTITION(9,4,4) EXPIRE_SNAPSHOTS(7,2,7)"
+            + " FAST_APPEND(1,1,1) ADD_COLUMN(0,0,0) FAST_APPEND(1,1,1) EXPIRE_SNAPSHOTS(0,0,0)"));
+  }
+
   /** A schedule as a trace prints it: {@code KIND(a,b,c)} for each command. */
   private static List<TableScript.Cmd> schedule(String trace) {
     List<TableScript.Cmd> schedule = new ArrayList<>();

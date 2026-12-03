@@ -1452,7 +1452,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       tableIO.served(next != null ? next : heldManifests(state, tblId, current()));
       InlineManifests.Buffers producers = inline.manifestContent;
       if (producers != null) {
-        producers.landed(pool::containsKey);
+        producers.landed(tblId, pool::containsKey);
       }
     }
 
@@ -1797,6 +1797,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           refreshFromMetadataLocation(metadataFile);
         }
         tableIO.served(InlineMetadataFileIO.Served.NONE);
+        InlineManifests.Buffers producers = inline.manifestContent;
+        if (producers != null) {
+          // what a catalog transaction pooled of it, the commit that moved it wrote to files
+          producers.landed(state.tableId(tableId), path -> false);
+        }
       } else if (state.isInlineTable(tableId)) {
         // Inline table: load metadata from catalog bytes.
         // The synthetic location is the cache key for
@@ -4078,12 +4083,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   }
 
   /**
-   * Forgets the manifests this catalog's producers wrote that {@code state}, where a catalog
-   * transaction landed, pools for the tables {@code commit} created or changed: their commit
-   * landed (INLINE_MANIFESTS.md MD5), as a table's operations forget theirs when they adopt the
-   * state their commit landed in. One held on would be taken for a manifest not written yet once
-   * another writer wrote it to its file (a commit that moved the table to a metadata file, MD7),
-   * and a delete of it, a purge's, would leave the file.
+   * Keeps as landed the manifests this catalog's producers wrote that {@code state}, where a
+   * catalog transaction landed, pools for the tables {@code commit} created or changed: their
+   * commit landed (INLINE_MANIFESTS.md MD5). One held as not yet written would be taken for a
+   * manifest with no file once another writer wrote it to its file (a commit that moved the table
+   * to a metadata file, MD7), and a delete of it, a purge's, would leave the file; a landed one's
+   * delete deletes its file too. The transaction's expiries' cleanups, which run once it has
+   * landed, read them through the FileIOs of the tables it loaded, which serve those tables' pools
+   * as they were before it, until a load of the table serves its pool (Bug 162).
    */
   private void forgetLanded(CatalogState state, CatalogCommit commit) {
     InlineManifests.Buffers producers = manifestBuffers();
@@ -4098,7 +4105,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     }
     for (TableIdentifier table : tables) {
       if (state.containsTable(table)) {
-        producers.landed(state.manifestPool(state.tableId(table))::containsKey);
+        int tblId = state.tableId(table);
+        producers.landedThrough(tblId, state.manifestPool(tblId)::containsKey);
       }
     }
   }

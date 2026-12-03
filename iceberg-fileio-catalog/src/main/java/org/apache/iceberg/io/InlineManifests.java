@@ -264,6 +264,14 @@ final class InlineManifests {
     private final Counts counts;
     private final java.util.concurrent.ConcurrentMap<String, byte[]> files =
         new java.util.concurrent.ConcurrentHashMap<>();
+    // The manifests a catalog transaction's commit pooled, by path, until a load of their table
+    // serves its pool (landedThrough): the transaction's expiries clean up once it has landed,
+    // through the FileIOs of the tables it loaded, which serve their pools as they were before it
+    private final java.util.concurrent.ConcurrentMap<String, Landed> landed =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** A manifest a catalog transaction's commit pooled: its table's id, and its file. */
+    private record Landed(int table, byte[] file) {}
 
     Buffers(int maxBytes, Counts counts) {
       this(maxBytes, Integer.MAX_VALUE, counts);
@@ -287,7 +295,12 @@ final class InlineManifests {
 
     /** The bytes of the manifest written at {@code path}, if it is held here; else null. */
     byte[] get(String path) {
-      return files.get(path);
+      byte[] file = files.get(path);
+      if (file == null) {
+        Landed pooled = landed.get(path);
+        file = pooled != null ? pooled.file() : null;
+      }
+      return file;
     }
 
     /**
@@ -304,8 +317,14 @@ final class InlineManifests {
       }
     }
 
-    /** Whether the manifest at {@code path} was held here; it no longer is. */
+    /**
+     * Whether the manifest at {@code path} was held here, its commit not landed, so that it has no
+     * file; it no longer is held. One a catalog transaction's commit pooled may have a file, which
+     * another writer wrote (a commit that moved its table to a metadata file, MD7): false, and the
+     * caller deletes the file.
+     */
     boolean remove(String path) {
+      landed.remove(path);
       return files.remove(path) != null;
     }
 
@@ -322,11 +341,36 @@ final class InlineManifests {
       }
     }
 
-    /** Forgets every manifest held here that {@code pooled} names: their commits landed. */
-    void landed(java.util.function.Predicate<String> pooled) {
+    /**
+     * Forgets every manifest held here that {@code pooled} names, and those a catalog transaction
+     * pooled for table {@code table}: a load of the table serves its pool, which holds them.
+     */
+    void landed(int table, java.util.function.Predicate<String> pooled) {
       if (!files.isEmpty()) {
         files.keySet().removeIf(pooled);
       }
+      if (!landed.isEmpty()) {
+        landed.values().removeIf(manifest -> manifest.table() == table);
+      }
+    }
+
+    /**
+     * Keeps every manifest held here that {@code pooled} names, of table {@code table}, as landed:
+     * a catalog transaction's commit pooled them, and its expiries' cleanups, which run once it has
+     * landed, read them through FileIOs that serve the table's pool as it was before (Bug 162). A
+     * load of the table forgets them ({@link #landed(int, java.util.function.Predicate)}).
+     */
+    void landedThrough(int table, java.util.function.Predicate<String> pooled) {
+      files.forEach((path, file) -> {
+        if (pooled.test(path) && files.remove(path, file)) {
+          landed.put(path, new Landed(table, file));
+        }
+      });
+    }
+
+    /** The paths of the manifests a catalog transaction's commit pooled, kept as landed (tests). */
+    java.util.Set<String> landedPaths() {
+      return java.util.Set.copyOf(landed.keySet());
     }
 
     /** How many manifests are held (tests). */

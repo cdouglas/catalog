@@ -871,6 +871,46 @@ class TestInlineManifestContent {
   }
 
   /**
+   * An expiry of a staged snapshot (one no ref reaches) cleans up the data file only its manifest
+   * reaches, through a table, or in a catalog transaction that appended to the table first: its
+   * cleanup, which runs once the transaction has landed, reads every snapshot's manifests (the
+   * history is not linear), the transaction's own among them, which the catalog no longer held as
+   * a producer's and the transaction's table did not serve, and failed, keeping every file (Bug 162
+   * (txn cleanup lost its manifests); soak p41-im-s's differential failures).
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"table", "catalog transaction", "transaction after an append",
+      "transaction after appends to two tables"})
+  void anExpiryOfAStagedSnapshotCleansUpItsFile(String through) throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of());
+    DataFile staged = stored(file(0));
+    table.newFastAppend().appendFile(staged).stageOnly().commit();
+    table.newFastAppend().appendFile(stored(file(1))).commit();
+    table.newFastAppend().appendFile(stored(file(2))).commit();
+    if (through.equals("table")) {
+      table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1).commit();
+    } else {
+      TableIdentifier other = TableIdentifier.of("ns", "other");
+      catalog.buildTable(other, SCHEMA).withPartitionSpec(SPEC).create();
+      org.apache.iceberg.catalog.CatalogTransaction txn = catalog.createTransaction(
+          org.apache.iceberg.catalog.CatalogTransaction.IsolationLevel.SERIALIZABLE);
+      Table inTxn = txn.asCatalog().loadTable(id);
+      if (!through.equals("catalog transaction")) {
+        inTxn.newFastAppend().appendFile(stored(file(3))).commit();
+      }
+      if (through.equals("transaction after appends to two tables")) {
+        txn.asCatalog().loadTable(other).newFastAppend().appendFile(stored(file(4))).commit();
+      }
+      inTxn.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1).commit();
+      txn.commitTransaction();
+    }
+    assertThat(io.newInputFile(staged.location()).exists()).as("the staged snapshot's file")
+        .isFalse();
+    assertThat(catalog.loadTable(id).newScan().planFiles()).as("the table's files").isNotEmpty();
+  }
+
+  /**
    * A catalog transaction that lands forgets the manifests its producers wrote that it pooled, as a
    * table's own commit does (MD5). Held on, one that another writer wrote to its file next (a
    * commit that moved the table to a metadata file, MD7) is taken for one not written yet: a purge
