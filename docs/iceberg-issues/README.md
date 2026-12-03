@@ -48,7 +48,8 @@ own. C38, added the same day, was written on 1.12.0 (`core-fixes`); the
 parsers and tasks it changes are unchanged on `main` at `e70a2efcd0`. C39,
 added the same day, is in the Flink module (2.3) on 1.12.0 with #18496
 cherry-picked before it; its document proposes splitting it into several
-PRs.
+PRs. C40, added the same day, is in the Flink module's v1 sink (2.3); the
+committer it changes is unchanged on `main` at `06f1574471`.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -91,3 +92,4 @@ PRs.
 | [C37. Flink's orphan-file job warns of each snapshot without a manifest list](C37.md) | [`31a0a67`](https://github.com/cdouglas/iceberg/commit/31a0a67c61) | ready: a PR with the test, on the newest Flink module |
 | [C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open](C38.md) | [`867bb74`](https://github.com/cdouglas/iceberg/commit/867bb7422f) | settle ownership or a shared cache with upstream (C38.md "Fix"), then a PR with its core test |
 | [C39. Flink's operators leave the catalogs they load open](C39.md) | [`e6411ed`](https://github.com/cdouglas/iceberg/commit/e6411edb5f) | split by operator family, one form of close for all (C39.md "Before a PR"); port to 1.20, 2.1 and 2.2 |
+| [C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends](C40.md) | [`0372749`](https://github.com/cdouglas/iceberg/commit/0372749c77) | ready: a PR with the tests, on the newest Flink module and ported to the others; reference #15846 and #15913 (C40.md "Before a PR") |

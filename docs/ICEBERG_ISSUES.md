@@ -14,16 +14,16 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C39 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C40 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no
 longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
 `InMemoryCatalog` (on `JdbcCatalog` over SQLite for C28, C33 and C34) that
 asserts the bug is absent, with the message
-"Iceberg issue C*n* is back". C37 and C39, in Iceberg's Flink module, have
-their canaries in the Flink integration tests (`MaintenanceIT`, and
-`DynamicSinkIT` for C39), with the same message. C38's canary is in
+"Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
+have their canaries in the Flink integration tests (`MaintenanceIT`,
+`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's canary is in
 `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
@@ -155,6 +155,7 @@ Fork column is `atomicio`, which sits on
 | C37. Flink's orphan-file job warns of each snapshot without a manifest list | fixed, `core-fixes` 31a0a67 | yes | yes | not reported (2026-12-02); #15568, #16324 and #17523 change `ListMetadataFiles` for other reasons |
 | C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open | fixed, `core-fixes` 867bb74 | yes | yes | not reported (2026-12-02); reports of other unclosed `S3FileIO`s: #7841, #10144, #10145, #11364, #12539 (fixed by #12540), #15898 |
 | C39. Flink's operators leave the catalogs they load open | fixed, `core-fixes` e6411ed | yes | yes | not reported as an issue (2026-12-02); PRs #15275 and #16044 (unmerged) closed the dynamic sink's; #18496 (merged after 1.12.0, backported) the Sink V2 aggregator's; #17437 keeps the serializer cache's open by design |
+| C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends | fixed, `core-fixes` 0372749 | yes (since 1.7.0) | yes | not reported (2026-12-02); [#15846](https://github.com/apache/iceberg/issues/15846) (open) reaches the same replace with unaligned checkpoints, whose fix, PR [#15913](https://github.com/apache/iceberg/pull/15913) (closed by the stale bot), does not reach this case |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1207,6 +1208,33 @@ restarts loads another.
   run, the test JVM and each process collect their garbage and run their
   finalizers, and no `S3FileIO` may warn that it was left open, but the
   serializer cache's (`UnclosedFileIOs`).
+
+### C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends
+
+Details: [iceberg-issues/C40.md](iceberg-issues/C40.md).
+
+Iceberg's v1 Flink sink commits what its writers flush per checkpoint, and
+what each writer flushes as its input ends under one id for all of them,
+`END_INPUT_CHECKPOINT_ID`. In a bounded job with checkpoints, a checkpoint
+between two writers' ends stages the first writer's last files under that
+id, and the second writer's last files replace them there: the first
+writer's last rows are never committed, and the job ends successfully.
+
+- **Cause:** `IcebergFilesCommitter.writeToManifestUptoLatestCheckpoint`
+  replaces a manifest staged under an id it stages again; since #10526
+  (1.7.0), which keys the committer's files by the writer's checkpoint id.
+- **Found by:** fileio-catalog's Flink integration tests on a cluster of
+  processes (2026-12-02): `FailoverIT`'s reference table (Iceberg's
+  `JdbcCatalog`) held 1,944 of a restored job's 2,000 rows.
+- **Fork:** fixed, `core-fixes` 0372749: a checkpoint's snapshot stages the
+  files a writer flushed as its input ended with itself, as before #10526.
+- **In fileio-catalog:** nothing to work around; the loss is in the sink,
+  whatever catalog it commits to.
+- **Canary:** `WritesIT.aBoundedJobWhoseWritersEndApartCommitsEveryRow`
+  (iceberg-fileio-flink-it): two writers ending about a second apart,
+  checkpoints every 100 ms, every row committed, in every catalog. On the
+  fork before the fix, 10 of its 16 jobs in two runs of both passes lost
+  rows, and each pass failed in each run.
 
 ## Backports
 

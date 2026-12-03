@@ -26,10 +26,20 @@ import static org.apache.iceberg.io.flink.Flinks.exec;
 import static org.apache.iceberg.io.flink.Flinks.query;
 import static org.apache.iceberg.io.flink.Flinks.sorted;
 import static org.apache.iceberg.io.flink.Flinks.streaming;
+import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.flink.api.common.functions.MapFunction;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.TableEnvironment;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
+import org.apache.flink.table.types.logical.BigIntType;
+import org.apache.flink.table.types.logical.RowType;
+import org.apache.iceberg.flink.sink.FlinkSink;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
@@ -40,6 +50,65 @@ import org.junit.jupiter.api.extension.ExtendWith;
  */
 @ExtendWith(UnclosedFileIOs.class)
 class WritesIT {
+
+  private static final long ENDS_ROWS = 400;
+
+  /**
+   * Passes rows on, slowly for the first half of the ids. {@code fromSequence} cuts its range into a
+   * split per subtask and hands them out in order as its readers ask, so the reader that asks first
+   * reads for about a second and the other ends at once, unless it asks a second later, when the
+   * first has read both. Slowing a subtask instead lets the other take both splits when it starts
+   * first by the time it takes to read one.
+   */
+  private static final class SlowOnTheFirstSplit implements MapFunction<Long, RowData> {
+    @Override
+    public RowData map(Long value) throws Exception {
+      if (value < ENDS_ROWS / 2) {
+        Thread.sleep(5);
+      }
+      return GenericRowData.of(value);
+    }
+  }
+
+  /**
+   * A bounded DataStream job through Iceberg's {@code FlinkSink} with checkpoints, whose two
+   * writers' inputs end about a second apart: each writer flushes its last files as its input ends,
+   * and checkpoints come between the two (docs/ICEBERG_ISSUES.md C40: the committer staged the
+   * first writer's last files under the end of input's checkpoint id, and the second writer's
+   * replaced them there, so the first's last rows were never committed).
+   */
+  @Test
+  void aBoundedJobWhoseWritersEndApartCommitsEveryRow() {
+    assertAlike(
+        kind -> {
+          TableEnvironment env = batch();
+          String t = kind.name("ends", "numbers");
+          exec(env, "CREATE DATABASE %s.ends", kind.catalog);
+          exec(env, "CREATE TABLE %s (id BIGINT) WITH ('format-version'='2')", t);
+          StreamExecutionEnvironment stream =
+              StreamExecutionEnvironment.getExecutionEnvironment(Flinks.configuration());
+          stream.setParallelism(2);
+          stream.enableCheckpointing(100);
+          DataStream<RowData> rows =
+              stream
+                  .fromSequence(0, ENDS_ROWS - 1)
+                  .map(new SlowOnTheFirstSplit())
+                  .returns(InternalTypeInfo.of(RowType.of(new BigIntType())));
+          FlinkSink.forRowData(rows).tableLoader(kind.tableLoader("ends", "numbers")).append();
+          try {
+            stream.execute("ends into " + t);
+          } catch (Exception e) {
+            throw new IllegalStateException(e);
+          }
+          List<String> counted =
+              query(env, "SELECT count(*), count(DISTINCT id), min(id), max(id) FROM %s", t);
+          assertThat(counted)
+              .as("Iceberg issue C40 is back: see docs/ICEBERG_ISSUES.md (%s)", kind)
+              .containsExactly(
+                  String.format("[%d,%d,0,%d]", ENDS_ROWS, ENDS_ROWS, ENDS_ROWS - 1));
+          return List.of("rows " + counted);
+        });
+  }
 
   @Test
   void batchWritesReadAlike() {

@@ -400,6 +400,11 @@ run. The fork fixes both; the same run then warns only of the 11 that the dynami
 cache keeps open, as upstream chose. On the MiniCluster, whose stores are in memory, C39's canary
 counts a job's catalogs instead (`CountedAtomicFileIO`, in `DynamicSinkIT` and `MaintenanceIT`).
 
+Its first runs in the build found C40 (Iceberg's v1 sink lost a writer's last rows when a
+checkpoint came between its writers' ends; ICEBERG_ISSUES.md) in the reference's restored job,
+whose writers ended 60 ms apart around a checkpoint; `WritesIT` holds its canary, a job whose
+writers end a second apart, on both passes.
+
 Next: Flink as an application on real cloud; Spark's `local-cluster` in the build, as this runs
 Flink; then the Kafka Connect sink. The sink's tests run against a Kafka broker run directly (in
 the test JVM or as a local process), not in Docker. Trino and PyIceberg are out of scope: neither
