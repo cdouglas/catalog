@@ -90,6 +90,36 @@ ones and catalog changes: the REST protocol carries neither reads nor them.
 travel as requirement-only `TableCommit`s, which the REST protocol already carries, at the cost of
 checking a read branch's snapshot (`AssertRefSnapshotId`) rather than its rows.
 
+### S6. A commit on the in-memory shared log replays the log whole
+
+`InMemorySharedLog` reads the records after a tail alone (`readAfter`), but does not declare
+`Capabilities.positionalReads`: its read through a write after a tail is the SPI's default, a
+view from a checkpoint. A client's read (a load, or the refresh before every Iceberg commit) folds
+the records after its replica onto it by position, and the replica that fold makes keeps no view
+(`LogRuntime.folded`). The commit staged on that replica then reads through its write from a
+checkpoint, which no view the replica kept can be matched to (`LogRuntime.continued`), so it
+replays the view whole: the checkpoint and every record after it, up to `max.append.count`
+(1,000 by default). Measured 2026-12-03 on this runtime: 60 of 60 commits replayed whole, their
+views 36 to 156 records on average as the log grew, while every client read folded. The log
+generator (`LogTrace`), whose writers share one memory log, slowed from about 400 entries a minute
+to about 60 past 13,000 entries. The `MEMLOG*` modes compact every 3 records, so the suites barely
+notice. Neither of the other logs does this: on one object a tail read's view holds the replica's
+checkpoint, which a fold continues, and on the segmented log both reads are positional. It costs
+time only: a fold and a whole replay of a view build the same state, which surefire's
+`intentlog.replay.check` checks on every fold.
+
+The memory log is also the fuzzers' only provider of this shape: records alone after a tail,
+commits' views from a checkpoint. A first Kafka provider that has not yet implemented positional
+reads through a write would be another.
+
+**Trigger to revisit:** a log generator campaign past a few thousand entries, or a provider of
+this shape. Then give the memory log positional reads through a write (the records after `since`
+through the receipt's record) behind a constructor option, declared on by the generator and the
+`MEMLOG*` modes and drawn by `TestMemoryCommitProtocol`, so the fuzzer keeps the shape; and add a
+`SharedLogContract` case that flags a provider whose `readAfter` returns records alone without
+declaring positional reads. A no-fold baseline for measurement is better a runtime option on any
+log than this provider's mix of folded reads and whole commits.
+
 ## Deferred Functionality
 
 ### D4. Rewriting table paths does not handle inline tables
