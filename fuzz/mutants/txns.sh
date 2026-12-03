@@ -6,11 +6,12 @@
 # and 300/100 of the race fuzzer's. Tries below are the fault fuzzer's,
 # faultyStorageNeverMisreportsACommit's first.
 #
-# nsdropfirst (a transaction's namespace drops staged before its table drops) fails at tries 261
-# and 70: the progress rule (a commit refused as "not empty" whose effect applies, nothing racing
-# it). txnpurgeafter, Bug 96's twin of drops.sh's purgeafter (the version a transaction purges read
-# only after its commit lands, when the catalog no longer has it), fails at 43 and 993: the purge
-# left the table's manifests and lists.
+# nsdropfirst (a transaction's namespace drops staged before its table drops) fails at tries 1,514
+# and 816: the progress rule (a commit refused as "not empty" whose effect applies, nothing racing
+# it), on a drop of ns after its tables and views (a view keeps a namespace, and the seed has one
+# in ns). txnpurgeafter, Bug 96's twin of drops.sh's purgeafter (the version a transaction purges
+# read only after its commit lands, when the catalog no longer has it), fails at 43 and 993: the
+# purge left the table's manifests and lists.
 #
 # Not reached at 1,000 tries of each (and the race fuzzer's 1,000/200), so not in the set:
 # keptunknown (a transaction's kept versions deleted when its outcome is unknown too: it needs a

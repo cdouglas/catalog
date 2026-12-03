@@ -4014,10 +4014,11 @@ class TestCatalogFaultProperties {
           if (w.createdNamespaces.contains(ns)) {
             return null; // created and dropped: neither happens, which the model does not follow
           }
-          // Half the time a cascade: the namespace's tables dropped first, keeping their files
+          // Half the time a cascade: the namespace's tables dropped first, keeping their files,
+          // and its views, any of which keeps it (the seed's ns.v0 among them)
           boolean cascade = cmd.c % 2 == 1;
-          return staging(w, "txn.dropNamespace(" + ns + (cascade ? ", its tables first" : "")
-              + ")", () -> {
+          return staging(w, "txn.dropNamespace(" + ns
+              + (cascade ? ", its tables and views first" : "") + ")", () -> {
             if (cascade) {
               for (TableIdentifier t : w.txn.asCatalog().listTables(ns)) {
                 if (w.names.containsKey(t) && w.names.get(t) == null) {
@@ -4033,6 +4034,16 @@ class TestCatalogFaultProperties {
                     existing(m, dropped);
                     m.remove(dropped);
                   }));
+                }
+              }
+              org.apache.iceberg.catalog.ViewCatalog txViews = w.txn.asViewCatalog();
+              for (TableIdentifier v : txViews.listViews(ns)) {
+                org.apache.iceberg.view.View[] view = {null};
+                TxnView at = w.loadView(v, view);
+                if (txViews.dropView(v)) {
+                  at.dropped = true;
+                  w.viewsByName.remove(v);
+                  w.viewsGone.add(v);
                 }
               }
             }
