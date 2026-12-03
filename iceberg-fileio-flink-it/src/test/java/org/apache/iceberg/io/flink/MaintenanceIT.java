@@ -49,6 +49,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.flink.TableLoader;
 import org.apache.iceberg.flink.maintenance.api.ConvertEqualityDeletes;
 import org.apache.iceberg.flink.maintenance.api.DeleteOrphanFiles;
@@ -83,7 +84,10 @@ class MaintenanceIT {
    * Runs {@code tasks} in a maintenance job on {@code database.name} of {@code kind} and waits
    * until nothing is {@code pending} (which says what is); fails if the job does. Until then, it
    * makes up to three commits ({@code commit} with 0, 1, 2), half a second apart, which a task
-   * scheduled on commits sees once the job runs.
+   * scheduled on commits sees once the job runs. A check that reads a file the job deletes as it
+   * reads (a manifest of a snapshot an expiry removed after the check loaded the table) is still
+   * waiting: it read a version the job had superseded, as a reader of any catalog may. A file a
+   * version the table keeps still reaches fails every later check, and the job's deadline.
    */
   private static void maintain(
       Kind kind,
@@ -113,7 +117,7 @@ class MaintenanceIT {
       long deadline = System.currentTimeMillis() + 180_000;
       int commits = 0;
       String waiting;
-      while (!(waiting = pending.get()).isEmpty()) {
+      while (!(waiting = check(pending)).isEmpty()) {
         JobStatus status = job.getJobStatus().get();
         if (status.isTerminalState()) {
           job.getJobExecutionResult().get(); // throws the job's failure
@@ -137,6 +141,15 @@ class MaintenanceIT {
       }
     }
     CountedAtomicFileIO.assertJobClosedItsCatalogs(kind, catalogs);
+  }
+
+  /** What is pending, or that the check read a file the job deleted as it read. */
+  private static String check(Supplier<String> pending) {
+    try {
+      return pending.get();
+    } catch (NotFoundException e) {
+      return "a check that read a file the job deleted: " + e.getMessage();
+    }
   }
 
   /** Every data and delete file the table's snapshots reach, and its manifests. */
