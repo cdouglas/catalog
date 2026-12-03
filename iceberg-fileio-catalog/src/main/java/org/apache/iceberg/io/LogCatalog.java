@@ -1422,21 +1422,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * where a commit through these operations landed ({@code ownCommit}), it also serves what the
      * pool held before and does not now, which the commit's cleanup reads (an expiry's, the
      * manifests of the snapshots it removed), until it deletes them or these operations commit
-     * again: what another writer's commit dropped is that writer's to clean up.
+     * again: what another writer's commit dropped is that writer's to clean up. {@code next}: the
+     * pool the load served as it made the version current, or null if the version was current.
      */
-    private void serveHeldManifests(CatalogState state, int tblId, boolean ownCommit) {
+    private void serveHeldManifests(
+        CatalogState state, int tblId, boolean ownCommit, InlineMetadataFileIO.Served next) {
       Map<String, ManifestFile> pool = state.manifestPool(tblId);
-      InlineManifests.Buffers producers = inline.manifestContent;
-      if (producers != null) {
-        producers.landed(pool::containsKey);
-      }
-      Map<String, InlineMetadataFileIO.Held> held = new java.util.HashMap<>();
-      for (ManifestFile manifest : pool.values()) {
-        InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
-        if (content != null) {
-          held.put(manifest.path(), content);
-        }
-      }
       if (ownCommit) {
         // what left the pool: one still pooled without its content was exported to its file (MD4)
         Map<String, InlineMetadataFileIO.Held> dropped = new java.util.HashMap<>();
@@ -1447,11 +1438,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         });
         tableIO.droppedContent(dropped);
       }
-      // Its schemas and specs even with none: a sealed snapshot's manifests come from its page
-      // with their content (InlineManifests.contentOf), which they regenerate
-      TableMetadata metadata = current();
-      tableIO.served(new InlineMetadataFileIO.Served(
-          held, metadata.schemasById(), metadata.specsById()));
+      // the pages first, then the pool, then the producers' buffers: each serves what the one
+      // after it stops serving, to readers on other threads too (Bug 160)
       if (inlineSnapshots != null) {
         Map<Long, SnapshotPages.SealedBlock> sealed = state.sealedBlocks(tblId);
         org.intentlog.PageStore store = log.pages();
@@ -1461,6 +1449,29 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             ? inlineSnapshots.pagedManifestsIfAny(tblId)
             : inlineSnapshots.pagedManifests(tblId, store));
       }
+      tableIO.served(next != null ? next : heldManifests(state, tblId, current()));
+      InlineManifests.Buffers producers = inline.manifestContent;
+      if (producers != null) {
+        producers.landed(pool::containsKey);
+      }
+    }
+
+    /**
+     * The manifests whose content the table's pool holds in {@code state}, with the schemas and
+     * specs of {@code metadata}, its version there, which regenerate them: even with none, since a
+     * sealed snapshot's manifests come from its page with their content
+     * (InlineManifests.contentOf), which they regenerate.
+     */
+    private static InlineMetadataFileIO.Served heldManifests(
+        CatalogState state, int tblId, TableMetadata metadata) {
+      Map<String, InlineMetadataFileIO.Held> held = new java.util.HashMap<>();
+      for (ManifestFile manifest : state.manifestPool(tblId).values()) {
+        InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
+        if (content != null) {
+          held.put(manifest.path(), content);
+        }
+      }
+      return new InlineMetadataFileIO.Served(held, metadata.schemasById(), metadata.specsById());
     }
 
     /**
@@ -1764,7 +1775,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         inlineSnapshots.forgetGone(state);
       }
       tableIO.current(inlineMetadata(state));
-      tableIO.served(InlineMetadataFileIO.Served.NONE);
+      // The pool served until now stays served until the new version's is (Bug 160)
       if (ownCommit) {
         // What the commit before dropped is read no more: an inline table's load sets what this
         // one dropped (serveHeldManifests). A commit that moved the table to a metadata file from
@@ -1785,6 +1796,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         } else {
           refreshFromMetadataLocation(metadataFile);
         }
+        tableIO.served(InlineMetadataFileIO.Served.NONE);
       } else if (state.isInlineTable(tableId)) {
         // Inline table: load metadata from catalog bytes.
         // The synthetic location is the cache key for
@@ -1802,17 +1814,23 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         // A table with sealed blocks loads through the supplier, which reads their pages; an
         // eager load asks it for every snapshot at once
         boolean sealed = !state.sealedBlocks(tblId).isEmpty();
-        refreshFromMetadataLocation(syntheticLoc, null, 0,
-            loc -> inline.lazyLoads || sealed
-                ? inlineTable.loadedAs(loc, at -> {
-                    TableMetadata made = lazyMetadata(state, tblId, inlineTable.fields(), at);
-                    if (!inline.lazyLoads) {
-                      made.snapshots();
-                    }
-                    return made;
-                  })
-                : inlineTable.loaded(loc, parsed -> wrapInlineManifests(parsed, state)));
-        serveHeldManifests(state, tblId, ownCommit);
+        InlineMetadataFileIO.Served[] next = {null};
+        refreshFromMetadataLocation(syntheticLoc, null, 0, loc -> {
+          TableMetadata made = inline.lazyLoads || sealed
+              ? inlineTable.loadedAs(loc, at -> {
+                  TableMetadata lazy = lazyMetadata(state, tblId, inlineTable.fields(), at);
+                  if (!inline.lazyLoads) {
+                    lazy.snapshots();
+                  }
+                  return lazy;
+                })
+              : inlineTable.loaded(loc, parsed -> wrapInlineManifests(parsed, state));
+          // what the version reaches is served before readers on other threads can hold it
+          next[0] = heldManifests(state, tblId, made);
+          tableIO.serving(next[0]);
+          return made;
+        });
+        serveHeldManifests(state, tblId, ownCommit, next[0]);
         if (inlineSnapshots != null) {
           // A handle's first load is a use of the table; its refreshes and commits touch it
           boolean use = !usedInline;
@@ -1821,6 +1839,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
       } else if (loaded || currentMetadataLocation() != null) {
         // Table used to exist but is now missing
+        tableIO.served(InlineMetadataFileIO.Served.NONE);
         throw new NoSuchTableException("Table %s was deleted", tableId);
       } else {
         // Table does not exist yet

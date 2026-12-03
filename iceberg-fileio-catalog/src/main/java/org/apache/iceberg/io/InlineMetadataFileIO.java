@@ -280,6 +280,9 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   private volatile Served served = Served.NONE;
   // The last load's that found the table inline
   private transient volatile Served pooled = null;
+  // While the table's operations load a new version (serving), the pool served before it: what a
+  // reader on another thread holding the version before reads until the load ends
+  private transient volatile Served before = null;
   // The catalog's held manifests, or null if it does not inline manifests: a copy serialized to a
   // worker has none
   private transient volatile InlineManifests.Buffers buffers = null;
@@ -363,6 +366,22 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
       this.pooled = manifests;
     }
     this.served = manifests;
+    this.before = null;
+  }
+
+  /**
+   * Serves {@code next}, the pool of the version the table's operations are loading, before they
+   * make it current, and the pool served until now as well until {@link #served} ends the load:
+   * readers on other threads share the operations (Spark's threads a catalog's cached table), and
+   * each may hold either version as the load goes on (Bug 160). Leaves what the last load pooled
+   * as it was, for the load to tell what its commit dropped.
+   */
+  void serving(Served next) {
+    Served now = served;
+    if (now != Served.NONE) {
+      this.before = now;
+    }
+    this.served = next;
   }
 
   /** The manifests the last load that found the table inline served, by path. */
@@ -451,6 +470,12 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
       from = InlineManifests.Counts.SERVED_PAGE;
     }
     byte[] file = content != null ? pool.regenerate(content) : null;
+    Served last = before;
+    Held earlier = file == null && last != null ? last.manifests.get(path) : null;
+    if (earlier != null) {
+      file = last.regenerate(earlier);
+      from = InlineManifests.Counts.SERVED_POOL;
+    }
     if (file == null) {
       Held dropped = droppedContent.get(path);
       if (dropped != null) {

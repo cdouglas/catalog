@@ -947,6 +947,81 @@ class TestInlineManifestContent {
     return files;
   }
 
+  /**
+   * A reader on one thread reads the held manifests of the version it holds while the table reloads
+   * on another, as Spark's threads share a catalog's cached table: by a commit through it
+   * ({@code own}), or by a refresh after another catalog's commit ({@code other}). Each load served
+   * no pool until it had made the new version current (Bug 160 (reload stopped serving pool)), so a
+   * scan's manifest reads went to the store, which has no file of them. A second reader reads the
+   * manifests each version adds as soon as it is current: its pool must be served before, since no
+   * manifest of another catalog's commit is in this catalog's producers' buffers.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"own", "other"})
+  void aReaderOnAnotherThreadReadsHeldManifestsAsTheTableReloads(String committer)
+      throws Exception {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of());
+    table.newAppend().appendFile(stored(file(0))).commit();
+    Table writing =
+        committer.equals("own") ? table : catalog(Map.of()).loadTable(id);
+    java.util.concurrent.atomic.AtomicBoolean done =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    java.util.concurrent.atomic.AtomicInteger scans =
+        new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicInteger added =
+        new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.ExecutorService reader =
+        java.util.concurrent.Executors.newFixedThreadPool(2);
+    java.util.concurrent.Future<?> scanning =
+        reader.submit(
+            () -> {
+              while (!done.get()) {
+                assertThat(scanned(table)).isNotEmpty();
+                scans.incrementAndGet();
+              }
+              return null;
+            });
+    org.apache.iceberg.TableOperations ops = ((HasTableOperations) table).operations();
+    java.util.concurrent.Future<?> following =
+        reader.submit(
+            () -> {
+              long seen = -1;
+              while (!done.get()) {
+                Snapshot current = ops.current().currentSnapshot();
+                if (current.snapshotId() != seen) {
+                  seen = current.snapshotId();
+                  for (ManifestFile manifest : current.allManifests(ops.io())) {
+                    if (manifest.snapshotId() == seen) {
+                      assertThat(bytes(ops.io().newInputFile(manifest.path()))).isNotEmpty();
+                      added.incrementAndGet();
+                    }
+                  }
+                }
+              }
+              return null;
+            });
+    int commits = 0;
+    try {
+      while (commits < 60 && !scanning.isDone() && !following.isDone()) {
+        writing.newAppend().appendFile(stored(file(1 + commits))).commit();
+        if (writing != table) {
+          table.refresh();
+        }
+        commits += 1;
+      }
+    } finally {
+      done.set(true);
+      reader.shutdown();
+    }
+    scanning.get();
+    following.get();
+    assertThat(commits).isEqualTo(60);
+    assertThat(scans.get()).as("scans as the table reloaded").isGreaterThan(20);
+    assertThat(added.get()).as("manifests read as their versions came").isGreaterThan(20);
+    assertThat(manifestFiles()).as("every manifest held").isEmpty();
+  }
+
   private DataFile stored(DataFile file) throws IOException {
     try (PositionOutputStream out = io.newOutputFile(file.location()).createOrOverwrite()) {
       out.write(1);
