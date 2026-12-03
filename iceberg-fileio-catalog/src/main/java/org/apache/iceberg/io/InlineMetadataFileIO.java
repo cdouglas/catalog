@@ -172,20 +172,41 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     private final InlineManifests.Content content;
     private final int specId;
     private final ManifestContent kind;
+    // The sequence number of the commit that added it: a snapshot that names it has one as high
+    private final long sequenceNumber;
 
-    Held(InlineManifests.Content content, int specId, ManifestContent kind) {
+    Held(InlineManifests.Content content, int specId, ManifestContent kind, long sequenceNumber) {
       this.content = content;
       this.specId = specId;
       this.kind = kind;
+      this.sequenceNumber = sequenceNumber;
     }
 
     /** {@code manifest}'s, if it carries content; else null. */
     static Held of(ManifestFile manifest) {
       InlineManifests.Content content = InlineManifests.contentOf(manifest);
       return content != null
-          ? new Held(content, manifest.partitionSpecId(), manifest.content())
+          ? new Held(content, manifest.partitionSpecId(), manifest.content(),
+              manifest.sequenceNumber())
           : null;
     }
+  }
+
+  /**
+   * Whether the newest state the table's catalog has read still reaches a manifest whose content
+   * the table's operations hold from the version they loaded (INLINE_MANIFESTS.md MD1): a copy
+   * shipped to a worker has none, and serves what it took.
+   */
+  interface NewestReach {
+    /**
+     * Whether that state, a later version of the table than the operations loaded, no longer
+     * reaches the manifest at {@code path}, added at {@code sequenceNumber}: an expiry removed the
+     * snapshots that named it, and no commit of this catalog's left it for its cleanup.
+     */
+    boolean gone(String path, long sequenceNumber);
+
+    /** The manifest at {@code path} was deleted through a FileIO of the table: its cleanup ran. */
+    void deleted(String path);
   }
 
   /**
@@ -300,6 +321,9 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   // commit may have removed them (an expiry's cleanExpiredMetadata, the spec only the manifests
   // of the snapshots it removed were written with)
   private volatile Served droppedContext = Served.NONE;
+  // What the catalog's newest read reaches of what this serves from the version the table's
+  // operations loaded, or null: a copy serialized to a worker serves what it took
+  private transient volatile NewestReach newest = null;
 
   static InlineMetadataFileIO of(FileIO io) {
     return io instanceof DelegateFileIO ? new WithPrefixAndBulk(io) : new InlineMetadataFileIO(io);
@@ -412,8 +436,20 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     return droppedContent;
   }
 
+  /**
+   * Serves the content of the version the table's operations loaded only while {@code newest}
+   * says the catalog's newest read still reaches it.
+   */
+  void newest(NewestReach reach) {
+    this.newest = reach;
+  }
+
   // A manifest a cleanup deletes is read no more: what it dropped goes
   private void deleted(String path) {
+    NewestReach reach = newest;
+    if (reach != null) {
+      reach.deleted(path);
+    }
     Map<String, Held> content = droppedContent;
     if (!content.isEmpty()) {
       content.remove(path);
@@ -454,15 +490,22 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
    * {@code given} (its entry's), the pool's or a sealed page's, with the table's schemas and
    * specs; else what the operations' last commit dropped, or a commit of the catalog retired from
    * sealed pages, with those of the version they left, which that commit may have removed. Null if
-   * none is held, or none regenerates. {@code source}, if given, gets where it came from.
+   * none is held, or none regenerates. {@code source}, if given, gets where it came from. A read
+   * ({@code read}) is not served what the version the operations loaded holds (its entries, its
+   * pool) once the catalog's newest read, of a later version, no longer reaches it ({@link
+   * NewestReach}): as a file the expiring writer's cleanup deleted, it is the store's to answer.
    */
-  private byte[] regenerated(String path, Held given, String[] source) {
+  private byte[] regenerated(String path, Held given, String[] source, boolean read) {
     Served pool = served;
     Held content = given;
     String from = InlineManifests.Counts.SERVED_ENTRY;
     if (content == null) {
       content = pool.manifests.get(path);
       from = InlineManifests.Counts.SERVED_POOL;
+    }
+    boolean gone = read && content != null && gone(path, content);
+    if (gone) {
+      content = null;
     }
     PagedManifests pages = paged;
     if (content == null && pages != null) {
@@ -471,7 +514,11 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     }
     byte[] file = content != null ? pool.regenerate(content) : null;
     Served last = before;
-    Held earlier = file == null && last != null ? last.manifests.get(path) : null;
+    Held earlier = file == null && last != null && !gone ? last.manifests.get(path) : null;
+    if (earlier != null && read && gone(path, earlier)) {
+      earlier = null;
+      gone = true;
+    }
     if (earlier != null) {
       file = last.regenerate(earlier);
       from = InlineManifests.Counts.SERVED_POOL;
@@ -487,10 +534,19 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
       file = pages.retiredFile(path);
       from = InlineManifests.Counts.SERVED_DROPPED;
     }
+    if (file == null && gone) {
+      from = InlineManifests.Counts.NOT_SERVED_GONE;
+    }
     if (source != null) {
       source[0] = from;
     }
     return file;
+  }
+
+  /** Whether the catalog's newest read no longer reaches {@code held}, at {@code path}. */
+  private boolean gone(String path, Held held) {
+    NewestReach reach = newest;
+    return reach != null && reach.gone(path, held.sequenceNumber);
   }
 
   /**
@@ -601,7 +657,7 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
    * page's): what a copy built again by name reads through the catalog ({@link CatalogReach}).
    */
   byte[] servedFile(String path) {
-    return regenerated(path, null, null);
+    return regenerated(path, null, null, false);
   }
 
   /** The schema id {@code manifest}'s content names, if the table holds its content; else null. */
@@ -619,7 +675,7 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     InlineManifests.Buffers producers = buffers;
     byte[] file = producers != null ? producers.get(manifest.path()) : null;
     if (file == null) {
-      file = regenerated(manifest.path(), Held.of(manifest), null);
+      file = regenerated(manifest.path(), Held.of(manifest), null, false);
     }
     return file;
   }
@@ -633,14 +689,15 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     byte[] file = producers != null ? producers.get(path) : null;
     String[] source = {InlineManifests.Counts.SERVED_BUFFER};
     if (file == null) {
-      file = regenerated(path, held, source);
+      file = regenerated(path, held, source, true);
     }
     CatalogReach.Table table = reached;
     if (file == null && table != null && InlineManifests.isManifestName(path)) {
       file = table.file(path, io, conf);
     }
     InlineManifests.Counts counted = counts;
-    if (file != null && counted != null) {
+    if (counted != null
+        && (file != null || source[0].equals(InlineManifests.Counts.NOT_SERVED_GONE))) {
       counted.add(source[0]);
     }
     return file != null ? new InMemoryInputFile(path, file) : null;

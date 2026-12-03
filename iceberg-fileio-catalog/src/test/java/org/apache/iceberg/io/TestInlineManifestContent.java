@@ -871,6 +871,65 @@ class TestInlineManifestContent {
   }
 
   /**
+   * A handle loaded before an expiry reads no manifest the expiry removed once its catalog has read
+   * the expiry: the content went with the snapshots that named it, as a pointer table's files go
+   * with the expiring writer's cleanup, which may have deleted the data files they name. A handle
+   * of the catalog that expired reads them until its cleanup deletes them, as a pointer table's
+   * files stay without one. Before, a stale handle served what it loaded whatever its catalog had
+   * read since, and could commit on data files the cleanup deleted (Bug 163 (stale handle served
+   * expired content); soak p41-im-s-1's differential failure).
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"another catalog", "another catalog, no cleanup",
+      "the expiring catalog", "the expiring catalog, no cleanup"})
+  void aStaleHandleReadsNoManifestAnExpiryRemoved(String which) throws IOException {
+    LogCatalog writer = catalog(Map.of());
+    Table table = table(writer, Map.of());
+    DataFile first = stored(file(0));
+    table.newFastAppend().appendFile(first).commit();
+    LogCatalog reader = which.startsWith("another") ? catalog(Map.of()) : writer;
+    Table stale = reader.loadTable(id);
+    assertThat(scanned(stale)).containsExactly(first.location());
+    table.newOverwrite().deleteFile(first).addFile(stored(file(1))).commit();
+    table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+        .cleanExpiredFiles(!which.endsWith("no cleanup")).commit();
+    assertThat(manifestFiles()).as("every manifest inline").isEmpty();
+    reader.loadTable(id); // its catalog reads the expiry
+    if (which.equals("the expiring catalog, no cleanup")) {
+      assertThat(scanned(stale)).containsExactly(first.location());
+    } else {
+      org.assertj.core.api.Assertions.assertThatThrownBy(() -> scanned(stale))
+          .isInstanceOf(org.apache.iceberg.exceptions.NotFoundException.class);
+    }
+  }
+
+  /**
+   * A handle loaded before its snapshot was sealed still reads the manifest only that snapshot
+   * names, which left the table's pool for the snapshot's page: sealed, not expired (Bug 163's
+   * control).
+   */
+  @Test
+  void aStaleHandleReadsAManifestItsSnapshotsPageHolds() throws IOException {
+    LogCatalog writer = catalog(PAGED);
+    Table table = table(writer, Map.of());
+    DataFile first = stored(file(0));
+    table.newFastAppend().appendFile(first).commit();
+    LogCatalog reader = catalog(PAGED);
+    Table stale = reader.loadTable(id);
+    String manifest = stale.currentSnapshot().allManifests(stale.io()).get(0).path();
+    table.newOverwrite().deleteFile(first).addFile(stored(file(1))).commit();
+    for (int i = 2; i < 6; i++) {
+      table.newFastAppend().appendFile(stored(file(i))).commit();
+    }
+    CatalogState state = reader.log().read().state();
+    int tblId = state.tableId(id);
+    assertThat(state.sealedBlocks(tblId)).as("sealed blocks").isNotEmpty();
+    assertThat(state.manifestPool(tblId)).as("the pool").doesNotContainKey(manifest);
+    reader.loadTable(id);
+    assertThat(scanned(stale)).containsExactly(first.location());
+  }
+
+  /**
    * An expiry of a staged snapshot (one no ref reaches) cleans up the data file only its manifest
    * reaches, through a table, or in a catalog transaction that appended to the table first: its
    * cleanup, which runs once the transaction has landed, reads every snapshot's manifests (the

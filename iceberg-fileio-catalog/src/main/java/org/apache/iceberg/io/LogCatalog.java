@@ -1437,6 +1437,28 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           }
         });
         tableIO.droppedContent(dropped);
+        if (inlineSnapshots != null) {
+          inlineSnapshots.ownDrops(tblId, dropped.keySet());
+        }
+      }
+      if (inlineSnapshots != null) {
+        // what this version holds, served while the catalog's newest read reaches it
+        InlineSnapshots snapshots = inlineSnapshots;
+        CatalogLog catalogLog = log;
+        int version = state.tableVersion(tblId);
+        tableIO.newest(new InlineMetadataFileIO.NewestReach() {
+          @Override
+          public boolean gone(String path, long sequenceNumber) {
+            Replica<CatalogState> newest = catalogLog.newest();
+            return newest != null && snapshots.gone(
+                newest.state(), catalogLog.pages(), tblId, version, path, sequenceNumber);
+          }
+
+          @Override
+          public void deleted(String path) {
+            snapshots.deleted(tblId, path);
+          }
+        });
       }
       // the pages first, then the pool, then the producers' buffers: each serves what the one
       // after it stops serving, to readers on other threads too (Bug 160)
@@ -3448,6 +3470,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private final Map<Integer, PagedManifests> paged =
         new java.util.concurrent.ConcurrentHashMap<>();
 
+    // The manifests the last commit of its catalog to each table dropped from the table's pool,
+    // by table, until their deletes (ownDrops)
+    private final Map<Integer, java.util.Set<String>> ownDrops =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
     /**
      * Where the content of table {@code tblId}'s sealed manifests is, as far as its pages read so
      * far say, those in {@code store}.
@@ -3460,6 +3487,76 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     /** Where the content of table {@code tblId}'s sealed manifests is, if it has kept any. */
     PagedManifests pagedManifestsIfAny(int tblId) {
       return paged.get(tblId);
+    }
+
+    /**
+     * Notes the manifests a commit of its catalog dropped from table {@code tblId}'s pool, in place
+     * of what the table's commit before dropped: the commit's cleanup reads them after it, through
+     * FileIOs of the table that loaded a version before it (a catalog transaction's tables), so
+     * none of its FileIOs stops serving them ({@link #gone}) until a delete of the manifest.
+     */
+    void ownDrops(int tblId, java.util.Collection<String> paths) {
+      if (paths.isEmpty()) {
+        ownDrops.remove(tblId);
+      } else {
+        java.util.Set<String> dropped = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        dropped.addAll(paths);
+        ownDrops.put(tblId, dropped);
+      }
+    }
+
+    /** A FileIO of table {@code tblId} deleted the manifest at {@code path}: its cleanup ran. */
+    void deleted(int tblId, String path) {
+      java.util.Set<String> dropped = ownDrops.get(tblId);
+      if (dropped != null) {
+        dropped.remove(path);
+      }
+    }
+
+    /**
+     * Whether {@code state}, the newest its catalog has read, holds a later version of inline table
+     * {@code tblId} than {@code loaded} that no longer reaches the manifest at {@code path}, added
+     * at sequence number {@code sequenceNumber}: its pool lacks it, no page of a sealed block with
+     * a live snapshot at or after that number holds it, and no commit of this catalog dropped it
+     * for its cleanup to read ({@link #ownDrops}). An expiry removed every snapshot that named it,
+     * whose writer's cleanup may have deleted the data files it names (INLINE_MANIFESTS.md MD1).
+     * False if the state holds no inline table of {@code tblId} (dropped, or moved to a metadata
+     * file, which names the manifests' files), or a page cannot be read.
+     */
+    boolean gone(
+        CatalogState state, org.intentlog.PageStore store, int tblId, int loaded, String path,
+        long sequenceNumber) {
+      if (!state.isInlineTable(tblId) || state.tableVersion(tblId) <= loaded
+          || state.manifestPool(tblId).containsKey(path)) {
+        return false;
+      }
+      java.util.Set<String> dropped = ownDrops.get(tblId);
+      if (dropped != null && dropped.contains(path)) {
+        return false;
+      }
+      java.util.SortedMap<Long, SnapshotPages.SealedBlock> sealed = state.sealedBlocks(tblId);
+      if (!sealed.isEmpty()) {
+        // a snapshot that names it has a sequence number at least the one that added it
+        int block = state.snapshotBlock();
+        long first = block > 0 && sequenceNumber > 0
+            ? SnapshotPages.blockOf(sequenceNumber, block) : Long.MIN_VALUE;
+        String prefix = state.allManifestPrefixes().getOrDefault(tblId, "");
+        for (SnapshotPages.SealedBlock live : sealed.tailMap(first).values()) {
+          if (live.liveIds.length == 0) {
+            continue;
+          }
+          try {
+            String name = live.pageName(tblId);
+            if (page(store, tblId, name, pageAt(store, tblId, live, prefix)).manifest(path)
+                != null) {
+              return false;
+            }
+          } catch (RuntimeException e) {
+            return false;
+          }
+        }
+      }
+      return true;
     }
 
     /**
@@ -3514,6 +3611,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       tables.remove(tblId);
       residency.forget(tblId);
       paged.remove(tblId);
+      ownDrops.remove(tblId);
     }
 
     // The pages of table tblId it read, and where they are unless a commit's cleanup needs it
@@ -4064,6 +4162,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // cleanups read what they removed, and a purge that cannot read or delete a file logs it
     // (Bug 96)
     forgetLanded(landed.state(), commit);
+    keepOwnDrops(current.state(), landed.state(), commit);
     retiring.forEach((tblId, retired) ->
         inlineSnapshots.pagedManifests(tblId, log.pages()).retire(retired.content, retired.left));
     purged.forEach(this::purge);
@@ -4108,6 +4207,32 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         int tblId = state.tableId(table);
         producers.landedThrough(tblId, state.manifestPool(tblId)::containsKey);
       }
+    }
+  }
+
+  /**
+   * Notes the manifests the pools of the tables {@code commit} changed held in {@code read}, which
+   * a catalog transaction was staged on, and not in {@code state}, where it landed: its expiries'
+   * cleanups read them once it has landed, through the FileIOs of the tables it loaded, whose
+   * versions are older than {@code state}'s, and so would otherwise no longer serve them
+   * (INLINE_MANIFESTS.md MD1).
+   */
+  private void keepOwnDrops(CatalogState read, CatalogState state, CatalogCommit commit) {
+    for (TableChange change : commit.tableChanges()) {
+      TableIdentifier table = change.renamedTo() != null ? change.renamedTo() : change.identifier();
+      if (change.dropped() || !read.containsTable(change.identifier())
+          || !state.containsTable(table)) {
+        continue;
+      }
+      int tblId = state.tableId(table);
+      Map<String, ManifestFile> after = state.manifestPool(tblId);
+      List<String> dropped = new ArrayList<>();
+      for (String path : read.manifestPool(read.tableId(change.identifier())).keySet()) {
+        if (!after.containsKey(path)) {
+          dropped.add(path);
+        }
+      }
+      inlineSnapshots.ownDrops(tblId, dropped);
     }
   }
 

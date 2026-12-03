@@ -223,6 +223,11 @@ final class InlineManifests {
     static final String SERVED_PAGE = "served from a page";
     /** A read was served from a pool a load dropped lately (an expiry's cleanup: MD1). */
     static final String SERVED_DROPPED = "served from a dropped pool";
+    /**
+     * A read of a manifest whose content the table's operations hold from the version they loaded
+     * went to its file: the catalog's newest read no longer reaches it (MD1).
+     */
+    static final String NOT_SERVED_GONE = "not served: gone since the load";
 
     private final java.util.concurrent.ConcurrentMap<String, java.util.concurrent.atomic.LongAdder>
         counts = new java.util.concurrent.ConcurrentHashMap<>();

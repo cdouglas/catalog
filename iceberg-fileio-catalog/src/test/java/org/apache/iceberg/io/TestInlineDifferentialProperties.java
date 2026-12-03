@@ -94,6 +94,17 @@ class TestInlineDifferentialProperties {
       RuntimeException pointerRejected = p.run(step);
       clock.stepped();
       RuntimeException inlineRejected = i.run(step);
+      if (pointerRejected == null && i.rejectedAsStale(inlineRejected)) {
+        // A stale handle's read of a manifest an expiry removed, which the pointer catalog's
+        // expiry kept the file of (no cleanup): the inline catalog's content went with the
+        // snapshots, as the file would have with the cleanup (Bug 163 (stale handle served
+        // expired content)). The catalogs differ from here on: the run ends, each catalog's
+        // files checked
+        Statistics.label("stale read of content an expiry removed").collect("ended the run");
+        CheckpointRoundTrip.assertEveryWrite(pointerIo);
+        CheckpointRoundTrip.assertEveryWrite(inlineIo);
+        return;
+      }
       // Rejected alike: a stale handle's read of a list the pointer catalog's expiry deleted
       // rejects a step the inline catalog, which keeps the list inline, rejects otherwise, or
       // the reverse (round p24-r0)
@@ -274,6 +285,46 @@ class TestInlineDifferentialProperties {
             + " FAST_APPEND(0,0,0) OVERWRITE_PARTITION(9,4,4) EXPIRE_SNAPSHOTS(7,2,7)"
             + " FAST_APPEND(1,1,1) ADD_COLUMN(0,0,0) FAST_APPEND(1,1,1) EXPIRE_SNAPSHOTS(0,0,0)"));
   }
+
+  /**
+   * A handle loaded before an expiry with cleanup runs a position delete on a data file the expiry
+   * deleted, reading its snapshot's manifests, which the expiry removed: the pointer catalog's
+   * cleanup deleted their files, and the inline catalog, whose stale handle served their content,
+   * committed (Bug 163 (stale handle served expired content)); soak p41-im-s-1's diff.5, shrunk
+   * (fileio 8cbb3c4, run with manifests' content). Both now reject it as a stale read.
+   */
+  @Example
+  void aStaleHandleReadsNoManifestAnExpiryRemoved() {
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, true, LocalCatalogMode.APPEND_ML, 2048, true, LocalCatalogMode.APPEND, true,
+        schedule(STALE_WRITER.formatted(2)));
+  }
+
+  /**
+   * As {@link #aStaleHandleReadsNoManifestAnExpiryRemoved}, but the expiry keeps its files. Where
+   * the stale handle's catalog wrote the table out (a pointer writer, which writes its manifests to
+   * their files), the inline catalog's handle reads those files, as the pointer catalog's does,
+   * and both commit. Where it keeps the table's manifests inline, the content went with the
+   * snapshots: the inline catalog rejects the step as a stale read where the pointer catalog
+   * commits, which ends the run.
+   */
+  @Example
+  void aStaleHandleOfAnExpiryWithoutCleanupReadsOnlyFiles() {
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, true, LocalCatalogMode.APPEND_ML, 2048, true, LocalCatalogMode.APPEND, true,
+        schedule(STALE_WRITER.formatted(0)));
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, true, LocalCatalogMode.APPEND_ML, 2048, true, LocalCatalogMode.APPEND_ML, true,
+        schedule(STALE_WRITER.formatted(0)));
+  }
+
+  // The soak's stale writer, with its expiry's c (2: cleans up files; 0: keeps them)
+  private static final String STALE_WRITER =
+      "FAST_APPEND(0,0,0) FAST_APPEND(0,0,0) FAST_APPEND(0,0,0) FAST_APPEND(0,0,0)"
+          + " STALE(0,0,0) FAST_APPEND(6,5,7) FAST_APPEND(0,1,0) ADD_PARTITION_FIELD(2,5,0)"
+          + " CREATE_BRANCH(7,9,6) DELETE_FILE(5,2,7) OVERWRITE_PARTITION(11,7,11)"
+          + " REPLACE(8,10,4) FAST_APPEND(1,1,1) ADD_COLUMN(0,0,0) FAST_APPEND(1,1,1)"
+          + " EXPIRE_SNAPSHOTS(0,0,%d) STALE(11,10,10) POSITION_DELETE(9,1,9)";
 
   /** A schedule as a trace prints it: {@code KIND(a,b,c)} for each command. */
   private static List<TableScript.Cmd> schedule(String trace) {
