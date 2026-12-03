@@ -4,7 +4,8 @@ The goal: an application on a stock engine, Spark first (Spark 4.2 with the fork
 runtime), uses `FileIOCatalog` as it would any Iceberg catalog: configured by properties, with no
 code of its own, in every storage mode (pointer, inline table metadata, inline manifest lists).
 Integration tests in the build keep it working. Stages 0 to 4 are done: Spark runs it in the build
-and, as an application across JVMs, on every store on real cloud; Flink runs it in the build.
+and, as an application across JVMs, on every store on real cloud; Flink runs it in the build. In
+stage 5, Flink runs it on a cluster of processes, in the build and on every store on real cloud.
 
 ## Where things stand
 
@@ -18,7 +19,7 @@ Express, S3 Standard, GCS and ADLS, reading as Iceberg's `JdbcCatalog` does. Fli
 the build (stage 4, `iceberg-fileio-flink-it`): SQL and DataStream writes, reads of sealed history,
 a job restored from its checkpoint, Flink's table maintenance and its dynamic sink, in every storage
 mode, reading as Iceberg's `JdbcCatalog` does; and (stage 5) the same scenarios on a cluster of
-separate processes over an S3 store.
+separate processes, over an S3 emulator in the build and on S3 Express, S3 Standard, GCS and ADLS.
 
 The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and the extensions) and
 `iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
@@ -371,10 +372,10 @@ every catalog, the FileIOCatalogs held to the reference:
   failed the reference's job on 1.12.0's sink: the fork takes upstream's fix (ICEBERG_ISSUES.md
   "Backports").
 
-**Stage 5: Flink across processes in the build, then on real cloud; then the Kafka Connect sink. In
-progress.** Every `mvn verify` runs stage 4's scenarios twice: on the MiniCluster, then on a Flink
-cluster of separate processes (`FlinkProcesses`; failsafe's execution `processes`, reported in
-`target/failsafe-reports-processes`; `-DskipProcessIT` leaves it out, `-DskipMiniClusterIT` the
+**Stage 5: Flink across processes in the build and on real cloud; then Spark across processes in the
+build. In progress.** Every `mvn verify` runs stage 4's scenarios twice: on the MiniCluster, then on
+a Flink cluster of separate processes (`FlinkProcesses`; failsafe's execution `processes`, reported
+in `target/failsafe-reports-processes`; `-DskipProcessIT` leaves it out, `-DskipMiniClusterIT` the
 first), as `start-cluster.sh` starts a standalone session cluster: a JobManager and two TaskManagers
 of four slots, each a JVM started from Flink's entry points (`StandaloneSessionClusterEntrypoint`,
 `TaskManagerRunner`) with the memory settings Flink's scripts compute (`BashJavaUtils`), a job's
@@ -405,14 +406,45 @@ checkpoint came between its writers' ends; ICEBERG_ISSUES.md) in the reference's
 whose writers ended 60 ms apart around a checkpoint; `WritesIT` holds its canary, a job whose
 writers end a second apart, on both passes.
 
-Next: Flink as an application on real cloud; Spark's `local-cluster` in the build, as this runs
-Flink; then the Kafka Connect sink. The sink's tests run against a Kafka broker run directly (in
-the test JVM or as a local process), not in Docker. Trino and PyIceberg are out of scope: neither
-loads a Java catalog (Trino's Iceberg connector has its own catalog types; PyIceberg is Python).
+On real cloud, `iceberg-fileio-flink-it/cloud/run.sh <outdir> [stores]` runs the process pass alone
+(`-DskipMiniClusterIT`) with the FileIOCatalogs' files on S3 Express, S3 Standard, GCS or ADLS
+instead of the emulator (`-Dflink.it.store`, `ProcessStore`), through `S3FileIO`, `GCSFileIO` or
+`ADLSFileIO`, under a prefix of the run's own (`flink.it.store.base`); the reference keeps its files
+on local disk. The store's SDK bundle is on the cluster's class path as a distribution's `lib/`
+would hold it, one store's at a time (a Maven profile by store: the bundles carry their own
+unrelocated gRPC, Arrow and Reactor, and do not mix). Credentials come from the environment the
+processes inherit, but ADLS's SAS, which the catalogs' properties carry. The script runs the stores
+one after another, keeps each one's Maven log, failsafe reports and cluster logs with any SAS
+signature redacted, and then deletes the run's prefix in a JVM of its own (a shutdown hook cannot:
+the FileIOs' delete pools register hooks of their own). `UnclosedFileIOs` sees only `S3FileIO`s:
+`GCSFileIO` and `ADLSFileIO` have no finalizer that warns, so a FileIO left open on GCS or ADLS goes
+unseen. Every scenario passes on all four stores (2026-12-03, fork atomicio 2f34c96269), a store's
+build included in 11 minutes on ADLS, 14 on S3 Express, 17 on S3 Standard and 27 on GCS. On S3, the
+only `S3FileIO`s left open are the 12 the dynamic sink's serializer cache keeps. On GCS and ADLS,
+the FileIO warns of each empty data file a writer deletes as it ends (Iceberg's rolling writer
+deletes a file it may never have written; the store answers 404 where S3 answers such a delete
+silently), 58 and 53 times, with no failure. On S3 Standard, whose reads are the slowest, it found a
+race in `MaintenanceIT`'s own check, which reads every snapshot of the table while the expiry job
+runs: it read the manifest of a snapshot the job expired after the check loaded the table, which the
+job's cleanup had deleted, as a reader of any catalog may; such a check is still waiting. Its first
+run found that C38's fix closed a rebuilt task's FileIO only once the task's rows were read: a
+maintenance job cancelled as it read two splits left the FileIOs of their unread tasks open (8 on S3
+Express, 10 on S3 Standard), which reads on the emulator finish too fast to show. The fork's
+follow-up loads a FileIO for each read (ICEBERG_ISSUES.md C38). It also found that `assertSealed`
+listed snapshot pages by a prefix that ends part way through a name, which `S3FileIO` on an S3
+Express bucket and `ADLSFileIO` list as the directory it names; it lists the warehouse. Flink needs
+no smoke test of its own distribution, as stage 3 ran Spark's: the cluster already starts from
+Flink's entry points with a distribution's `lib/`, which leaves only Flink's scripts and their
+configuration parsing (decided 2026-12-02).
+
+Next: Spark's `local-cluster` in the build, as this runs Flink. Trino and PyIceberg are out of
+scope: neither loads a Java catalog (Trino's Iceberg connector has its own catalog types; PyIceberg
+is Python); a REST server over the catalog's log would serve both (errata D41).
 
 ## Decisions
 
-Items 1 to 4 were settled on 2026-12-01 (item 1 revised on 2026-12-02), 5 to 7 on 2026-12-02.
+Items 1 to 4 were settled on 2026-12-01 (item 1 revised on 2026-12-02), 5 to 8 on 2026-12-02 (item
+5 revised the same day).
 
 1. Engines also run across several JVMs in the build: a local cluster of processes on an S3 store
    they share (the S3 suites' emulator, versitygw in Docker), so that what an engine sends between
@@ -424,8 +456,11 @@ Items 1 to 4 were settled on 2026-12-01 (item 1 revised on 2026-12-02), 5 to 7 o
    later optimization (errata D40).
 4. The Spark integration tests run in every `mvn verify`, beside unit tests of each point of the
    integration that a regression could break (as `TestLoadableByName` and `RuntimeJarIT` do).
-5. The Kafka Connect sink's tests (stage 5) run against a Kafka broker run directly, not in Docker.
+5. The Kafka Connect sink is not run as an engine: the paper's claims need no run of it, and its
+   commits' shape is already in the fuzzers (`TableScript`) and catalog-bench (`kafka_connect`).
 6. E7 and E9 are fixed rather than tracked: E7 in the catalog, E9 in the fork's Flink module
    (ICEBERG_ISSUES.md C37).
 7. `rewrite_table_path` on inline tables (E5) stays unsupported in the prototype, tracked as errata
    D4; purging through the catalog (E4's optimization) is left for later, tracked as errata D40.
+8. Flink runs on real cloud on the build's cluster of processes, with no smoke test of a Flink
+   distribution.

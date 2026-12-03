@@ -106,7 +106,7 @@ final class Flinks {
       if (!isFileIOCatalog()) {
         return "file:" + DIR + "/" + store;
       }
-      return PROCESSES ? S3Emulator.location(store) : "mem:///" + store;
+      return PROCESSES ? ProcessStore.location(store) : "mem:///" + store;
     }
 
     /** {@code database.table} in this catalog, as Flink SQL names it. */
@@ -128,7 +128,7 @@ final class Flinks {
       }
       properties.put("catalog-impl", "org.apache.iceberg.io.FileIOCatalog");
       if (PROCESSES) {
-        properties.putAll(S3Emulator.properties());
+        properties.putAll(ProcessStore.properties());
       } else {
         properties.put("io-impl", NamedInMemoryAtomicFileIO.class.getName());
         properties.put(NamedInMemoryAtomicFileIO.STORE, store);
@@ -192,16 +192,23 @@ final class Flinks {
   /**
    * Whether the jobs run on a cluster of separate processes ({@code flink.it.cluster} {@code
    * processes}, {@link FlinkProcesses}) rather than a MiniCluster in the test JVM ({@code
-   * minicluster}, the default); its FileIOCatalogs then keep their files in an S3 store the
-   * processes share ({@link S3Emulator}), where the MiniCluster's keep theirs in memory. The
-   * reference keeps its files on local disk either way. The build runs both passes, each setting
-   * it (the module's pom).
+   * minicluster}, the default); its FileIOCatalogs then keep their files in a store the processes
+   * share ({@link ProcessStore}: the S3 emulator, or a store on real cloud), where the
+   * MiniCluster's keep theirs in memory. The reference keeps its files on local disk either way.
+   * The build runs both passes, each setting it (the module's pom).
    */
   static final boolean PROCESSES = processes(System.getProperty("flink.it.cluster", "minicluster"));
 
   private static boolean processes(String cluster) {
     switch (cluster) {
       case "minicluster":
+        if (!"emulator".equals(ProcessStore.NAME)) {
+          throw new IllegalArgumentException(
+              "flink.it.store "
+                  + ProcessStore.NAME
+                  + " is for a cluster of processes: the MiniCluster's stores are in memory"
+                  + " (-DskipMiniClusterIT)");
+        }
         return false;
       case "processes":
         return true;
@@ -614,7 +621,10 @@ final class Flinks {
    */
   static void assertSealed(Kind kind) {
     if (kind.inline) {
-      assertThat(storeFiles(kind, kind.warehouse() + "/catalog"))
+      // the pages are in the catalog object's page store, <warehouse>/catalog.committed/; a prefix
+      // that ends part way through a name is listed as the directory it names by S3FileIO on an
+      // S3 Express bucket and by ADLSFileIO, so <warehouse>/catalog would find nothing there
+      assertThat(storeFiles(kind, kind.warehouse() + "/"))
           .as("%s: snapshot pages", kind)
           .anyMatch(page -> page.contains("/snap."));
     }
@@ -635,12 +645,12 @@ final class Flinks {
   }
 
   /**
-   * {@code kind}'s store: its own in memory (or the S3 store the cluster's processes share), or the
-   * reference's local disk.
+   * {@code kind}'s store: its own in memory (or the store the cluster's processes share, {@link
+   * ProcessStore}), or the reference's local disk.
    */
   static SupportsPrefixOperations store(Kind kind) {
     if (kind.isFileIOCatalog() && PROCESSES) {
-      return S3Emulator.io();
+      return ProcessStore.io();
     }
     if (kind.isFileIOCatalog()) {
       return NamedInMemoryAtomicFileIO.store(kind.store);

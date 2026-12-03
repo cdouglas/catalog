@@ -122,7 +122,7 @@
       <scope>test</scope>
     </dependency>
     <!-- The AWS SDK, as a distribution's lib/ holds Iceberg's bundle of it, for the S3 store a
-         cluster of processes shares (S3Emulator) -->
+         cluster of processes shares (S3Emulator, or S3 on real cloud: ProcessStore) -->
     <dependency>
       <groupId>org.apache.iceberg</groupId>
       <artifactId>iceberg-aws-bundle</artifactId>
@@ -249,4 +249,43 @@
       </plugin>
     </plugins>
   </build>
+
+  <!-- a store on real cloud for the cluster of processes (-Dflink.it.store, ProcessStore,
+       cloud/run.sh): its SDK bundle, as a distribution's lib/ would hold it; S3's is always here -->
+  <profiles>
+    <profile>
+      <id>store-gcs</id>
+      <activation>
+        <property>
+          <name>flink.it.store</name>
+          <value>gcs</value>
+        </property>
+      </activation>
+      <dependencies>
+        <dependency>
+          <groupId>org.apache.iceberg</groupId>
+          <artifactId>iceberg-gcp-bundle</artifactId>
+          <version>${iceberg.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+    <profile>
+      <id>store-adls</id>
+      <activation>
+        <property>
+          <name>flink.it.store</name>
+          <value>adls</value>
+        </property>
+      </activation>
+      <dependencies>
+        <dependency>
+          <groupId>org.apache.iceberg</groupId>
+          <artifactId>iceberg-azure-bundle</artifactId>
+          <version>${iceberg.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+  </profiles>
 </project>
