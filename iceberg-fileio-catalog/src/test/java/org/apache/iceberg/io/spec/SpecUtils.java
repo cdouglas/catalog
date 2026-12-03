@@ -96,8 +96,8 @@ final class SpecUtils {
       }
     }
 
-    // Rebuild lookups after bulk-loading
-    builder.rebuildLookups();
+    // The namespace lookup, once the namespaces are added
+    builder.rebuildNamespaceLookup();
     return builder;
   }
 }

@@ -110,8 +110,7 @@ final class CatalogStateGenerators {
 
       builder.setNextNamespaceId(nextNsId);
       builder.setNextTableId(nextTblId);
-      // rebuildLookups() is called inside build() already, but call it explicitly
-      // after bulk-loading entries via addNamespace/addTable.
+      // build() rebuilds the namespace lookup the addNamespace calls left stale
       return builder.build();
     });
   }

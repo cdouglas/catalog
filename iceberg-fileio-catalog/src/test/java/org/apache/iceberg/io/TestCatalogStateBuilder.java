@@ -77,7 +77,7 @@ class TestCatalogStateBuilder {
     assertThat(changed.location(TableIdentifier.of(C, "t1x")))
         .isEqualTo("s3://w/a/t1/1.metadata.json");
 
-    // a namespace added, and a table in it: the builder rebuilds its lookups
+    // a namespace added, and a table in it: the builder rebuilds its namespace lookup
     CatalogState.Builder adding = changed.toBuilder();
     adding.addNamespace(4, 3, "d", 1);
     adding.addTable(6, 4, "t6", 1, "s3://w/c/d/t6/1.metadata.json");
@@ -100,6 +100,32 @@ class TestCatalogStateBuilder {
     assertThat(withoutChild.namespaces()).containsExactlyInAnyOrder(A, C);
     assertThat(withoutChild.tables())
         .containsExactlyInAnyOrder(TableIdentifier.of(C, "t1x"), TableIdentifier.of(A, "i5"));
+  }
+
+  /**
+   * A checkpoint's decode keeps the table lookup as it adds the rows, each after its namespace, and
+   * rebuilds only the namespace lookup: the decoded builder finds every table and namespace by
+   * name before it builds, and its state lists what the encoded one did.
+   */
+  @Test
+  void aDecodedCheckpointFindsEveryTableAndNamespaceByName() {
+    CatalogState.Builder withInline = sample().toBuilder();
+    withInline.addInlineTable(4, 2, "i4", 1, new byte[] {1}, "s3://w/a/b/i4/metadata");
+    CatalogState state = withInline.build();
+
+    CatalogState.Builder decoded = CatalogState.builder();
+    ProtoCodec.decodeCheckpointState(bytes(state), decoded);
+
+    for (TableIdentifier table : state.tables()) {
+      assertThat(decoded.tableExists(table)).as("%s", table).isTrue();
+    }
+    for (Namespace namespace : state.namespaces()) {
+      assertThat(decoded.namespaceExists(namespace)).as("%s", namespace).isTrue();
+    }
+    CatalogState built = decoded.build();
+    assertThat(built.tables()).containsExactlyInAnyOrderElementsOf(state.tables());
+    assertThat(built.namespaces()).isEqualTo(state.namespaces());
+    assertThat(bytes(built)).isEqualTo(bytes(state));
   }
 
   /**

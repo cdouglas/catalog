@@ -716,17 +716,16 @@ public class CatalogState {
     // changes it here (conflictState), which copies it first (ownedStates)
     private final SharedMap<Integer, EncodingState> conflictStates = new SharedMap<>();
     private final Set<Integer> ownedStates = new HashSet<>();
-    // Whether the lookups may not match the entries. Every change keeps them but addNamespace's (a
-    // checkpoint's namespaces arrive in any order, so their paths cannot be known as they do), so
-    // build rebuilds them only after one: a builder continuing a state does not rebuild every
-    // table's identifier for each record it replays
+    // Whether the namespace lookup may not match the entries. Every change keeps the lookups but
+    // addNamespace, which leaves the namespace lookup to rebuildNamespaceLookup (build calls it
+    // after one); the table and view lookups every change keeps, a checkpoint's rows included
     private boolean lookupsStale = false;
 
     Builder() {
       // The root namespace is an ordinary row with id 0, so it is versioned
       // like any other parent: creating or dropping a top-level namespace bumps
       // it. It cannot be created or dropped, and it is not addressable by name
-      // (see rebuildLookups). A decoded checkpoint replaces this default row.
+      // (see rebuildNamespaceLookup). A decoded checkpoint replaces this default row.
       namespaceById.put(ROOT_ID, new NsEntry(ROOT_ID, "", 0));
     }
 
@@ -760,25 +759,21 @@ public class CatalogState {
       if (id >= nextNamespaceId) {
         nextNamespaceId = id + 1;
       }
-      // Lookup is built by rebuildLookups() after all entries are loaded.
-      // During checkpoint decoding, namespaces may arrive in arbitrary order
-      // (HashMap iteration), so the full ancestor chain may not be available yet.
+      // The namespace lookup is rebuilt once the namespaces are added (rebuildNamespaceLookup)
       lookupsStale = true;
       return this;
     }
 
     /**
-     * Rebuilds namespace and table lookups after bulk loading from checkpoint.
-     * Call this after decoding a checkpoint to ensure all lookups are populated.
+     * Rebuilds the namespace lookup, which {@link #addNamespace} leaves stale: call it once a
+     * checkpoint's or a test's namespaces are added ({@link #build} does after any). The table and
+     * view lookups need no rebuild: every change keeps them, as {@link #addTable} and {@link
+     * #addView} do for a checkpoint's rows, each of which comes after its namespace.
      */
-    public Builder rebuildLookups() {
-      // Straight into the lookups: a map built apart and copied in would hash each key twice more
+    public Builder rebuildNamespaceLookup() {
+      // Straight into the lookup: a map built apart and copied in would hash each key twice more
       namespaceLookup.clear();
       namespaceLookupOfEntries(namespaceLookup);
-      tableLookup.clear();
-      tableLookupOfEntries(tableLookup);
-      viewLookup.clear();
-      viewLookupOfEntries(viewLookup);
       lookupsStale = false;
       return this;
     }
@@ -792,8 +787,9 @@ public class CatalogState {
       return lookup;
     }
 
-    private <M extends Map<TableIdentifier, Integer>> M tableLookupOfEntries(M lookup) {
+    private Map<TableIdentifier, Integer> tableLookupOfEntries() {
       Map<Integer, Namespace> namespaces = new HashMap<>();
+      Map<TableIdentifier, Integer> lookup = new HashMap<>();
       tableById.forEach((id, entry) -> lookup.put(
           TableIdentifier.of(namespaces.computeIfAbsent(entry.namespaceId, this::buildNamespace),
               entry.name),
@@ -801,8 +797,9 @@ public class CatalogState {
       return lookup;
     }
 
-    private <M extends Map<TableIdentifier, Integer>> M viewLookupOfEntries(M lookup) {
+    private Map<TableIdentifier, Integer> viewLookupOfEntries() {
       Map<Integer, Namespace> namespaces = new HashMap<>();
+      Map<TableIdentifier, Integer> lookup = new HashMap<>();
       viewById.forEach((id, entry) -> lookup.put(
           TableIdentifier.of(namespaces.computeIfAbsent(entry.namespaceId, this::buildNamespace),
               entry.name),
@@ -813,8 +810,8 @@ public class CatalogState {
     /** Fails unless the lookups this builder kept are those its entries make. */
     private void checkLookups() {
       Map<Namespace, Integer> namespaces = namespaceLookupOfEntries(new HashMap<>());
-      Map<TableIdentifier, Integer> tables = tableLookupOfEntries(new HashMap<>());
-      Map<TableIdentifier, Integer> views = viewLookupOfEntries(new HashMap<>());
+      Map<TableIdentifier, Integer> tables = tableLookupOfEntries();
+      Map<TableIdentifier, Integer> views = viewLookupOfEntries();
       if (!namespaceLookup.equals(namespaces) || !tableLookup.equals(tables)
           || !viewLookup.equals(views)) {
         throw new ReplayCheckError(String.format(
@@ -1693,8 +1690,9 @@ public class CatalogState {
     @Override
     public CatalogState build() {
       if (lookupsStale) {
-        rebuildLookups();
-      } else if (POOL_CHECK) {
+        rebuildNamespaceLookup();
+      }
+      if (POOL_CHECK) {
         checkLookups();
       }
       for (Integer id : ownedProperties) {

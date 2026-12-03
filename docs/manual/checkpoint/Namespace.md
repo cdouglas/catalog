@@ -85,7 +85,7 @@ offset  bytes                      field                               value
 | | |
 |---|---|
 | Encode, decode | [`ProtoCodec#encodeNamespace`][ProtoCodec], [`ProtoCodec#decodeNamespace`][ProtoCodec], [`ProtoCodec#encodeNamespaceProperty`][ProtoCodec], [`ProtoCodec#decodeNamespaceProperty`][ProtoCodec] |
-| Names | [`CatalogState#rebuildLookups`][CatalogState] |
+| Names | [`CatalogState#rebuildNamespaceLookup`][CatalogState] |
 | Tests | [`TestProtoActions`][TestProtoActions], [`TestVerifyStabilityProperties`][TestVerifyStabilityProperties] |
 
 ## Full description
@@ -110,10 +110,11 @@ which it sent.
 
 ### Names
 
-A namespace's full name is its parent's with its own appended. The reader builds every name once
-the rows are read ([`CatalogState#rebuildLookups`][CatalogState]). A namespace's parent was
-created before it, so it has a lower id and its row comes first: a reader fails a row whose parent
-has not come, which also rules out a cycle of parents. Tables, views and properties name their
+A namespace's full name is its parent's with its own appended. The reader builds every
+namespace's full name once the rows are read
+([`CatalogState#rebuildNamespaceLookup`][CatalogState]). A namespace's parent was created before
+it, so it has a lower id and its row comes first: a reader fails a row whose parent has not come,
+which also rules out a cycle of parents. Tables, views and properties name their
 namespace by id, and their rows come after the namespaces'.
 
 ### Properties

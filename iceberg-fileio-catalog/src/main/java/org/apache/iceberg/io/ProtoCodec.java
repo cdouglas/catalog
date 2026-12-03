@@ -593,8 +593,8 @@ public class ProtoCodec {
         decodeView(view, builder, rows);
       }
       rows.checkCounters();
-      // Rebuild lookups after all entries are loaded (handles out-of-order decoding)
-      builder.rebuildLookups();
+      // The namespace lookup, once every namespace is added; the rows kept the other lookups
+      builder.rebuildNamespaceLookup();
       if (inlineTables != null) {
         inlineTables.forEach((id, bytes) -> memo.put(id, builder.inlineInputs(id), bytes));
       }

@@ -1135,7 +1135,7 @@ public class TestCatalogRegressions {
       builder.addNamespace(1, CatalogState.ROOT_ID, "a", 1);
       builder.addNamespace(2, 1, "x", 1);
       builder.addTable(1, 2, "t", 1, "mem:///a/x/t/v1.metadata.json");
-      builder.rebuildLookups();
+      builder.rebuildNamespaceLookup();
 
       builder.removeTable(1);
       if (parentFirst) {
@@ -1157,7 +1157,7 @@ public class TestCatalogRegressions {
           CatalogState.builder();
       builder.addNamespace(1, CatalogState.ROOT_ID, "a", 1);
       builder.addTable(1, 1, "t", 1, "mem:///a/t/v1.metadata.json");
-      builder.rebuildLookups();
+      builder.rebuildNamespaceLookup();
 
       builder.removeNamespace(1);
       builder.removeTable(1);
