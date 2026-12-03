@@ -213,6 +213,47 @@ the protocol's cost from the store's: Iceberg's REST client over
 `FileIOCatalog`, beside Polaris over its database (catalog-bench counts a
 REST client's requests already, `CountingRESTClient`).
 
+### D42. A checkpoint carries no summary of its rows
+
+A checkpoint (catalog.proto `Checkpoint`) holds its id counters and its
+rows, and nothing that says what the rows add up to. A reader that needs
+such a number computes it. A checkpoint's decode sizes the builder's table
+maps for the table rows it will read, so it first counts them by scanning
+the rows' tags and lengths (`ProtoCodec.tableRows`). The scan costs under
+1% of the decode: 0.26 ms of 55 ms at 100,000 pointer tables. The id
+counters cannot stand in for the count, because a catalog's dropped tables
+leave its next table id far above its rows.
+
+The writer knows these numbers when it encodes the state. A summary of
+them, a message of its own written ahead of the rows, would let the
+reader size its maps without scanning. The reader would then check each
+number against the rows it read, and fail the read on a mismatch, as it
+already fails a row out of order or a counter not past its ids
+(`CheckpointRows`). A count that disagrees with the rows means the writer
+made a mistake, and the reader should say so. The cost is a few bytes a
+checkpoint: two varints for the table counts, 4-8 bytes at 100,000
+tables.
+
+The work:
+- **The summary.** A message in `Checkpoint` ahead of the rows, every field
+  of which the reader checks against the rows. A field the rows cannot
+  confirm would be a value the reader trusts unchecked, not a summary.
+- **Computations that become checks.** Find where a reader, a writer or a
+  test's checkpoint oracle (`CheckpointRoundTrip`) computes what the
+  writer knew, and have the summary state it and the reader check it. The
+  table rows' count is the first. The decode's other maps (namespaces,
+  views, namespace properties) grow as they fill, for want of their counts.
+- **The consequence.** A checkpoint whose summary disagrees fails every
+  read, as a checkpoint with a malformed row does now. On one object no
+  older checkpoint remains to fall back on, so a writer's miscount makes
+  the catalog unreadable until it is repaired, where today a miscount
+  costs nothing. That is the strict reading's trade (D33): a writer's
+  mistake surfaces at once, named, rather than as states that part later.
+
+**Trigger to revisit:** the next change to `Checkpoint`'s fields (bundle the
+summary with it), or a reader that needs a count it would otherwise scan
+for.
+
 ### D12. A transaction's other updates conflict on the table's whole version
 
 A catalog transaction's update of an inline table that adds snapshots and
