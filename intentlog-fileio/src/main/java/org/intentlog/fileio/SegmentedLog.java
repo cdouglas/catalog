@@ -36,6 +36,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.intentlog.Capabilities;
+import org.intentlog.GrowingList;
 import org.intentlog.LogConflictException;
 import org.intentlog.LogFullException;
 import org.intentlog.LogLagException;
@@ -656,19 +657,13 @@ public final class SegmentedLog implements SharedLog {
   /** A view of the checkpoint of {@code c} and no records. */
   private View whole(Cat c) {
     SegTail tail = new SegTail(where(), c.logId(), true, c.ck(), c.checkpoint().length);
-    return new View(tail, c.checkpoint(), c.ck(), List.of(), new long[0], new long[0]);
+    return new View(tail, c.checkpoint(), c.ck(), List.of());
   }
 
   /** A view of the records {@code w} read after {@code from}, a tail of {@code bytes}. */
   private View viewOf(Walk w, UUID logId, SegmentPosition from, long bytes) {
-    long[] ordinals = new long[w.ordinals.size()];
-    long[] offsets = new long[ordinals.length];
-    for (int i = 0; i < ordinals.length; i++) {
-      ordinals[i] = w.ordinals.get(i);
-      offsets[i] = w.offsets.get(i);
-    }
     SegTail tail = new SegTail(where(), logId, true, w.end, bytes + w.bytes);
-    return new View(tail, null, from, List.copyOf(w.records), ordinals, offsets);
+    return new View(tail, null, from, List.copyOf(w.records));
   }
 
   private void keep(View v) {
@@ -952,7 +947,7 @@ public final class SegmentedLog implements SharedLog {
         + " landed past its segment's end", null);
   }
 
-  private static final View VOID = new View(null, null, null, List.of(), new long[0], new long[0]);
+  private static final View VOID = new View(null, null, null, List.of());
 
   /**
    * The view through {@code cp}, from {@code c}'s checkpoint; {@link #VOID} if its segment ended
@@ -974,8 +969,7 @@ public final class SegmentedLog implements SharedLog {
         SegTail tail = new SegTail(where(), c.logId(), true,
             new SegmentPosition(cp.ordinal, cp.index, cp.offset + cp.length),
             kept.tail.bytes + record.length);
-        return kept.extend(new View(tail, null, t, List.of(record), new long[] {cp.ordinal},
-            new long[] {cp.offset}));
+        return kept.extend(new View(tail, null, t, List.of(record)));
       }
     }
     View acc = usable ? kept : whole(c);
@@ -1362,38 +1356,30 @@ public final class SegmentedLog implements SharedLog {
     }
   }
 
-  /** A view: a checkpoint (or none: records after a tail), its records and where each starts. */
+  /** A view: a checkpoint (or none: records after a tail) and its records. */
   private static final class View implements LogView {
     private final SegTail tail;
     private final byte[] checkpoint;
     private final SegmentPosition start;
     private final List<byte[]> records;
-    private final long[] ordinals;
-    private final long[] offsets;
 
-    View(SegTail tail, byte[] checkpoint, SegmentPosition start, List<byte[]> records,
-        long[] ordinals, long[] offsets) {
+    View(SegTail tail, byte[] checkpoint, SegmentPosition start, List<byte[]> records) {
       this.tail = tail;
       this.checkpoint = checkpoint;
       this.start = start;
       this.records = records;
-      this.ordinals = ordinals;
-      this.offsets = offsets;
     }
 
-    /** This view with the records of {@code more}, a view of the records after its tail. */
+    /**
+     * This view with the records of {@code more}, a view of the records after its tail. Its records
+     * are this view's, shared ({@link GrowingList}): what {@code more} holds costs it, not what this
+     * view does.
+     */
     View extend(View more) {
       if (more.records.isEmpty() && more.tail.position.equals(tail.position)) {
         return this;
       }
-      List<byte[]> r = new ArrayList<>(records.size() + more.records.size());
-      r.addAll(records);
-      r.addAll(more.records);
-      long[] o = Arrays.copyOf(ordinals, ordinals.length + more.ordinals.length);
-      System.arraycopy(more.ordinals, 0, o, ordinals.length, more.ordinals.length);
-      long[] f = Arrays.copyOf(offsets, offsets.length + more.offsets.length);
-      System.arraycopy(more.offsets, 0, f, offsets.length, more.offsets.length);
-      return new View(more.tail, checkpoint, start, List.copyOf(r), o, f);
+      return new View(more.tail, checkpoint, start, GrowingList.extend(records, more.records));
     }
 
     @Override

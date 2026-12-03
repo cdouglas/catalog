@@ -31,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
+import org.intentlog.GrowingList;
 import org.intentlog.LogConflictException;
 import org.intentlog.LogNotSentException;
 import org.intentlog.LogTail;
@@ -110,6 +111,27 @@ class TestSegmentedLog {
     assertThat(end.ordinal()).isEqualTo(1);
     assertThat(end.records()).isEqualTo(1);
     assertThat(view.start()).isEqualTo(SegmentPosition.START.encode());
+  }
+
+  /**
+   * A read through an append extends the view the log kept with the record, sharing its records
+   * ({@link GrowingList}): a fold onto a replica of that view costs the record, not every record
+   * the view holds.
+   */
+  @Test
+  void aReadThroughAnAppendSharesTheRecordsOfTheViewItExtends() {
+    SegmentedLog log = created(8);
+    byte[] a = record();
+    byte[] b = record();
+    byte[] c = record();
+    LogView first = log.readThrough(log.append(a, null), Duration.ZERO);
+    LogView second = log.readThrough(log.append(b, null), Duration.ZERO);
+    LogView third = log.readThrough(log.append(c, null), Duration.ZERO);
+    assertThat(third.records()).containsExactly(a, b, c);
+    assertThat(GrowingList.continues(second.records(), first.records())).isTrue();
+    assertThat(GrowingList.continues(third.records(), first.records())).isTrue();
+    assertThat(first.records()).containsExactly(a);
+    assertThat(log(8).read().records()).containsExactly(a, b, c);
   }
 
   @Test

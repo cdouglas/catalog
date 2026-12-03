@@ -28,7 +28,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
@@ -43,6 +42,7 @@ import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.SupportsAtomicOperations;
 import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.intentlog.Capabilities;
+import org.intentlog.GrowingList;
 import org.intentlog.LogConflictException;
 import org.intentlog.LogFullException;
 import org.intentlog.LogNotSentException;
@@ -500,15 +500,16 @@ public final class AtomicFileLog implements SharedLog {
    * frames of {@code held}'s incarnation, each checked.
    */
   private static FileView extended(FileView held, InputFile file, long n, byte[] bytes) {
-    List<byte[]> records = new ArrayList<>(held.records);
+    List<byte[]> more = new ArrayList<>();
     int end = TRAILER_SIZE;
     for (int pos = TRAILER_SIZE; pos < bytes.length; pos = end) {
       end = frameEnd(bytes, pos, n - TRAILER_SIZE, held.incarnation);
-      records.add(body(bytes, pos, end));
+      more.add(body(bytes, pos, end));
     }
     FileTail tail = new FileTail(file);
     tail.length = n - TRAILER_SIZE + bytes.length;
-    FileView view = new FileView(tail, held.checkpoint, Collections.unmodifiableList(records),
+    // held's records, shared (GrowingList): what this read found costs it, not what held holds
+    FileView view = new FileView(tail, held.checkpoint, GrowingList.extend(held.records, more),
         held.incarnation, Arrays.copyOfRange(bytes, end - TRAILER_SIZE, end));
     tail.view = view;
     return view;
@@ -574,11 +575,8 @@ public final class AtomicFileLog implements SharedLog {
     if (before == null) {
       return new FileReceipt(written, null); // the bytes at the tail are unknown: read them back
     }
-    List<byte[]> records = new ArrayList<>(before.records.size() + 1);
-    records.addAll(before.records);
-    records.add(record);
     return new FileReceipt(written, view(written, offset + frame.length, before.checkpoint,
-        Collections.unmodifiableList(records), incarnation, trailerOf(frame)));
+        GrowingList.extend(before.records, List.of(record)), incarnation, trailerOf(frame)));
   }
 
   /**
@@ -616,7 +614,7 @@ public final class AtomicFileLog implements SharedLog {
     long incarnation = incarnations.getAsLong();
     byte[] bytes = encode(format, incarnation, checkpoint, records);
     InputFile written = write(fileOf(expected), bytes, AtomicOutputFile.Strategy.CAS);
-    return new FileReceipt(written, view(written, bytes.length, checkpoint, List.copyOf(records),
+    return new FileReceipt(written, view(written, bytes.length, checkpoint, GrowingList.of(records),
         incarnation, Arrays.copyOfRange(bytes, bytes.length - TRAILER_SIZE, bytes.length)));
   }
 
@@ -815,7 +813,7 @@ public final class AtomicFileLog implements SharedLog {
       end = frameEnd(bytes, pos, incarnation);
       records.add(body(bytes, pos, end));
     }
-    return new FileView(tail, checkpoint, Collections.unmodifiableList(records), incarnation,
+    return new FileView(tail, checkpoint, GrowingList.of(records), incarnation,
         Arrays.copyOfRange(bytes, end - TRAILER_SIZE, end));
   }
 
@@ -827,8 +825,7 @@ public final class AtomicFileLog implements SharedLog {
       while (in.available() > 0) {
         records.add(ProtoWire.readLengthDelimitedBytes(in));
       }
-      return new FileView(tail, checkpoint, Collections.unmodifiableList(records), 0L,
-          new byte[0]);
+      return new FileView(tail, checkpoint, GrowingList.of(records), 0L, new byte[0]);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }

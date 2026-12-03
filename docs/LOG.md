@@ -451,12 +451,17 @@ commit's reads after a lost race (onto the replica it holds) and its read
 through its own write (onto the replica the write followed, so one record
 after an append). The same bytes replay to the same result, so the fold is
 replay, not a cache that could go stale: no provider obligation, and nothing
-in the protocol, changes. Comparing the bytes costs a memory compare of the
-view; replaying them again costs decoding the checkpoint, which grows with
-the state (docs/REPLAY_BENCH_RESULTS.md). A view whose held records include
-one of the watched id is replayed whole, since the fold cannot say what replay
-did with that record. With `-Dintentlog.replay.check=true` (the test suites
-set it) each fold is checked against a replay of the whole view.
+in the protocol, changes. A view a provider extended from the replica's (a
+tail read, an append's receipt: the one-object and segmented logs) shares the
+replica's records (`GrowingList`), so the fold knows that the view continues
+them without comparing them; another view's records are compared, a memory
+compare of the view. Either costs less than replaying them again, which
+decodes the checkpoint, which grows with the state
+(docs/REPLAY_BENCH_RESULTS.md). A view whose held records include one of the
+watched id is replayed whole, since the fold cannot say what replay did with
+that record. With `-Dintentlog.replay.check=true` (the test suites set it)
+each fold is checked against a replay of the whole view, and a view that
+shares the replica's records is compared with them too.
 
 ## The committed set and GC
 

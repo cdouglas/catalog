@@ -39,6 +39,7 @@ import org.apache.iceberg.io.AtomicOutputFile;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
 import org.apache.iceberg.io.SupportsAtomicOperations;
 import org.intentlog.CompactionPolicy;
+import org.intentlog.GrowingList;
 import org.intentlog.LogConflictException;
 import org.intentlog.LogFullException;
 import org.intentlog.LogNotSentException;
@@ -674,6 +675,34 @@ class TestAtomicFileLog {
     LogView appended = log.readThrough(log.append(bytes("r4"), after.tail()), Duration.ZERO);
     assertSameView(appended, log.read());
     assertThat(reads.get()).as("lookups and GETs, the checks' whole reads aside").isPositive();
+  }
+
+  /**
+   * A tail read's view, and an append's, share the records of the view they extend ({@link
+   * GrowingList}): a fold onto a replica of that view knows the view continues it without
+   * comparing every record it holds, so a fold costs what the read found, however many records
+   * follow the checkpoint. A second read after the same view copies it.
+   */
+  @Test
+  void viewsThatExtendAViewShareItsRecords() {
+    LogView held = create();
+    other(INCARNATION).append(bytes("r2"), log.read().tail());
+
+    LogView after = log.readAfter(held.tail());
+    assertThat(GrowingList.continues(after.records(), held.records())).isTrue();
+    LogView appended = log.readThrough(log.append(bytes("r3"), after.tail()), Duration.ZERO);
+    assertThat(appended.records()).extracting(TestAtomicFileLog::string)
+        .containsExactly("r1", "r2", "r3");
+    assertThat(GrowingList.continues(appended.records(), after.records())).isTrue();
+    assertThat(GrowingList.continues(appended.records(), held.records())).isTrue();
+
+    other(INCARNATION).append(bytes("r4"), log.read().tail());
+    LogView again = log.readAfter(held.tail());
+    assertThat(again.records()).extracting(TestAtomicFileLog::string)
+        .containsExactly("r1", "r2", "r3", "r4");
+    assertThat(after.records()).extracting(TestAtomicFileLog::string).containsExactly("r1", "r2");
+    assertThat(held.records()).extracting(TestAtomicFileLog::string).containsExactly("r1");
+    assertSameView(again, log.read());
   }
 
   @Test

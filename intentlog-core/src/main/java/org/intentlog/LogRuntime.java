@@ -1186,9 +1186,18 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     if (records.size() < held.size()) {
       return -1;
     }
-    for (int i = 0; i < held.size(); i++) {
-      if (!Arrays.equals(held.get(i), records.get(i))) {
-        return -1;
+    // A view a log extended from the held one shares its records: it continues them as made, and
+    // comparing them would cost every held record on each fold
+    boolean shared = GrowingList.continues(records, held);
+    if (!shared || CHECK) {
+      for (int i = 0; i < held.size(); i++) {
+        if (!Arrays.equals(held.get(i), records.get(i))) {
+          if (shared) {
+            throw new ReplayCheckError("A view that shares a replica's " + held.size()
+                + " records differs from them at record " + i);
+          }
+          return -1;
+        }
       }
     }
     if (watch != null && holds(prior, watch)) {
