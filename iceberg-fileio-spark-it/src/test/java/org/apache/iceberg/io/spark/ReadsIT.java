@@ -36,12 +36,14 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Reads: time travel by snapshot id, timestamp, branch and tag, to snapshots that paging has
  * sealed out of the catalog object included; incremental appends between two snapshots; and
  * planning on the executors, from tables shipped to them by Kryo.
  */
+@ExtendWith(SessionChecks.class)
 class ReadsIT {
 
   @Test

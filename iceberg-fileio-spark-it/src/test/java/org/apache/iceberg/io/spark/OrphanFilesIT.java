@@ -31,22 +31,27 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
-import org.apache.iceberg.io.NamedInMemoryAtomicFileIO;
+import java.util.concurrent.TimeUnit;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.io.spark.Lakes.Kind;
+import org.apache.iceberg.spark.actions.SparkActions;
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * {@code remove_orphan_files}, listing through the table's FileIO ({@code prefix_listing}): it
- * deletes exactly the files under the table's location that no version of the table reaches, in
- * every storage mode. Iceberg's InMemoryFileIO cannot list, so the reference does not run it; the
- * modes are held to the exact set of orphans instead.
+ * Iceberg's orphan-file action, listing through the table's FileIO (prefix listing), as {@code
+ * remove_orphan_files} runs it: it deletes exactly the files under the table's location that no
+ * version of the table reaches, in every storage mode and in the reference, held to the exact set
+ * of orphans the test put there. The test calls the action, not the procedure, as stage 3's smoke
+ * run does: the procedure refuses a cutoff within a day unless the session says it is testing, and
+ * these orphans are seconds old where the store records when a file was written.
  */
+@ExtendWith(SessionChecks.class)
 class OrphanFilesIT {
 
   private static void put(Kind kind, String location) {
-    try (OutputStream out =
-        NamedInMemoryAtomicFileIO.store(kind.store).newOutputFile(location).createOrOverwrite()) {
+    try (OutputStream out = Lakes.store(kind).newOutputFile(location).createOrOverwrite()) {
       out.write(new byte[] {1, 2, 3});
     } catch (IOException e) {
       throw new UncheckedIOException(e);
@@ -55,7 +60,7 @@ class OrphanFilesIT {
 
   @Test
   void removeOrphanFilesDeletesExactlyTheOrphans() {
-    for (Kind kind : Lakes.FILEIO) {
+    for (Kind kind : Kind.values()) {
       String c = kind.catalog;
       String t = kind.name("orphans", "stock");
       sql("CREATE NAMESPACE %s.orphans", c);
@@ -70,7 +75,8 @@ class OrphanFilesIT {
       sql("CALL %s.system.compute_table_stats('orphans.stock')", c);
       sql("CALL %s.system.rewrite_manifests('orphans.stock')", c);
       List<String> rows = sorted(sql("SELECT * FROM %s", t));
-      String location = table(t).location();
+      Table table = table(t);
+      String location = table.location();
       Set<String> orphans =
           new TreeSet<>(
               List.of(
@@ -82,16 +88,15 @@ class OrphanFilesIT {
       orphans.forEach(orphan -> put(kind, orphan));
       Set<String> before = storeFiles(kind, location);
 
-      // the store records no creation times, so every file is older than any cutoff
+      // every file is older than a cutoff ahead of now; the table reaches all but the orphans
       Set<String> removed = new TreeSet<>();
-      for (Row row :
-          sql(
-                  "CALL %s.system.remove_orphan_files(table => 'orphans.stock', "
-                      + "older_than => TIMESTAMP '2000-01-01 00:00:00', prefix_listing => true)",
-                  c)
-              .collectAsList()) {
-        removed.add(row.getString(0));
-      }
+      SparkActions.get(Lakes.spark())
+          .deleteOrphanFiles(table)
+          .olderThan(System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(5))
+          .usePrefixListing(true)
+          .execute()
+          .orphanFileLocations()
+          .forEach(removed::add);
 
       assertThat(removed).as("%s: the orphans removed", kind).isEqualTo(orphans);
       Set<String> expected = new HashSet<>(before);

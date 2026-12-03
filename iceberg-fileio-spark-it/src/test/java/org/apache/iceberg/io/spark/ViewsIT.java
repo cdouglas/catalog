@@ -35,6 +35,7 @@ import org.apache.iceberg.spark.SparkCatalog;
 import org.apache.iceberg.view.View;
 import org.apache.iceberg.view.ViewVersion;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Views through Spark SQL, which {@code SparkCatalog} offers for a catalog that is a {@link
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.Test;
  * included. Each view is created in its catalog and namespace ({@code USE}), so its SQL is the same
  * text in every catalog.
  */
+@ExtendWith(SessionChecks.class)
 class ViewsIT {
 
   /**

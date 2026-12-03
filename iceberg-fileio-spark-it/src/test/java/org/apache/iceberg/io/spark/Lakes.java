@@ -20,9 +20,14 @@ package org.apache.iceberg.io.spark;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,25 +36,37 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Function;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Partitioning;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
-import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.NamedInMemoryAtomicFileIO;
+import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.apache.iceberg.spark.Spark3Util;
+import org.apache.spark.SparkEnv;
+import org.apache.spark.api.java.function.MapPartitionsFunction;
 import org.apache.spark.sql.Dataset;
+import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 
 /**
- * The catalogs the tests run Spark on, in one Spark session (local[2]: the driver and two task
- * threads in the test JVM), each configured by properties alone, as an application configures
- * a catalog: FileIOCatalog in each storage mode, from the catalog's runtime jar, and Iceberg's
- * InMemoryCatalog as the reference every scenario must match. Each has a store of its own.
+ * The catalogs the tests run Spark on, in one Spark session, each configured by properties alone,
+ * as an application configures a catalog: FileIOCatalog in each storage mode, from the catalog's
+ * runtime jar, and Iceberg's JdbcCatalog on SQLite with its files on local disk ({@link
+ * HadoopFileIO}) as the reference every scenario must match. Each has a store of its own.
+ *
+ * <p>The session runs in the test JVM ({@code local[2]}: the driver and two task threads), each
+ * FileIOCatalog over a {@link NamedInMemoryAtomicFileIO} store of its own; or on a local cluster
+ * ({@code local-cluster[2,1,1024]}: a master and two workers in the test JVM, each worker's
+ * executor a process of its own), the FileIOCatalogs' files in an S3 store the processes share
+ * ({@link S3Emulator}), so that what Spark sends its executors crosses processes. The build runs
+ * both passes, each setting {@code spark.it.master} (the module's pom).
  */
 final class Lakes {
 
@@ -85,7 +102,10 @@ final class Lakes {
     }
 
     String warehouse() {
-      return "mem:///" + store;
+      if (!isFileIOCatalog()) {
+        return "file:" + DIR + "/" + store;
+      }
+      return CLUSTER ? S3Emulator.location(store) : "mem:///" + store;
     }
 
     /** {@code namespace.table} in this catalog, as Spark names it. */
@@ -97,13 +117,19 @@ final class Lakes {
       Map<String, String> properties = new LinkedHashMap<>();
       properties.put("warehouse", warehouse());
       if (this == REFERENCE) {
-        // InMemoryCatalog keeps its files in InMemoryFileIO, whatever io-impl says
-        properties.put("catalog-impl", "org.apache.iceberg.inmemory.InMemoryCatalog");
+        properties.put("catalog-impl", "org.apache.iceberg.jdbc.JdbcCatalog");
+        properties.put("uri", "jdbc:sqlite:" + DIR + "/" + store + ".db");
+        properties.put("jdbc.schema-version", "V1"); // views
+        properties.put("io-impl", HadoopFileIO.class.getName());
         return properties;
       }
       properties.put("catalog-impl", "org.apache.iceberg.io.FileIOCatalog");
-      properties.put("io-impl", NamedInMemoryAtomicFileIO.class.getName());
-      properties.put(NamedInMemoryAtomicFileIO.STORE, store);
+      if (CLUSTER) {
+        properties.putAll(S3Emulator.properties());
+      } else {
+        properties.put("io-impl", NamedInMemoryAtomicFileIO.class.getName());
+        properties.put(NamedInMemoryAtomicFileIO.STORE, store);
+      }
       properties.put("fileio.catalog.inline", String.valueOf(inline));
       properties.put("fileio.catalog.inline.manifests", String.valueOf(inlineLists));
       // compactions, and old snapshots sealed into pages that loads read back
@@ -117,23 +143,36 @@ final class Lakes {
 
   static final List<Kind> FILEIO = List.of(Kind.POINTER, Kind.INLINE, Kind.INLINE_LISTS);
 
+  /** The session's master: {@code local[2]}, or a {@code local-cluster}. */
+  static final String MASTER = System.getProperty("spark.it.master", "local[2]");
+
+  /** Whether the session's executors are processes of their own. */
+  static final boolean CLUSTER = MASTER.startsWith("local-cluster");
+
+  /** How many executors a local cluster has: one a worker, {@code local-cluster[workers,...]}. */
+  static final int EXECUTORS =
+      CLUSTER ? Integer.parseInt(MASTER.replaceAll("^local-cluster\\[(\\d+),.*$", "$1")) : 0;
+
+  /** Where the session keeps its files, and the reference its database and tables. */
+  static final String DIR = directory(System.getProperty("spark.it.dir", "target/spark-it"));
+
   private static SparkSession spark = null;
+  private static HadoopFileIO localFiles = null;
 
   private Lakes() {}
 
-  /** The session, made on first use with every catalog; it lives as long as the JVM. */
+  /** The session, made on first use with every catalog; it lives until the last class has run. */
   static synchronized SparkSession spark() {
     if (spark == null) {
-      String dir = System.getProperty("spark.it.dir", "target/spark-it");
       SparkSession.Builder builder =
           SparkSession.builder()
-              .master("local[2]")
+              .master(MASTER)
               .appName("fileio-spark-it")
               .config("spark.ui.enabled", "false")
               .config("spark.driver.host", "127.0.0.1")
               .config("spark.driver.bindAddress", "127.0.0.1")
-              .config("spark.local.dir", dir + "/local")
-              .config("spark.sql.warehouse.dir", dir + "/warehouse")
+              .config("spark.local.dir", DIR + "/local")
+              .config("spark.sql.warehouse.dir", DIR + "/warehouse")
               .config("spark.sql.shuffle.partitions", "4")
               .config("spark.default.parallelism", "4")
               .config("spark.sql.session.timeZone", "UTC")
@@ -142,6 +181,9 @@ final class Lakes {
               .config(
                   "spark.sql.extensions",
                   "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions");
+      if (CLUSTER) {
+        cluster(builder);
+      }
       for (Kind kind : Kind.values()) {
         List<String> names =
             kind.isFileIOCatalog() ? List.of(kind.catalog, kind.second()) : List.of(kind.catalog);
@@ -154,6 +196,95 @@ final class Lakes {
       spark = builder.getOrCreate();
     }
     return spark;
+  }
+
+  /** Stops the session, if it was made (SessionChecks, once the last class has run). */
+  static synchronized void stop() {
+    if (spark != null) {
+      spark.stop();
+      spark = null;
+    }
+  }
+
+  /**
+   * Has the test JVM and, on a local cluster, each executor collect its garbage and run its
+   * finalizers, so that what a job left open and nothing holds logs what its finalizer logs (an
+   * {@code S3FileIO}: that it was not closed, and where it was made). An executor collects in a
+   * task: jobs of four tasks an executor run until each executor has run one.
+   */
+  @SuppressWarnings("removal")
+  static synchronized void collectGarbage() {
+    System.gc();
+    System.runFinalization();
+    if (CLUSTER) {
+      Set<String> collected = new TreeSet<>();
+      for (int job = 0; job < 20 && collected.size() < EXECUTORS; job++) {
+        collected.addAll(
+            spark()
+                .range(0, 4L * EXECUTORS, 1, 4 * EXECUTORS)
+                .mapPartitions(new CollectGarbage(), Encoders.STRING())
+                .collectAsList());
+      }
+      assertThat(collected).as("executors that collected their garbage").hasSize(EXECUTORS);
+    }
+  }
+
+  /** A task that collects its executor's garbage, and names the executor. */
+  private static final class CollectGarbage implements MapPartitionsFunction<Long, String> {
+    @Override
+    @SuppressWarnings("removal")
+    public Iterator<String> call(Iterator<Long> rows) {
+      System.gc();
+      System.runFinalization();
+      return List.of(SparkEnv.get().executorId()).iterator();
+    }
+  }
+
+  /**
+   * Configures a local cluster's executors. A worker starts its executor from the Spark home it
+   * finds in {@code SPARK_HOME}, as a distribution's, whose {@code jars/} this leaves empty: the
+   * executors' class path is the test's (Spark's jars, Iceberg's runtime jar, the catalog's runtime
+   * jar and the AWS SDK's bundle), as flink-it's processes have it. Stage 3's smoke run is where
+   * an application's jars reach the executors as {@code --jars} sends them.
+   */
+  private static void cluster(SparkSession.Builder builder) {
+    String home = System.getenv("SPARK_HOME");
+    assertThat(home).as("SPARK_HOME, for a local cluster's workers (the module's pom)").isNotNull();
+    try {
+      Files.createDirectories(Path.of(home, "jars"));
+      Path log4j = Path.of(DIR, "executor-log4j2.properties");
+      Files.write(
+          log4j,
+          List.of(
+              "rootLogger.level = warn",
+              "rootLogger.appenderRef.console.ref = console",
+              "appender.console.type = Console",
+              "appender.console.name = console",
+              "appender.console.target = SYSTEM_ERR",
+              "appender.console.layout.type = PatternLayout",
+              "appender.console.layout.pattern = %d{HH:mm:ss.SSS} %p %c{1} [%t]: %m%n"));
+      builder
+          .config("spark.executor.memory", "1g")
+          .config(
+              "spark.executor.extraClassPath",
+              System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")))
+          .config(
+              "spark.executor.extraJavaOptions",
+              System.getProperty("spark.it.jvm.opens", "")
+                  + " -Dlog4j2.configurationFile="
+                  + log4j.toUri());
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /** The absolute path of {@code dir}, made if it is not there. */
+  private static String directory(String dir) {
+    try {
+      return Files.createDirectories(Path.of(dir)).toAbsolutePath().toString();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   /** Something a scenario does that declares checked exceptions, as Spark's writers do. */
@@ -371,11 +502,24 @@ final class Lakes {
         spark().sparkContext().hadoopConfiguration());
   }
 
-  /** The objects of {@code kind}'s store under {@code prefix}: FileIOCatalog's stores only. */
+  /**
+   * {@code kind}'s store: its own in memory (or the S3 store a local cluster's processes share),
+   * or the reference's local disk.
+   */
+  static synchronized SupportsPrefixOperations store(Kind kind) {
+    if (!kind.isFileIOCatalog()) {
+      if (localFiles == null) {
+        localFiles = new HadoopFileIO(new Configuration());
+      }
+      return localFiles;
+    }
+    return CLUSTER ? S3Emulator.io() : NamedInMemoryAtomicFileIO.store(kind.store);
+  }
+
+  /** The objects of {@code kind}'s store under {@code prefix}. */
   static Set<String> storeFiles(Kind kind, String prefix) {
-    assertThat(kind.isFileIOCatalog()).as("a store that lists").isTrue();
     Set<String> files = new TreeSet<>();
-    for (FileInfo info : NamedInMemoryAtomicFileIO.store(kind.store).listPrefix(prefix)) {
+    for (FileInfo info : store(kind).listPrefix(prefix)) {
       files.add(info.location());
     }
     return files;
@@ -383,8 +527,6 @@ final class Lakes {
 
   /** Whether {@code location} is an object of {@code kind}'s store. */
   static boolean exists(Kind kind, String location) {
-    return kind.isFileIOCatalog()
-        ? NamedInMemoryAtomicFileIO.store(kind.store).newInputFile(location).exists()
-        : new InMemoryFileIO().fileExists(location);
+    return store(kind).newInputFile(location).exists();
   }
 }

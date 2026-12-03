@@ -40,11 +40,13 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.io.spark.Lakes.Kind;
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * A table's life through Spark SQL and the DataFrame API: namespaces, DDL, every kind of insert
  * and overwrite, schema and partition evolution, CTAS and RTAS, renames, drops and registers.
  */
+@ExtendWith(SessionChecks.class)
 class TableLifecycleIT {
 
   private static final String EVENTS =

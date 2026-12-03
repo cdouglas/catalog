@@ -27,12 +27,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.apache.iceberg.io.spark.Lakes.Kind;
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * {@code rewrite_table_path} opens the table's current metadata file by its location
  * (docs/ENGINE_INTEGRATION.md E5). A pointer table's rewrites as the reference's does; an inline
  * table's location names no metadata file, and the procedure fails before it writes anything.
  */
+@ExtendWith(SessionChecks.class)
 class RewriteTablePathIT {
 
   private static final String CALL =

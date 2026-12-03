@@ -26,12 +26,14 @@ import static org.apache.iceberg.io.spark.Lakes.sql;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * {@code MERGE}, {@code UPDATE} and {@code DELETE}, copy-on-write and merge-on-read (position
  * deletes on v2, deletion vectors on v3), under both isolation levels: each table pairs a format
  * version, a mode and a level, so that four tables cover each of them.
  */
+@ExtendWith(SessionChecks.class)
 class RowLevelIT {
 
   private record Setup(String name, int formatVersion, String mode, String isolation) {}

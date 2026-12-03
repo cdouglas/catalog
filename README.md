@@ -78,7 +78,8 @@ iceberg-fileio-catalog-runtime/              the jar an engine loads beside Iceb
                                              catalog and its log, Jackson relocated as the runtime
                                              relocates it; its tests check it links and runs there
 iceberg-fileio-spark-it/                     Spark 4.2 on the runtime jar, in every storage mode,
-                                             against Iceberg's InMemoryCatalog (mvn verify)
+                                             against Iceberg's JdbcCatalog, in the test JVM and on
+                                             a local cluster (mvn verify)
   smoke/                                     Spark as an application on real cloud (run.sh):
                                              spark-submit, two executor JVMs, every store
 iceberg-fileio-flink-it/                     Flink 2.3 on the runtime jar, in every storage mode,

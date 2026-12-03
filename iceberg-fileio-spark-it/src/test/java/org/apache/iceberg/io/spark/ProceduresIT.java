@@ -43,11 +43,13 @@ import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Iceberg's Spark procedures that rewrite, expire and describe a table: their results and the
  * tables they leave must be the reference's.
  */
+@ExtendWith(SessionChecks.class)
 class ProceduresIT {
 
   private static final String CREATE =

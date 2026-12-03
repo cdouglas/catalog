@@ -37,12 +37,14 @@ import org.apache.iceberg.Snapshot;
 import org.apache.spark.sql.streaming.StreamingQuery;
 import org.apache.spark.sql.streaming.Trigger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Structured Streaming: a file source streamed into a table (Iceberg's streaming sink, whose
  * restarts find the last epoch committed in the table's snapshot summaries), and the table read as
  * a micro-batch stream into a second table, each run three times from its checkpoint.
  */
+@ExtendWith(SessionChecks.class)
 class StreamingIT {
 
   private static final String SCHEMA = "id INT, kind STRING";

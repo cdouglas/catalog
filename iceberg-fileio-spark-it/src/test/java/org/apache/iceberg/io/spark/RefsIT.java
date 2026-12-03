@@ -29,6 +29,7 @@ import static org.apache.iceberg.io.spark.Lakes.table;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Refs and write-audit-publish: branches and tags with retention, writes to a branch through
@@ -36,6 +37,7 @@ import org.junit.jupiter.api.Test;
  * move refs ({@code fast_forward}, {@code publish_changes}, {@code cherrypick_snapshot},
  * {@code rollback_to_snapshot}, {@code set_current_snapshot}).
  */
+@ExtendWith(SessionChecks.class)
 class RefsIT {
 
   private static void withSessionConf(String key, String value, Runnable action) {

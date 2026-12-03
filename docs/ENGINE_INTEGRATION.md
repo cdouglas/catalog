@@ -3,23 +3,25 @@
 The goal: an application on a stock engine, Spark first (Spark 4.2 with the fork's Iceberg
 runtime), uses `FileIOCatalog` as it would any Iceberg catalog: configured by properties, with no
 code of its own, in every storage mode (pointer, inline table metadata, inline manifest lists).
-Integration tests in the build keep it working. Stages 0 to 4 are done: Spark runs it in the build
-and, as an application across JVMs, on every store on real cloud; Flink runs it in the build. In
-stage 5, Flink runs it on a cluster of processes, in the build and on every store on real cloud.
+Integration tests in the build keep it working. Stages 0 to 5 are done: Spark runs it in the build,
+in the test JVM and on a local cluster of executor processes, and, as an application across JVMs, on
+every store on real cloud; Flink runs it in the build, on a MiniCluster and on a cluster of
+processes, and on such a cluster on every store on real cloud.
 
 ## Where things stand
 
 The catalog can be loaded by name (`TestLoadableByName`), and the runtime jar
 (`iceberg-fileio-catalog-runtime`) runs it on Iceberg's Spark runtime in a class loader of their
 own, with no Jackson and no other Iceberg modules beside the runtime (`RuntimeCatalogIT`). Spark 4.2
-runs it in the build (stage 2, `iceberg-fileio-spark-it`): SQL, the DataFrame API, procedures,
-views and streaming, in every storage mode, reading as Iceberg's `InMemoryCatalog` does. Spark
-runs it as an application too (stage 3): `spark-submit` with `--jars`, two executor JVMs, on S3
-Express, S3 Standard, GCS and ADLS, reading as Iceberg's `JdbcCatalog` does. Flink 2.3 runs it in
-the build (stage 4, `iceberg-fileio-flink-it`): SQL and DataStream writes, reads of sealed history,
-a job restored from its checkpoint, Flink's table maintenance and its dynamic sink, in every storage
-mode, reading as Iceberg's `JdbcCatalog` does; and (stage 5) the same scenarios on a cluster of
-separate processes, over an S3 emulator in the build and on S3 Express, S3 Standard, GCS and ADLS.
+runs it in the build (stage 2, `iceberg-fileio-spark-it`): SQL, the DataFrame API, procedures, views
+and streaming, in every storage mode, reading as Iceberg's `JdbcCatalog` does, in the test JVM and
+(stage 5) on a local cluster whose executors are processes of their own. Spark runs it as an
+application too (stage 3): `spark-submit` with `--jars`, two executor JVMs, on S3 Express, S3
+Standard, GCS and ADLS, reading as Iceberg's `JdbcCatalog` does. Flink 2.3 runs it in the build
+(stage 4, `iceberg-fileio-flink-it`): SQL and DataStream writes, reads of sealed history, a job
+restored from its checkpoint, Flink's table maintenance and its dynamic sink, in every storage mode,
+reading as Iceberg's `JdbcCatalog` does; and (stage 5) the same scenarios on a cluster of separate
+processes, over an S3 emulator in the build and on S3 Express, S3 Standard, GCS and ADLS.
 
 The fork's `publishToMavenLocal` builds `iceberg-spark-runtime-4.2_2.13` (and the extensions) and
 `iceberg-flink-runtime-2.3`, each with the fork's core, its S3, GCS and ADLS FileIOs and the
@@ -244,21 +246,23 @@ takes the catalog's modules from the local Maven repository, which may be older 
 **Stage 2: Spark integration tests in the build (E4, E5, E6, E7). Done.** The module
 `iceberg-fileio-spark-it` runs Spark 4.2 `local[2]` in the test JVM, on the fork's
 `iceberg-spark-runtime-4.2` and the stage 1 jar, which goes on the class path by its file, as an
-application adds it (not the module's classes). Failsafe runs it in every `mvn verify`, with no
-Docker and no credentials, in about three minutes; `-DskipITs` skips it, and
-`-DskipEngineIT` leaves the module out of the reactor (the `engine-it` profile, which holds every engine's tests), as the fuzz image's
-offline builds do, whose repository holds no Spark. Build it with `-am`, as the runtime module.
+application adds it (not the module's classes). Failsafe runs it in every `mvn verify`, in about
+three minutes, with no credentials (stage 5 runs it a second time, on a local cluster, with Docker);
+`-DskipITs` skips both passes, and `-DskipEngineIT` leaves the module out of the reactor (the
+`engine-it` profile, which holds every engine's tests), as the fuzz image's offline builds do, whose
+repository holds no Spark. Build it with `-am`, as the runtime module.
 
 One session holds every catalog, each configured only by properties
 (`spark.sql.catalog.<name>.catalog-impl`, ...), with Kryo as the serializer: FileIOCatalog in
 pointer mode, inline table metadata and inline manifest lists (compacting every few commits, and
 paged at block 4, window 8, so old snapshots are sealed and read back), each over a
-`NamedInMemoryAtomicFileIO` store of its own, and Iceberg's `InMemoryCatalog` as the reference. Each
-FileIOCatalog also has a second name over the same warehouse (`<name>_b`), a second application's
-catalog. A scenario runs on every catalog, and each FileIOCatalog must read as the reference does
-(`Lakes.describe`): query results, every snapshot by time travel, and the metadata tables
-(snapshots, history, refs, files, entries, manifests, partitions, metadata log), with snapshot ids
-as sequence numbers and paths left out. Scenarios, in SQL and the DataFrame API:
+`NamedInMemoryAtomicFileIO` store of its own, and Iceberg's `JdbcCatalog` on SQLite, its files on
+local disk, as the reference. Each FileIOCatalog also has a second name over the same warehouse
+(`<name>_b`), a second application's catalog. A scenario runs on every catalog, and each
+FileIOCatalog must read as the reference does (`Lakes.describe`): query results, every snapshot by
+time travel, and the metadata tables (snapshots, history, refs, files, entries, manifests,
+partitions, metadata log), with snapshot ids as sequence numbers and paths left out. Scenarios, in
+SQL and the DataFrame API:
 
 - `TableLifecycleIT`: namespaces, `CREATE TABLE`, `INSERT INTO`, static and dynamic `INSERT
   OVERWRITE`, `DataFrameWriterV2`'s append and `overwritePartitions`, schema and partition
@@ -276,8 +280,10 @@ as sequence numbers and paths left out. Scenarios, in SQL and the DataFrame API:
   `expire_snapshots` (E6: an expiry deletes one list file per expired snapshot that has one, none
   for inline lists, and the rest as the reference), `compute_table_stats`,
   `compute_partition_stats`, `create_changelog_view`.
-- `OrphanFilesIT`: `remove_orphan_files` listing through the table's FileIO deletes exactly the
-  orphans (FileIOCatalog only: `InMemoryFileIO` cannot list).
+- `OrphanFilesIT`: Iceberg's orphan-file action, listing through the table's FileIO as
+  `remove_orphan_files` does, deletes exactly the orphans, the reference's too (the action, as
+  stage 3's smoke run calls it: the procedure refuses a cutoff within a day unless the session says
+  it is testing, and a real store's orphans are seconds old).
 - `RewriteTablePathIT`: a pointer table's paths rewrite as the reference's; an inline table's fail
   before anything is written (E5).
 - `ViewsIT`: views created, replaced, altered, renamed, dropped, shown and queried, over a view
@@ -373,9 +379,9 @@ every catalog, the FileIOCatalogs held to the reference:
   "Backports").
 
 **Stage 5: Flink across processes in the build and on real cloud; then Spark across processes in the
-build. In progress.** Every `mvn verify` runs stage 4's scenarios twice: on the MiniCluster, then on
-a Flink cluster of separate processes (`FlinkProcesses`; failsafe's execution `processes`, reported
-in `target/failsafe-reports-processes`; `-DskipProcessIT` leaves it out, `-DskipMiniClusterIT` the
+build. Done.** Every `mvn verify` runs stage 4's scenarios twice: on the MiniCluster, then on a
+Flink cluster of separate processes (`FlinkProcesses`; failsafe's execution `processes`, reported in
+`target/failsafe-reports-processes`; `-DskipProcessIT` leaves it out, `-DskipMiniClusterIT` the
 first), as `start-cluster.sh` starts a standalone session cluster: a JobManager and two TaskManagers
 of four slots, each a JVM started from Flink's entry points (`StandaloneSessionClusterEntrypoint`,
 `TaskManagerRunner`) with the memory settings Flink's scripts compute (`BashJavaUtils`), a job's
@@ -437,14 +443,34 @@ no smoke test of its own distribution, as stage 3 ran Spark's: the cluster alrea
 Flink's entry points with a distribution's `lib/`, which leaves only Flink's scripts and their
 configuration parsing (decided 2026-12-02).
 
-Next: Spark's `local-cluster` in the build, as this runs Flink. Trino and PyIceberg are out of
-scope: neither loads a Java catalog (Trino's Iceberg connector has its own catalog types; PyIceberg
-is Python); a REST server over the catalog's log would serve both (errata D41). Kafka Connect's sink
-is not one of these engines either (errata T11): `iceberg-fileio-kafka-connect-it` runs its
-coordinator, Iceberg's own `Coordinator`, on FileIOCatalog through Kafka's mock clients in
-`mvn test` (`TestCoordinatorOnFileIOCatalog`): a restarted coordinator finds its offsets in a
-snapshot the catalog has sealed, and a zombie coordinator, raced by its successor, fails on the
-successor's offsets.
+Spark runs stage 2's scenarios across processes too: spark-it's failsafe runs them a second time on
+a local cluster (execution `cluster`, reported in `target/failsafe-reports-cluster`;
+`-DskipClusterIT` leaves it out, `-DskipLocalIT` the first pass), `local-cluster[2,1,1024]`: a
+master and two workers in the test JVM, each worker's executor a JVM of its own, which the worker
+starts from a Spark home whose `jars/` is empty (`SPARK_HOME`, in `target/`), its class path the
+test's (`spark.executor.extraClassPath`), as flink-it's processes have theirs. Every task, broadcast
+and commit message then crosses a process boundary. The FileIOCatalogs keep their files in the S3
+emulator the processes share (`S3Emulator`, flink-it's); the reference, in both passes, is Iceberg's
+`JdbcCatalog` on SQLite with its files on local disk. Once each class has run, the test JVM and each
+executor collect their garbage and run their finalizers (an executor in a task of its own), and the
+class fails if an `S3FileIO` that nothing holds was left open, as the driver's log or an executor's
+says (`SessionChecks`), calibrated with a class that leaves one open on the driver and one in a
+task, which it names with both stacks. A copy of a table's FileIO that came to an executor in a task
+does not warn (a deserialized `S3FileIO` holds no stack of its making), so the check sees the
+FileIOs a driver or an executor opens itself. The session stops once the last class has run: a
+worker the JVM's shutdown kills cannot start the executor its master asks for again. Every scenario
+passes on it, with no `S3FileIO` left open, in about four and a half minutes more. Its first run
+found that `OrphanFilesIT`'s cutoff in 2000 removed nothing from a store that records when a file
+was written (the in-memory stores record no time); it now cuts off ahead of now, through Iceberg's
+action.
+
+Trino and PyIceberg are out of scope: neither loads a Java catalog (Trino's Iceberg connector has
+its own catalog types; PyIceberg is Python); a REST server over the catalog's log would serve both
+(errata D41). Kafka Connect's sink is not one of these engines either (errata T11):
+`iceberg-fileio-kafka-connect-it` runs its coordinator, Iceberg's own `Coordinator`, on
+FileIOCatalog through Kafka's mock clients in `mvn test` (`TestCoordinatorOnFileIOCatalog`): a
+restarted coordinator finds its offsets in a snapshot the catalog has sealed, and a zombie
+coordinator, raced by its successor, fails on the successor's offsets.
 
 ## Decisions
 

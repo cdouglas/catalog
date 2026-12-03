@@ -31,10 +31,13 @@
   <artifactId>iceberg-fileio-spark-it</artifactId>
   <name>FileIOCatalog on Spark</name>
   <description>
-    Spark 4.2 integration tests (docs/ENGINE_INTEGRATION.md, stage 2): Spark in the test JVM
-    (local[2]) with the fork's Iceberg Spark runtime and the catalog's runtime jar, the catalog
-    configured by properties alone, in every storage mode, against Iceberg's InMemoryCatalog.
-    Failsafe runs them in every mvn verify; -DskipTests or -DskipITs skips them.
+    Spark 4.2 integration tests (docs/ENGINE_INTEGRATION.md, stages 2 and 5): the fork's Iceberg
+    Spark runtime and the catalog's runtime jar, the catalog configured by properties alone, in
+    every storage mode, against Iceberg's JdbcCatalog. Failsafe runs them twice in every mvn
+    verify: in the test JVM (local[2]) over in-memory stores, then on a local cluster
+    (local-cluster[2,1,1024]: two executors in processes of their own) over an S3 store in Docker
+    (versitygw). -DskipTests or -DskipITs skips both, -DskipLocalIT the first, -DskipClusterIT
+    the second.
   </description>
   <packaging>jar</packaging>
 
@@ -46,6 +49,8 @@
     <spark.it.heap>2g</spark.it.heap>
     <skipTests>false</skipTests>
     <skipITs>${skipTests}</skipITs>
+    <skipLocalIT>${skipITs}</skipLocalIT>
+    <skipClusterIT>${skipITs}</skipClusterIT>
     <maven.deploy.skip>true</maven.deploy.skip>
     <maven.install.skip>true</maven.install.skip>
   </properties>
@@ -95,6 +100,27 @@
         </exclusion>
       </exclusions>
     </dependency>
+    <!-- The AWS SDK, as an application's jars hold Iceberg's bundle of it, for the S3 store a
+         local cluster's processes share (S3Emulator) -->
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-aws-bundle</artifactId>
+      <version>${iceberg.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>testcontainers</artifactId>
+      <version>${testcontainers.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- The reference catalog's database -->
+    <dependency>
+      <groupId>org.xerial</groupId>
+      <artifactId>sqlite-jdbc</artifactId>
+      <version>3.45.3.0</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
@@ -115,7 +141,6 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-failsafe-plugin</artifactId>
         <configuration>
-          <skipITs>${skipITs}</skipITs>
           <includes>
             <include>**/*IT.java</include>
           </includes>
@@ -124,16 +149,50 @@
             <additionalClasspathElement>${project.basedir}/../iceberg-fileio-catalog-runtime/target/iceberg-fileio-catalog-runtime-${project.version}.jar</additionalClasspathElement>
           </additionalClasspathElements>
           <systemPropertyVariables>
-            <spark.it.dir>${project.build.directory}/spark-it</spark.it.dir>
+            <spark.it.jvm.opens>${test.jvm.opens} ${spark.jvm.opens}</spark.it.jvm.opens>
           </systemPropertyVariables>
         </configuration>
         <executions>
+          <!-- the scenarios in the test JVM (local[2]), the FileIOCatalogs' stores in memory -->
           <execution>
             <id>integration-test</id>
             <goals>
               <goal>integration-test</goal>
               <goal>verify</goal>
             </goals>
+            <configuration>
+              <skipITs>${skipLocalIT}</skipITs>
+              <systemPropertyVariables>
+                <spark.it.master>local[2]</spark.it.master>
+                <spark.it.dir>${project.build.directory}/spark-it</spark.it.dir>
+              </systemPropertyVariables>
+            </configuration>
+          </execution>
+          <!-- the same scenarios on a local cluster, a master and two workers in the test JVM whose
+               executors are processes of their own, the FileIOCatalogs' stores in one S3 store in
+               Docker (stage 5). The workers start executors from a Spark home (SPARK_HOME, its
+               jars/ empty: the executors' class path is the test's, Lakes) and need Spark's Scala
+               version, which a distribution's launcher finds beside its jars. Reports apart, in
+               the first's summary file, as flink-it's -->
+          <execution>
+            <id>cluster</id>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+            <configuration>
+              <skipITs>${skipClusterIT}</skipITs>
+              <reportsDirectory>${project.build.directory}/failsafe-reports-cluster</reportsDirectory>
+              <environmentVariables>
+                <SPARK_HOME>${project.build.directory}/spark-it-cluster/spark-home</SPARK_HOME>
+                <SPARK_SCALA_VERSION>2.13</SPARK_SCALA_VERSION>
+                <SPARK_LOCAL_IP>127.0.0.1</SPARK_LOCAL_IP>
+              </environmentVariables>
+              <systemPropertyVariables>
+                <spark.it.master>local-cluster[2,1,1024]</spark.it.master>
+                <spark.it.dir>${project.build.directory}/spark-it-cluster</spark.it.dir>
+              </systemPropertyVariables>
+            </configuration>
           </execution>
         </executions>
       </plugin>

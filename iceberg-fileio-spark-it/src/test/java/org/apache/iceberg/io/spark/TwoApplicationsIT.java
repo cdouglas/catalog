@@ -39,6 +39,7 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.spark.Lakes.Kind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
  * Two applications over one warehouse: two catalog names in the session, each a catalog of its
@@ -46,6 +47,7 @@ import org.junit.jupiter.api.Test;
  * writer that loses surfaces Iceberg's exception; the tables end as a serial run of the writes that
  * succeeded, read alike through both catalogs.
  */
+@ExtendWith(SessionChecks.class)
 class TwoApplicationsIT {
 
   private static final int WRITERS = 4;
