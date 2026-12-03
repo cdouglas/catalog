@@ -9,7 +9,9 @@ MUTANTS="poolorphan seqnoshift windowfloor"
 ORACLES=TestCatalogFaultProperties,TestInlineDifferentialProperties
 
 prepare() {
-  tries $1/$T/TestCatalogFaultProperties.java each 1500
+  # 10,000: seqnoshift fails only the fault properties, at tries 89 and 1,317 (p34w), and passed
+  # 1,500 of each (p40n), about one try in 2,000
+  tries $1/$T/TestCatalogFaultProperties.java each 10000
   tries $1/$T/TestInlineDifferentialProperties.java each 600
 }
 
