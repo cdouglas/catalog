@@ -23,6 +23,7 @@ import static org.apache.iceberg.io.flink.Flinks.batch;
 import static org.apache.iceberg.io.flink.Flinks.exec;
 import static org.apache.iceberg.io.flink.Flinks.exists;
 import static org.apache.iceberg.io.flink.Flinks.query;
+import static org.apache.iceberg.io.flink.Flinks.readable;
 import static org.apache.iceberg.io.flink.Flinks.sorted;
 import static org.apache.iceberg.io.flink.Flinks.storeFiles;
 import static org.apache.iceberg.io.flink.Flinks.table;
@@ -236,9 +237,10 @@ class MaintenanceIT {
       assertThat(storeFiles(kind, location + "/"))
           .as("%s: what was there and is left", kind)
           .containsAll(kept);
-      assertThat(reachable(table(kind, "orphans", "stock")))
+      Table maintained = table(kind, "orphans", "stock");
+      assertThat(reachable(maintained))
           .as("%s: every file the table reaches", kind)
-          .allMatch(file -> exists(kind, file));
+          .allMatch(file -> readable(kind, maintained, file));
       assertThat(sorted(query(env, "SELECT id FROM %s", t)))
           .as("%s: the table", kind)
           .containsExactly("[0]", "[1]", "[2]", "[3]", "[4]", "[5]", "[6]", "[7]");
@@ -336,9 +338,10 @@ class MaintenanceIT {
           List<String> lines = new ArrayList<>();
           lines.add("rows " + sorted(query(env, "SELECT * FROM %s", t)));
           lines.add("unreachable " + unreachableData(kind, "compaction", "readings"));
-          assertThat(reachable(table(kind, "compaction", "readings")))
+          Table maintained = table(kind, "compaction", "readings");
+          assertThat(reachable(maintained))
               .as("%s: every file the table reaches", kind)
-              .allMatch(file -> exists(kind, file));
+              .allMatch(file -> readable(kind, maintained, file));
           return lines;
         });
   }

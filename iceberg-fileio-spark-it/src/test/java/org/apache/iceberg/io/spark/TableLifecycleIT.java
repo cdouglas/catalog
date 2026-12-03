@@ -22,6 +22,7 @@ import static org.apache.iceberg.io.spark.Lakes.assertAlike;
 import static org.apache.iceberg.io.spark.Lakes.assertStorage;
 import static org.apache.iceberg.io.spark.Lakes.describe;
 import static org.apache.iceberg.io.spark.Lakes.exists;
+import static org.apache.iceberg.io.spark.Lakes.readable;
 import static org.apache.iceberg.io.spark.Lakes.rows;
 import static org.apache.iceberg.io.spark.Lakes.sorted;
 import static org.apache.iceberg.io.spark.Lakes.spark;
@@ -168,7 +169,7 @@ class TableLifecycleIT {
           Set<String> files = filesOf(t);
           long contentFiles = sql("SELECT * FROM %s.all_files", t).count();
           long manifests = sql("SELECT * FROM %s.all_manifests", t).count();
-          assertThat(files).isNotEmpty().allMatch(file -> exists(kind, file));
+          assertThat(files).isNotEmpty().allMatch(file -> readable(kind, table, file));
           if (kind.isFileIOCatalog()) {
             assertThat(storeFiles(kind, location)).isNotEmpty();
           }

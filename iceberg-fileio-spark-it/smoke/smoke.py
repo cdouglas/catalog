@@ -98,7 +98,15 @@ def catalog_properties(args, kind):
             "fileio.catalog.inline": str(kind in INLINE).lower(),
             "fileio.catalog.inline.manifests": str(kind == "lists").lower(),
         })
+        if holds_manifests(args, kind):
+            props["fileio.catalog.inline.manifest.content"] = "true"
     return props
+
+
+def holds_manifests(args, kind):
+    """Whether catalog `kind` holds its manifests' content: the inline-list catalog, with
+    --manifest-content (Lakes.MANIFEST_CONTENT; docs/INLINE_MANIFESTS.md)."""
+    return kind == "lists" and args.manifest_content
 
 
 def store_properties(args):
@@ -308,6 +316,13 @@ class Lake:
         if current is not None:
             self.check((current.manifestListLocation() is None) == (kind == "lists"),
                        f"{name}: list at {current.manifestListLocation()}")
+            # a manifest with no file, if the catalog holds manifests' content (one it holds may
+            # still have a file, an export: Lakes.assertManifestsHeld)
+            manifests = [m.path() for m in jiter(current.allManifests(t.io()))]
+            if manifests:
+                held = any(not self.exists(path) for path in manifests)
+                self.check(held == holds_manifests(self.args, kind),
+                           f"{name}: manifests held {held}")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1101,6 +1116,8 @@ def main():
     parser.add_argument("--scenarios", default=",".join(SCENARIOS))
     parser.add_argument("--session-kind", choices=KINDS)
     parser.add_argument("--writer", type=int, default=0)
+    parser.add_argument("--manifest-content", action="store_true",
+                        help="the inline-list catalog holds its manifests' content")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     if args.role == "report":

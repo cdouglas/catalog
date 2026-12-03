@@ -113,6 +113,15 @@ whatever its own setting.
   manifests in every inline-ML `LocalCatalogMode` (with `.max.bytes` for the body limit), so
   `TestLocalCatalog`, `TestLocalCatalogTransaction`, and the differential and rebase properties
   run with them; a fuzz round sets it with `MANIFEST_CONTENT=true`.
+- **Engines.** The same property has the engines' integration tests' inline-list catalog hold
+  its manifests' content (`Flinks.MANIFEST_CONTENT`, `Lakes.MANIFEST_CONTENT`), and every table a
+  scenario checks for its storage must then reach a manifest with no file (without it, none
+  may): Spark's tasks read the content shipped with the table, Flink's metadata-table splits
+  read it through the catalog (MD1), on the MiniCluster and, with
+  `-Dflink.it.cluster=processes`, in TaskManagers of their own. A check that each file a table
+  reaches is in the store reads its held manifests through the table's FileIO instead, and the
+  Flink tests' count of the catalogs a job leaves open passes over the one a JVM keeps to read
+  through. The Spark smoke test on real cloud takes `MANIFEST_CONTENT=1`.
 - **The fuzzers draw it per writer.** The fault fuzzer has each writer with inline lists inline
   manifests or not, at the default body limit or one drawn from 32 to 256 B, around its
   manifests' sizes, which sends some to their files; its small update limits and Append Blob

@@ -39,6 +39,7 @@ import java.util.function.Function;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Partitioning;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
@@ -101,6 +102,11 @@ final class Lakes {
       return this != REFERENCE;
     }
 
+    /** Whether this catalog holds its manifests' content ({@link #MANIFEST_CONTENT}). */
+    boolean holdsManifests() {
+      return inlineLists && MANIFEST_CONTENT;
+    }
+
     String warehouse() {
       if (!isFileIOCatalog()) {
         return "file:" + DIR + "/" + store;
@@ -132,6 +138,9 @@ final class Lakes {
       }
       properties.put("fileio.catalog.inline", String.valueOf(inline));
       properties.put("fileio.catalog.inline.manifests", String.valueOf(inlineLists));
+      if (holdsManifests()) {
+        properties.put("fileio.catalog.inline.manifest.content", "true");
+      }
       // compactions, and old snapshots sealed into pages that loads read back
       properties.put("fileio.catalog.max.append.count", "3");
       properties.put("fileio.catalog.snapshot.block", "4");
@@ -155,6 +164,15 @@ final class Lakes {
 
   /** Where the session keeps its files, and the reference its database and tables. */
   static final String DIR = directory(System.getProperty("spark.it.dir", "target/spark-it"));
+
+  /**
+   * Whether the inline-list catalog also holds its manifests' content ({@code
+   * -Dfileio.catalog.test.manifest.content=true}, as the catalog's suites take it;
+   * docs/INLINE_MANIFESTS.md), so that Spark's tasks read manifests no store holds, from the table
+   * shipped to them (MD1). Off, the catalog writes each manifest to its file.
+   */
+  static final boolean MANIFEST_CONTENT =
+      Boolean.getBoolean("fileio.catalog.test.manifest.content");
 
   private static SparkSession spark = null;
   private static HadoopFileIO localFiles = null;
@@ -470,6 +488,21 @@ final class Lakes {
       assertThat(table.currentSnapshot().manifestListLocation() == null)
           .as("%s's list inline", name)
           .isEqualTo(kind.inlineLists);
+      assertManifestsHeld(kind, table, name);
+    }
+  }
+
+  /**
+   * That the current snapshot of {@code table} reaches a manifest with no file if, and only if,
+   * {@code kind}'s catalog holds manifests' content: one it holds may still have a file (an export,
+   * MD4), but not every one.
+   */
+  static void assertManifestsHeld(Kind kind, Table table, String name) {
+    List<ManifestFile> manifests = table.currentSnapshot().allManifests(table.io());
+    if (kind.isFileIOCatalog() && !manifests.isEmpty()) {
+      assertThat(manifests.stream().anyMatch(manifest -> !exists(kind, manifest.path())))
+          .as("%s: a manifest the catalog holds, with no file", name)
+          .isEqualTo(kind.holdsManifests());
     }
   }
 
@@ -523,6 +556,16 @@ final class Lakes {
       files.add(info.location());
     }
     return files;
+  }
+
+  /**
+   * Whether {@code table}'s file at {@code location} reads: an object of {@code kind}'s store, or
+   * a manifest whose content {@code kind}'s catalog holds, which the table's FileIO serves.
+   */
+  static boolean readable(Kind kind, Table table, String location) {
+    return kind.holdsManifests()
+        ? table.io().newInputFile(location).exists()
+        : exists(kind, location);
   }
 
   /** Whether {@code location} is an object of {@code kind}'s store. */

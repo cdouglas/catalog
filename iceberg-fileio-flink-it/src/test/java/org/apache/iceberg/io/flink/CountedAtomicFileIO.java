@@ -54,6 +54,13 @@ public class CountedAtomicFileIO extends NamedInMemoryAtomicFileIO {
   private static final String SERIALIZER_CACHE =
       "org.apache.iceberg.flink.sink.dynamic.TableSerializerCache";
 
+  /**
+   * A metadata-table split rebuilds its table's FileIO by name, which reads the manifests whose
+   * content the catalog holds through the catalog: each JVM opens it once and keeps it
+   * (docs/INLINE_MANIFESTS.md MD1), so no task's close closes it.
+   */
+  private static final String CATALOG_REACH = "org.apache.iceberg.io.CatalogReach";
+
   private static final Map<CountedAtomicFileIO, Throwable> OPEN =
       Collections.synchronizedMap(new IdentityHashMap<>());
   private static final Map<String, AtomicInteger> LOADED = new ConcurrentHashMap<>();
@@ -83,10 +90,10 @@ public class CountedAtomicFileIO extends NamedInMemoryAtomicFileIO {
   }
 
   /**
-   * Fails unless every catalog the job loaded is closed, but the dynamic sink's serializer cache's,
-   * once the job has ended; a job is over before its tasks are gone, so it waits up to ten seconds.
-   * Checks nothing of the reference's job, nor on a cluster of processes, whose catalogs {@link
-   * Kind#jobLoader} doesn't count.
+   * Fails unless every catalog the job loaded is closed, but the dynamic sink's serializer cache's
+   * and those a JVM keeps to read held manifests through, once the job has ended; a job is over
+   * before its tasks are gone, so it waits up to ten seconds. Checks nothing of the reference's
+   * job, nor on a cluster of processes, whose catalogs {@link Kind#jobLoader} doesn't count.
    */
   static void assertJobClosedItsCatalogs(Kind kind, String job) throws InterruptedException {
     if (!kind.isFileIOCatalog() || Flinks.PROCESSES) {
@@ -122,7 +129,7 @@ public class CountedAtomicFileIO extends NamedInMemoryAtomicFileIO {
               .collect(Collectors.toList());
     }
     return stacks.stream()
-        .filter(stack -> !loadedBy(stack, SERIALIZER_CACHE))
+        .filter(stack -> !loadedBy(stack, SERIALIZER_CACHE) && !loadedBy(stack, CATALOG_REACH))
         .map(
             stack ->
                 Arrays.stream(stack.getStackTrace())

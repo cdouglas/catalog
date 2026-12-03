@@ -22,6 +22,7 @@ import static org.apache.iceberg.io.spark.Lakes.assertAlike;
 import static org.apache.iceberg.io.spark.Lakes.assertStorage;
 import static org.apache.iceberg.io.spark.Lakes.describe;
 import static org.apache.iceberg.io.spark.Lakes.exists;
+import static org.apache.iceberg.io.spark.Lakes.readable;
 import static org.apache.iceberg.io.spark.Lakes.rows;
 import static org.apache.iceberg.io.spark.Lakes.sorted;
 import static org.apache.iceberg.io.spark.Lakes.spark;
@@ -139,7 +140,7 @@ class ProceduresIT {
             assertThat(exists(kind, row.getString(0))).as(row.getString(0)).isTrue();
           }
           for (Row row : sql("SELECT path FROM %s.all_manifests", t).collectAsList()) {
-            assertThat(exists(kind, row.getString(0))).as(row.getString(0)).isTrue();
+            assertThat(readable(kind, table, row.getString(0))).as(row.getString(0)).isTrue();
           }
           if (kind.isFileIOCatalog()) {
             assertStorage(kind, t);

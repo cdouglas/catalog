@@ -191,7 +191,9 @@ through the catalog, which each worker JVM opens once (MD1, `CatalogReach`). Tes
 `TestMetadataTasksAsJson` (each task of each metadata table, in every mode, shipped through
 `ScanTaskParser` reads its rows; and with manifests' content held, pooled and in sealed pages,
 some exported to files, after the table has moved on and been renamed), and stage 4's
-`WritesIT`, which reads the metadata tables through Flink SQL.
+`WritesIT`, which reads the metadata tables through Flink SQL, with
+`-Dfileio.catalog.test.manifest.content=true` from an inline-list catalog that holds its
+manifests' content (also on a cluster of processes, stage 5).
 
 **E9. Flink's orphan-file job logged a warning for each inline manifest list** (fixed in the fork:
 ICEBERG_ISSUES.md C37). Flink's `DeleteOrphanFiles` lists the files a table reaches

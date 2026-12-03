@@ -29,9 +29,11 @@
 # Needs a Spark 4.2 distribution (SPARK_HOME), the fork's runtime and bundles in a local Maven
 # repository (FORK_REPO: default the newest fork publish, ~/.m2/fork/LATEST, else ~/.m2), and, for
 # GCS, Google's Hadoop connector (GCS_CONNECTOR). SCENARIOS (smoke.py's, comma-separated) and
-# PHASES (of: scenarios apps sources; default all) narrow a run; KEEP=1 skips the cleanup. Builds the catalog's runtime jar from this
-# checkout first (SKIP_BUILD=1 to use the one in target/). Credentials are read from ~/work/.cloud
-# into each run's environment and never printed; smoke.py takes the ADLS SAS from the environment.
+# PHASES (of: scenarios apps sources; default all) narrow a run; KEEP=1 skips the cleanup;
+# MANIFEST_CONTENT=1 has the inline-list catalog hold its manifests' content. Builds the catalog's
+# runtime jar from this checkout first (SKIP_BUILD=1 to use the one in target/). Credentials are
+# read from ~/work/.cloud into each run's environment and never printed; smoke.py takes the ADLS
+# SAS from the environment.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -69,8 +71,9 @@ submit() {
     --conf "spark.driver.extraJavaOptions=-Dlog4j2.configurationFile=$HERE/log4j2.properties" \
     --conf "spark.executor.extraJavaOptions=-Dlog4j2.configurationFile=$HERE/log4j2.properties" \
     --jars "$JARS" --driver-class-path "$SQLITE" "${CONFS[@]}" \
-    "$HERE/smoke.py" --out "$O" --base "$BASE" --io-impl "$IO" "${PROPS[@]}" "$@"
+    "$HERE/smoke.py" --out "$O" --base "$BASE" --io-impl "$IO" "${PROPS[@]}" "${CONTENT[@]}" "$@"
 }
+CONTENT=(); [ "${MANIFEST_CONTENT:-0}" = 1 ] && CONTENT=(--manifest-content)
 
 run_store() {
   local store=$1
