@@ -354,6 +354,58 @@ class TestRebaseProperties {
   }
 
   /**
+   * Round p42-r0p's rebase.8, shrunk (seed 8411631105837026194): the window's last step, a
+   * column update Iceberg refuses as it stages, writes nothing, so the inner racer, which runs at
+   * that step's first write, never runs; R, a transaction that comes to an expiry, merges onto the
+   * window's append. The expiry's reference ran the inner racer whatever the step did, and so held
+   * two commits the subject never saw.
+   */
+  @Example
+  void anExpiryAfterALastStepThatWroteNothingSeesNoInnerRacer() {
+    aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit("concern-vector", 2, true,
+        LocalCatalogMode.APPEND_ML,
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.UPDATE_COLUMN, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.INSERT_ROW_DELTA, 4, 5, 10),
+            cmd(TableScript.Kind.REWRITE_FILES, 9, 2, 4)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 0, 10, 0),
+            cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 2, 10, 7),
+            cmd(TableScript.Kind.POSITION_DELETE, 10, 5, 3)),
+        true, 0);
+  }
+
+  /**
+   * Round p42-r0p's rebase.4, shrunk (seed -8302039730715590902): the window's last step creates
+   * a branch, and the inner racer's commits land just before its write, so the branch create, which
+   * Iceberg commits once, fails on the changed table; R, a transaction that comes to an expiry,
+   * then merges. The expiry's reference ran the inner racer before the step, which then created
+   * the branch on the snapshot R chose, and so failed R.
+   */
+  @Example
+  void anExpiryAfterALastStepTheInnerRacerFailedSeesNoBranch() {
+    aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit("concern-vector", 2, true,
+        LocalCatalogMode.APPEND_ML,
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.CREATE_BRANCH, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.INSERT_ROW_DELTA, 2, 5, 1),
+            cmd(TableScript.Kind.FAST_APPEND, 7, 6, 4)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 0, 10, 0),
+            cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 5, 8, 4),
+            cmd(TableScript.Kind.REWRITE_FILES, 6, 1, 10)),
+        false, 0);
+  }
+
+  private static TableScript.Cmd cmd(TableScript.Kind kind, int a, int b, int c) {
+    return new TableScript.Cmd(kind, a, b, c);
+  }
+
+  /**
    * The oracle of serializable reads (docs/CATALOG_TRANSACTIONS.md, "No false negatives"): R, a
    * serializable catalog transaction, scans a ref of table T (main, another branch or a tag) under
    * a row filter on {@code cat}, then appends to table U, appends to T, or writes nothing. A window
@@ -2031,16 +2083,27 @@ class TestRebaseProperties {
       TableScript.Runner innerRacer = inner.isEmpty() ? null
           : new TableScript.Runner(mode.catalog(io, WAREHOUSE, "c", PROPERTIES), "wi",
               new StringBuilder()).severalFiles(merging);
-      TableMetadata afterInner = null;
-      for (int i = 0; i < steps.size(); i++) {
-        if (i == steps.size() - 1 && !inner.isEmpty()) { // the inner racer's commit landed first
+      // and run where the subject runs it: just before the window's last step first writes the
+      // catalog, so a last step that writes nothing (it failed as it staged) runs without it, and
+      // one that writes lands on the table it changed, where an update Iceberg commits once fails
+      // (round p42-r0p, rebase.4 and rebase.8)
+      boolean[] innerArmed = {false};
+      TableMetadata[] afterInner = {null};
+      io.injectFaults((location, strategy) -> {
+        if (innerArmed[0] && location.equals(CATALOG)) {
+          innerArmed[0] = false;
           for (List<TableScript.Cmd> step : TableScript.steps(inner)) {
             innerRacer.run(step);
             lookAtClock();
           }
-          afterInner = current(io);
+          afterInner[0] = current(io);
         }
+        return Fault.NONE;
+      });
+      for (int i = 0; i < steps.size(); i++) {
+        innerArmed[0] = innerRacer != null && i == steps.size() - 1;
         racers.get(i).run(steps.get(i));
+        innerArmed[0] = false;
         lookAtClock();
       }
       TableMetadata beforeR = current(io);
@@ -2071,7 +2134,7 @@ class TestRebaseProperties {
       } catch (RuntimeException e) {
         failure = e;
       }
-      TableMetadata compared = afterInner != null ? afterInner : beforeR;
+      TableMetadata compared = afterInner[0] != null ? afterInner[0] : beforeR;
       return new Run(io, failure, true, true, 0, Map.of(),
           TableViews.logical(reader(io).loadTable(TableScript.ID), ids(compared),
               compared.nextRowId()), false);
