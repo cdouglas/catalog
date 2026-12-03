@@ -160,8 +160,10 @@ differential's paged property compares the two logs only while neither table is 
 one in its log. Tests:
 `TestPurgeFromMetadataLocation` (the file a drop writes names exactly the files of the versions
 before the table went inline; a purge as Spark runs it, of an inline table and of one written out
-by a writer that does not inline, reads every entry of the log it walks) and
-`InlineCompatAssertions.runRegisterTableAfterDrop`.
+by a writer that does not inline, reads every entry of the log it walks),
+`InlineCompatAssertions.runRegisterTableAfterDrop`, and in Spark `TableLifecycleIT`'s
+`register_table` from the file a drop of an inline table leaves (the table it registers, inline
+again, has its own version alone in its log).
 
 **E8. Flink could not read a metadata table that reads manifests** (fixed). Flink's
 `IcebergSource` ships every split as JSON (`IcebergSourceSplitSerializer`, through Iceberg's

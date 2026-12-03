@@ -214,9 +214,26 @@ class TableLifecycleIT {
               "CALL %s.system.register_table(table => 'registry.events', metadata_file => '%s')",
               kind.catalog, metadata);
           List<String> after = describe(t);
-          assertThat(after).as("the registered table").containsExactlyElementsOf(before);
-          return after;
+          if (kind.inline) {
+            // the file a drop writes for an inline table names no inline version in its log
+            // (docs/ENGINE_INTEGRATION.md E7), and this table was inline from its create: the
+            // registered table, inline again, has its own version alone in its log
+            assertThat(rows(sql("SELECT file FROM %s.metadata_log_entries", t)))
+                .as("the registered table's metadata log")
+                .containsExactly("[" + Lakes.metadataLocation(table(t)) + "]");
+            assertThat(withoutMetadataLog(after))
+                .as("the registered table")
+                .containsExactlyElementsOf(withoutMetadataLog(before));
+          } else {
+            assertThat(after).as("the registered table").containsExactlyElementsOf(before);
+          }
+          return before;
         });
+  }
+
+  /** {@code lines} of {@link Lakes#describe} but the metadata log's length. */
+  private static List<String> withoutMetadataLog(List<String> lines) {
+    return lines.stream().filter(line -> !line.startsWith("metadata log ")).toList();
   }
 
   /** The newest metadata file in the metadata directory of the table at {@code location}. */
