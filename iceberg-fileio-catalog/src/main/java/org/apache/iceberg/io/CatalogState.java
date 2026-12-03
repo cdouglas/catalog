@@ -770,9 +770,19 @@ public class CatalogState {
       return this;
     }
 
-    /** The capacity the buckets of the tables' map take (tests; {@link SharedMap#expect}). */
+    /** How many buckets the tables' map has (tests; {@link SharedMap#expect}). */
+    int tableBucketCount() {
+      return tableById.bucketCount();
+    }
+
+    /** The capacity the buckets of the tables' map take (tests). */
     int tableBucketCapacity() {
       return tableById.bucketCapacity();
+    }
+
+    /** How many buckets the inline tables' maps have (tests). */
+    int inlineTableBucketCount() {
+      return tblInlineMetadata.bucketCount();
     }
 
     /** The capacity the buckets of the inline tables' maps take (tests). */

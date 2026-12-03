@@ -111,10 +111,11 @@ import org.openjdk.jmh.infra.Blackhole;
  * rejects (a captured log's conflicts) is in every stage as it is in replay: decoded, its witness
  * extracted and judged, and not applied. Judging a record
  * without applying the ones before it needs the state each lands on: setup folds the window one
- * record at a time and keeps every state, which share what a record leaves unchanged but copy the
- * bucket of each catalog-wide map it changes (a few per record, each about tables / 256 entries:
- * {@link SharedMap}), so the window's states hold a few times {@code stageRecords} x tables / 256
- * map entries; {@code stageRecords}
+ * record at a time and keeps every state, which share what a record leaves unchanged but copy, in
+ * each catalog-wide map it changes (a few per record), the array of buckets and a bucket of at most
+ * about 32 entries ({@link SharedMap}), so the window's states hold a few times {@code
+ * stageRecords} x (32 entries and an array of at most 256 or tables / 16 buckets); {@code
+ * stageRecords}
  * 0 takes 1,000,000 / tables records (the tables the log ends with), or the whole log if shorter
  * (but its first record). Setup prints the window's records applied and rejected, and the heap
  * in use once it is built. {@link #stageReplay} replays onto a

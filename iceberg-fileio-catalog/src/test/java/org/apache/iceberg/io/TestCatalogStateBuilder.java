@@ -129,10 +129,10 @@ class TestCatalogStateBuilder {
   }
 
   /**
-   * A checkpoint's decode sizes the builder's table maps for the table rows the checkpoint holds:
-   * a catalog whose tables were mostly dropped (ids given out far past its rows) and whose few
-   * inline tables are large sizes them for its rows, not for its ids or its bytes; a large one,
-   * for all of its rows.
+   * A checkpoint's decode sizes the builder's table maps, their buckets and each bucket's
+   * capacity, for the table rows the checkpoint holds: a catalog whose tables were mostly dropped
+   * (ids given out far past its rows) and whose few inline tables are large sizes them for its
+   * rows, not for its ids or its bytes; a large one, for all of its rows.
    */
   @Test
   void aCheckpointsDecodeExpectsTheTableRowsItHolds() {
@@ -142,7 +142,10 @@ class TestCatalogStateBuilder {
     churned.setNextTableId(1_000_000);
     CatalogState.Builder decoded = CatalogState.builder();
     ProtoCodec.decodeCheckpointState(bytes(churned.build()), decoded);
+    assertThat(decoded.tableBucketCount()).as("5 tables").isEqualTo(SharedMap.bucketsFor(5));
     assertThat(decoded.tableBucketCapacity()).as("5 tables").isZero();
+    assertThat(decoded.inlineTableBucketCount()).as("2 inline tables")
+        .isEqualTo(SharedMap.bucketsFor(2));
     assertThat(decoded.inlineTableBucketCapacity()).as("2 inline tables").isZero();
 
     CatalogState.Builder large = CatalogState.builder().addNamespace(1, 0, "a", 1);
@@ -153,8 +156,11 @@ class TestCatalogStateBuilder {
     byte[] largeBytes = bytes(large.build());
     CatalogState.Builder decodedLarge = CatalogState.builder();
     ProtoCodec.decodeCheckpointState(largeBytes, decodedLarge);
+    int buckets = SharedMap.bucketsFor(tables);
+    assertThat(decodedLarge.tableBucketCount()).isEqualTo(buckets);
     assertThat(decodedLarge.tableBucketCapacity())
-        .isEqualTo((int) Math.ceil(tables / (double) SharedMap.BUCKETS / 0.75));
+        .isEqualTo(tables > buckets * SharedMap.BUCKET_ENTRIES
+            ? (int) Math.ceil(tables / (double) buckets / 0.75) : 0);
     assertThat(decodedLarge.inlineTableBucketCapacity()).as("no inline tables").isZero();
 
     // a checkpoint cut short counts the rows it holds whole, and leaves its failure to the decode

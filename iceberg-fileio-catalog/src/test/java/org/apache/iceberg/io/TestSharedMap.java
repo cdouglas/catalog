@@ -49,7 +49,10 @@ class TestSharedMap {
     Random random = new Random(seed);
     // Keys from a small range or a large one: buckets of one entry, or of many
     int keys = random.nextBoolean() ? 50 : 20_000;
-    SharedMap<Integer, String> map = new SharedMap<>();
+    // The catalog's buckets (256, 32 entries each at most), or few that grow often
+    int[][] settings = {{SharedMap.BUCKETS, SharedMap.BUCKET_TARGET}, {256, 32}, {2, 1}, {4, 2}};
+    int[] setting = settings[random.nextInt(settings.length)];
+    SharedMap<Integer, String> map = new SharedMap<>(setting[0], setting[1]);
     Map<Integer, String> model = new HashMap<>();
     List<Kept> kept = new ArrayList<>();
     for (int step = 0; step < 400; step++) {
@@ -80,7 +83,7 @@ class TestSharedMap {
         // continue a map built earlier, as a builder continues a state
         Kept from = kept.isEmpty() ? new Kept(map.built(), new HashMap<>(model))
             : kept.get(random.nextInt(kept.size()));
-        map = new SharedMap<>();
+        map = new SharedMap<>(setting[0], setting[1]);
         map.share(from.built());
         model = new HashMap<>(from.expected());
       }
@@ -111,11 +114,15 @@ class TestSharedMap {
 
     SharedMap<Integer, String> fold = new SharedMap<>();
     fold.share(state);
-    assertThat(fold.bucketsSharedWith(state)).isEqualTo(SharedMap.BUCKETS);
+    int buckets = fold.bucketCount();
+    assertThat(buckets).isEqualTo(SharedMap.bucketsFor(100_000));
+    // the buckets that hold an entry, all of them the state's
+    int filled = map.bucketsSharedWith(state);
+    assertThat(fold.bucketsSharedWith(state)).isEqualTo(filled);
     fold.put(17, "changed");
     fold.remove(99_999);
-    int changed = SharedMap.bucket(17) == SharedMap.bucket(99_999) ? 1 : 2;
-    assertThat(fold.bucketsSharedWith(state)).isEqualTo(SharedMap.BUCKETS - changed);
+    int changed = SharedMap.bucket(17, buckets) == SharedMap.bucket(99_999, buckets) ? 1 : 2;
+    assertThat(fold.bucketsSharedWith(state)).isEqualTo(filled - changed);
     assertThat(state.get(17)).isEqualTo("t17");
     assertThat(state).containsKey(99_999).hasSize(100_000);
     Map<Integer, String> next = fold.built();
@@ -147,43 +154,87 @@ class TestSharedMap {
   }
 
   /**
-   * An empty map told to expect more entries than buckets of HashMap's default size hold makes its
-   * buckets at their share of them (so that a checkpoint's decode never grows one), until it is
-   * built: a builder that continues it makes them at the default size again.
+   * An empty map told to expect its entries makes as many buckets as hold them at its target, and
+   * past what buckets of HashMap's default size hold makes each bucket at its share of them (so
+   * that a checkpoint's decode grows nothing), until it is built: a builder that continues it
+   * makes them at the default size again. With the catalog's settings, 256 buckets of at most 32.
    */
   @Test
   void anExpectationSizesTheBucketsAnEmptyMapMakesUntilItIsBuilt() {
-    SharedMap<Integer, String> map = new SharedMap<>();
-    map.expect(SharedMap.BUCKETS * SharedMap.BUCKET_ENTRIES);
+    SharedMap<Integer, String> map = new SharedMap<>(256, 32);
+    map.expect(256 * SharedMap.BUCKET_ENTRIES);
+    assertThat(map.bucketCount()).isEqualTo(256);
     assertThat(map.bucketCapacity()).as("what buckets of the default size hold").isZero();
     map.expect(100_000);
-    int capacity = (int) Math.ceil(100_000 / (double) SharedMap.BUCKETS / 0.75);
-    assertThat(map.bucketCapacity()).isEqualTo(capacity);
+    // 100,000 / 32 rounded up to a power of two, each bucket at 100,000 / 4,096 / 0.75
+    assertThat(map.bucketCount()).isEqualTo(4_096);
+    assertThat(map.bucketCapacity()).isEqualTo(33);
     for (int id = 0; id < 100_000; id++) {
       map.put(id, "t" + id);
     }
-    assertThat(map.bucketCapacity()).as("while it fills").isEqualTo(capacity);
+    assertThat(map.bucketCount()).as("filled without growing").isEqualTo(4_096);
+    assertThat(map.bucketCapacity()).as("while it fills").isEqualTo(33);
     Map<Integer, String> state = map.built();
     assertThat(map.bucketCapacity()).as("once built").isZero();
     assertThat(state).hasSize(100_000).containsEntry(99_999, "t99999");
 
-    SharedMap<Integer, String> filled = new SharedMap<>();
+    SharedMap<Integer, String> filled = new SharedMap<>(256, 32);
     filled.put(1, "a");
     filled.expect(100_000);
-    assertThat(filled.bucketCapacity()).as("a map that is not empty").isZero();
-    SharedMap<Integer, String> cleared = new SharedMap<>();
+    assertThat(filled.bucketCount()).as("a map that is not empty").isEqualTo(256);
+    assertThat(filled.bucketCapacity()).isZero();
+    SharedMap<Integer, String> cleared = new SharedMap<>(256, 32);
     cleared.expect(100_000);
     cleared.clear();
-    assertThat(cleared.bucketCapacity()).as("cleared").isZero();
+    assertThat(cleared.bucketCount()).as("cleared").isEqualTo(256);
+    assertThat(cleared.bucketCapacity()).isZero();
+  }
+
+  /**
+   * A map that grows past {@link SharedMap#BUCKET_TARGET} entries a bucket on average doubles its
+   * buckets, so that a change copies a bucket of about that many entries however large it grows:
+   * what it built before stays as built, and a builder continuing it shares all but what it
+   * changes.
+   */
+  @Test
+  void aMapThatGrowsDoublesItsBucketsAndKeepsWhatItBuilt() {
+    SharedMap<Integer, String> map = new SharedMap<>();
+    Map<Integer, String> model = new HashMap<>();
+    int entries = SharedMap.BUCKETS * SharedMap.BUCKET_TARGET * 4 + 1;
+    int half = entries / 2;
+    Map<Integer, String> early = null;
+    Map<Integer, String> earlyModel = null;
+    for (int id = 0; id < entries; id++) {
+      map.put(id, "t" + id);
+      model.put(id, "t" + id);
+      if (id == half) {
+        early = map.built();
+        earlyModel = new HashMap<>(model);
+      }
+    }
+    assertThat(map.bucketCount()).isEqualTo(SharedMap.bucketsFor(entries))
+        .isEqualTo(SharedMap.BUCKETS * 8);
+    assertThat(map).isEqualTo(model);
+    assertThat(early).isEqualTo(earlyModel);
+    Map<Integer, String> state = map.built();
+    assertThat(state).isEqualTo(model);
+
+    SharedMap<Integer, String> fold = new SharedMap<>();
+    fold.share(state);
+    int buckets = map.bucketsSharedWith(state);
+    fold.put(17, "changed");
+    assertThat(fold.bucketsSharedWith(state)).isEqualTo(buckets - 1);
+    assertThat(state.get(17)).isEqualTo("t17");
+    assertThat(fold.get(17)).isEqualTo("changed");
   }
 
   @Test
   void consecutiveIdsSpreadOverTheBuckets() {
-    int[] counts = new int[SharedMap.BUCKETS];
+    int[] counts = new int[256];
     for (int id = 0; id < 100_000; id++) {
-      counts[SharedMap.bucket(id)]++;
+      counts[SharedMap.bucket(id, 256)]++;
     }
-    int mean = 100_000 / SharedMap.BUCKETS;
+    int mean = 100_000 / 256;
     for (int count : counts) {
       assertThat(count).isBetween(mean - mean / 10, mean + mean / 10);
     }

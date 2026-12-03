@@ -35,51 +35,112 @@ import java.util.function.BiConsumer;
  * A {@link CatalogState.Builder}'s map: the map of the state the builder continues, shared until
  * the builder changes it, and then copied only where it changes.
  *
- * <p>The map keeps its entries in {@value #BUCKETS} buckets by their keys' hashes, each a {@link
- * HashMap}. A state holds the map {@link #built}: its buckets, which nothing changes after. A
- * builder that continues the state {@link #share}s them; its first change copies the array of
- * buckets, and its first change to a bucket copies that bucket. So a record that changes k of a
- * catalog's T tables copies the array and about k T / {@value #BUCKETS} entries of each map it
- * changes, not T: a fold onto a replica of a large catalog costs about what its records change.
+ * <p>The map keeps its entries in buckets by their keys' hashes, each a {@link HashMap}: at least
+ * 256 buckets, a power of two, and twice as many whenever its entries pass 32 a bucket on average.
+ * A state holds the map {@link #built}: its buckets, which nothing changes after. A builder that
+ * continues the state {@link #share}s them; its first change copies the array of buckets, and its
+ * first change to a bucket copies that bucket. So a record that changes k of a catalog's tables
+ * copies, in each map it changes, the array (a reference a bucket) and k buckets of at most about
+ * 32 entries each, however many tables the catalog has: a fold onto a replica of a large catalog
+ * costs about what its records change. At 100,000 pointer tables (4,096 buckets) a pointer
+ * update's apply takes about 2.6 us in a fold of 1,000 records (RecordCostProfile; 28.9 us in 256
+ * buckets of about 390 entries), and a fold of one record about 2.2 us (ReplayBench; 5.1 us).
  * Consecutive ids land in different buckets, so a checkpoint's decode fills them out of order; it
- * sizes the buckets of its table maps for the table rows the checkpoint holds ({@link #expect}),
- * so none grows as it fills (ReplayBench's reread at 100,000 pointer tables: about 51 ms, 79
- * before these maps). A persistent map ({@link PersistentMap}, a path copy per change) folds
- * about as fast at 100,000 tables and decodes slower (FoldProfile).
+ * sizes the table maps for the table rows the checkpoint holds ({@link #expect}), their buckets and
+ * each bucket's capacity, so that nothing grows as they fill (ReplayBench's reread at 100,000
+ * pointer tables: about 43 ms, 79 before these maps). A persistent map ({@link PersistentMap}, a
+ * path copy per change) folded about as fast as 256 buckets did at 100,000 tables, and decoded
+ * slower (FoldProfile).
  *
  * <p>A map built is read only, and so are a map's views; a change goes through the map. A view of
  * a builder's map is of the map as it is when the view is made: read it before changing the map.
- * Iteration is in no order a caller may rely on (as {@link HashMap}'s): encoders sort.
+ * Iteration is in no order a caller may rely on (as {@link HashMap}'s): encoders sort, so no byte
+ * a writer writes depends on how many buckets a map has.
  */
 final class SharedMap<K, V> extends AbstractMap<K, V> {
-  /** How many buckets a map has: a power of two. */
-  static final int BUCKETS = 256;
+  /**
+   * How many buckets a map has at least, a power of two: 256, or what the test property {@code
+   * fileio.catalog.test.map.buckets} sets, read once for the JVM (the catalog's suites set 4, so
+   * that their maps, of a few dozen entries, grow).
+   */
+  static final int BUCKETS =
+      powerOfTwo(Integer.getInteger("fileio.catalog.test.map.buckets", 256));
+
+  /**
+   * The most entries a map holds a bucket on average before it doubles its buckets: 32, or what
+   * {@code fileio.catalog.test.map.bucket.target} sets (the suites set 2). Fewer entries a bucket
+   * copy less of a bucket per change, and clone a larger array per fold: at 100,000 pointer
+   * tables, 16, 32 and 64 made a pointer update's apply in a fold of 1,000 records 1.7, 2.6 and
+   * 4.5 us, and a fold of one record 3.3, 2.2 and 1.9 us.
+   */
+  static final int BUCKET_TARGET =
+      Math.max(1, Integer.getInteger("fileio.catalog.test.map.bucket.target", 32));
 
   /** The entries a {@link HashMap} of its default capacity (16, load 0.75) holds before it grows. */
   static final int BUCKET_ENTRIES = 12;
 
-  private static final int SHIFT = Integer.SIZE - Integer.numberOfTrailingZeros(BUCKETS);
   private static final HashMap<?, ?>[] NO_BUCKETS = new HashMap<?, ?>[BUCKETS];
 
+  private final int minBuckets;
+  private final int target;
   // Shared with what built them until this map changes: the empty map's until its first change
-  private HashMap<K, V>[] buckets = noBuckets();
+  private HashMap<K, V>[] buckets;
   private int size = 0;
   // Whether this builder made the array of buckets, and which buckets it made: what it may change
   // in place. Neither once built, nor anything it shares.
   private boolean ownsArray = false;
-  private final long[] ownsBucket = new long[BUCKETS / Long.SIZE];
+  private long[] ownsBucket;
   // The map as a state holds it, while the map is unchanged since
   private Built<K, V> built = null;
   // The capacity a bucket this map makes takes (0: HashMap's default), while it fills (expect)
   private int bucketCapacity = 0;
 
+  SharedMap() {
+    this(BUCKETS, BUCKET_TARGET);
+  }
+
   /**
-   * The bucket of {@code key}: the top bits of its hash times the golden ratio (Fibonacci
-   * hashing), so keys a {@link HashMap} spreads by their low bits, such as consecutive ids, spread
-   * over the buckets and still differ in their low bits within one.
+   * A map of at least {@code minBuckets} buckets (a power of two) that doubles them past {@code
+   * target} entries a bucket on average (tests: the catalog's maps take {@link #BUCKETS} and
+   * {@link #BUCKET_TARGET}).
    */
-  static int bucket(Object key) {
-    return (Objects.hashCode(key) * 0x9E3779B9) >>> SHIFT;
+  SharedMap(int minBuckets, int target) {
+    this.minBuckets = powerOfTwo(minBuckets);
+    this.target = Math.max(1, target);
+    this.buckets = emptyBuckets(this.minBuckets);
+    this.ownsBucket = new long[words(this.minBuckets)];
+  }
+
+  /**
+   * The bucket of {@code key} among {@code buckets}, a power of two: the top bits of its hash
+   * times the golden ratio (Fibonacci hashing), so keys a {@link HashMap} spreads by their low
+   * bits, such as consecutive ids, spread over the buckets and still differ in their low bits
+   * within one.
+   */
+  static int bucket(Object key, int buckets) {
+    return (Objects.hashCode(key) * 0x9E3779B9) >>> (Integer.numberOfLeadingZeros(buckets) + 1);
+  }
+
+  /** How many buckets a map of the catalog's holds {@code entries} entries in (tests). */
+  static int bucketsFor(long entries) {
+    return bucketsFor(entries, BUCKETS, BUCKET_TARGET);
+  }
+
+  /**
+   * How many buckets a map of at least {@code minBuckets} buckets holds {@code entries} entries
+   * in: the fewest, a power of two, that hold at most {@code target} entries each on average.
+   */
+  static int bucketsFor(long entries, int minBuckets, int target) {
+    if (entries <= (long) minBuckets * target) {
+      return minBuckets;
+    }
+    long wanted = (entries + target - 1) / target;
+    return (int) Math.min(1 << 30, Long.highestOneBit(wanted - 1) << 1);
+  }
+
+  /** How many buckets this map has (tests). */
+  int bucketCount() {
+    return buckets.length;
   }
 
   /** Shares {@code shared}, a map a state holds ({@link #built}), which nothing changes. */
@@ -91,9 +152,23 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
     this.buckets = map.buckets;
     this.size = map.size;
     this.ownsArray = false;
-    Arrays.fill(ownsBucket, 0L);
+    resetOwnership(false);
     this.built = map;
     this.bucketCapacity = 0;
+  }
+
+  /** Marks no bucket of the current array owned, or every one. */
+  private void resetOwnership(boolean owned) {
+    int words = words(buckets.length);
+    if (ownsBucket.length != words) {
+      ownsBucket = new long[words];
+    }
+    Arrays.fill(ownsBucket, owned ? -1L : 0L);
+  }
+
+  /** How many longs hold a bit for each of {@code buckets} buckets. */
+  private static int words(int buckets) {
+    return Math.max(1, buckets / Long.SIZE);
   }
 
   /**
@@ -105,9 +180,19 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
    * ignores it.
    */
   void expect(int entries) {
-    if (size == 0 && entries > BUCKETS * BUCKET_ENTRIES) {
+    if (size != 0) {
+      return;
+    }
+    int count = bucketsFor(entries, minBuckets, target);
+    if (count != buckets.length) {
+      buckets = newBuckets(count);
+      ownsArray = true;
+      resetOwnership(false);
+      built = null;
+    }
+    if (entries > (long) count * BUCKET_ENTRIES) {
       // HashMap's own sizing for an expected count, as HashMap.newHashMap (Java 19) does
-      bucketCapacity = (int) Math.ceil(entries / (double) BUCKETS / 0.75);
+      bucketCapacity = (int) Math.ceil(entries / (double) count / 0.75);
     }
   }
 
@@ -124,7 +209,7 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
     if (built == null) {
       built = new Built<>(buckets, size);
       ownsArray = false;
-      Arrays.fill(ownsBucket, 0L);
+      resetOwnership(false);
     }
     bucketCapacity = 0;
     return built;
@@ -133,8 +218,11 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
   /** How many of this map's buckets are {@code other}'s, the same object (tests). */
   int bucketsSharedWith(Map<K, V> other) {
     HashMap<K, V>[] theirs = ((Built<K, V>) other).buckets;
+    if (theirs.length != buckets.length) {
+      return 0;
+    }
     int shared = 0;
-    for (int i = 0; i < BUCKETS; i++) {
+    for (int i = 0; i < buckets.length; i++) {
       shared += buckets[i] != null && buckets[i] == theirs[i] ? 1 : 0;
     }
     return shared;
@@ -185,11 +273,43 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
 
   @Override
   public V put(K key, V value) {
-    HashMap<K, V> bucket = writable(bucket(key));
+    HashMap<K, V> bucket = writable(bucket(key, buckets.length));
     int before = bucket.size();
     V previous = bucket.put(key, value);
-    size += bucket.size() - before;
+    if (bucket.size() > before) {
+      size += 1;
+      if (size > (long) buckets.length * target) {
+        grow();
+      }
+    }
     return previous;
+  }
+
+  /**
+   * Doubles the buckets, each splitting in two (a key's bucket gains its hash's next top bit), so
+   * that a change copies a bucket of at most about {@code target} entries however large the map
+   * grows, as a catalog does that grows by its records rather than by a checkpoint's decode.
+   */
+  private void grow() {
+    int count = buckets.length * 2;
+    HashMap<K, V>[] grown = newBuckets(count);
+    for (HashMap<K, V> bucket : buckets) {
+      if (bucket != null) {
+        bucket.forEach((key, value) -> {
+          int index = bucket(key, count);
+          HashMap<K, V> half = grown[index];
+          if (half == null) {
+            half = new HashMap<>();
+            grown[index] = half;
+          }
+          half.put(key, value);
+        });
+      }
+    }
+    buckets = grown;
+    ownsArray = true;
+    resetOwnership(true);
+    built = null;
   }
 
   @Override
@@ -198,7 +318,7 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
       return null;
     }
     size -= 1;
-    return writable(bucket(key)).remove(key);
+    return writable(bucket(key, buckets.length)).remove(key);
   }
 
   @Override
@@ -214,19 +334,20 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
 
   /** Fills this empty map with {@code other}'s entries, each bucket made at its size. */
   private void fill(Map<? extends K, ? extends V> other) {
-    int[] counts = new int[BUCKETS];
+    int count = bucketsFor(other.size(), minBuckets, target);
+    int[] counts = new int[count];
     for (K key : other.keySet()) {
-      counts[bucket(key)] += 1;
+      counts[bucket(key, count)] += 1;
     }
-    HashMap<K, V>[] filled = newBuckets();
-    for (int i = 0; i < BUCKETS; i++) {
+    HashMap<K, V>[] filled = newBuckets(count);
+    for (int i = 0; i < count; i++) {
       if (counts[i] > 0) {
         // HashMap's own sizing for an expected count, as HashMap.newHashMap (Java 19) does
         filled[i] = new HashMap<>((int) Math.ceil(counts[i] / 0.75));
       }
     }
     for (Map.Entry<? extends K, ? extends V> entry : other.entrySet()) {
-      filled[bucket(entry.getKey())].put(entry.getKey(), entry.getValue());
+      filled[bucket(entry.getKey(), count)].put(entry.getKey(), entry.getValue());
     }
     int total = 0;
     for (HashMap<K, V> bucket : filled) {
@@ -235,17 +356,17 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
     buckets = filled;
     size = total;
     ownsArray = true;
-    Arrays.fill(ownsBucket, -1L);
+    resetOwnership(true);
     built = null;
   }
 
   @Override
   public void clear() {
-    if (size > 0) {
-      buckets = noBuckets();
+    if (size > 0 || buckets.length != minBuckets) {
+      buckets = emptyBuckets(minBuckets);
       size = 0;
       ownsArray = false;
-      Arrays.fill(ownsBucket, 0L);
+      resetOwnership(false);
       built = null;
     }
     bucketCapacity = 0;
@@ -339,7 +460,7 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
         return false;
       }
       Map.Entry<?, ?> entry = (Map.Entry<?, ?>) other;
-      HashMap<K, V> bucket = buckets[bucket(entry.getKey())];
+      HashMap<K, V> bucket = buckets[bucket(entry.getKey(), buckets.length)];
       return bucket != null && bucket.entrySet().contains(entry);
     }
 
@@ -372,17 +493,17 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
   }
 
   private static <K, V> boolean containsKey(HashMap<K, V>[] buckets, Object key) {
-    HashMap<K, V> bucket = buckets[bucket(key)];
+    HashMap<K, V> bucket = buckets[bucket(key, buckets.length)];
     return bucket != null && bucket.containsKey(key);
   }
 
   private static <K, V> V get(HashMap<K, V>[] buckets, Object key) {
-    HashMap<K, V> bucket = buckets[bucket(key)];
+    HashMap<K, V> bucket = buckets[bucket(key, buckets.length)];
     return bucket != null ? bucket.get(key) : null;
   }
 
   private static <K, V> V getOrDefault(HashMap<K, V>[] buckets, Object key, V defaultValue) {
-    HashMap<K, V> bucket = buckets[bucket(key)];
+    HashMap<K, V> bucket = buckets[bucket(key, buckets.length)];
     return bucket != null ? bucket.getOrDefault(key, defaultValue) : defaultValue;
   }
 
@@ -395,13 +516,21 @@ final class SharedMap<K, V> extends AbstractMap<K, V> {
     }
   }
 
+  /** An empty array of {@code count} buckets: the catalog's maps share one, which none changes. */
   @SuppressWarnings("unchecked")
-  private static <K, V> HashMap<K, V>[] noBuckets() {
-    return (HashMap<K, V>[]) NO_BUCKETS;
+  private static <K, V> HashMap<K, V>[] emptyBuckets(int count) {
+    return count == BUCKETS
+        ? (HashMap<K, V>[]) NO_BUCKETS
+        : (HashMap<K, V>[]) new HashMap<?, ?>[count];
+  }
+
+  /** The power of two at or above {@code n}, and at least 2 (a bucket's index is a shift). */
+  private static int powerOfTwo(int n) {
+    return Math.max(2, Integer.highestOneBit(Math.max(2, n) - 1) << 1);
   }
 
   @SuppressWarnings("unchecked")
-  private static <K, V> HashMap<K, V>[] newBuckets() {
-    return (HashMap<K, V>[]) new HashMap<?, ?>[BUCKETS];
+  private static <K, V> HashMap<K, V>[] newBuckets(int count) {
+    return (HashMap<K, V>[]) new HashMap<?, ?>[count];
   }
 }

@@ -301,6 +301,12 @@
                  catalog in a test holds a few dozen ids, so its writers that page find blocks to
                  seal (docs/COMMITTED_PAGING.md, "Testing"). -->
             <intentlog.committed.block.ids>4</intentlog.committed.block.ids>
+            <!-- A catalog's maps (SharedMap) have at least 4 buckets here, not 256, and double them
+                 past 2 entries a bucket, not 32: a catalog in a test holds a few dozen entries a
+                 map, so its maps grow, and their arrays of buckets differ in size, in every suite.
+                 Only memory depends on it: no byte a writer writes. -->
+            <fileio.catalog.test.map.buckets>4</fileio.catalog.test.map.buckets>
+            <fileio.catalog.test.map.bucket.target>2</fileio.catalog.test.map.bucket.target>
           </systemPropertyVariables>
           <excludes>
             <exclude>**/aws/**</exclude>
