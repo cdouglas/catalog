@@ -533,4 +533,31 @@ public abstract class SharedLogContract {
       assertThat(after.start()).isEqualTo(since.position());
     }
   }
+
+  /**
+   * A read through a write for a reader at a tail is the records after that tail through the
+   * write's, which say they follow it, or a whole view whose records include them (P3); a log that
+   * reads by position gives the records alone.
+   */
+  @Test
+  void aReadThroughAWriteAfterATailHasTheRecordsSince() { // P3
+    assumeAppends();
+    create(checkpoint(0));
+    append(record());
+    LogTail since = log.read().tail();
+    byte[] other = record();
+    byte[] mine = record();
+    append(other);
+    Receipt receipt = append(mine);
+    LogView through = log.readThrough(receipt, since, WAIT);
+    if (through.checkpoint().isPresent()) {
+      assertThat(log.capabilities().positionalReads()).as("reads by position").isFalse();
+      assertThat(through.records()).endsWith(other, mine); // a whole view, to replay afresh
+    } else {
+      assertThat(through.records()).containsExactly(other, mine);
+      assertThat(through.start()).isEqualTo(since.position());
+      assertThat(through.tail().continues(since)).isTrue();
+    }
+  }
+
 }

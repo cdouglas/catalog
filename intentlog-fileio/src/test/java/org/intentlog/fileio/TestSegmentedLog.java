@@ -26,18 +26,23 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
-import org.intentlog.GrowingList;
+import org.intentlog.CommitTrace;
+import org.intentlog.CompactionPolicy;
 import org.intentlog.LogConflictException;
 import org.intentlog.LogNotSentException;
 import org.intentlog.LogTail;
 import org.intentlog.LogView;
 import org.intentlog.Receipt;
+import org.intentlog.Replica;
+import org.intentlog.RuntimeConfig;
 import org.intentlog.TrimmedException;
+import org.intentlog.testkit.EntityVersionsMachine;
 import org.intentlog.memory.InMemorySegmentStore;
 import org.intentlog.segments.SegmentFrames;
 import org.intentlog.segments.SegmentPosition;
@@ -114,24 +119,43 @@ class TestSegmentedLog {
   }
 
   /**
-   * A read through an append extends the view the log kept with the record, sharing its records
-   * ({@link GrowingList}): a fold onto a replica of that view costs the record, not every record
-   * the view holds.
+   * A read through an append for a reader at a tail is the records after that tail through it: the
+   * record alone, by the reply, with no read, when nothing landed between, and what another writer
+   * appended before it too; so a fold onto the reader's replica costs those, not every record since
+   * the checkpoint, and the log keeps no records to read them against.
    */
   @Test
-  void aReadThroughAnAppendSharesTheRecordsOfTheViewItExtends() {
+  void aReadThroughAnAppendAfterATailIsTheRecordsSince() {
     SegmentedLog log = created(8);
     byte[] a = record();
     byte[] b = record();
+    byte[] x = record();
     byte[] c = record();
     LogView first = log.readThrough(log.append(a, null), Duration.ZERO);
-    LogView second = log.readThrough(log.append(b, null), Duration.ZERO);
-    LogView third = log.readThrough(log.append(c, null), Duration.ZERO);
-    assertThat(third.records()).containsExactly(a, b, c);
-    assertThat(GrowingList.continues(second.records(), first.records())).isTrue();
-    assertThat(GrowingList.continues(third.records(), first.records())).isTrue();
     assertThat(first.records()).containsExactly(a);
-    assertThat(log(8).read().records()).containsExactly(a, b, c);
+    List<String> reads = new ArrayList<>();
+    store.intercept((op, name) -> {
+      if (op == InMemorySegmentStore.Op.READ) {
+        reads.add(name);
+      }
+      return InMemorySegmentStore.Fault.NONE;
+    });
+    LogView second = log.readThrough(log.append(b, null), first.tail(), Duration.ZERO);
+    assertThat(second.checkpoint()).isEmpty();
+    assertThat(second.records()).containsExactly(b);
+    assertThat(second.start()).isEqualTo(first.tail().position());
+    assertThat(second.tail().continues(first.tail())).isTrue();
+    assertThat(reads).as("segment reads").isEmpty();
+
+    SegmentedLog other = log(8);
+    other.read();
+    other.readThrough(other.append(x, null), Duration.ZERO);
+    LogView third = log.readThrough(log.append(c, null), second.tail(), Duration.ZERO);
+    assertThat(third.checkpoint()).isEmpty();
+    assertThat(third.records()).containsExactly(x, c);
+    assertThat(third.start()).isEqualTo(second.tail().position());
+    store.intercept((op, name) -> InMemorySegmentStore.Fault.NONE);
+    assertThat(log(8).read().records()).containsExactly(a, b, x, c);
   }
 
   @Test
@@ -882,4 +906,110 @@ class TestSegmentedLog {
     assertThat(read).hasSize(sends + 3);
     assertThat(read.get(sends + 2)).isEqualTo(r);
   }
+
+  /**
+   * A commit staged on a tail read, as a catalog's refresh reads, folds the records after the
+   * replica it holds through its own (SharedLog#readThrough after a tail): those another writer
+   * appended since, and its own, by position, holding none of the records it replayed. It replayed
+   * the log whole from its checkpoint instead: the tail read gave the records after its tail alone,
+   * the replica folded from them kept no view, and the read through its write was a whole view.
+   */
+  @Test
+  void aCommitStagedOnATailReadFoldsOnlyTheRecordsAfterIt() {
+    InMemorySegmentStore segments = new InMemorySegmentStore(1000, 1 << 16, 1 << 22);
+    org.intentlog.LogRuntime<EntityVersionsMachine.State, EntityVersionsMachine.Builder,
+        EntityVersionsMachine.Txn> mine = runtime(segments);
+    org.intentlog.LogRuntime<EntityVersionsMachine.State, EntityVersionsMachine.Builder,
+        EntityVersionsMachine.Txn> other = runtime(segments);
+    mine.bootstrap(new EntityVersionsMachine.Txn("init", Map.of(), Set.of()));
+    Replica<EntityVersionsMachine.State> on = mine.read();
+    Replica<EntityVersionsMachine.State> theirs = other.read();
+    CommitTrace.open();
+    try {
+      for (int i = 0; i < 10; i++) {
+        on = mine.read(on);
+        theirs = other.read(theirs);
+        theirs = other.commit(theirs,
+            EntityVersionsMachine.Txn.on(theirs.state(), "o" + i, Set.of(), Set.of("e")));
+        CommitTrace.drain();
+        on = mine.commit(
+            on, EntityVersionsMachine.Txn.on(on.state(), "m" + i, Set.of(), Set.of("e")));
+        List<CommitTrace.Event> replays = CommitTrace.drain().stream()
+            .filter(e -> e.kind() == CommitTrace.Kind.REPLAYED)
+            .toList();
+        assertThat(replays)
+            .as("commit %s folds the other writer's record and its own", i)
+            .singleElement()
+            .satisfies(e -> {
+              assertThat(e.a()).as("folded, not replayed whole").isEqualTo(1);
+              assertThat(e.b()).as("records folded").isEqualTo(2);
+            });
+        assertThat(on.view()).as("the records the replica replayed").isNull();
+      }
+      assertThat(CommitTrace.drain())
+          .noneMatch(e -> e.kind() == CommitTrace.Kind.REPLAYED && e.a() == 0);
+    } finally {
+      CommitTrace.close();
+    }
+    assertThat(on.state().history()).hasSize(21);
+    assertThat(mine.read().state().history()).isEqualTo(on.state().history());
+  }
+
+  /**
+   * A compaction that pages the committed set folds the PageOut it reads through onto the replica
+   * it checkpoints by position, as a commit folds its record: the one replay of the whole log it
+   * checkpoints, and no other.
+   */
+  @Test
+  void aCompactionFoldsItsPageOutByPosition() {
+    AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+    org.intentlog.LogRuntime<EntityVersionsMachine.State, EntityVersionsMachine.Builder,
+        EntityVersionsMachine.Txn> runtime = runtime(
+            new InMemorySegmentStore(1000, 1 << 16, 1 << 22),
+            new RuntimeConfig(4, 3, 0L, 0L, Long.MAX_VALUE,
+                CompactionPolicy.limits(1000, Long.MAX_VALUE), Duration.ZERO, clock::get, 0L, 0L)
+                .withRaceByLatency(false));
+    runtime.bootstrap(new EntityVersionsMachine.Txn("init", Map.of(), Set.of()));
+    Replica<EntityVersionsMachine.State> on = runtime.read();
+    for (int i = 0; i < 40; i++) {
+      clock.addAndGet(3_600_000L);
+      on = runtime.read(on);
+      on = runtime.commit(
+          on, EntityVersionsMachine.Txn.on(on.state(), "t" + i, Set.of(), Set.of("e")));
+    }
+    clock.addAndGet(3_600_000L);
+    CommitTrace.open();
+    try {
+      CommitTrace.drain();
+      runtime.compact();
+      List<CommitTrace.Event> replays = CommitTrace.drain().stream()
+          .filter(e -> e.kind() == CommitTrace.Kind.REPLAYED)
+          .toList();
+      assertThat(replays).as("the log it checkpoints, then its PageOut").hasSize(2);
+      assertThat(replays.get(0).a()).as("the log, replayed whole").isEqualTo(0);
+      assertThat(replays.get(1).a()).as("its PageOut, folded").isEqualTo(1);
+    } finally {
+      CommitTrace.close();
+    }
+    assertThat(runtime.read().state().history()).hasSize(41);
+  }
+
+  /** A runtime over a segmented log at {@link #LOCATION} with segments in {@code segments}. */
+  private org.intentlog.LogRuntime<EntityVersionsMachine.State, EntityVersionsMachine.Builder,
+      EntityVersionsMachine.Txn> runtime(InMemorySegmentStore segments) {
+    return runtime(segments, new RuntimeConfig(4, 3, 0L, 0L, Long.MAX_VALUE,
+        CompactionPolicy.limits(1000, Long.MAX_VALUE), Duration.ZERO, System::currentTimeMillis,
+        RuntimeConfig.DEFAULT_ADMISSION_WINDOW_MS, Long.MAX_VALUE).withRaceByLatency(false));
+  }
+
+  /** As {@link #runtime(InMemorySegmentStore)}, with {@code config}. */
+  private org.intentlog.LogRuntime<EntityVersionsMachine.State, EntityVersionsMachine.Builder,
+      EntityVersionsMachine.Txn> runtime(InMemorySegmentStore segments, RuntimeConfig config) {
+    return new org.intentlog.LogRuntime<>(
+        new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false), segments, "segs",
+            SegmentedLog.Options.defaults().withLimit(1000).withRetireTtlMs(0)
+                .withClock(() -> 0L)),
+        EntityVersionsMachine.INSTANCE, config);
+  }
+
 }

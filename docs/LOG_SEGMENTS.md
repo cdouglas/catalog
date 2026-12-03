@@ -251,6 +251,15 @@ If every copy is void, throw `LogConflictException`. A copy in a retired segment
 void if it lies past the Retired entry's `end` (SG11). Otherwise it is `TrimmedException`, as
 today.
 
+`readThrough(receipt, since)`, the runtime's read through its own write (LOG.md
+"Replay"), reads the same way from the reader's tail `since` rather than from the
+checkpoint, if `since` is of this log and no checkpoint covers it, and returns the
+records after `since` through the copy, with no checkpoint (`start()` = `since`):
+with no read at all when the reply put the copy right after `since`. The runtime folds
+them onto the replica at `since`, so a commit costs the records others appended since
+its read and its own. The log keeps none of the records it reads, only where its
+newest view ends, from which an append looks for the first open segment.
+
 Once a reader has read a record, no later write voids it. A seal frame lands after it
 in the store's order, and a limit is fixed before the segment takes any record. That is
 the property D1 restores.

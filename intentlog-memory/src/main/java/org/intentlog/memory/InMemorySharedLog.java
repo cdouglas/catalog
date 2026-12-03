@@ -282,7 +282,7 @@ public final class InMemorySharedLog implements SharedLog {
 
   @Override
   public Capabilities capabilities() {
-    return new Capabilities(true, conditionalAppend, false, true, recordLimit);
+    return new Capabilities(true, conditionalAppend, false, true, recordLimit, false);
   }
 
   // ============================================================

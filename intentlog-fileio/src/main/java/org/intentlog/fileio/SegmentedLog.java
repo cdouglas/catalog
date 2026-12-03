@@ -161,8 +161,15 @@ public final class SegmentedLog implements SharedLog {
   /** The newest catalog object this log read or wrote; null until it reads one. */
   private volatile Cat cached = null;
 
-  /** The newest whole view this log built, extended by the next read through an append. */
-  private volatile View newest = null;
+  /**
+   * Where the newest view this log built ends (a whole read, or a read through an append), and the
+   * checkpoint position it is of: where its next append starts looking for an open segment. No
+   * records: a reader folds what it read by position, and this log keeps none of them.
+   */
+  private volatile Seen newest = null;
+
+  /** Where a view ends ({@code tail}), and the position of the checkpoint it is of. */
+  private record Seen(SegTail tail, SegmentPosition start) {}
 
   /** Where segments this log read to their ends ended, by name. */
   private final Map<String, SegmentPosition> ends = new ConcurrentHashMap<>();
@@ -248,7 +255,7 @@ public final class SegmentedLog implements SharedLog {
 
   @Override
   public Capabilities capabilities() {
-    return new Capabilities(true, false, false, true, maxRecordBytes);
+    return new Capabilities(true, false, false, true, maxRecordBytes, true);
   }
 
   @Override
@@ -603,7 +610,7 @@ public final class SegmentedLog implements SharedLog {
         Walk w = walk(c, c.ck());
         if (w != null) {
           View v = whole(c).extend(viewOf(w, c.logId(), c.ck(), c.checkpoint().length));
-          keep(v);
+          keep(v.tail, c.ck());
           return v;
         }
       } catch (FrameCheckException e) {
@@ -666,13 +673,12 @@ public final class SegmentedLog implements SharedLog {
     return new View(tail, null, from, List.copyOf(w.records));
   }
 
-  private void keep(View v) {
-    View was = newest;
-    if (v.checkpoint != null && (was == null || !was.tail.logId.equals(v.tail.logId)
-        || was.start.compareTo(v.start) < 0
-        || (was.start.compareTo(v.start) == 0
-            && was.tail.position.compareTo(v.tail.position) <= 0))) {
-      newest = v;
+  /** Keeps {@code tail}, of the checkpoint at {@code start}, if it is the newest seen. */
+  private void keep(SegTail tail, SegmentPosition start) {
+    Seen was = newest;
+    if (was == null || !was.tail.logId.equals(tail.logId) || was.start.compareTo(start) < 0
+        || (was.start.compareTo(start) == 0 && was.tail.position.compareTo(tail.position) <= 0)) {
+      newest = new Seen(tail, start);
     }
   }
 
@@ -691,7 +697,7 @@ public final class SegmentedLog implements SharedLog {
 
   /** The first segment from where this log's newest view ends that it doesn't know ended. */
   private long firstOpen(Cat c) {
-    View v = newest;
+    Seen v = newest;
     long o = v != null && v.tail.logId.equals(c.logId()) && c.seg(v.tail.position.ordinal()) != null
         ? v.tail.position.ordinal() : c.ck().ordinal();
     while (c.seg(o) != null && skip.contains(c.seg(o).name())) {
@@ -890,16 +896,26 @@ public final class SegmentedLog implements SharedLog {
 
   @Override
   public LogView readThrough(Receipt receipt, Duration wait) {
+    return readThrough(receipt, null, wait);
+  }
+
+  /**
+   * The records after {@code since} through {@code receipt}'s, read from {@code since} on, if
+   * {@code since} is of this log and no checkpoint covers it; else the whole view through it, read
+   * from the checkpoint.
+   */
+  @Override
+  public LogView readThrough(Receipt receipt, LogTail since, Duration wait) {
     if (!(receipt instanceof SegReceipt r)) {
       throw new IllegalArgumentException("Not a receipt of " + this + ": " + receipt);
     }
+    SegTail after = since != null ? tailOf(since) : null;
     long deadline = System.nanoTime() + wait.toNanos();
     RuntimeException last = null;
     for (int attempt = 0; ; attempt++) {
       try {
-        View v = through(r, attempt > 0);
+        View v = through(r, attempt > 0, after);
         if (v != null) {
-          keep(v);
           return v;
         }
       } catch (FrameCheckException e) {
@@ -913,11 +929,12 @@ public final class SegmentedLog implements SharedLog {
   }
 
   /**
-   * The view through the first copy of {@code r} the log holds. A copy the checkpoint covers is
-   * void if its segment's retired end lies before it, else trimmed ({@link TrimmedException}).
-   * Every copy void: {@link LogConflictException}. Null if the read must start again.
+   * The view through the first copy of {@code r} the log holds, as {@link #viewThrough} reads it
+   * (after {@code since}, if not null). A copy the checkpoint covers is void if its segment's
+   * retired end lies before it, else trimmed ({@link TrimmedException}). Every copy void: {@link
+   * LogConflictException}. Null if the read must start again.
    */
-  private View through(SegReceipt r, boolean fresh) {
+  private View through(SegReceipt r, boolean fresh, SegTail since) {
     Cat c = fresh ? existing() : held();
     if (!c.logId().equals(r.logId)) {
       c = existing();
@@ -934,7 +951,7 @@ public final class SegmentedLog implements SharedLog {
         }
         throw new TrimmedException("The checkpoint of " + this + " covers " + cp);
       }
-      View v = viewThrough(c, cp, r.record);
+      View v = viewThrough(c, cp, r.record, since);
       if (v == null) {
         return null;
       }
@@ -950,29 +967,32 @@ public final class SegmentedLog implements SharedLog {
   private static final View VOID = new View(null, null, null, List.of());
 
   /**
-   * The view through {@code cp}, from {@code c}'s checkpoint; {@link #VOID} if its segment ended
-   * before it; null if the read must start again.
+   * The view through {@code cp}: the records after {@code since} if it is of {@code c}'s log, no
+   * checkpoint covers it and {@code cp} is after it, a view without a checkpoint (by the reply
+   * alone, with no read, if the copy is the record right after it); else the whole view, from
+   * {@code c}'s checkpoint. {@link #VOID} if its segment ended before it; null if the read must
+   * start again. It keeps where the view ends, not its records.
    */
-  private View viewThrough(Cat c, Copy cp, byte[] record) {
-    View kept = newest;
-    SegmentPosition k = kept == null ? null : kept.tail.position;
-    boolean usable = kept != null && kept.tail.logId.equals(c.logId())
-        && kept.start.equals(c.ck())
-        && (k.ordinal() < cp.ordinal || (k.ordinal() == cp.ordinal && k.offset() <= cp.offset));
-    if (usable && record != null && cp.index > 0) {
-      SegmentPosition t = kept.tail.position;
+  private View viewThrough(Cat c, Copy cp, byte[] record, SegTail since) {
+    SegmentPosition ck = c.ck();
+    SegmentPosition s = since == null ? null : since.position;
+    boolean after = since != null && since.exists && since.logId.equals(c.logId())
+        && ck.compareTo(s) <= 0
+        && (s.ordinal() < cp.ordinal || (s.ordinal() == cp.ordinal && s.offset() <= cp.offset));
+    if (after && record != null && cp.index > 0) {
       Seg seg = c.seg(cp.ordinal);
-      if (seg != null && t.ordinal() == cp.ordinal && t.offset() == cp.offset
-          && t.records() + 1 == cp.index && cp.index <= seg.limit()) {
-        // The reply put the copy at the end of the view this log kept: nothing landed between,
-        // and the segment hadn't ended, so the view through it is that view and the record
+      if (seg != null && s.ordinal() == cp.ordinal && s.offset() == cp.offset
+          && s.records() + 1 == cp.index && cp.index <= seg.limit()) {
+        // The reply put the copy right after the reader's tail: nothing landed between, and the
+        // segment hadn't ended, so the records after that tail through it are the record
         SegTail tail = new SegTail(where(), c.logId(), true,
             new SegmentPosition(cp.ordinal, cp.index, cp.offset + cp.length),
-            kept.tail.bytes + record.length);
-        return kept.extend(new View(tail, null, t, List.of(record)));
+            since.bytes + record.length);
+        keep(tail, ck);
+        return new View(tail, null, s, List.of(record));
       }
     }
-    View acc = usable ? kept : whole(c);
+    View acc = after ? new View(since, null, s, List.of()) : whole(c);
     SegmentPosition from = acc.tail.position;
     for (int attempt = 0; attempt < options.readAttempts(); attempt++) {
       Walk w = walk(c, from);
@@ -988,6 +1008,7 @@ public final class SegmentedLog implements SharedLog {
         if (frame.length != cp.length || SegmentFrames.crcOf(frame) != cp.crc) {
           throw new IllegalStateException("P3: another record is at " + cp);
         }
+        keep(acc.tail, ck);
         return acc;
       }
       if (w.at > cp.ordinal || (w.at == cp.ordinal && !w.open)) {
@@ -1015,7 +1036,7 @@ public final class SegmentedLog implements SharedLog {
     if (!catalog.probe().exists()) {
       return new SegTail(where(), null, false, SegmentPosition.START, 0);
     }
-    View v = newest;
+    Seen v = newest;
     if (v != null) {
       try {
         LogView after = readAfter(v.tail);

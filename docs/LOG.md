@@ -97,10 +97,12 @@ interface SharedLog {
   default void putCheckpoint(LogTail through, byte[] checkpoint);  // stored apart; idempotent
   default void trim(LogTail through);                 // drops what a durable checkpoint covers
   default LogView readAfter(LogTail since);           // the records since a tail; by default read()
+  default LogView readThrough(Receipt receipt, LogTail since, Duration wait);
+                                 // the records after since through receipt's; by default the above
 }
 
 record Capabilities(boolean append, boolean conditionalAppend, boolean fusedReplace,
-                    boolean separateCheckpoints, long maxRecordBytes) {}
+                    boolean separateCheckpoints, long maxRecordBytes, boolean positionalReads) {}
 
 interface LogView { LogTail tail(); Optional<byte[]> checkpoint(); List<byte[]> records();
                    default byte[] start(); }       // the position the records follow
@@ -136,7 +138,11 @@ one that stores checkpoints apart, which fails (`LogConflictException`) if the
 log exists with another first checkpoint. `readAfter(since)` returns the
 records after `since` as a view without a checkpoint, for `refresh` to fold
 onto the replica read at `since`, or a whole view to replay afresh; it may
-throw `TrimmedException`.
+throw `TrimmedException`. `readThrough(receipt, since, wait)` is a read through
+a write for a reader that holds the replica read at `since`: the records after
+`since` through the receipt's, as a view without a checkpoint, or a whole view.
+A log whose reads after a tail are the records after it alone says so
+(`Capabilities.positionalReads`: the segmented log).
 
 **Positions** ([TAIL_READS.md](TAIL_READS.md) "Positions", 2026-11-10). A
 read is right only if each record follows the one before it, starting where
@@ -443,17 +449,30 @@ after the checkpoint, and the log's id. `refresh(prior)` folds the records a
 replays afresh if the log trimmed them or returned a whole view. By I11 the
 two give the same replica.
 
-A replica the runtime replays from a whole view keeps that view. A later whole
-view that continues it byte for byte (the same checkpoint, then the same
-records and more) is replayed by folding only the records after it onto the
-replica: a read with a floor (`read(floor)`, `refresh` of a whole view), a
-commit's reads after a lost race (onto the replica it holds) and its read
-through its own write (onto the replica the write followed, so one record
+With tail reads, on a log whose reads after a tail are the records after it
+alone (`positionalReads`), the runtime folds by position and keeps no records:
+a read with a floor, `refresh`, a commit's reads after a lost race and its read
+through its own write (`readThrough(receipt, current.tail)`) each read the
+records after the replica's tail alone, which the runtime folds onto it once
+their start is the replica's tail (`checkFollows`). A replica keeps the ids of
+its intention records after its checkpoint (`IntentionIds`), by which a
+commit's fold tells whether its record was among those the replica held, and
+none of the records it replayed; a commit folds the records others appended
+since its replica and its own, so its cost follows those, not the log since
+the checkpoint. A whole view (a checkpoint that covers the replica's tail, a
+fresh read) is replayed afresh.
+
+On any other log, a replica the runtime replays from a whole view keeps that
+view. A later whole view that continues it byte for byte (the same checkpoint,
+then the same records and more) is replayed by folding only the records after
+it onto the replica: a read with a floor (`read(floor)`, `refresh` of a whole
+view), a commit's reads after a lost race (onto the replica it holds) and its
+read through its own write (onto the replica the write followed, so one record
 after an append). The same bytes replay to the same result, so the fold is
 replay, not a cache that could go stale: no provider obligation, and nothing
 in the protocol, changes. A view a provider extended from the replica's (a
-tail read, an append's receipt: the one-object and segmented logs) shares the
-replica's records (`GrowingList`), so the fold knows that the view continues
+tail read, an append's receipt: the one-object log) shares the replica's
+records (`GrowingList`), so the fold knows that the view continues
 them without comparing them; another view's records are compared, a memory
 compare of the view. Either costs less than replaying them again, which
 decodes the checkpoint, which grows with the state
@@ -796,7 +815,11 @@ function WRITE(send):                             # one write, read back
         catch other: throw Ambiguous(other)
         if send was unconditional and last:
             duplicate = last                      # the throttled send may have landed beside it
-        view = replay(log.readThrough(receipt, visibilityWait), watch = id)
+        if config.tailReads and caps.positionalReads and current.tail.exists:
+            view = replayAfter(log.readThrough(receipt, current.tail, visibilityWait),
+                               current, watch = id)   # the records after current's through it
+        else:                                     # or, as when replayAfter cannot judge id:
+            view = replay(log.readThrough(receipt, visibilityWait), watch = id)
                                                   # failure: Ambiguous
         if not view.seen: throw Ambiguous         # P3: only a view with the record settles it
         return view

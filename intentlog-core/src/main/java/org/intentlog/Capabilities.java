@@ -33,10 +33,16 @@ package org.intentlog;
  * @param maxRecordBytes the largest record one append stores (0: no limit). The runtime writes a
  *     larger record in a {@link SharedLog#replace} on a log that replaces itself; on one that does
  *     not, it rejects the commit before sending it ({@link CommitRejectedException.Reason#TOO_LARGE})
+ * @param positionalReads whether a read after a tail ({@link SharedLog#readAfter}) and a read
+ *     through a write after one ({@link SharedLog#readThrough(Receipt, LogTail,
+ *     java.time.Duration)}) return the records after it alone, which the runtime folds onto the
+ *     replica at that tail by position: with tail reads, its replicas then keep none of the
+ *     records they replayed
  */
 public record Capabilities(
     boolean append,
     boolean conditionalAppend,
     boolean fusedReplace,
     boolean separateCheckpoints,
-    long maxRecordBytes) {}
+    long maxRecordBytes,
+    boolean positionalReads) {}

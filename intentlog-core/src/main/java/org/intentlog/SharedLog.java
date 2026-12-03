@@ -112,6 +112,17 @@ public interface SharedLog {
   }
 
   /**
+   * A view whose records include {@code receipt}'s (P3), as {@link #readThrough(Receipt,
+   * Duration)}, for a reader that holds the replica read at {@code since}, a tail this log
+   * returned: the records after {@code since} through {@code receipt}'s, as a view without a
+   * checkpoint to fold onto that replica (its {@link LogView#start} is {@code since}'s position);
+   * or a whole view to replay afresh. By default the whole view.
+   */
+  default LogView readThrough(Receipt receipt, LogTail since, Duration wait) {
+    return readThrough(receipt, wait);
+  }
+
+  /**
    * Where the log keeps the pages of its committed set (docs/COMMITTED_PAGING.md), or null if it
    * keeps none: the runtime then never pages.
    */

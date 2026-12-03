@@ -174,15 +174,17 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
 
   /**
    * {@code view}, a read after {@code prior}'s tail, replayed onto prior; or null if it is records
-   * alone that a fold could not judge {@code watch}'s record in (prior's view does not show it):
-   * the caller reads the log whole, as its reads must (a commit's, up to its floor).
+   * alone that a fold could not judge {@code watch}'s record in (prior's ids and view cannot show
+   * whether its records hold one): the caller reads the log whole, as its reads must (a commit's,
+   * up to its floor). Records alone fold onto prior by position ({@link #checkFollows}), so the
+   * replica keeps no view of them, and the ids of its intention records grow by theirs.
    */
   private Replayed foldAfter(LogView view, Replica<S> prior, UUID watch, UUID logId) {
     if (view.checkpoint().isPresent()) {
       return replay(view, watch, logId, prior);
     }
     checkFollows(view, prior.tail());
-    if (watch != null && (prior.view() == null || holds(prior, watch))) {
+    if (watch != null && (unknownRecords(prior) || holds(prior, watch))) {
       return null;
     }
     Replay.Result<B> result =
@@ -190,8 +192,23 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
             prior.logId(), prior.intentionRecords(), prior.recordsSinceGc(), prior.bytesSinceGc(),
             view.records(), watch, null);
     CommitTrace.event(CommitTrace.Kind.REPLAYED, 1, view.records().size());
-    return new Replayed(null, view.tail(), prior.checkpointBytes(), result,
-        logId != null ? logId : prior.logId());
+    return folded(view, prior, result, logId != null ? logId : prior.logId());
+  }
+
+  /**
+   * The replay of {@code view}, records alone after {@code prior}'s tail, folded onto prior as
+   * {@code result}: the replay of no view, its records following prior's checkpoint, and its
+   * intention records prior's and theirs (if prior's are known).
+   */
+  private Replayed folded(LogView view, Replica<S> prior, Replay.Result<B> result, UUID logId) {
+    IntentionIds held = prior.intentionIds();
+    return new Replayed(null, view.tail(), prior.checkpointBytes(), result, logId,
+        held != null ? held.plus(result.ids()) : null);
+  }
+
+  /** Whether neither {@code prior}'s ids nor its view say which intention records it holds. */
+  private static boolean unknownRecords(Replica<?> prior) {
+    return prior.intentionIds() == null && prior.view() == null;
   }
 
   /** Whether {@code view} holds a record of {@code watch}. */
@@ -244,8 +261,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
             view.records(), null, null);
     // The view holds only the records after prior's, so the replica is the replay of no view;
     // they follow prior's checkpoint
-    return new Replayed(null, view.tail(), prior.checkpointBytes(), result, prior.logId())
-        .replica();
+    return folded(view, prior, result, prior.logId()).replica();
   }
 
   /**
@@ -286,8 +302,10 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
         byte[] pageOut = LogEnvelope.encodePageOut(seal.record());
         sendThrottled(() -> log.append(pageOut, null));
       }
-      view = appendThrough(LogEnvelope.encodePageOut(seals.get(seals.size() - 1).record()));
-      replayed = replay(view, null, null, through);
+      // folded onto the replica the GC record left: by position, the records after its tail
+      view = appendThrough(
+          LogEnvelope.encodePageOut(seals.get(seals.size() - 1).record()), through.tail());
+      replayed = foldAfter(view, through, null, null);
       dropped.addAll(replayed.result.committed().droppedPages());
       through = replayed.replica();
     }
@@ -652,10 +670,21 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * a PageOut applied twice changes nothing.
    */
   private LogView appendThrough(byte[] record) {
+    return appendThrough(record, null);
+  }
+
+  /**
+   * As {@link #appendThrough(byte[])}, read through for a reader at {@code since} (if not null):
+   * on a log that reads by position, the records after it through the record ({@link
+   * SharedLog#readThrough(Receipt, LogTail, java.time.Duration)}).
+   */
+  private LogView appendThrough(byte[] record, LogTail since) {
     for (int attempt = 1; ; attempt++) {
       Receipt receipt = sendThrottled(() -> log.append(record, null));
       try {
-        return log.readThrough(receipt, config.visibilityWait());
+        return since != null && !keepsViews()
+            ? log.readThrough(receipt, since, config.visibilityWait())
+            : log.readThrough(receipt, config.visibilityWait());
       } catch (LogVoidException e) {
         if (attempt >= MAX_VOID_SENDS) {
           throw e;
@@ -1052,6 +1081,16 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   // Replay
   // ============================================================
 
+  /**
+   * Whether replicas keep the whole view they were replayed from, for a later view that continues
+   * it to fold onto them ({@link #continued}): not with tail reads on a log that reads by position,
+   * whose reads after a tail, and through a write after one, are the records after it alone,
+   * folded by position, so a replica keeps none of the records it replayed.
+   */
+  private boolean keepsViews() {
+    return !(config.tailReads() && log.capabilities().positionalReads());
+  }
+
   /** A replay of a view: the builder before it is built, so a commit can verify on it. */
   private final class Replayed {
     // The whole view replayed, or null if the records replayed followed a replica's
@@ -1061,8 +1100,8 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     private final UUID logId;
     // The size of the checkpoint the replayed records follow
     private final long checkpointBytes;
-    // The ids of the view's intention records, or null if unknown (no view, or a fold onto a
-    // replica that has none)
+    // The ids of the intention records the replica holds after its checkpoint (the view's, or
+    // the records a fold read and the replica's they followed), or null if unknown
     private final IntentionIds ids;
     private Replica<S> replica;
 
@@ -1090,7 +1129,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       this.checkpointBytes = checkpointBytes;
       this.result = result;
       this.logId = logId;
-      this.ids = view != null ? ids : null;
+      this.ids = ids;
     }
 
     B builder() {
@@ -1114,7 +1153,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
                 result.bytesSinceGc(),
                 result.logId() != null ? result.logId() : logId,
                 checkpointBytes,
-                view,
+                keepsViews() ? view : null,
                 ids);
       }
       return replica;
@@ -1213,7 +1252,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       return holds(prior.view(), watch);
     }
     boolean holds = ids.contains(watch);
-    if (CHECK && holds != holds(prior.view(), watch)) {
+    if (CHECK && prior.view() != null && holds != holds(prior.view(), watch)) {
       throw new ReplayCheckError(
           "A replica's intention ids say it holds a record of " + watch + ": " + holds
               + ", its view's records say " + !holds);
@@ -1831,8 +1870,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
         }
         Replayed written;
         try {
-          written =
-              replay(log.readThrough(receipt, config.visibilityWait()), id, base.logId(), current);
+          written = readThrough(receipt);
         } catch (LogVoidException e) {
           // The append is void: it landed past the end of the segment it went to, so it is not in
           // the log and no later write can put it there (docs/LOG_SEGMENTS.md D4). A lost race,
@@ -1857,6 +1895,23 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
           new IOException(
               String.format("Storage throttled %d attempts", config.maxThrottleAttempts()),
               lastThrottle));
+    }
+
+    /**
+     * The log through this commit's write, {@code receipt}: with tail reads on a log that reads by
+     * position ({@link Capabilities#positionalReads}), the records after the replica the commit
+     * holds ({@link #current}) through its record, folded onto it; else, or if they cannot be, a
+     * view through it, folded onto that replica where it continues its view, or replayed whole.
+     */
+    private Replayed readThrough(Receipt receipt) {
+      if (!keepsViews() && current != null && current.tail().exists()) {
+        LogView after = log.readThrough(receipt, current.tail(), config.visibilityWait());
+        Replayed folded = foldAfter(after, current, id, base.logId());
+        if (folded != null) {
+          return folded;
+        }
+      }
+      return replay(log.readThrough(receipt, config.visibilityWait()), id, base.logId(), current);
     }
 
     /**

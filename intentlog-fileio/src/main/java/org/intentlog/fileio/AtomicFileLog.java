@@ -232,7 +232,7 @@ public final class AtomicFileLog implements SharedLog {
 
   @Override
   public Capabilities capabilities() {
-    return new Capabilities(appends, true, true, false, maxRecordBytes);
+    return new Capabilities(appends, true, true, false, maxRecordBytes, false);
   }
 
   @Override
