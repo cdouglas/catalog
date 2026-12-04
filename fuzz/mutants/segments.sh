@@ -25,8 +25,10 @@
 # has none for the fast path to match. Locally at 2,000 tries (2026-11-17) the other thirteen are
 # caught: dropretired, nolocation, creationleak and kbound by TestSegmentedLog, sweepothers and
 # overlimit by both, and the rest by the fuzzer. retireendless is caught by TestSegmentedLog
-# (2026-12-01, locally).
-MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid retireendless"
+# (2026-12-01, locally). gccopy puts back Bug 164 (GC record copied, applied twice): an append near
+# its segment's end copies a GC record too, which applies again at its copy once the segment ended
+# (SG9); TestSegmentedLog catches it, and the fuzzer found it once in a million tries (soak p42-s-1).
+MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid retireendless gccopy"
 EQUIVALENT="fastvoid"
 ORACLES=TestSegmentedCommitProtocol,TestSegmentedLog
 
@@ -102,6 +104,9 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
           retiring.add(LogEnvelope.encodeRetiredSegment(new RetiredSegment(s.ordinal(), s.name(),
               s.location(), end.encode(), now)));" "          retiring.add(LogEnvelope.encodeRetiredSegment(new RetiredSegment(s.ordinal(), s.name(),
               s.location(), end == null ? null : end.encode(), now)));" ;;
+    # Bug 164: an append near its segment's end copies a GC record too (SG9)
+    gccopy) mutate $SL "        if (options.copies() && after != null && !skip.contains(after.name())
+            && LogEnvelope.decodeRecord(record).isIntention()) {" "        if (options.copies() && after != null && !skip.contains(after.name())) {" ;;
     # the read through an append decides by the last copy the log holds
     lastcopy) mutate $SL "    for (Copy cp : r.copies) {" "    List<Copy> order = new ArrayList<>(r.copies);
     java.util.Collections.reverse(order);

@@ -97,8 +97,9 @@ horizon ([Committed set](CommittedSet.md#the-floor-and-the-horizon)). Its writer
 picks the watermark from its clock less the retention (`fileio.catalog.committed.retention.ms`),
 below the id of any record it writes after it. Only these records move the horizon, so every
 checkpoint is the replay of the log before it, whatever clock wrote it. It applies wherever it
-lands, and twice changes nothing. A page whose ids straddle the watermark is kept whole, so the
-ids it holds below it stay known.
+lands; applied again, it drops the ids at or below its watermark that applied since, as any GC
+record landing there would, so a segmented log never copies one. A page whose ids straddle the
+watermark is kept whole, so the ids it holds below it stay known.
 
 The example compaction's GC, which would drop the page it put:
 

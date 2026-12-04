@@ -193,7 +193,7 @@ which is the bug `SegmentedLog.tla`'s `sdkretry` switch puts back.
 | `adls.auth.shared-key.account.name`, `.key` | one of these two: required | the account key a container's requests are signed with, if the container is of that account |
 | `adls.sas-token.<account>` (or `.<account>.dfs.core.windows.net`, `.blob.`) | | a shared access signature for the account's containers, used where no key of the account is given |
 | `fileio.catalog.log.segment.records` | the store's block limit (provisional) | K, the record limit each Install sets |
-| `fileio.catalog.log.copies` | false | whether an append near its segment's end also sends a copy to the next (D11) |
+| `fileio.catalog.log.copies` | false | whether an append of an intention near its segment's end also sends a copy to the next (D11) |
 | `fileio.catalog.log.retire.ttl.ms` | 60,000 | how long a retired segment stays before it is deleted |
 | `fileio.catalog.log.checkpoint.share`, `.min.bytes`, `.records` | 1.0, 1 MiB, 10,000 | when to compact: once the records since the checkpoint reach that share of its bytes, no fewer than the floor, nor more than `max.append.size` or that many records (`CompactionPolicy.share`); each writer at a point it draws past that |
 

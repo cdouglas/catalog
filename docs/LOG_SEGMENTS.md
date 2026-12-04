@@ -193,12 +193,15 @@ its index: the reply's block count (Azure's `x-ms-blob-committed-block-count`).
 - **Past the end.** An index above K, or a store that refuses the append at its block
   limit, means the copy is void, with no read. The writer sends the record to the
   next open segment, installing one if there is none.
-- **Copies.** A writer may also send copies to later open segments, for example near
-  the first one's limit, so that a void copy costs no extra round trip. The receipt
-  lists every copy. Copies are safe by the log's rules for unconditional appends
-  (LOG.md "The commit loop"): replay applies a record once by its id, and a record
-  that lost a race never applies later (S2). So only the first copy in the log can
-  apply.
+- **Copies.** A writer may also send copies of an intention to later open segments,
+  for example near the first one's limit, so that a void copy costs no extra round
+  trip. The receipt lists every copy. Copies are safe by the log's rules for
+  unconditional appends (LOG.md "The commit loop"): replay applies an intention once
+  by its id, and one that lost a race never applies later (S2). So only the first
+  copy in the log can apply. A GC record or a PageOut is never copied: a GC record
+  has no id, and its copy, read once the segment before it ended, would apply again
+  there, dropping the ids at or below its watermark that applied between (Bug 164 (GC
+  record copied, applied twice)). A compaction sends one that is void again (D4).
 - **NotFound** (the segment was swept) re-reads the catalog object and sends to its
   first open segment.
 - The loop is bounded by attempts: sends, not segments, so a segment the writer already
@@ -381,7 +384,7 @@ anywhere else.
 | D8 | Segment names carry a nonce, and only an installer creates a segment, before its Install. | v1's AZ4. A stale writer can't bring back a swept segment, and a reader of an older catalog object can't read a newer blob under an old name. |
 | D9 | Records in the catalog object again (the review's "after the tail is sealed and no newer one is installed") are a segment too: an Install that names the catalog object. Built later. | It keeps ordinals contiguous and positions uniform, and the run ends in the object's own order (the next Install). Positions in it are the record count alone, since a compaction moves its frames. |
 | D10 | Format 4 is a catalog object with segment records. A log without segments writes format 3. | The review asked for a distinct number, so fixtures and tests name their layout. |
-| D11 | Several segments may be open at once. A writer may send a record to any open segment, or copies of it to several; the first copy in the log decides. | Installs can run ahead, so a rotation never waits for one. A copy in the next segment makes a commit at a segment's end one round trip. Copies are safe by the committed set and S2. |
+| D11 | Several segments may be open at once. A writer may send a record to any open segment, or copies of an intention to several; the first copy in the log decides. | Installs can run ahead, so a rotation never waits for one. A copy in the next segment makes a commit at a segment's end one round trip. Copies are safe by the committed set and S2, which judge an intention by its id; a GC record has none, and is not copied (Bug 164 (GC record copied, applied twice)). |
 | D12 | A segment's object is `<prefix>/<log id>/<name>`, the log's id in its UUID text form. No entry carries the id: every catalog object of the log holds it in its checkpoint, so an entry's name stays `seg-<ordinal>-<nonce>` (41 bytes). The sweep lists only `<prefix>/<log id>/`, and a creator that loses deletes its own segment 0. | Nothing stops the creators of two catalogs from being given one prefix. A sweep of the whole prefix took another log's live segments for its own unnamed blobs (any ordinal at or below its newest Install's), and that log lost every record after its checkpoint and could no longer be read: Bug 100 (sweep deleted another log's segments). The object's name is derived from what the catalog object already holds, as a page's is from its reference's node and digest, so it costs a record nothing. |
 | D13 | The catalog object records the segments' prefix, `segment_prefix` after `checkpoint_through`, as the log's creator was given it, and every checkpoint restates it; when it equals the default, it is absent. The default is derived from the catalog object's own location: on Azure (`abfs[s]://<container>@<account>.dfs.<suffix>/<path>`, or `wasb[s]://` and `.blob.`) the Blob URL `https://<account>.blob.<suffix>/<container>/<path>.segments`, the same for every form of the location; elsewhere there is none, and the prefix is recorded in full. `fileio.catalog.log.location` is used only to create a log, and ignored, with a warning, when the object records another. A client that reads an object recording no prefix and derives no default fails. | The prefix was client configuration that every client had to repeat; one given another found no segment where it looked, and failed closed. Recorded, it needs no client to agree, and a client needs only credentials. The default keeps the common case to no byte more than before: a catalog object on Azure keeps its segments beside it, `.segments` a sibling of the object as `.committed/` is, never a path under it (on a hierarchical namespace the object is a file), and named so that no table location, `<warehouse>/<namespace>/<table>`, holds `seg-` names under a log's id. Explicit, it is one frame of 23 + n bytes for a prefix of n ≤ 125 bytes: its length, the record's tag and length, the prefix, the 20-byte trailer. A field beside `checkpoint_through` in its record would save the frame's 21 bytes but give `LogRecord` a field outside its oneof for one body. Since the default is derived, the rule is part of the format: a client that derived another from the same object would look elsewhere, so it maps every form of a location to one prefix, and derives none from a form it doesn't know. The model (`SegmentedLog.tla`) names segments by log, ordinal and nonce under one prefix every client shares; D13 makes that the format's guarantee rather than the configuration's, and the model is unchanged. |
 
@@ -414,7 +417,7 @@ pages, and the catalog above the log.
 | SG6 | A named segment is deleted (by a checkpoint or the sweep) only after a checkpoint covers it wholly and its TTL has passed since it was retired, and its Retired entry is dropped only once it is deleted. The sweep deletes an unnamed blob only if it is its own log's and its ordinal is at most the newest Install's, so no Install in flight can name it, and no other log's catalog object does. | Retirement happens only in `putCheckpoint`, for segments before the position's; replay takes an Install only of the next ordinal; the sweep lists only its log's id (D12). |
 | SG7 | P1–P6 as the log meets them. P4 is not claimed: appends are blind. | As stated. |
 | SG8 | Every segment can end. Before its end it holds fewer than K frames, so a seal frame fits. | K is at most the store's block limit B, checked when the log opens, and the largest frame is at most a (B − 1)th of the store's largest object less a seal frame, so K − 1 of them and a seal fit whatever K a segment's installer set (Bug 115 (segment that cannot end)). |
-| SG9 | A record applies at most once, at its first copy in the log. | The committed set skips a copy of a record that applied; S2 keeps a rejected one rejected. |
+| SG9 | A record applies at most once, at its first copy in the log. | Only intentions are copied. The committed set skips a copy of one that applied; S2 keeps a rejected one rejected. |
 | SG10 | Every client of a log names its segments under one prefix, which never changes: the one its catalog object records, or the default. | The creator records its prefix unless it is the default; a checkpoint restates the object's; replay takes it only right after `checkpoint_through`; a client reads it before any request of a segment, and one that derives no default for an object recording none fails (D13). |
 | SG11 | Every Retired entry carries its segment's end, a position in that segment, so a copy in a retired segment is void exactly when it lies past the entry's end. | A checkpoint retires a segment only with its end, as read or read now, and is not sent if it cannot read it; a reader fails a catalog object whose entry has no end, or one in another segment (`SegmentedLog.parse`, `LogEnvelope`; Bug 158 (retired segment lost its end)). |
 
@@ -439,9 +442,10 @@ holds:
 | `nested` | replay of a segment takes an Install or a Retired entry in it | SG1, SG4 |
 | `lastcopy` | `readThrough` decides by a later copy while an earlier one is in the log | an honest outcome, when a compaction drops the id between them (LOG.md's `dup`) |
 | `kbound` | a writer sizes its largest record by its own K, not the store's block limit: Bug 115 (segment that cannot end) | SG8: a writer with a small K fills a segment another installed with a larger K before its end, with no room for a seal, and the log stops |
+| `gccopy` | an append near its segment's end copies a GC record too: Bug 164 (GC record copied, applied twice) | SG9: the copy applies again once the segment before it ends, and drops the ids at or below its watermark that applied between |
 
-The last three are below the model's level: it has no frame bodies or sizes, and no
-committed set.
+The last four are below the model's level: it has no frame bodies or sizes, no
+committed set, and no kinds of record.
 Two mistakes can't happen here, and so have no switch. Replay taking an
 Install of any ordinal (`ordinalgap`) needs an Install that lands on a catalog object it
 didn't read, which the catalog object's condition refuses. Replay applying record frames in
@@ -526,7 +530,7 @@ Each stage is one or more commits on branch `log-segments`, each fix with its te
 | `fileio.catalog.log` | `atomic-file` | `azure-append`: a segmented log on Azure Append Blobs |
 | `fileio.catalog.log.location` | the default (D13) | where a log the catalog creates keeps its segments, a Blob URL; each log's are under `<prefix>/<log id>/` (D12). The catalog object records it unless it is the default, beside the object; a client given another uses the object's. A catalog object elsewhere than Azure has no default, and needs it to be created |
 | `fileio.catalog.log.segment.records` | the store's block limit (provisional) | K, the limit each Install sets. At most the store's block limit (SG8); the largest record does not depend on it |
-| `fileio.catalog.log.copies` | false | whether an append near its segment's end also sends a copy to the next (D11) |
+| `fileio.catalog.log.copies` | false | whether an append of an intention near its segment's end also sends a copy to the next (D11) |
 | `fileio.catalog.log.checkpoint.share`, `.min.bytes`, `.records` | 1.0, 1 MiB, 10,000 | when to compact |
 | `fileio.catalog.log.retire.ttl.ms` | 60,000 | how long a retired segment stays before it is deleted |
 

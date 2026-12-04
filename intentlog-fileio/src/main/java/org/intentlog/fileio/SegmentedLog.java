@@ -77,7 +77,8 @@ import org.intentlog.wire.RetiredSegment;
  *   <li>An append goes to the first segment this log knows open, blind. The reply's block count
  *       is the frame's index: past the limit, the append is void with no read, and it goes to the
  *       next segment, installing one if there is none. Near the limit it installs the next ahead,
- *       and (with {@link Options#copies}) sends a copy there too.
+ *       and (with {@link Options#copies}) sends a copy of an intention there too: replay applies
+ *       an intention once, by its id, and a GC record, which has none, would apply again.
  *   <li>A read through an append takes its copies in order: each needs the segments before its own
  *       ended, and seals one that hasn't; the first copy the log holds is the record, and if none
  *       does, the append is void, a {@link LogConflictException} (D4).
@@ -106,7 +107,8 @@ public final class SegmentedLog implements SharedLog {
    * @param sendAttempts how many segments one append, Install or checkpoint tries
    * @param retireTtlMs how long a retired segment stays before it is deleted
    * @param clockMs the clock a retirement is stamped with, and the TTL measured on
-   * @param copies whether an append near its segment's limit also sends a copy to the next
+   * @param copies whether an append of an intention near its segment's limit also sends a copy to
+   *     the next
    * @param aheadMargin how near the limit an append installs the next segment ahead (0: 1% of K)
    */
   public record Options(
@@ -789,7 +791,12 @@ public final class SegmentedLog implements SharedLog {
           }
         }
         Seg after = next.seg(o + 1);
-        if (options.copies() && after != null && !skip.contains(after.name())) {
+        // A copy only of an intention, which replay applies once, by its id: a GC record carries
+        // none, and its copy, read once this segment ended, would apply again, dropping the ids
+        // at or below its watermark that applied between (Bug 164 (GC record copied, applied
+        // twice)). A compaction sends a GC record or PageOut that is void again (D4).
+        if (options.copies() && after != null && !skip.contains(after.name())
+            && LogEnvelope.decodeRecord(record).isIntention()) {
           Copy copy = sendCopy(after, record);
           if (copy != null) {
             copies.add(copy);

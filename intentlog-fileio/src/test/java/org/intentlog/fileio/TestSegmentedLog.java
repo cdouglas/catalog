@@ -223,6 +223,28 @@ class TestSegmentedLog {
     assertThat(log(2).read().records()).containsExactly(a, b, b); // replay skips the copy by id
   }
 
+  /**
+   * Bug 164 (GC record copied, applied twice): an append near its segment's end copies only an
+   * intention, which replay applies once by its id. A GC record carries none: its copy in the next
+   * segment, read once the first ended, applied again there, dropping the ids at or below its
+   * watermark that applied between (SG9; found by the segmented commit-protocol fuzzer, soak
+   * p42-s-1).
+   */
+  @Test
+  void aGcRecordNearTheEndSendsNoCopy() {
+    SegmentedLog log = log(2, SegmentedLog.Options.defaults().withCopies(true));
+    LogTail absent = log.probe();
+    log.putCheckpoint(absent, checkpoint(0, absent));
+    byte[] a = record();
+    log.readThrough(log.append(a, null), Duration.ZERO);
+    byte[] gc = LogEnvelope.encodeAdvanceHorizon(5L);
+    Receipt atTheEnd = log.append(gc, null); // index 2, where an intention's copy goes on
+    log.readThrough(atTheEnd, Duration.ZERO);
+    byte[] b = record();
+    log.readThrough(log.append(b, null), Duration.ZERO); // segment 1's first
+    assertThat(log(2).read().records()).containsExactly(a, gc, b);
+  }
+
   @Test
   void aCheckpointRetiresTheSegmentsBeforeItsOwnAndTheSweepDeletesThem() {
     SegmentedLog log = created(1);

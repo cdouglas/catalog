@@ -216,10 +216,12 @@ provider's capabilities allow.
 **Throttles and refusals by provider.** A provider throws
 `LogThrottledException` only for a write that lands at most once in effect,
 which is what makes sending it again safe: a conditional write, whose sends
-all name one tail (P4); a blind append of a record replay applies once (an
-intention, by its id; a GC record or a PageOut, which applied twice changes
-nothing); or a write whose repeat leaves only garbage (a segment created under
-a fresh name, which the sweep deletes if no Install names it).
+all name one tail (P4); a blind append of a record whose second landing is
+safe (an intention, which replay applies once, by its id; a PageOut, which
+applied twice changes nothing; a GC record, which applied again drops only
+what any GC record landing there could); or a write whose repeat leaves only
+garbage (a segment created under a fresh name, which the sweep deletes if no
+Install names it).
 
 - `AtomicFileLog`: a conditional write (a CAS replace, or an append
   conditioned on a tail, a lookup the append sends first included) that the
@@ -508,9 +510,12 @@ writes a set with no blocks and a horizon.
 or moves the horizon. Replay applies one wherever it lands: it drops every id
 the set holds there, the checkpoint's and replayed ones alike, whose timestamp
 is at or below the watermark, and raises the horizon to the newest it drops.
-Applying it twice, or an older one, changes nothing. A GC record carries no
-id, is not deduped, and does not count as an intention record. A checkpoint
-holds exactly the set the replay before it reached (I11).
+Applied again, or after a newer one, it drops the ids at or below its
+watermark that applied since: what any GC record landing there could drop. So
+a GC record sent again is safe, but a copy of one is not a no-op, and the
+segmented log copies only intentions (LOG_SEGMENTS.md D11). A GC record
+carries no id, is not deduped, and does not count as an intention record. A
+checkpoint holds exactly the set the replay before it reached (I11).
 
 ```
 function watermark(ceiling):                       # LogRuntime
