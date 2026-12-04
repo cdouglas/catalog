@@ -49,7 +49,9 @@ parsers and tasks it changes are unchanged on `main` at `e70a2efcd0`. C39,
 added the same day, is in the Flink module (2.3) on 1.12.0 with #18496
 cherry-picked before it; its document proposes splitting it into several
 PRs. C40, added the same day, is in the Flink module's v1 sink (2.3); the
-committer it changes is unchanged on `main` at `06f1574471`.
+committer it changes is unchanged on `main` at `06f1574471`. C41, added
+2026-12-03, was written on 1.12.0 (`core-fixes`); the method it changes is
+unchanged there on `main` at `a6bc1f95e3`.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -93,3 +95,4 @@ committer it changes is unchanged on `main` at `06f1574471`.
 | [C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open](C38.md) | [`867bb74`](https://github.com/cdouglas/iceberg/commit/867bb7422f), [`47c9fb2`](https://github.com/cdouglas/iceberg/commit/47c9fb2b3c) | settle loading for each read or a shared cache with upstream (C38.md "Fix"), then a PR with its core test (the two commits as one) |
 | [C39. Flink's operators leave the catalogs they load open](C39.md) | [`e6411ed`](https://github.com/cdouglas/iceberg/commit/e6411edb5f) | split by operator family, one form of close for all (C39.md "Before a PR"); port to 1.20, 2.1 and 2.2 |
 | [C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends](C40.md) | [`0372749`](https://github.com/cdouglas/iceberg/commit/0372749c77) | ready: a PR with the tests, on the newest Flink module and ported to the others; reference #15846 and #15913 (C40.md "Before a PR") |
+| [C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs](C41.md) | [`bc5f8aa`](https://github.com/cdouglas/iceberg/commit/bc5f8aaa45) | ready: frame it as consistency with the list the commit keeps (C41.md "Before a PR"); compose with C25's PR #10962 |

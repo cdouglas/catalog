@@ -1359,6 +1359,31 @@ class TestIcebergCoreIssues {
     assertThat(CountedFileIO.OPEN.get()).as(BACK, "C38").isLessThanOrEqualTo(1);
   }
 
+  /**
+   * C41: a merging commit drops the delete files older than every data file it keeps, and took a
+   * manifest without live files, which a fast append keeps from its parent, for data as old as
+   * the commit that wrote it: an equality delete committed with that removal stayed past a commit
+   * that read its manifest, when every live data file was newer.
+   */
+  @Test
+  void aCommitAfterAFastAppendDropsTheDeletesNoRowNeeds() {
+    InMemoryCatalog catalog = catalog();
+    Table table = catalog.buildTable(ID, SCHEMA)
+        .withProperty(TableProperties.FORMAT_VERSION, "2")
+        .create();
+    table.newFastAppend().appendFile(file("f0")).commit();
+    table.newRowDelta() // its manifest of f0 has no live file
+        .removeRows(file("f0"))
+        .addDeletes(equalityDeletes("eq"))
+        .commit();
+    table.newFastAppend().appendFile(file("f1")).appendFile(file("f2")).commit();
+    table.newDelete().deleteFile(file("f2")).commit(); // reads the delete manifests
+
+    assertThat(catalog.loadTable(ID).currentSnapshot().summary())
+        .as(BACK, "C41")
+        .containsEntry(org.apache.iceberg.SnapshotSummary.REMOVED_DELETE_FILES_PROP, "1");
+  }
+
   /** The tables' in-memory FileIO, counting its instances that are open, loaded by name. */
   public static class CountedFileIO extends org.apache.iceberg.inmemory.InMemoryFileIO {
     static final java.util.concurrent.atomic.AtomicInteger OPEN =

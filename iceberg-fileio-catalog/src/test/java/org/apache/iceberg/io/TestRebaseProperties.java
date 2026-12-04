@@ -434,6 +434,34 @@ class TestRebaseProperties {
         true, 2);
   }
 
+  /**
+   * A local run's failure, shrunk (seed 6660590359269485550): the window's last step, an equality
+   * delete, merges onto the inner racer's removal of the table's data files and keeps the
+   * manifests that removal left without live files, which Iceberg's retry drops. R, a transaction
+   * of a fast append and a delete by filter, retries through Iceberg after a conflict. Every live
+   * data file is newer than the equality delete: R's retry dropped it on the reference, and kept
+   * it on the subject, where it took the kept manifests' sequence numbers for data's (Iceberg
+   * issue C41).
+   */
+  @Example
+  void aDeleteAfterManifestsWithoutLiveFilesDropsTheDeletesNoRowNeeds() {
+    aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit("partition-vector", 2, false,
+        LocalCatalogMode.APPEND_ML,
+        List.of(cmd(TableScript.Kind.CREATE_TAG, 8, 4, 8),
+            cmd(TableScript.Kind.BIG_PROPERTY, 5, 1, 0),
+            cmd(TableScript.Kind.FAST_APPEND, 5, 0, 0),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 5, 0, 8),
+            cmd(TableScript.Kind.REMOVE_REF, 6, 4, 6)),
+        List.of(cmd(TableScript.Kind.LONG_OVERWRITE, 8, 3, 3),
+            cmd(TableScript.Kind.FAST_FORWARD, 5, 3, 3),
+            cmd(TableScript.Kind.EQUALITY_DELETE, 8, 8, 2)),
+        List.of(cmd(TableScript.Kind.DELETE_FILE, 0, 6, 8)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 0, 4, 0),
+            cmd(TableScript.Kind.FAST_APPEND, 7, 0, 5),
+            cmd(TableScript.Kind.DELETE_PARTITION, 2, 2, 6)),
+        false, 4);
+  }
+
   private static TableScript.Cmd cmd(TableScript.Kind kind, int a, int b, int c) {
     return new TableScript.Cmd(kind, a, b, c);
   }

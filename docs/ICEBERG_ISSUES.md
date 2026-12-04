@@ -14,7 +14,7 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C40 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C41 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no
 longer work around any of them.
 
@@ -23,8 +23,8 @@ longer work around any of them.
 asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
-`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's canaries are in
-`TestIcebergCoreIssues`. Every canary passes against the fork. A
+`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's and C41's canaries
+are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -111,7 +111,12 @@ leaving the catalogs they load open), from the same run, is in the Flink
 module's operators; two unmerged PRs closed the dynamic sink's, upstream
 closed the Sink V2 aggregator's after 1.12.0 (#18496, which the fork
 backports), and the fork closes the rest but the dynamic sink's serializer
-cache's, which upstream keeps open by design. The Fork column is
+cache's, which upstream keeps open by design. C41 (a merging commit taking
+a manifest without live files for data, and keeping a delete file no row
+needs), which fileio-catalog's rebase oracle found on 2026-12-03,
+reproduces on 1.12.0, and the method it changes is unchanged on main at
+`a6bc1f95e3`; upstream has no report of it, and the fork fixed it the same
+day. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -156,6 +161,7 @@ cache's, which upstream keeps open by design. The Fork column is
 | C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open | fixed, `core-fixes` 867bb74 and 47c9fb2 | yes | yes | not reported (2026-12-02); reports of other unclosed `S3FileIO`s: #7841, #10144, #10145, #11364, #12539 (fixed by #12540), #15898 |
 | C39. Flink's operators leave the catalogs they load open | fixed, `core-fixes` e6411ed | yes | yes | not reported as an issue (2026-12-02); PRs #15275 and #16044 (unmerged) closed the dynamic sink's; #18496 (merged after 1.12.0, backported) the Sink V2 aggregator's; #17437 keeps the serializer cache's open by design |
 | C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends | fixed, `core-fixes` 0372749 | yes (since 1.7.0) | yes | not reported (2026-12-02); [#15846](https://github.com/apache/iceberg/issues/15846) (open) reaches the same replace with unaligned checkpoints, whose fix, PR [#15913](https://github.com/apache/iceberg/pull/15913) (closed by the stale bot), does not reach this case |
+| C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs | fixed, `core-fixes` bc5f8aa | yes | yes | not reported (2026-12-03); [#9383](https://github.com/apache/iceberg/issues/9383) (closed by the stale bot) reports delete files kept by the table-wide minimum, not this |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1244,6 +1250,33 @@ writer's last rows are never committed, and the job ends successfully.
   checkpoints every 100 ms, every row committed, in every catalog. On the
   fork before the fix, 10 of its 16 jobs in two runs of both passes lost
   rows, and each pass failed in each run.
+
+### C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs
+
+Details: [iceberg-issues/C41.md](iceberg-issues/C41.md).
+
+A merging commit drops the delete files older than every data file it
+keeps, which it finds as the least minimum sequence number of its data
+manifests. It counted the manifests without live files too, whose minimum is
+the sequence number of the commit that wrote them, though it then leaves
+them out of its list. A fast append keeps them, so after a commit that
+removed a whole data file and added a delete file at one sequence number
+(a row delta's `removeRows` and `addDeletes`), then a fast append, the next
+merging commit kept a delete file that applies to no row, which the same
+commit dropped on a list without that manifest.
+
+- **Cause:** `MergingSnapshotProducer.apply`'s minimum skips only the
+  unassigned minimums of the manifests the commit itself rewrote.
+- **Found by:** fileio-catalog's rebase oracle, a local run on 2026-12-03:
+  the catalog's merge keeps such manifests where Iceberg's retry drops
+  them, and a later commit through Iceberg dropped an equality delete on the
+  reference and kept it on the catalog.
+- **Fork:** fixed, `core-fixes` bc5f8aa: the minimum skips manifests without
+  live files, as the list does.
+- **In fileio-catalog:** nothing to work around. The rebase oracle's
+  `aDeleteAfterManifestsWithoutLiveFilesDropsTheDeletesNoRowNeeds` is the
+  failing try.
+- **Canary:** `aCommitAfterAFastAppendDropsTheDeletesNoRowNeeds`.
 
 ## Backports
 
