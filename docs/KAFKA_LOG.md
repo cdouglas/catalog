@@ -40,7 +40,7 @@ format 5 (K2):
 
 1. the checkpoint frame: the runtime's `LogCheckpoint`, opaque to the log;
 2. `checkpoint_through`: the offset after the last record the checkpoint covers (K4);
-3. `kafka_partition`: the topic's name, its topic id and the partition, restated by every
+3. `stream`: the topic's name and its topic id (the partition is always 0), restated by every
    checkpoint.
 
 It is never appended to. Its creator creates it, and each checkpoint replaces it if its tail is
@@ -122,9 +122,10 @@ The creator:
 
 1. names the topic `<topic prefix><log id>`, the log id taken from the checkpoint (K1), unless it
    was given a topic;
-2. creates the topic with the settings below, or finds it created and empty;
+2. creates the topic with the settings below, its preferred leader in the creator's zone (K12), or
+   finds it created and empty;
 3. creates the catalog object if absent: the checkpoint, `checkpoint_through` at the partition's
-   end offset (0 for a new topic), and `kafka_partition`.
+   end offset (0 for a new topic), and `stream`.
 
 A creator that loses the object's creation to another log's checkpoint deletes the topic it
 created, which no other log names, and the runtime reads the winner's log. One that loses to its
@@ -162,6 +163,13 @@ shared by its commits.
 
 Every client setting may be overridden by a property, so that MSK's authentication (IAM, TLS)
 passes through.
+
+**MSK:** provisioned brokers, not MSK Serverless, which reportedly refuses `DeleteRecords` (the
+trim) and allows two topic-admin requests a second. The brokers' `message.max.bytes`,
+`replica.fetch.max.bytes` and `socket.request.max.bytes` must be at least the topic's
+`max.message.bytes`. The client needs the rights to create topics and delete records. Three
+brokers in three zones with `min.insync.replicas` 2 put a zone crossing in every produce, about a
+millisecond.
 
 ## Configuration
 
@@ -219,7 +227,7 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | | Decision | Why |
 |---|---|---|
 | K1 | A log has a topic of its own, `<topic prefix><log id>`, partition 0. The log's creator creates it; a given topic must be empty. | No two logs can share a partition, so no record carries the log's id. The same reason as LOG_SEGMENTS.md D12 (Bug 100 (sweep deleted another log's segments)). |
-| K2 | The catalog object is `AtomicFileLog`'s, in format 5: the checkpoint, `checkpoint_through`, `kafka_partition`. It is replaced only by a checkpoint. | Reuses the object's code and frames, as the segmented log does (D7). A distinct format keeps clients of one kind of log from reading another's. |
+| K2 | The catalog object is `AtomicFileLog`'s, in format 5: the checkpoint, `checkpoint_through`, `stream`. It is replaced only by a checkpoint. | Reuses the object's code and frames, as the segmented log does (D7). A distinct format keeps clients of one kind of log from reading another's. |
 | K3 | Appends are blind: the idempotent producer, `acks=all`; the receipt is the offset. | Kafka has no conditional produce. Blind appends are the runtime's already. `acks=all` with `min.insync.replicas` 2 is P2. |
 | K4 | Positions are offsets after the last record taken, 8 bytes big-endian, never counts. | The consumer's position is what a fetch resumes from. A count would need every record from the start. |
 | K5 | Reads end at the high watermark, with no transactions. | Only records every in-sync replica holds can be read, and none is read before it is durable (P2). |
@@ -229,6 +237,7 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | K9 | A read resumes after a transient fetch failure, within the visibility wait. | Bug 168 (segment read reset fails load). |
 | K10 | The catalog object records the topic id; the log checks it on opening, and a read that finds the end before a position it reached fails. | A recreated topic restarts its offsets, and equal offsets would join another log's records to a replica. |
 | K11 | The code is `StreamLog` over a `RecordStream` SPI, with Kafka in intentlog-kafka. | As the segmented log over `SegmentStore`: the protocol is fuzzed on the in-memory stream, and the client library stays in one module. |
+| K12 | A creator that names its zone (`client.rack`) assigns the partition's replicas itself, a broker of its zone first, so the preferred leader is in its zone. | Every produce and fetch goes to the leader. Left to Kafka, the leader's zone is chance, and a run's latency with it. Kafka moves leadership back to the preferred replica after a failure (`auto.leader.rebalance.enable`). |
 
 ## Plan
 
@@ -250,5 +259,6 @@ checkpoint, where a read through a write may find that checkpoint past its recor
    object could also keep the previous checkpoint's position and version.
 3. **Durability against S3 Express.** `acks=all` replicates across MSK's zones on every commit,
    while S3 Express is one zone. The paper should say which durability each arm pays for.
-4. **Reading from a follower** in the reader's zone (`client.rack`) saves cross-zone reads, at the
-   cost of waiting for the high watermark to reach the follower. Later, if reads cost.
+4. **Reading from a follower** in the reader's zone (`client.rack`, with the brokers'
+   `replica.selector.class`) keeps reads in the zone when the leader has moved, at the cost of
+   waiting for the high watermark to reach the follower. Later, if reads cost.
