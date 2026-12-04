@@ -12,105 +12,163 @@
 # note = "why"
 # tags = ["tag"]
 
+# The campaigns' graph (lab campaigns; lab runs shows it as a tree): groups by benchmark, and
+# links: reruns (the same design again), parameters (its results set this one's), inputs (this
+# one consumes its outputs), compares (an ablation or a check). catalog-bench:NAME is a campaign
+# of catalog-bench's lab. Drafted 2026-12-04 from the campaigns' titles and notes.
+
+[campaigns.contention]
+title = "The contention bench (ContentionBench): N writers, each its own FileIOCatalog, on one store with a provider's latencies"
+
+[campaigns.ingest]
+title = "The ingest benchmark (IngestBench): a captured or generated log replayed on one thread with no storage"
+
+[campaigns.ingest-committed]
+title = "What the committed set and compactions cost ingest, one capture (cap-i1), build by build"
+parent = "ingest"
+
+[campaigns.ingest-shapes]
+title = "Ingest by workload shape: seven workloads' captures, and the record formats of 2026-10-29"
+parent = "ingest"
+
 [campaigns.pilot]
+title = "The contention bench's pilot: fast appends and a mix"
+parent = "contention"
 select = ["pilot-mix-*", "pilot-fa-*"]
 [campaigns.c1-fa-scaling]
+parent = "contention"
 title = "Fast appends as writers scale, per encoding, on s3x (append) and s3 (CAS only)"
 select = ["c1-fa-scaling-*"]
 
 [campaigns.c2-mixes]
+parent = "contention"
 title = "Fast appends with validated overwrites, compactions, property sets, and WAP branches"
 select = ["c2-mixes-*"]
 
 [campaigns.c3-partitions]
+parent = "contention"
 title = "Partitions per operation and their skew, for the partition judges"
 select = ["c3-partitions-*"]
 
 [campaigns.c4-knobs]
+parent = "contention"
 title = "max.append.count: CAS on every commit, 100, 1000"
 select = ["c4-knobs-*"]
 
 [campaigns.c5-tables]
+parent = "contention"
 title = "Tables on one catalog object"
 select = ["c5-tables-*"]
 
 [campaigns.c6-openloop]
+parent = "contention"
 title = "Open load at endive's arrival rates, and endive's predictions for it"
 select = ["c6-openloop-*", "source:endive"]
 
 [campaigns.c2r-expiry]
+parent = "contention"
+reruns = [{ campaign = "c2-mixes", note = "keeping 30 s of history, so expiry fails no job" }]
 title = "c2's compaction and overwrite mixes keeping 30 s of history, so expiry fails no job"
 select = ["c2r-expiry-*"]
 
 [campaigns.c7-backoff]
+parent = "contention"
 title = "The commit loop's backoff after a lost race: none, 20 ms, 100 ms"
 select = ["c7-backoff-*"]
 
 [campaigns.i1-ingest]
+parent = "ingest-committed"
 title = "Ingest without storage: a captured log replayed by one thread, by rate, committed set and batch"
 select = ["i1-ingest-*"]
 
 [campaigns.i2-compaction]
+parent = "ingest-committed"
 title = "Ingest with a compaction every 100 records: what the checkpoint costs and how it grows"
 select = ["i2-compaction-*"]
 
 [campaigns.i3-committed]
+parent = "ingest-committed"
+reruns = [{ campaign = "i1-ingest", note = "after the committed set's build became O(added) (2db98d7)" }]
 title = "Ingest after the committed set's build became O(added) (2db98d7): kept at steady state, and discarded"
 select = ["i3-committed-*"]
 
 [campaigns.i4-compaction]
+parent = "ingest-committed"
+reruns = [{ campaign = "i2-compaction", note = "after the committed set's build became O(added) (2db98d7)" }]
 title = "i2's compactions after the O(added) build: the set kept, at steady state, and discarded"
 select = ["i4-compaction-*"]
 
 [campaigns.i5-fold]
+parent = "ingest-committed"
+reruns = [{ campaign = "i3-committed", note = "replay copies no untouched table; encodes skip the JSON re-parse" }]
 title = "i3's loads after replay stopped copying untouched tables and encodes skip the JSON re-parse"
 select = ["i5-fold-*"]
 
 [campaigns.i6-compaction]
+parent = "ingest-committed"
+reruns = [{ campaign = "i4-compaction", note = "i5's changes, and gzip at its fastest level" }]
 title = "i4's compactions after the same changes, and gzip at its fastest level"
 select = ["i6-compaction-*"]
 
 [campaigns.i7-retention]
+parent = "ingest-committed"
+reruns = [{ campaign = "i6-compaction", note = "at the committed set's new default retention, 30 minutes" }]
 title = "i6's steady-state compactions at the committed set's new default retention, 30 minutes"
 select = ["i7-retention-*"]
 
 [campaigns.i8-shapes]
+parent = "ingest-shapes"
 title = "Ingest of seven workload shapes' logs: cap-i1's, one table, skewed tables, fast appends only, eager merges, YCSB-like and four-table catalog transactions"
 select = ["i8-shapes-*"]
 
 [campaigns.i9-format]
+parent = "ingest-shapes"
+reruns = [{ campaign = "i8-shapes", note = "its seven workloads captured anew in the record format of 2026-10-29" }]
 title = "i8-shapes' seven workloads captured anew in the record format of 2026-10-29: removals by index in the parent's list, summaries that keep their parent's entries"
 select = ["i9-format-*"]
 
 [campaigns.i10-format]
+parent = "ingest-shapes"
+reruns = [{ campaign = "i9-format", note = "captured anew in the format as changed later that day" }]
 title = "i8-shapes' seven workloads captured anew in the record format of 2026-10-29 (later that day): snapshot ids implied by a delta's one new snapshot, manifests named by UUID and number under the table's prefix"
 select = ["i10-format-*"]
 
 [campaigns.i11-paging]
+parent = "ingest-committed"
 title = "the committed set kept, paged (A 5 min, T 1 MiB) or discarded, cap-i1 at 1,000 records/s, prefilled to its 30-minute steady state, a compaction every 100 records (branch committed-paging, f07aca1)"
 select = ["i11-paging-*"]
 
 [campaigns.h1-shapes]
+parent = "ingest-shapes"
+reruns = [{ campaign = "i8-shapes", note = "the three builds side by side on havoc, each on its own captures" }, "i9-format", "i10-format"]
 title = "i8-shapes' seven workloads on havoc, three builds side by side (i8 1e86cf5, i9 343f37b, i10 03ab333), each on its own captures: tell the builds apart by git_sha"
 select = ["h1-shapes-*"]
 
 [campaigns.j1-fold]
+parent = "ingest-shapes"
+inputs = [{ campaign = "h1-shapes", note = "h1-shapes' captures, one run per build" }]
 title = "JMH IngestFoldBench.fold over h1-shapes' captures, one run per build (j1-i8, j1-i9, j1-i10), steady committed set, batches of 64"
 select = ["jmh/j1-*"]
 
 [campaigns.c8-fold]
+parent = "contention"
+reruns = [{ campaign = "c1-fa-scaling", note = "its fast appends before and after replay folds a read onto a replica" }]
 title = "c1's fast appends on the code before (4e65a65) and after (56facd8) replay folds a read onto a replica"
 select = ["c8-fold-*"]
 
 [campaigns.c9-txn]
+parent = "contention"
 title = "Catalog transactions racing fast appends to their tables: width, table skew, isolation, encoding; conflicts by reason"
 select = ["c9-txn-*"]
 
 [campaigns.c9l]
+parent = "contention"
+reruns = [{ campaign = "c9-txn", note = "repetition 0's 32 cells at fileio 1ce30cf, checked cell by cell" }]
 title = "c9-txn's 32 cells, repetition 0, rerun on the dev box at fileio 1ce30cf (D12: inline appends judged where they land, the read witness): the contention bench checked against c9-txn, cell by cell (same config hashes)"
 select = ["c9l-*"]
 
 [campaigns.g1-witness]
+parent = "ingest"
 title = "Generated log traces (LogTrace): fast appends, a mix, catalog transactions; 6 encodings x contended/oracle x 4/16 writers; and the fold (JMH) over them"
 select = ["g1-witness-*", "jmh/j-g1*"]
 
@@ -121,9 +179,14 @@ select = ["g1-witness-*", "jmh/j-g1*"]
 # expiry's pool GC takes the cheaper side). Local laptop, 1 fork: errors +-5-20%.
 
 [campaigns.i12-count]
+title = "Ingest at fileio main (capture format 4: i11's workload captured anew), compacting every 100 or 1,000 records, the committed set paged or whole; i12-retention at a 6-hour committed set"
+parent = "ingest-committed"
+reruns = [{ campaign = "i11-paging", note = "its workload captured anew in format 4" }]
 select = ["i12-count-*", "i12-retention-*"]
 
 [campaigns.d17-expiry]
+title = "Expiry merged onto changed tables, on and off (errata D17 (expiry starves)'s ablation): fast appends, and with compactions and expiry past 30 s; five encodings, 16 and 32 writers"
+parent = "contention"
 select = ["where:label = 'd17-expiry' AND started_at < TIMESTAMP '2026-11-18 00:00:00'"]
 
 # The paper's u1 (Figure 6a): ReplayBench's stage benchmarks (decode, witness, check, replay) on
@@ -136,6 +199,9 @@ select = ["u1-t*"]
 # d17-expiry rerun after Bug 117 (merged expiry cleans stale base): an expiry no longer merges
 # past another snapshot removal (fileio 6a4c762, havoc, 2026-11-18)
 [campaigns.d17-expiry-b117]
+title = "d17-expiry after Bug 117 (merged expiry cleans stale base)"
+parent = "contention"
+reruns = [{ campaign = "d17-expiry", note = "an expiry no longer merges past another snapshot removal (fileio 6a4c762)" }]
 select = ["where:label = 'd17-expiry' AND started_at >= TIMESTAMP '2026-11-18 00:00:00'"]
 [[annotate]]
 select = "where:label = 'pilot-mix' AND started_at < TIMESTAMP '2026-10-27 05:45:00'"
