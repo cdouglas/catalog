@@ -21,6 +21,7 @@ package org.apache.iceberg.io;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
@@ -399,6 +400,38 @@ class TestRebaseProperties {
             cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 5, 8, 4),
             cmd(TableScript.Kind.REWRITE_FILES, 6, 1, 10)),
         false, 0);
+  }
+
+  /**
+   * Round p42b-r1p's rebase.8 (seed -2321216682301077338): under concern-vector, the subject's
+   * table is a pointer table when R lands, so R's record is a metadata location, which the window
+   * changed ("whole: a metadata location"); the twin, paged at block 1 and window 1, keeps the
+   * table inline, where R's delta meets the window's expiry ("concern: snapshot removal"). Both
+   * retry and commit as their references; the twin's rejection stands for the subject's, which
+   * was for its record's kind.
+   */
+  @Example
+  void aTwinKeptInlineMayRejectForAConcernWhereTheSubjectRejectsAMetadataLocation() {
+    aCommitRacingItsGuardsIsWhatItsRetryWouldCommit("concern-vector", 2, false,
+        LocalCatalogMode.COMPACT_ML,
+        List.of(cmd(TableScript.Kind.STAGED_APPEND, 2, 5, 8),
+            cmd(TableScript.Kind.REMOVE_PARTITION_FIELD, 7, 5, 2),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 5, 4, 6),
+            cmd(TableScript.Kind.CHERRY_PICK, 8, 5, 8),
+            cmd(TableScript.Kind.CREATE_BRANCH, 6, 11, 2),
+            cmd(TableScript.Kind.UPGRADE, 8, 5, 0),
+            cmd(TableScript.Kind.STATISTICS, 8, 1, 4),
+            cmd(TableScript.Kind.EQUALITY_DELETE, 1, 7, 0),
+            cmd(TableScript.Kind.REMOVE_PROPERTY, 0, 2, 7),
+            cmd(TableScript.Kind.CHECKPOINT_APPEND, 3, 5, 3),
+            cmd(TableScript.Kind.REPLACE, 2, 2, 3),
+            cmd(TableScript.Kind.STAGED_APPEND, 0, 5, 6),
+            cmd(TableScript.Kind.FAST_APPEND, 10, 5, 7)),
+        List.of(cmd(TableScript.Kind.OVERWRITE_PARTITION, 4, 0, 6),
+            cmd(TableScript.Kind.EQUALITY_DELETE, 8, 1, 5),
+            cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 10, 0, 19)),
+        cmd(TableScript.Kind.BRANCH_APPEND, 6, 7, 10),
+        true, 2);
   }
 
   private static TableScript.Cmd cmd(TableScript.Kind kind, int a, int b, int c) {
@@ -1083,7 +1116,8 @@ class TestRebaseProperties {
    * admits, and each such rejection stands for one of the twin's of any class: the subject's
    * encoding never judged a delta there, the twin's may have, on a table paging kept inline (soak
    * p33-s: "merge: a pointer table" there, "whole" here for an append that starts main afresh,
-   * which only its base admits).
+   * which only its base admits; round p42b-r1p: under concern-vector, "whole: a metadata
+   * location" there, "concern: snapshot removal" here).
    */
   private static String admission(Run unpaged, Run paged, String trace) {
     if (!unpaged.raced || !unpaged.changed) {
@@ -1141,11 +1175,17 @@ class TestRebaseProperties {
 
   /**
    * Whether {@code reason} rejects a record for its kind, not for what the table holds: one that
-   * is no delta (a full update), or that lands on a pointer table, which only its base admits.
+   * is no delta (a full update; a metadata location, a pointer table's update), or that lands on
+   * a pointer table, which only its base admits. A merging encoding says so as a merge's refusal;
+   * concern-vector, which judges such a record whole, as its witness's reason.
    */
   private static boolean byKind(String reason) {
-    return reason.equals("merge: pinned") || reason.equals("merge: a pointer table");
+    return BY_KIND.contains(reason);
   }
+
+  private static final Set<String> BY_KIND = Set.of(
+      "merge: pinned", "merge: a pointer table",
+      "whole: full metadata", "whole: a metadata location", "whole: a pointer table");
 
   @Provide
   Arbitrary<LocalCatalogMode> modes() {
