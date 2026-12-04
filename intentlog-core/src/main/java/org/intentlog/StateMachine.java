@@ -105,6 +105,14 @@ public interface StateMachine<S, B extends StateMachine.Builder<S>, I extends In
   default void pagesDeleted(S state, java.util.Collection<String> names) {}
 
   /**
+   * That the runtime encoded {@code state} as a checkpoint to store ({@link #encodeCheckpoint}),
+   * whether or not it lands: a machine that keeps parts of its state decoded beside their
+   * encoding may drop the decoded forms, since a reader of the checkpoint holds the encoding alone.
+   * Never called for the encodes its own checks compare. Default: nothing.
+   */
+  default void checkpointed(S state) {}
+
+  /**
    * Of {@code names}, pages a log's store holds, those of this machine that are garbage under
    * {@code state}, and under any state after it: what a sweep of orphans may delete (pages put for a
    * checkpoint that lost its race, or that a dropped page's delete missed).

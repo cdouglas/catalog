@@ -96,6 +96,22 @@ final class CatalogStateMachine
     return ProtoCodec.encodeCheckpointState(state, memo);
   }
 
+  /**
+   * Leaves each inline table of {@code state}, which a checkpoint to store just encoded, as its
+   * bytes alone (docs/CLIENT_MEMORY.md, rule 1). Only with a memo: a checkpoint's encode of a table
+   * with lists reads its fields (the lists' order), which the memo spares the tables unchanged
+   * since; without one (for ablation), each checkpoint would decode every such table again.
+   */
+  @Override
+  public void checkpointed(CatalogState state) {
+    if (memo == null) {
+      return;
+    }
+    for (InlineTable table : state.allInlineTables().values()) {
+      table.leaveEncoded();
+    }
+  }
+
   @Override
   public ProtoCodec.CatalogIntention decodeIntention(byte[] intention) {
     return ProtoCodec.decodeIntention(intention);

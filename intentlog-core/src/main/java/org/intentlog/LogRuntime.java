@@ -585,8 +585,9 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    */
   private byte[] checkpoint(Replica<S> replica) {
     putStatePages(replica.state());
-    return LogEnvelope.encodeCheckpoint(
-        replica.logId(), replica.committed().bytes(), machine.encodeCheckpoint(replica.state()));
+    byte[] state = machine.encodeCheckpoint(replica.state());
+    machine.checkpointed(replica.state());
+    return LogEnvelope.encodeCheckpoint(replica.logId(), replica.committed().bytes(), state);
   }
 
   /**
@@ -595,8 +596,10 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    */
   private byte[] checkpoint(Replica<S> replica, LogTail through) {
     putStatePages(replica.state());
-    return LogEnvelope.encodeCheckpoint(replica.logId(), replica.committed().bytes(),
-        machine.encodeCheckpoint(replica.state()), through.position());
+    byte[] state = machine.encodeCheckpoint(replica.state());
+    machine.checkpointed(replica.state());
+    return LogEnvelope.encodeCheckpoint(
+        replica.logId(), replica.committed().bytes(), state, through.position());
   }
 
   /**

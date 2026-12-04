@@ -25,11 +25,11 @@ import org.intentlog.ReplayCheckError;
 /**
  * One version of an inline table's metadata as the catalog's state holds it: encoded (as a
  * checkpoint or a full update carries it), as {@link TableFields} (as replay keeps it), or both,
- * each made from the other only when asked for and kept. A checkpoint decodes to bytes, and a
- * table no record touches stays bytes; a record that touches one decodes it once, and the versions
- * after are fields until a checkpoint encodes them. A client's load makes the {@link
- * TableMetadata}, kept for the location it was made at. Immutable as a value: each version is a
- * new instance.
+ * each made from the other only when asked for and kept. A checkpoint decodes to
+ * bytes, and a table no record touches stays bytes; a record that touches one decodes it once, and
+ * the versions after are fields until a checkpoint encodes them, leaving them bytes again. A
+ * client's load makes the {@link TableMetadata}, kept for the location it was made at.
+ * Immutable as a value: each version is a new instance.
  */
 final class InlineTable {
   private final byte codec;
@@ -98,11 +98,18 @@ final class InlineTable {
     return codec;
   }
 
-  /** The table encoded, by its codec; encoded once, when first asked for. */
+  /**
+   * The table encoded, by its codec; encoded once, when first asked for. The metadata it encodes
+   * is made for the encode alone, not kept: a load makes its own, at its location
+   * (docs/CLIENT_MEMORY.md, rule 1).
+   */
   byte[] bytes() {
     byte[] encoded = bytes;
     if (encoded == null) {
-      TableMetadata made = metadata(null);
+      TableMetadata made = metadata;
+      if (made == null) {
+        made = fields().toMetadata(null);
+      }
       encoded = InlineMetadataCodecs.byTag(codec).encode(made);
       if (NativeDelta.CHECK) {
         // The encoding must hold the fields: a replica that decodes it must replay on to what one
@@ -120,6 +127,41 @@ final class InlineTable {
       bytes = encoded;
     }
     return encoded;
+  }
+
+  /**
+   * Leaves the table as its bytes alone, if it has them: its fields and the metadata replay made
+   * go. The catalog does this to every table once it encoded a checkpoint to store, which gave each
+   * its bytes, so that a catalog that compacts holds after it what a reader of the checkpoint holds
+   * (docs/CLIENT_MEMORY.md, rule 1). The next record or load that touches the table decodes it
+   * again. The metadata a load made stays, for the next load of the version.
+   */
+  void leaveEncoded() {
+    if (bytes != null) {
+      fields = null;
+      metadata = null;
+    }
+  }
+
+  /** The forms it holds, of bytes, pending, fields, metadata and loaded, in that order (tests). */
+  java.util.List<String> forms() {
+    java.util.List<String> forms = new java.util.ArrayList<>();
+    if (bytes != null) {
+      forms.add("bytes");
+    }
+    if (pending != null) {
+      forms.add("pending");
+    }
+    if (fields != null) {
+      forms.add("fields");
+    }
+    if (metadata != null) {
+      forms.add("metadata");
+    }
+    if (loaded != null) {
+      forms.add("loaded");
+    }
+    return forms;
   }
 
   /** The table's fields; decoded (or merged, {@link #ofHeadOnly}) once, when first asked for. */
