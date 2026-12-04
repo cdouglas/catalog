@@ -1,0 +1,119 @@
+# Facts runs did not record, asserted by a person (lab assert). Each [[assert]] names runs (a
+# selector, as in annotations.toml), a field of the labbook block (env.machine.cpu_model,
+# env.cloud.sku, ...), its value and why we know it. Ingest fills run_env from these where the
+# run observed nothing; an observed value always wins, and a disagreement is reported.
+#
+# The hardware of the runs from before labbook's block (2026-12-04): havoc's and the dev box's
+# (bearyak's), as labbook's probe saw each machine on 2026-12-04. Only what a month does not change
+# is asserted: not the kernel or OS (an update can change them between runs), nor a container's
+# CPU and memory limits (each campaign set its own; a manifest's host.cpus is the JVM's view).
+
+# havoc: the runs whose manifest names havoc's kernel (bench/havoc's containers named themselves
+# by their id, so host is a container id; the dev box runs a WSL2 kernel)
+
+[[assert]]
+select = "where:os = 'Linux 6.14.0-35-generic'"
+field = "env.machine.hostname"
+value = "havoc"
+note = "labbook's probe on havoc, 2026-12-04 (u1-runs/labbook-prov/havoc/provgate, prov-tiny-3641add2827e); its hardware is not known to have changed since October"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:os = 'Linux 6.14.0-35-generic'"
+field = "env.machine.cpu_model"
+value = "Intel(R) Xeon(R) CPU E7-8870 v3 @ 2.10GHz"
+note = "labbook's probe on havoc, 2026-12-04 (u1-runs/labbook-prov/havoc/provgate, prov-tiny-3641add2827e); its hardware is not known to have changed since October"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:os = 'Linux 6.14.0-35-generic'"
+field = "env.machine.sockets"
+value = "4"
+note = "labbook's probe on havoc, 2026-12-04 (u1-runs/labbook-prov/havoc/provgate, prov-tiny-3641add2827e); its hardware is not known to have changed since October"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:os = 'Linux 6.14.0-35-generic'"
+field = "env.machine.cores"
+value = "72"
+note = "labbook's probe on havoc, 2026-12-04 (u1-runs/labbook-prov/havoc/provgate, prov-tiny-3641add2827e); its hardware is not known to have changed since October"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:os = 'Linux 6.14.0-35-generic'"
+field = "env.machine.threads"
+value = "144"
+note = "labbook's probe on havoc, 2026-12-04 (u1-runs/labbook-prov/havoc/provgate, prov-tiny-3641add2827e); its hardware is not known to have changed since October"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:os = 'Linux 6.14.0-35-generic'"
+field = "env.machine.memory_bytes"
+value = "1082017255424"
+note = "labbook's probe on havoc, 2026-12-04 (u1-runs/labbook-prov/havoc/provgate, prov-tiny-3641add2827e); its hardware is not known to have changed since October"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:os = 'Linux 6.14.0-35-generic'"
+field = "env.machine.arch"
+value = "x86_64"
+note = "labbook's probe on havoc, 2026-12-04 (u1-runs/labbook-prov/havoc/provgate, prov-tiny-3641add2827e); its hardware is not known to have changed since October"
+on = "2026-12-04"
+
+# the dev box: the runs that name it
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.hostname"
+value = "bearyak"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315)"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.cpu_model"
+value = "AMD Ryzen 7 PRO 8840HS w/ Radeon 780M Graphics"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315)"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.sockets"
+value = "1"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315)"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.cores"
+value = "8"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315)"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.threads"
+value = "16"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315)"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.memory_bytes"
+value = "42057986048"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315); memory is the WSL2 VM's, as .wslconfig sets it"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.arch"
+value = "x86_64"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315)"
+on = "2026-12-04"
+
+[[assert]]
+select = "where:host = 'bearyak'"
+field = "env.machine.virtualization"
+value = "wsl2"
+note = "labbook's probe on the dev box, 2026-12-04 (u1-runs/labbook-prov/cb-smoke, smoke-7f8385a81315)"
+on = "2026-12-04"

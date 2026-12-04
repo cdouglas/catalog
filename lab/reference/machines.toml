@@ -1,0 +1,24 @@
+# The machines runs name (env.machine.hostname), described once: lab sql's ref_machines, joined on
+# hostname. From labbook's probe on each, 2026-12-04 (lab env; u1-runs/labbook-prov).
+
+[[machines]]
+hostname = "havoc"
+role = "shared benchmark host: campaigns run in containers with hard CPU and memory limits"
+cpu = "Intel(R) Xeon(R) CPU E7-8870 v3 @ 2.10GHz"
+sockets = 4
+cores = 72
+threads = 144
+memory_gib = 1007.7
+vendor = "Quanta Q71L-4U"
+os = "Ubuntu 24.04.3 LTS"
+
+[[machines]]
+hostname = "bearyak"
+role = "dev box (laptop): Windows with WSL2; measurements under the laptop measure lock"
+cpu = "AMD Ryzen 7 PRO 8840HS w/ Radeon 780M Graphics"
+sockets = 1
+cores = 8
+threads = 16
+memory_gib = 39.2
+virtualization = "wsl2"
+os = "Ubuntu 26.04.1 LTS"
