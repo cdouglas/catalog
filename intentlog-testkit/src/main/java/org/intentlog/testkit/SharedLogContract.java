@@ -460,17 +460,27 @@ public abstract class SharedLogContract {
     }
   }
 
+  /**
+   * A read after a tail a trim passed is trimmed, or a whole view, or, from a log whose trim lags
+   * behind its checkpoints and so still holds them (docs/KAFKA_LOG.md K7), every record after the
+   * tail: never some of them.
+   */
   @Test
-  void aReadAfterATrimmedTailIsTrimmedOrWhole() {
+  void aReadAfterATrimmedTailIsTrimmedWholeOrComplete() {
     assumeSeparateCheckpoints();
     create(checkpoint(0));
     LogTail since = log.read().tail();
-    append(record());
+    byte[] appended = record();
+    append(appended);
     LogTail through = log.read().tail();
     log.putCheckpoint(through, checkpoint(1));
     log.trim(through);
     try {
-      assertThat(log.readAfter(since).checkpoint()).isPresent();
+      LogView after = log.readAfter(since);
+      if (after.checkpoint().isEmpty()) {
+        assertThat(after.start()).isEqualTo(since.position());
+        assertThat(after.records()).containsExactly(appended);
+      }
     } catch (TrimmedException expected) {
       // the records after since are gone
     }
