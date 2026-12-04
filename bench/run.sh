@@ -9,6 +9,13 @@
 # It builds once, snapshots the compiled classes under bench/results/builds/ (so a rebuild during a
 # campaign changes nothing it runs), and records the commit (and whether the tree was dirty) in
 # each run's manifest. Results are read by labbook (lab/).
+#
+# Each manifest also carries labbook's provenance block (`labbook`: ContentionBench.labbook), whose
+# machine record and interference samples (each run's interference.jsonl) come from labbook's
+# probe, envprobe.py: LAB_ENVPROBE as set, else the probe of the labbook that LAB_BIN (else the
+# `lab` on the PATH) runs, e.g. LAB_BIN=~/work/labbook-provenance/.venv/bin/lab. Without one the
+# runs go on, their block naming the host alone. LAB_CAMPAIGN, LAB_OPERATOR and LAB_SESSION, when
+# set, name the run's campaign and who launched it.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -64,6 +71,23 @@ if [ "$build_only" = true ]; then
 fi
 
 export FILEIO_GIT="$git_sha" FILEIO_DIRTY="$dirty"
+# labbook's probe, for the manifests' labbook block: LAB_ENVPROBE, else the one of LAB_BIN's labbook
+# (else the PATH's lab's), found by the interpreter its script names
+if [ -z "${LAB_ENVPROBE:-}" ]; then
+  lab=${LAB_BIN:-$(command -v lab || true)}
+  if [ -n "$lab" ] && [ -f "$lab" ]; then
+    interpreter=$(head -1 "$lab" | sed -n 's/^#! *//p')
+    # shellcheck disable=SC2086 # an interpreter line may hold its arguments (/usr/bin/env python3)
+    LAB_ENVPROBE=$($interpreter -c 'import labbook.envprobe as e; print(e.__file__)' 2> /dev/null \
+      || true)
+  fi
+fi
+if [ -n "${LAB_ENVPROBE:-}" ]; then
+  export LAB_ENVPROBE
+else
+  echo "run.sh: no labbook probe (LAB_ENVPROBE, or LAB_BIN's labbook): each manifest's labbook" \
+    "block names the host alone, and no run samples the host's load" >&2
+fi
 exec java -Xmx"$heap" -XX:+UseG1GC \
   -Diceberg.worker.num-threads=256 \
   -Dorg.slf4j.simpleLogger.defaultLogLevel=error \
