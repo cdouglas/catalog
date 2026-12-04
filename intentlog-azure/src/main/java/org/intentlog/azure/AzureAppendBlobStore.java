@@ -52,6 +52,7 @@ import com.azure.storage.common.policy.RequestRetryOptions;
 import com.azure.storage.common.policy.RetryPolicyType;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -67,7 +68,12 @@ import java.util.Objects;
  * <p>Each request is sent once. The factories build a client whose retry policy makes one try
  * and names no secondary host; a client given to the constructor must be built the same way
  * ({@code RequestRetryOptions} with {@code maxTries} 1), which this class cannot check. Reads
- * also turn off the SDK's resumption of a broken download. The SDK's default HTTP client
+ * also turn off the SDK's resumption of a broken download, which asks for the ETag the read
+ * began with and so fails on a blob appended to since; instead a read whose transfer breaks off
+ * (Azure resets long reads of a segment under heavy appends) keeps the bytes it brought and reads
+ * on from there with a Get Blob of the live blob, as an Append Blob's bytes up to its length
+ * never change. It gives up after {@value #MAX_EMPTY_BREAKS} breaks in a row that brought
+ * nothing, or {@value #MAX_BREAKS} in all. The SDK's default HTTP client
  * (reactor-netty) resends a request only when the connection failed before its headers were sent.
  * A geo-secondary endpoint ({@code <account>-secondary.blob.core.windows.net}) is refused: it
  * serves reads that lag the primary's writes.
@@ -92,6 +98,9 @@ public final class AzureAppendBlobStore implements AppendBlobStore {
   private static final String FOLDER = "hdi_isfolder";
   /** How often a read starting at the blob's end reads again when the blob grew meanwhile. */
   private static final int GROWN_REREADS = 3;
+  /** How often a read reads on after a Get Blob broke off, in all and with no bytes in a row. */
+  private static final int MAX_BREAKS = 16;
+  private static final int MAX_EMPTY_BREAKS = 3;
 
   private final BlobContainerClient container;
 
@@ -249,14 +258,20 @@ public final class AzureAppendBlobStore implements AppendBlobStore {
     // from the byte before {@code from}: a read from a blob's end (a tail read that finds nothing
     // new) is then one 206 of a byte, not a 416 and a Get Blob Properties
     long start = from > 0 ? from - 1 : 0;
-    for (int reread = 0; ; reread++) {
+    // the bytes from {@code start} that earlier Get Blobs brought before they broke off
+    ByteArrayOutputStream kept = new ByteArrayOutputStream();
+    int grown = 0;
+    int empty = 0;
+    int broken = 0;
+    while (true) {
+      long at = start + kept.size();
       ByteArrayOutputStream body = new ByteArrayOutputStream();
       BlobDownloadResponse response;
       try {
         // from 0 the SDK sends no range: a whole Get Blob, which an empty blob answers with 200
         response =
             blob.downloadStreamWithResponse(
-                body, new BlobRange(start), NO_DOWNLOAD_RETRIES, null, false, null, Context.NONE);
+                body, new BlobRange(at), NO_DOWNLOAD_RETRIES, null, false, null, Context.NONE);
       } catch (BlobStorageException e) {
         if (e.getStatusCode() == 404) {
           return null;
@@ -269,27 +284,61 @@ public final class AzureAppendBlobStore implements AppendBlobStore {
         if (props == null) {
           return null;
         }
-        if (props.getBlobSize() <= from) {
-          return new Blob(
-              new byte[0], props.getBlobSize(), blocks(props.getCommittedBlockCount()),
-              metadata(props.getMetadata()), props.getETag());
+        if (props.getBlobSize() <= at) {
+          return from(start, from, new Blob(
+              kept.toByteArray(), props.getBlobSize(), blocks(props.getCommittedBlockCount()),
+              metadata(props.getMetadata()), props.getETag()));
         }
-        if (reread >= GROWN_REREADS) {
+        if (++grown > GROWN_REREADS) {
           throw new IllegalStateException(
               "Read of " + name + " from " + from + " kept missing its end");
         }
         continue; // it grew after the Get Blob: read again
+      } catch (RuntimeException e) {
+        // the transfer broke off (a reset, a premature close): keep what it brought and read on
+        // from there, as an Append Blob's bytes up to its length never change
+        if (!brokeOff(e) || ++broken > MAX_BREAKS) {
+          throw e;
+        }
+        if (body.size() == 0 && ++empty >= MAX_EMPTY_BREAKS) {
+          throw e;
+        }
+        if (body.size() > 0) {
+          empty = 0;
+        }
+        kept.writeBytes(body.toByteArray());
+        continue;
       }
-      Blob read = blob(name, start, body.toByteArray(), response.getDeserializedHeaders());
-      if (start == from) {
-        return read;
+      Blob read = blob(name, at, body.toByteArray(), response.getDeserializedHeaders());
+      if (kept.size() > 0) {
+        kept.writeBytes(read.bytes());
+        read = new Blob(
+            kept.toByteArray(), read.length(), read.blocks(), read.metadata(), read.etag());
       }
-      byte[] bytes = read.bytes();
-      int skip = (int) Math.min(from - start, bytes.length);
-      return new Blob(
-          Arrays.copyOfRange(bytes, skip, bytes.length), read.length(), read.blocks(),
-          read.metadata(), read.etag());
+      return from(start, from, read);
     }
+  }
+
+  /** {@code read}, the bytes from {@code start}, from {@code from} instead. */
+  private static Blob from(long start, long from, Blob read) {
+    if (start == from) {
+      return read;
+    }
+    byte[] bytes = read.bytes();
+    int skip = (int) Math.min(from - start, bytes.length);
+    return new Blob(
+        Arrays.copyOfRange(bytes, skip, bytes.length), read.length(), read.blocks(),
+        read.metadata(), read.etag());
+  }
+
+  /** Whether {@code e} says a transfer broke off: an {@link IOException} anywhere in its causes. */
+  private static boolean brokeOff(Throwable e) {
+    for (Throwable c = e; c != null; c = c.getCause() == c ? null : c.getCause()) {
+      if (c instanceof IOException) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** The blob a Get Blob from {@code from} answered: the bytes from there and the whole length. */

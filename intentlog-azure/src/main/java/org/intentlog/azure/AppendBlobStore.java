@@ -30,8 +30,10 @@ import java.util.Map;
  * <p>Failures are the exceptions below, by what they say of a write: {@link Full}, {@link
  * PositionMismatch}, {@link NotFound} and {@link Refused} mean nothing landed; {@link Throttled}
  * that it may have (the same request may be sent again); any other exception leaves a write's
- * outcome unknown and means a read failed. A store sends each request once: a retry inside it
- * could land an append twice and report only the second (AZURE_LOG.md "Failures").
+ * outcome unknown and means a read failed. A store sends each write once: a retry inside it
+ * could land an append twice and report only the second (AZURE_LOG.md "Failures"). A read whose
+ * transfer breaks off may read on from the bytes it brought, as an Append Blob's bytes up to its
+ * length never change.
  */
 public interface AppendBlobStore {
 

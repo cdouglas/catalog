@@ -176,13 +176,16 @@ Azure's responses, mapped onto the SPI's signals (LOG.md "Failures"):
 | 503 `ServerBusy`, 500 `OperationTimedOut`, 500 `InternalError`, 429, 408 | any write | `LogThrottledException`: backpressure, or a request that did not arrive whole in time; it may have landed, and sending it again is safe |
 | another 4xx (403, 400, 413) | any write | `LogRefusedException`: the service refused it and nothing landed; sending it again would not change that, so the commit fails at once (`REFUSED`, the catalog's `CommitRefusedException`, which Iceberg does not retry; Bug 118 (refused writes reported unknown)) |
 | a timeout, a reset connection, any other exception | a write | unknown outcome (the exception itself) |
-| any failure | a read | the log could not be read |
+| a reset connection, a premature close (a transfer that broke off) | a read | the store keeps the bytes the Get Blob brought and reads on from there with a Get Blob of the live segment, whose bytes up to its length never change; after 3 breaks in a row that brought nothing, or 16 in all, the log could not be read (Bug 168 (segment read reset fails load)) |
+| any other failure | a read | the log could not be read |
 
 **The Azure SDK's own retries are off**: `RequestRetryOptions` with `maxTries` 1, for every
 request (`AzureAppendBlobStore.create`; a client given to its constructor must be built the same
 way, which it cannot check). An SDK that sends a timed-out Append Block again can land the
 record twice and report only the second copy. The runtime would never know about the first,
-which is the bug `SegmentedLog.tla`'s `sdkretry` switch puts back.
+which is the bug `SegmentedLog.tla`'s `sdkretry` switch puts back. The SDK's resumption of a
+broken download is off too: it asks for the ETag the read began with, which every append to the
+segment changes, so under appends it fails where the store's own reading on succeeds.
 
 ## Configuration
 
@@ -236,6 +239,22 @@ which is the bug `SegmentedLog.tla`'s `sdkretry` switch puts back.
   `AZURE_STORAGE_SAS`).
 
 ## Measurements
+
+Reads of a segment, on a real account (westus, Standard, 2026-12-04; `AppendBlobReadsUnderAppends`
+in intentlog-azure's tests, from an F16as_v6 in the region):
+
+- Azure resets a long Get Blob of an Append Blob that writers are appending to. With no replace
+  anywhere, whole reads of one blob broke off with `Connection reset by peer` in 10 of 15 reads at
+  32 writers (about 2,300 appends a second) and 11 of 14 at 64 (about 3,200), none at 8 writers
+  (about 700), and none of the same blob's reads once the appends stopped. With the store reading
+  on from a break, every read succeeded (10 of 10, 6 of 6). catalog-bench's u2 reader had failed 24
+  and 70 of 270 whole loads at 32 writers and above, on Standard and Premium.
+- A read of an Append Blob costs by its blocks, not its bytes: the same 3.8 MB read in about
+  0.4 s as 4 blocks or as a block blob, and in about 11 s as 20,000 blocks (from outside the
+  region); in the region, about 12,000 blocks a second (43,511 blocks of 191 B in 3.5 s). A
+  whole segment of K records therefore costs about K / 12,000 s to read, and a cold load reads
+  every record since the checkpoint: the checkpoint's frequency bounds it, as it bounds a cold
+  load of one object on S3 Express, whose reads pay for each append since the last replace.
 
 Still to run on this log, each with its predictions written down first: catalog-bench's
 campaigns on `azure-append` (their earlier runs measured the log v1), against `AtomicFileLog` on
