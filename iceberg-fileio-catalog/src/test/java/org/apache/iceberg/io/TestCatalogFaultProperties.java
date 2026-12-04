@@ -1337,6 +1337,9 @@ class TestCatalogFaultProperties {
     final String uuid;
     final String metadataLocation;
     final TableMetadata metadata;
+    // What the transaction staged on it, as a load there gave it at the commit (set there, for a
+    // table it updated and holds)
+    TableMetadata staged = null;
     // Whether the transaction changed it (an update, a drop, a rename it did not undo: set at the
     // commit), and updated it (an append or a property, which the conflict encoding judges on an
     // inline table)
@@ -3645,6 +3648,16 @@ class TestCatalogFaultProperties {
           Map<TableIdentifier, Set<String>> purging = new TreeMap<>(BY_NAME);
           w.purging.forEach(t -> purging.put(t, purgeable(t)));
           List<TableIdentifier> keepingFiles = new ArrayList<>(w.keeping);
+          // What it staged on each table it updated and holds, for deltaFits: as a load in it
+          // gives it now (no request; its first load of a table, before any update, stands on the
+          // catalog's operations)
+          w.names.forEach((name, origin) -> {
+            Loaded at = origin != null ? loaded.get(origin) : null;
+            if (at != null && at.updated) {
+              at.staged = ((HasTableOperations) txn.asCatalog().loadTable(name))
+                  .operations().current();
+            }
+          });
           w.closeTxn();
           boolean[] landed = {false};
           Op commit = new Op(
@@ -4515,6 +4528,11 @@ class TestCatalogFaultProperties {
           // changed since, it may fail there, unsent
           judged &= at.scans.isEmpty() && !at.declared
               || Objects.equals(now.metadataLocation, at.metadataLocation);
+          // And only an update that fits as a delta is sent to be judged (deltaFits)
+          if (judged && at.updated && !deltaFits(w, at)) {
+            Statistics.label("a transaction's update that fits no delta").collect(true);
+            judged = false;
+          }
         }
         if (unchanged || !(failure instanceof CommitFailedException)) {
           return unchanged ? "no other writer changed the tables it loaded since it loaded them"
@@ -4534,6 +4552,36 @@ class TestCatalogFaultProperties {
         return "nothing raced it, and it read the table fresh";
       }
       return null;
+    }
+
+    /**
+     * Whether the update a writer's catalog transaction staged on {@code at}'s table fits the
+     * writer's inline limit as a delta from the version it read: only a delta is sent for the
+     * conflict encoding to judge (LogCatalog.stageJudged); an update that does not fit goes in
+     * full metadata or a metadata file, either of which applies only on the version it was built
+     * on. The update is the transaction's changes applied to that version, as the catalog applies
+     * them, and the delta the codec's (InlineDeltaCodec). A writer that inlines manifest lists
+     * also sends the new snapshots' lists in the delta, as changes of the lists its table holds,
+     * which this does not size: such a writer's update fits only under the largest limit, which no
+     * list of the few manifests a schedule writes comes near.
+     */
+    private boolean deltaFits(Writer w, Loaded at) {
+      if (at.staged == null) {
+        return true; // it updates nothing it holds
+      }
+      TableMetadata.Builder builder = TableMetadata.buildFrom(at.metadata);
+      at.staged.changes().forEach(update -> update.applyTo(builder));
+      TableMetadata intended = builder.build();
+      if (intended.changes().isEmpty()) {
+        return true;
+      }
+      List<InlineDeltaCodec.DeltaUpdate> delta =
+          InlineDeltaCodec.computeDelta(at.metadata, intended, "");
+      if (delta == null || InlineDeltaCodec.encodeDelta(
+          delta, intended.lastUpdatedMillis(), at.metadata).length > w.maxUpdateSize) {
+        return false;
+      }
+      return !w.inlineLists || w.maxUpdateSize >= InlineDeltaCodec.APPEND_LIMIT;
     }
 
     /**
