@@ -30,6 +30,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.IcebergBuild;
+import org.catalogbench.Classpath;
+import org.catalogbench.provenance.LabbookBlock;
 
 /**
  * The multi-writer contention driver: runs each configuration ({@link BenchConfig}) of the files
@@ -49,6 +51,16 @@ import org.apache.iceberg.IcebergBuild;
  *
  * <p>Environment for the manifest: FILEIO_GIT (commit), FILEIO_DIRTY (true/false), set by
  * bench/run.sh.
+ *
+ * <p>Each manifest also carries labbook's provenance block, {@code labbook} (catalog-bench's {@link
+ * LabbookBlock}), beside these keys ({@link #labbook}): its code hash is the digest of this JVM's
+ * class path ({@link Classpath}: bench/run.sh's snapshot of the build and its jars, or the havoc
+ * image's copy of them, which digest alike), its repos fileio-catalog's commit and Iceberg's build
+ * commit, its configuration the run's file, its storage the simulated store. LAB_ENVPROBE names
+ * labbook's probe ({@code envprobe.py}), which describes the machine and samples the host's load
+ * into each run's {@code interference.jsonl}; LAB_CAMPAIGN, LAB_OPERATOR, LAB_SESSION, LAB_PACKAGE
+ * and LAB_SHARD say who launched it, and in a container LAB_HOST, LAB_IMAGE and LAB_CLOCK_SYNCED
+ * what it cannot see.
  */
 public final class ContentionBench {
   static final DateTimeFormatter STAMP =
@@ -76,14 +88,20 @@ public final class ContentionBench {
       }
     }
     List<BenchConfig> all = new ArrayList<>();
+    List<Path> sources = new ArrayList<>();
     for (Path file : files) {
-      all.addAll(BenchConfig.expand(BenchConfig.MAPPER.readTree(file.toFile()),
-          ContentionRun.DEFAULTS, ContentionRun.LATER_KEYS));
+      for (BenchConfig run : BenchConfig.expand(BenchConfig.MAPPER.readTree(file.toFile()),
+          ContentionRun.DEFAULTS, ContentionRun.LATER_KEYS)) {
+        all.add(run);
+        sources.add(file);
+      }
     }
     // A shard runs every shards-th run, from its index: shards interleave over each file's axes
     List<BenchConfig> runs = new ArrayList<>();
+    List<Path> runSources = new ArrayList<>();
     for (int i = shard; i < all.size(); i += shards) {
       runs.add(all.get(i));
+      runSources.add(sources.get(i));
     }
     System.out.printf("%d runs%n", runs.size());
     int n = 0;
@@ -104,19 +122,22 @@ public final class ContentionBench {
       manifest.put("started", started.toString());
       manifest.put("versions", versions());
       manifest.put("host", host());
-      Map<String, Object> summary;
-      try {
-        summary = new ContentionRun(config, dir).run();
-      } catch (Exception e) {
-        manifest.put("failed", e.toString());
-        write(dir, manifest);
-        throw e;
+      try (LabbookBlock labbook = labbook(config, runSources.get(n - 1), started,
+          ContentionBench.class, args, dir, out, storage(config))) {
+        Map<String, Object> summary;
+        try {
+          summary = new ContentionRun(config, dir).run();
+        } catch (Exception e) {
+          manifest.put("failed", e.toString());
+          end(dir, manifest, labbook, false, Instant.now());
+          throw e;
+        }
+        Instant finished = Instant.now();
+        manifest.put("summary", summary);
+        manifest.put("finished", finished.toString());
+        manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
+        end(dir, manifest, labbook, true, finished);
       }
-      Instant finished = Instant.now();
-      manifest.put("summary", summary);
-      manifest.put("finished", finished.toString());
-      manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
-      write(dir, manifest);
       System.gc();
     }
   }
@@ -137,6 +158,44 @@ public final class ContentionBench {
         // a run of this configuration started in this second: take the next name
       }
     }
+  }
+
+  /**
+   * A run's labbook block, started ({@link LabbookBlock}): the probe has described the machine,
+   * and the sampler runs until the block ends ({@link #end}) or closes. {@code source} is the
+   * configuration file the run came from (none: no file), {@code out} the results root, whose
+   * disk the probe describes. A run has no exit code of its own (the process's is every run's).
+   */
+  static LabbookBlock labbook(BenchConfig config, Path source, Instant started, Class<?> main,
+      String[] args, Path dir, Path out, List<Map<String, Object>> storage) {
+    return LabbookBlock.builder(config.string("label"))
+        .startedAt(started)
+        .command(LabbookBlock.jvmCommand(main, args))
+        .code(Classpath.digest(), "classpath-sha256")
+        .repo("fileio", System.getenv("FILEIO_GIT"), System.getenv("FILEIO_DIRTY"))
+        .repo("iceberg", IcebergBuild.gitCommitId(), null)
+        .config(config.hash(), source == null ? List.of() : List.of(source))
+        .storage(storage)
+        .start(dir, out);
+  }
+
+  /** A contention run's store for labbook's block: the simulated profile, its time scaled. */
+  static List<Map<String, Object>> storage(BenchConfig config) {
+    Map<String, Object> client = new LinkedHashMap<>();
+    client.put("time_scale", config.number("time_scale"));
+    Map<String, Object> store = new LinkedHashMap<>();
+    store.put("provider", "simulated");
+    store.put("kind", config.string("store"));
+    store.put("client", client);
+    return List.of(store);
+  }
+
+  /** Ends a run's block (finished if {@code ok}, else failed) at {@code at}, and writes it. */
+  static void end(Path dir, Map<String, Object> manifest, LabbookBlock labbook, boolean ok,
+      Instant at) throws Exception {
+    labbook.finish(ok, null, at);
+    manifest.put(LabbookBlock.KEY, labbook.toMap());
+    write(dir, manifest);
   }
 
   static void write(Path dir, Map<String, Object> manifest) throws Exception {

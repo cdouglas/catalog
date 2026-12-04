@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.catalogbench.provenance.LabbookBlock;
 
 /**
  * The ingest benchmark: runs each configuration ({@link IngestRun#DEFAULTS}) of the files it is
@@ -35,6 +36,12 @@ import java.util.Map;
  * by every run that names it. Each run's results go under {@code
  * ingest/<label>-<hash>/<UTC start>-r<repetition>/}: manifest.json (the configuration, the
  * capture's, versions, host and a summary), windows.jsonl and compactions.jsonl.
+ *
+ * <p>Each manifest carries labbook's block ({@link ContentionBench#labbook}), its own run's: an
+ * ingest run's names the ingest (its configuration and file, no store: it replays on one thread
+ * with none), whatever the capture's manifest it copies says; a capture's names the capture (its
+ * configuration, the file of the run that made it, the simulated store {@code none}); a generated
+ * trace's names the generator (no store).
  *
  * <pre>{@code
  * java -Xmx4g -Diceberg.worker.num-threads=256 -cp <test classpath> \
@@ -58,10 +65,13 @@ public final class IngestBench {
       }
     }
     List<BenchConfig> runs = new ArrayList<>();
+    List<Path> sources = new ArrayList<>();
     for (Path file : files) {
-      runs.addAll(
-          BenchConfig.expand(BenchConfig.MAPPER.readTree(file.toFile()), IngestRun.DEFAULTS,
-              ContentionRun.LATER_KEYS));
+      for (BenchConfig run : BenchConfig.expand(BenchConfig.MAPPER.readTree(file.toFile()),
+          IngestRun.DEFAULTS, ContentionRun.LATER_KEYS)) {
+        runs.add(run);
+        sources.add(file);
+      }
     }
     System.out.printf("%d runs%n", runs.size());
     int n = 0;
@@ -74,7 +84,9 @@ public final class IngestBench {
             workload.string("label"), workload.hash(), config.canonical());
         continue;
       }
-      Path captured = generated(config) ? generate(out, workload) : capture(out, workload);
+      Path source = sources.get(n - 1);
+      Path captured = generated(config)
+          ? generate(out, workload, source, args) : capture(out, workload, source, args);
       Instant started = Instant.now();
       Path dir = ContentionBench.newRunDir(
           out.resolve("ingest").resolve(name), ContentionBench.STAMP.format(started), config);
@@ -92,18 +104,21 @@ public final class IngestBench {
       manifest.put("versions", ContentionBench.versions());
       manifest.put("host", ContentionBench.host());
       Map<String, Object> summary;
-      try {
-        summary = new IngestRun(config, dir, captured.resolve("log.bin")).run();
-      } catch (Exception e) {
-        manifest.put("failed", e.toString());
-        ContentionBench.write(dir, manifest);
-        throw e;
+      try (LabbookBlock labbook = ContentionBench.labbook(config, source, started,
+          IngestBench.class, args, dir, out, List.of())) {
+        try {
+          summary = new IngestRun(config, dir, captured.resolve("log.bin")).run();
+        } catch (Exception e) {
+          manifest.put("failed", e.toString());
+          ContentionBench.end(dir, manifest, labbook, false, Instant.now());
+          throw e;
+        }
+        Instant finished = Instant.now();
+        manifest.put("summary", summary);
+        manifest.put("finished", finished.toString());
+        manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
+        ContentionBench.end(dir, manifest, labbook, true, finished);
       }
-      Instant finished = Instant.now();
-      manifest.put("summary", summary);
-      manifest.put("finished", finished.toString());
-      manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
-      ContentionBench.write(dir, manifest);
       System.out.printf("  %s%n", summary);
       System.gc();
     }
@@ -144,8 +159,12 @@ public final class IngestBench {
     return BenchConfig.expand(capture, ContentionRun.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
   }
 
-  /** The directory of the workload's generated trace: generated now, unless an earlier run did. */
-  private static Path generate(Path out, BenchConfig workload) throws Exception {
+  /**
+   * The directory of the workload's generated trace: generated now, unless an earlier run did, by
+   * a run of {@code source}'s.
+   */
+  private static Path generate(Path out, BenchConfig workload, Path source, String[] args)
+      throws Exception {
     Path dir = out.resolve("traces").resolve(workload.string("label") + "-" + workload.hash());
     if (Files.exists(dir.resolve("log.bin")) && Files.exists(dir.resolve("manifest.json"))) {
       return dir;
@@ -160,18 +179,26 @@ public final class IngestBench {
     manifest.put("started", started.toString());
     manifest.put("versions", ContentionBench.versions());
     manifest.put("host", ContentionBench.host());
-    Map<String, Object> summary = new LogTrace(workload, dir).run();
-    Instant finished = Instant.now();
-    manifest.put("summary", summary);
-    manifest.put("finished", finished.toString());
-    manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
-    ContentionBench.write(dir, manifest);
+    Map<String, Object> summary;
+    try (LabbookBlock labbook = ContentionBench.labbook(workload, source, started,
+        IngestBench.class, args, dir, out, List.of())) {
+      summary = new LogTrace(workload, dir).run();
+      Instant finished = Instant.now();
+      manifest.put("summary", summary);
+      manifest.put("finished", finished.toString());
+      manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
+      ContentionBench.end(dir, manifest, labbook, true, finished);
+    }
     System.out.printf("  generated %s%n", summary);
     return dir;
   }
 
-  /** The directory of the workload's captured log: captured now, unless an earlier run did. */
-  private static Path capture(Path out, BenchConfig workload) throws Exception {
+  /**
+   * The directory of the workload's captured log: captured now, unless an earlier run did, by a
+   * run of {@code source}'s.
+   */
+  private static Path capture(Path out, BenchConfig workload, Path source, String[] args)
+      throws Exception {
     Path dir = out.resolve("captures").resolve(workload.string("label") + "-" + workload.hash());
     if (Files.exists(dir.resolve("log.bin")) && Files.exists(dir.resolve("manifest.json"))) {
       return dir;
@@ -186,12 +213,16 @@ public final class IngestBench {
     manifest.put("started", started.toString());
     manifest.put("versions", ContentionBench.versions());
     manifest.put("host", ContentionBench.host());
-    Map<String, Object> summary = new ContentionRun(workload, dir).run();
-    Instant finished = Instant.now();
-    manifest.put("summary", summary);
-    manifest.put("finished", finished.toString());
-    manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
-    ContentionBench.write(dir, manifest);
+    Map<String, Object> summary;
+    try (LabbookBlock labbook = ContentionBench.labbook(workload, source, started,
+        IngestBench.class, args, dir, out, ContentionBench.storage(workload))) {
+      summary = new ContentionRun(workload, dir).run();
+      Instant finished = Instant.now();
+      manifest.put("summary", summary);
+      manifest.put("finished", finished.toString());
+      manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
+      ContentionBench.end(dir, manifest, labbook, true, finished);
+    }
     System.out.printf("  captured %s%n", summary);
     return dir;
   }
