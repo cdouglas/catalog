@@ -90,7 +90,7 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
     # Bug 115: a writer sizes its largest record by its own K, not the store's block limit
     kbound) mutate $SL "    long frame = Math.min(store.maxBlockBytes(), blocks > 1 ? room / (blocks - 1) : room);" "    long frame = Math.min(store.maxBlockBytes(), limit > 1 ? room / (limit - 1) : room);" ;;
     # the read through an append skips its read for a copy at the kept view's end, past the limit
-    fastvoid) mutate $SL "          && t.records() + 1 == cp.index && cp.index <= seg.limit()) {" "          && t.records() + 1 == cp.index) {" ;;
+    fastvoid) mutate $SL "          && s.records() + 1 == cp.index && cp.index <= seg.limit()) {" "          && s.records() + 1 == cp.index) {" ;;
     # a walk that read short of the copy's segment, before any end, taken for void (the model's
     # shortvoid)
     shortvoid) mutate $SL "      if (w.at == cp.ordinal) {
