@@ -254,6 +254,23 @@ class TestInlineDifferentialProperties {
    * log, which leaves out the inline versions before the file, is the shorter (7 entries to 8);
    * a sample of the property, from round p40's differential job (fileio 3f23d54).
    */
+  /**
+   * A soak round's failure (p46b-s-3, seed 8788056792253537831), shrunk: a stale handle's expiry
+   * removes a snapshot the runner's own handle still holds, and the runner's next plain step picks
+   * a snapshot for its partition statistics from that handle. Its lazy history is its version's in
+   * the unpaged catalog, and its version's less what expired since in the paged one, whose pages
+   * the expiry collected: each picks among the snapshots the table still has, as a stale step does.
+   */
+  @Example
+  void aPlainStepAfterAStaleExpiryPicksAmongTheSnapshotsTheTableStillHas() {
+    aPagedCatalogReadsLikeOneThatNeverPages(
+        2, false, LocalCatalogMode.CAS_ML, 8192, false, LocalCatalogMode.CAS_ML, true, 3,
+        schedule("FAST_APPEND(2,2,2) LONG_OVERWRITE(2,4,10) LONG_OVERWRITE(10,10,0)"
+            + " REPLACE_PARTITIONS(9,6,2) FAST_APPEND(11,1,2) LONG_OVERWRITE(0,2,7)"
+            + " MERGE_ROW_DELTA(5,7,10) STALE(11,10,10) EXPIRE_SNAPSHOTS(9,2,5) STALE(1,3,7)"
+            + " CHECKPOINT_APPEND(5,6,8) PARTITION_STATISTICS(0,8,10)"));
+  }
+
   @Example
   void aPagedArmThatWritesAFileAtAnotherStepReadsAlike() {
     aPagedCatalogReadsLikeOneThatNeverPages(

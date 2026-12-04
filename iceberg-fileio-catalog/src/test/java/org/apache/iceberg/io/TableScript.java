@@ -223,6 +223,11 @@ final class TableScript {
   }
 
   /** One generated command; {@code a}, {@code b} and {@code c} pick operands by index. */
+  /** The kinds whose commands pick among their table's snapshots ({@link Runner#run}). */
+  private static final java.util.EnumSet<Kind> PICKS = java.util.EnumSet.of(
+      Kind.CHERRY_PICK, Kind.CREATE_BRANCH, Kind.CREATE_TAG, Kind.EXPIRE_SNAPSHOTS,
+      Kind.PARTITION_STATISTICS, Kind.ROLLBACK, Kind.STAGED_APPEND, Kind.STATISTICS);
+
   static final class Cmd {
     final Kind kind;
     final int a;
@@ -446,6 +451,13 @@ final class TableScript {
       return false;
     }
 
+    /** The ids of the snapshots the table has as {@code through} loads it now. */
+    private static Set<Long> stillHas(Catalog through) {
+      Set<Long> still = new HashSet<>();
+      through.loadTable(ID).snapshots().forEach(s -> still.add(s.snapshotId()));
+      return still;
+    }
+
     private RuntimeException runStep(List<Cmd> step) {
       staleRejection = null;
       Cmd first = step.get(0);
@@ -463,9 +475,7 @@ final class TableScript {
           // A stale handle's history is its version's, less what expired since: a paging catalog's
           // lazy load reads collected pages as the table is now, as REST's does (SNAPSHOT_PAGING.md,
           // "Page GC"), where a pointer handle holds them all. Both pick among those it still has
-          Set<Long> still = new HashSet<>();
-          other.loadTable(ID).snapshots().forEach(s -> still.add(s.snapshotId()));
-          run(member, handle, still);
+          run(member, handle, stillHas(other));
         } catch (RuntimeException e) {
           if (!rejectsHere(e)) {
             throw unexpected(e);
@@ -558,7 +568,11 @@ final class TableScript {
           if (first.kind == Kind.REPLACE) {
             replace(first);
           } else {
-            run(first, table);
+            // This runner's handle is stale once another commits (a stale step, a catalog
+            // transaction through others), and its lazy history then differs as a stale
+            // handle's does: a command that picks a snapshot picks, as one does, among the
+            // snapshots the table still has (the others load nothing more)
+            run(first, table, PICKS.contains(first.kind) ? stillHas(catalog) : null);
           }
         } catch (RuntimeException e) {
           if (!rejectsHere(e)) {
