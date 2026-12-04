@@ -14,7 +14,7 @@ name = "contention"
 kind = "manifest"
 root = "bench/results"
 glob = "*/*"
-exclude = ["builds/*", "ingest/*", "captures/*", "anatomy/*", "traces/*"]
+exclude = ["builds/*", "ingest/*", "captures/*", "anatomy/*", "traces/*", "runs/*"]
 id = "{label}-{config_hash}/{dir.name}"
 
 [runs.fields]
@@ -199,6 +199,25 @@ file = "fields.jsonl"
 format = "jsonl"
 mode = "table"
 only_finished = true
+
+# Measurements with no harness of their own, run through `lab run` (labbook's provenance block,
+# logs, the host's load, outputs by digest): <label>/<stamp>-<hex>/ under bench/results/runs, which
+# is lab run's default root here. u1's ReplayBench stage benchmarks (campaign u1, labels u1-t100,
+# u1-t1k, u1-t10k) write their JMH results to jmh.json, read as jmh_run and jmh_run_raw (the jmh
+# source's columns, by the run's id).
+[provenance]
+runs = "bench/results/runs"
+
+[[runs]]
+name = "runs"
+root = "bench/results/runs"
+glob = "*/*"
+
+[[facts]]
+name = "jmh_run"
+runs = "runs"
+file = "jmh.json"
+format = "jmh"
 
 [archive]
 path = "bench/archive"    # relative to the project root, beside bench/results; outside git
