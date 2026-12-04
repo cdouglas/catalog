@@ -671,7 +671,9 @@ it keeps v3 data manifests without row ids, which the retry gives ids
 replace a manifest the table's pool holds with one of another first row id
 (the pool's entry is every list's: design.md I3a); or its producer is not
 blind, and the list keeps a delete manifest with files older than its
-oldest data (its data manifests' and the table's last sequence number):
+oldest data (the table's last sequence number and its data manifests'
+with live files: one without, which the list keeps from the list it lands
+on and the retry drops, holds no data file, ICEBERG_ISSUES.md C41):
 `MergingSnapshotProducer` drops the delete files older than every data file
 it keeps from each delete manifest it reads, every one once it removes a
 data file, which can drop files the delta does not (Bugs 75 and 76). These

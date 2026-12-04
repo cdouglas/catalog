@@ -1,8 +1,13 @@
 # Calibration of conflict-encoding phase 4 (partition-vector, manifest-window), and of the merge's
 # rules for Bugs 75 and 76 (anchors as of ae7ec8e, and of the Bug 76 commit for those): each
-# mutant must fail an oracle.
+# mutant must fail an oracle. deadoldest undoes C41's part in the merge (dead manifest kept stale
+# deletes): the oldest data counts the manifests without live files of the list a merge builds,
+# which Iceberg's retry skips since the fork's fix, so a removal merges past a row delta that
+# removed a whole file and added an equality delete (TableScript's REMOVE_ROW_DELTA) and keeps the
+# delete its retry drops; aRemovalPastAManifestWithoutLiveFilesMergesOnlyWhereItsRetryDropsNothing
+# pins it.
 MUTANTS="pvnochecks pvrange pvnoremoved pvlower mwnowindow mwskiphead mwdataonly opaqueok
-  nodropcheck nonullrowids noparentlist"
+  nodropcheck nonullrowids noparentlist deadoldest"
 # Equivalent under this code's writers, so no oracle can catch them: Bug 76's rules for a record
 # that gives row ids to a manifest it kept. A commit that would change a manifest an inline list
 # holds writes a metadata file instead (LogCatalog.restatesAManifest), so a delta does so only
@@ -56,6 +61,11 @@ mutant() { # name main-dir test-dir
     opaqueok) mutate $M/TableChange.java "      validated &= kind != Footprint.Kind.OPAQUE;" "" ;;
     # Bug 75: the merge keeps delete files older than every data file, which a retry drops
     nodropcheck) mutate $M/Landing.java "        return \"its retry would drop delete files older than every data file it keeps\";" "        return null;" ;;
+    # C41: the merge's oldest data counts manifests without live files, which the retry skips
+    deadoldest) mutate $M/Landing.java "      if (manifest.content() == ManifestContent.DATA
+          && (manifest.hasAddedFiles() || manifest.hasExistingFiles())
+          && manifest.minSequenceNumber() >= 0) {" "      if (manifest.content() == ManifestContent.DATA
+          && manifest.minSequenceNumber() >= 0) {" ;;
     # Bug 76: the merge lands on a head whose data manifests have no row ids
     nonullrowids) mutate $M/Landing.java "        if (manifest.content() == ManifestContent.DATA && manifest.firstRowId() == null) {" "        if (false) {" ;;
     # Bug 76: a record changes the entry the table's lists share for a manifest's path

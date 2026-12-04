@@ -677,7 +677,8 @@ abstract class ConflictEncodingContract {
       List.of(TableScript.Kind.FAST_APPEND, TableScript.Kind.MERGE_APPEND,
           TableScript.Kind.INSERT_ROW_DELTA, TableScript.Kind.EQUALITY_DELETE,
           TableScript.Kind.OVERWRITE_PARTITION, TableScript.Kind.REPLACE_PARTITIONS,
-          TableScript.Kind.DELETE_PARTITION, TableScript.Kind.LONG_OVERWRITE);
+          TableScript.Kind.DELETE_PARTITION, TableScript.Kind.LONG_OVERWRITE,
+          TableScript.Kind.REMOVE_ROW_DELTA);
 
   @Provide
   Arbitrary<List<TableScript.Cmd>> prefixes() {
@@ -711,8 +712,8 @@ abstract class ConflictEncodingContract {
       TableScript.Kind.EQUALITY_DELETE, TableScript.Kind.POSITION_DELETE,
       TableScript.Kind.REWRITE_FILES, TableScript.Kind.OVERWRITE,
       TableScript.Kind.REPLACE_PARTITIONS, TableScript.Kind.OVERWRITE_PARTITION,
-      TableScript.Kind.MERGE_ROW_DELTA, TableScript.Kind.STAGED_APPEND,
-      TableScript.Kind.CHERRY_PICK, TableScript.Kind.ROLLBACK);
+      TableScript.Kind.MERGE_ROW_DELTA, TableScript.Kind.REMOVE_ROW_DELTA,
+      TableScript.Kind.STAGED_APPEND, TableScript.Kind.CHERRY_PICK, TableScript.Kind.ROLLBACK);
 
   /** Extensions after a "merge:" rejection: commits on main ({@link #BRANCH_COMMITS}). */
   @Provide

@@ -289,10 +289,10 @@ class TestRebaseProperties {
   /**
    * What a validated commit's checks read of the files commits since removed, and what its retry
    * drops: data in one partition; then commits that remove its files (an overwrite, a delete) or
-   * add delete files in another partition and move the table on race a commit on that partition
-   * that validates its files exist (a row delta, a rewrite) or removes them all (the partition's
-   * delete, overwrite or replacement). A merging retry drops the delete files older than every data
-   * file it keeps.
+   * add delete files in another partition (an equality delete, alone or with a whole file's
+   * removal) and move the table on race a commit on that partition that validates its files exist
+   * (a row delta, a rewrite) or removes them all (the partition's delete, overwrite or
+   * replacement). A merging retry drops the delete files older than every data file it keeps.
    */
   @Property(tries = 300)
   void aValidatedCommitRacingRemovalsIsWhatItsRetryWouldCommit(
@@ -460,6 +460,24 @@ class TestRebaseProperties {
             cmd(TableScript.Kind.FAST_APPEND, 7, 0, 5),
             cmd(TableScript.Kind.DELETE_PARTITION, 2, 2, 6)),
         false, 4);
+  }
+
+  /**
+   * An equality delete committed with the removal of a whole file (a row delta's {@code
+   * removeRows}), which leaves that file's manifest without live files at the delete's sequence
+   * number, then an append in the same partition; R, on another partition, removes its data. Every
+   * live data file is then newer than the delete, which R's retry drops, so R's record, which
+   * keeps it, may not merge: a merge that took the manifest without live files for data as old as
+   * the delete admitted it (Iceberg issue C41's fix makes the retry skip such manifests).
+   */
+  @Example
+  void aRemovalPastAManifestWithoutLiveFilesMergesOnlyWhereItsRetryDropsNothing() {
+    check(0, "partition-vector", 2, true, LocalCatalogMode.APPEND_ML, true, false, List.of(),
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 4, 0, 1),
+            cmd(TableScript.Kind.REMOVE_ROW_DELTA, 3, 0, 1),
+            cmd(TableScript.Kind.FAST_APPEND, 4, 0, 1)),
+        cmd(TableScript.Kind.DELETE_PARTITION, 0, 0, 0));
   }
 
   private static TableScript.Cmd cmd(TableScript.Kind kind, int a, int b, int c) {
@@ -1352,7 +1370,8 @@ class TestRebaseProperties {
       List.of(TableScript.Kind.FAST_APPEND, TableScript.Kind.MERGE_APPEND,
           TableScript.Kind.INSERT_ROW_DELTA, TableScript.Kind.EQUALITY_DELETE,
           TableScript.Kind.OVERWRITE_PARTITION, TableScript.Kind.REPLACE_PARTITIONS,
-          TableScript.Kind.DELETE_PARTITION, TableScript.Kind.LONG_OVERWRITE);
+          TableScript.Kind.DELETE_PARTITION, TableScript.Kind.LONG_OVERWRITE,
+          TableScript.Kind.REMOVE_ROW_DELTA);
 
   /** Windows of data commits, half the time, else of any single command. */
   @Provide
@@ -1371,7 +1390,8 @@ class TestRebaseProperties {
           TableScript.Kind.POSITION_DELETE, TableScript.Kind.REWRITE_FILES,
           TableScript.Kind.OVERWRITE, TableScript.Kind.REPLACE_PARTITIONS,
           TableScript.Kind.OVERWRITE_PARTITION, TableScript.Kind.MERGE_ROW_DELTA,
-          TableScript.Kind.DELETE_PARTITION, TableScript.Kind.LONG_OVERWRITE);
+          TableScript.Kind.DELETE_PARTITION, TableScript.Kind.LONG_OVERWRITE,
+          TableScript.Kind.REMOVE_ROW_DELTA);
 
   /** Windows of appends, half the time, else of any single command. */
   @Provide
@@ -1483,8 +1503,10 @@ class TestRebaseProperties {
                 racing.add(new TableScript.Cmd(TableScript.Kind.OVERWRITE, w, b, q));
                 break;
               case 2:
-              case 3:
                 racing.add(new TableScript.Cmd(TableScript.Kind.EQUALITY_DELETE, w, b, q));
+                break;
+              case 3:
+                racing.add(new TableScript.Cmd(TableScript.Kind.REMOVE_ROW_DELTA, w, b, q));
                 break;
               case 4:
                 racing.add(new TableScript.Cmd(TableScript.Kind.FAST_APPEND, w, b, q));
@@ -1503,7 +1525,7 @@ class TestRebaseProperties {
   private static final List<TableScript.Kind> REMOVAL_R =
       List.of(TableScript.Kind.MERGE_ROW_DELTA, TableScript.Kind.REWRITE_FILES,
           TableScript.Kind.DELETE_PARTITION, TableScript.Kind.OVERWRITE_PARTITION,
-          TableScript.Kind.REPLACE_PARTITIONS);
+          TableScript.Kind.REPLACE_PARTITIONS, TableScript.Kind.REMOVE_ROW_DELTA);
 
   /** Appends to main, then a branch fast-forwarded to main's head. */
   @Provide
@@ -1537,6 +1559,7 @@ class TestRebaseProperties {
     return TableScript.commands(
             kind -> kind == TableScript.Kind.OVERWRITE_PARTITION
                 || kind == TableScript.Kind.MERGE_ROW_DELTA
+                || kind == TableScript.Kind.REMOVE_ROW_DELTA
                 || kind == TableScript.Kind.INSERT_ROW_DELTA
                 || kind == TableScript.Kind.LONG_OVERWRITE)
         .withoutEdgeCases();

@@ -1275,7 +1275,9 @@ commit dropped on a list without that manifest.
   live files, as the list does.
 - **In fileio-catalog:** nothing to work around. The rebase oracle's
   `aDeleteAfterManifestsWithoutLiveFilesDropsTheDeletesNoRowNeeds` is the
-  failing try.
+  failing try. The merge's model of what a retry drops
+  (`Landing.retryChanges`) skips manifests without live files as the fixed
+  retry does.
 - **Canary:** `aCommitAfterAFastAppendDropsTheDeletesNoRowNeeds`.
 
 ## Backports

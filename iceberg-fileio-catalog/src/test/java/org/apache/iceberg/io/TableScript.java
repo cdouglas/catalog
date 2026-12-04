@@ -181,6 +181,15 @@ final class TableScript {
      * Its snapshot's operation is append.
      */
     INSERT_ROW_DELTA,
+    /**
+     * A merge-on-read delete that matched every row of a live data file of partition {@code c % 4}
+     * (the {@code b}-th by path) and rows of others: a row delta that removes the file and adds an
+     * equality delete in its partition, validating from the current snapshot that no delete files
+     * and, under serializable isolation ({@code a} even), no data were added under the partition. A
+     * manifest that held no other live file is left without live files at the delete's sequence
+     * number.
+     */
+    REMOVE_ROW_DELTA,
     /** Deletes the rows of partition {@code c % 4} by a row filter, which a retry re-evaluates. */
     DELETE_PARTITION,
     /**
@@ -789,6 +798,37 @@ final class TableScript {
           }
           insert.conflictDetectionFilter(inPartition(cmd.c)).validateNoConflictingDataFiles()
               .commit();
+          break;
+        case REMOVE_ROW_DELTA:
+          int removedCat = Math.floorMod(cmd.c, 4) + 1;
+          List<DataFile> inPartition = new ArrayList<>();
+          for (DataFile file : liveFiles(target)) {
+            if (cat(file) == removedCat) {
+              inPartition.add(file);
+            }
+          }
+          if (inPartition.isEmpty()) {
+            throw new NotApplicable("no live data file in partition " + (removedCat - 1));
+          }
+          DataFile removedFile = inPartition.get(Math.floorMod(cmd.b, inPartition.size()));
+          org.apache.iceberg.RowDelta removal = target.newRowDelta()
+              .removeRows(removedFile)
+              .addDeletes(
+                  org.apache.iceberg.FileMetadata.deleteFileBuilder(
+                          target.specs().get(removedFile.specId()))
+                      .ofEqualityDeletes(1)
+                      .withPath(written(target, names + "eq" + nextFile++ + ".parquet"))
+                      .withFileSizeInBytes(10)
+                      .withRecordCount(1)
+                      .withPartition(removedFile.partition())
+                      .build())
+              .validateFromSnapshot(target.currentSnapshot().snapshotId())
+              .conflictDetectionFilter(inPartition(cmd.c))
+              .validateNoConflictingDeleteFiles();
+          if (cmd.a % 2 == 0) {
+            removal.validateNoConflictingDataFiles();
+          }
+          removal.commit();
           break;
         case DELETE_PARTITION:
           target.newDelete().deleteFromRowFilter(inPartition(cmd.c)).commit();

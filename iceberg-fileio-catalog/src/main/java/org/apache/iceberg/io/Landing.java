@@ -441,11 +441,14 @@ final class Landing {
    *       before the table's upgrade), which only a head the delta did not see can hold.
    *   <li>A merging producer (MergingSnapshotProducer) drops the delete files whose data sequence
    *       numbers are older than every data file its list keeps, and than the table's last
-   *       sequence number: they can apply to no row. It reads the delete manifests that may hold
-   *       files it removes, which, as it removes any data file, is every one (a deletion vector of
-   *       the file may be in any). So where the oldest data, or the table's last sequence number,
-   *       moved past a delete manifest's oldest file, its retry may drop files the delta does not.
-   *       A blind producer (a fast or merge append) removes nothing, so drops nothing.
+   *       sequence number: they can apply to no row. A manifest without live files holds no data
+   *       file, whatever its sequence numbers (the commit's that wrote it; Iceberg issue C41): a
+   *       merge keeps those of the list it lands on, which the retry drops. It reads the delete
+   *       manifests that may hold files it removes, which, as it removes any data file, is every
+   *       one (a deletion vector of the file may be in any). So where the oldest data, or the
+   *       table's last sequence number, moved past a delete manifest's oldest file, its retry may
+   *       drop files the delta does not. A blind producer (a fast or merge append) removes
+   *       nothing, so drops nothing.
    * </ul>
    */
   private static String retryChanges(
@@ -461,10 +464,13 @@ final class Landing {
       return null;
     }
     // MergingSnapshotProducer.apply: the oldest data sequence number, of the data manifests it
-    // keeps (a new data file's is the commit's, or one it keeps from an older snapshot)
+    // keeps with live files (a new data file's is the commit's, or one it keeps from an older
+    // snapshot)
     long oldestData = table.lastSequenceNumber();
     for (ManifestFile manifest : list) {
-      if (manifest.content() == ManifestContent.DATA && manifest.minSequenceNumber() >= 0) {
+      if (manifest.content() == ManifestContent.DATA
+          && (manifest.hasAddedFiles() || manifest.hasExistingFiles())
+          && manifest.minSequenceNumber() >= 0) {
         oldestData = Math.min(oldestData, manifest.minSequenceNumber());
       }
     }
