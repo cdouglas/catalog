@@ -12,6 +12,17 @@ jar they need, and the campaign configurations. Nothing is built on the host.
 The build's commit (and whether the tree was dirty) is in `ctx/app/provenance.env` and in each
 run's manifest.
 
+The image also carries python3 and labbook's probe, `envprobe.py`, from the labbook checkout
+`LABBOOK` names (default `~/work/labbook-provenance`; its commit, whether its tree was dirty and
+the probe's digest are in `provenance.env`, with the package's name). Inside the container the
+drivers run it for each manifest's labbook block (`labbook`: the machine's record, the code hash,
+repos, configuration file, store) and to sample the host's load every 10 s into each run's
+`interference.jsonl`, never with the host's own tools. `run.sh` passes what the container cannot
+see of its host: `LAB_HOST` (its name), `LAB_IMAGE` (the image's id), `LAB_CLOCK_SYNCED` (from
+`timedatectl`, where it answers) and its `/etc/os-release`, mounted at `/run/host/os-release`;
+and `LAB_CAMPAIGN` (the campaign's name), with `LAB_OPERATOR` and `LAB_SESSION` when set. The
+package and a contention shard are the container's own (`LAB_PACKAGE`, `LAB_SHARD`).
+
 ## On the host: build and run
 
     tar xf bench-<stamp>.tar && cd bench-<stamp>

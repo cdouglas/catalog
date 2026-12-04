@@ -20,14 +20,17 @@
 # default eclipse-temurin:17-jre, or one the host has), JOBS (shards at once, default 8), HEAP
 # (each JVM's heap, default 3g), MEM (each container's hard memory limit, default HEAP + 2g;
 # ingest: HEAP + 6g, as an 8g limit killed h1's i8 ingest at a 6g heap; jmh: HEAP + 8g, for the 6g
-# fork), CPUS (each container's CPUs, default 4).
+# fork), CPUS (each container's CPUs, default 4). LAB_OPERATOR and LAB_SESSION, when set, pass to
+# the containers for each manifest's labbook block, beside what run.sh passes itself: the host's
+# name, the image's id, whether the host's clock is synchronized, the host's os-release and the
+# campaign's name.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT=${OUT:-$HERE/out}
 IMAGE=${IMAGE:-ce-bench:latest}
 BASE=${BASE:-eclipse-temurin:17-jre}
 JOBS=${JOBS:-8}
-usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 gigabytes() {
   case $1 in
     *[gG]) echo "${1%[gG]}" ;;
@@ -55,11 +58,23 @@ run_one() {
   while [ "$1" != -- ]; do envs+=(-e "$1"); shift; done
   shift
   mkdir -p "$OUT/$name"
+  # labbook's block (the image's probe runs in the container): what the container cannot see of
+  # its host (its name, the image, whether its clock is synchronized, its OS), the campaign, and
+  # who launched it (LAB_OPERATOR, LAB_SESSION, when set here)
+  local synced var
+  envs+=(-e "LAB_HOST=$(hostname)" -e "LAB_CAMPAIGN=$name"
+    -e "LAB_IMAGE=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2> /dev/null || true)")
+  synced=$(timedatectl show -p NTPSynchronized --value 2> /dev/null || true)
+  [ -z "$synced" ] || envs+=(-e "LAB_CLOCK_SYNCED=$synced")
+  for var in LAB_OPERATOR LAB_SESSION; do
+    [ -z "${!var:-}" ] || envs+=(-e "$var=${!var}")
+  done
   # A hard limit without swap and the highest OOM score: on a shared host the kernel kills a
   # JVM of this campaign, and only of it, should it outgrow its limit or the host run short.
   docker run -d --init --name "$container" \
     --memory "$MEM" --memory-swap "$MEM" --oom-score-adj 1000 --cpus "$CPUS" \
     -v "$OUT/$name:/out" -v "$OUT:/results:ro" -v "$HERE/configs:/configs:ro" \
+    -v /etc/os-release:/run/host/os-release:ro \
     -e HEAP="$HEAP" -e CPUS="$CPUS" "${envs[@]}" "$IMAGE" "$@" > /dev/null
 }
 

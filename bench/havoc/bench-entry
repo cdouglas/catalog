@@ -6,9 +6,14 @@
 #                    with every campaign's results under /results
 # Env: HEAP (default 3g); CPUS (default 4), the container's CPU limit, which the JVM sizes its
 # pools to (the JVM may not see a rootless container's quota). Results go to /out.
+# labbook's block in each manifest: the image's probe (LAB_ENVPROBE) describes the machine; the
+# launcher passes what the container cannot see (LAB_HOST, LAB_IMAGE, LAB_CLOCK_SYNCED, the host's
+# os-release at /run/host/os-release) and the campaign (LAB_CAMPAIGN); the package and a
+# contention shard are this one's unless the launcher names others (LAB_PACKAGE, LAB_SHARD).
 set -e
 . /app/provenance.env
 export FILEIO_GIT FILEIO_DIRTY
+export LAB_PACKAGE="${LAB_PACKAGE:-${PACKAGE:-}}"
 run() {
   exec java -Xmx"${HEAP:-3g}" -XX:+UseG1GC -XX:ActiveProcessorCount="${CPUS:-4}" \
     -Diceberg.worker.num-threads=256 \
@@ -18,6 +23,7 @@ run() {
 case ${MAIN:-ContentionBench} in
   ContentionBench)
     shard=$1; shift
+    export LAB_SHARD="${LAB_SHARD:-$shard}"
     run org.apache.iceberg.io.contention.ContentionBench --out /out --shard "$shard" "$@" ;;
   IngestBench)
     run org.apache.iceberg.io.contention.IngestBench --out /out "$@" ;;
