@@ -161,6 +161,8 @@ final class SnapshotPages {
 
     // Its snapshots as a load holds them, made once
     private List<Snapshot> loaded;
+    // Its lists' entries by path, made once
+    private Map<String, ManifestFile> byPath;
 
     Page(String tableUuid, int tableId, long block, List<Snapshot> snapshots,
         Map<Long, List<ManifestFile>> lists) {
@@ -209,6 +211,32 @@ final class SnapshotPages {
         loaded = List.copyOf(made);
       }
       return loaded;
+    }
+
+    /** The entry its lists hold for the manifest at {@code path}, with its content; or null. */
+    synchronized ManifestFile manifest(String path) {
+      if (byPath == null) {
+        Map<String, ManifestFile> entries = new HashMap<>();
+        for (List<ManifestFile> list : lists.values()) {
+          for (ManifestFile entry : list) {
+            entries.putIfAbsent(entry.path(), entry);
+          }
+        }
+        byPath = entries;
+      }
+      return byPath.get(path);
+    }
+
+    /** How many of its lists' manifests carry their content. */
+    synchronized int withContent() {
+      manifest("");
+      int count = 0;
+      for (ManifestFile entry : byPath.values()) {
+        if (InlineManifests.contentOf(entry) != null) {
+          count++;
+        }
+      }
+      return count;
     }
   }
 

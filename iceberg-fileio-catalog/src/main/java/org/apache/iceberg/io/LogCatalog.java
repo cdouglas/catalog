@@ -455,7 +455,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
   /**
    * Forgets what the catalog keeps of {@code identifier}, as {@code read} has it, a table this
-   * catalog dropped: the snapshots its loads made and the pages they read (Bug 159).
+   * catalog dropped: the snapshots its loads made, the pages they read and where those are (Bug
+   * 159; INLINE_MANIFESTS.md MD6).
    */
   private void forget(CatalogState read, TableIdentifier identifier) {
     Integer tblId = read.tableId(identifier);
@@ -530,6 +531,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       FileIOTableOperations ops = load.get();
       TableMetadata version = ops.current();
       version.snapshots(); // now, while the catalog names their pages
+      ops.keepSealedContent(); // and their manifests' content, which the purge reads
       return new Purged(version, ops.io());
     } catch (org.apache.iceberg.exceptions.NotFoundException | SnapshotPages.MissingPage e) {
       LOG.warn("Cannot load the metadata or history of {}: dropping it without purging its files",
@@ -1391,7 +1393,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       tableIO.served(new InlineMetadataFileIO.Served(
           held, metadata.schemasById(), metadata.specsById()));
       if (inlineSnapshots != null) {
-        tableIO.paged(inlineSnapshots.pagedContent(tblId));
+        Map<Long, SnapshotPages.SealedBlock> sealed = state.sealedBlocks(tblId);
+        org.intentlog.PageStore store = log.pages();
+        inlineSnapshots.pagesOf(tblId, state.tableVersion(tblId), sealed,
+            state.allManifestPrefixes().getOrDefault(tblId, ""), store);
+        tableIO.paged(sealed.isEmpty() || store == null
+            ? inlineSnapshots.pagedManifestsIfAny(tblId)
+            : inlineSnapshots.pagedManifests(tblId, store));
       }
     }
 
@@ -2046,7 +2054,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             || (pinsExpiries && removesSnapshots(metadata.changes()))) {
           mut.pin(tableId);
         }
+        // what its cleanup reads after the compaction that may follow it deleted their pages
+        Map<String, InlineMetadataFileIO.Held> removing =
+            removedSealedContent(read.state(), metadata.changes());
         landed = mut.commit(log);
+        retire(read.state(), removing);
       } catch (RuntimeException e) {
         // What it wrote ahead of a record that never takes effect: Iceberg's retry writes anew
         cleanup.delete(mut.abandonedFiles());
@@ -2065,6 +2077,52 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       String location = base.metadataFileLocation();
       return read != null && location != null
           && location.equals(metadataLocation(read.state(), tableId));
+    }
+
+    /**
+     * The content of the manifests that the snapshots {@code changes} remove name, those of them
+     * that the table's sealed blocks hold in {@code state}, by path ({@link
+     * InlineSnapshots#removedContent}).
+     */
+    private Map<String, InlineMetadataFileIO.Held> removedSealedContent(
+        CatalogState state, List<org.apache.iceberg.MetadataUpdate> changes) {
+      Integer tblId = state.tableId(tableId);
+      if (tblId == null || inlineSnapshots == null) {
+        return Map.of();
+      }
+      return inlineSnapshots.removedContent(log.pages(), state, tblId, changes);
+    }
+
+    /**
+     * Has the table's page index keep {@code content}, that of the sealed manifests a commit that
+     * landed removed, for the commit's cleanup ({@link PagedManifests#retire}).
+     */
+    private void retire(CatalogState state, Map<String, InlineMetadataFileIO.Held> content) {
+      Integer tblId = state.tableId(tableId);
+      if (!content.isEmpty() && tblId != null && log.pages() != null) {
+        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content);
+      }
+    }
+
+    /**
+     * Has the table's page index keep the content of every manifest the table's sealed blocks hold,
+     * in the version these operations read: a drop with purge reads them all after its compaction
+     * may have deleted their pages (INLINE_MANIFESTS.md MD1).
+     */
+    void keepSealedContent() {
+      Replica<CatalogState> read = lastRead;
+      Integer tblId = read != null ? read.state().tableId(tableId) : null;
+      org.intentlog.PageStore store = log.pages();
+      if (tblId == null || store == null || inlineSnapshots == null) {
+        return;
+      }
+      Map<Long, SnapshotPages.SealedBlock> sealed = read.state().sealedBlocks(tblId);
+      if (!sealed.isEmpty()) {
+        PagedManifests index = inlineSnapshots.pagedManifests(tblId, store);
+        index.retire(inlineSnapshots.sealedContent(store, tblId, sealed,
+            read.state().allManifestPrefixes().getOrDefault(tblId, ""), null));
+        tableIO.paged(index);
+      }
     }
 
     /** Whether {@code changes}, a commit's, remove snapshots: an expiry's do. */
@@ -3220,24 +3278,52 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       return residency;
     }
 
-    // The content of the manifests the pages read so far hold (INLINE_MANIFESTS.md MD6), by
-    // table and path: every FileIO of the table serves it, as a load of a version shares the
-    // snapshots an earlier load of it made from the pages, and ships it with a copy for a worker,
-    // whose loaded snapshots hold copies of the entries without it. A manifest's content never
-    // changes
-    private final Map<Integer, Map<String, InlineMetadataFileIO.Held>> pagedContent =
+    // Which page holds the content of each manifest the pages of a table read so far hold
+    // (INLINE_MANIFESTS.md MD6), by table: every FileIO of the table serves it from the page, as a
+    // load of a version shares the snapshots an earlier load of it made from the pages, and ships
+    // where the pages are with a copy for a worker, whose loaded snapshots hold copies of the
+    // entries without it. It holds no content: that is in the pages kept above, or read again
+    private final Map<Integer, PagedManifests> paged =
         new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** What the pages of table {@code tblId} read so far hold, by path. */
-    Map<String, InlineMetadataFileIO.Held> pagedContent(int tblId) {
-      return pagedContent.computeIfAbsent(
-          tblId, id -> new java.util.concurrent.ConcurrentHashMap<>());
+    /**
+     * Where the content of table {@code tblId}'s sealed manifests is, as far as its pages read so
+     * far say, those in {@code store}.
+     */
+    PagedManifests pagedManifests(int tblId, org.intentlog.PageStore store) {
+      return paged.computeIfAbsent(
+          tblId, id -> new PagedManifests(id, (name, at) -> page(store, id, name, at)));
+    }
+
+    /** Where the content of table {@code tblId}'s sealed manifests is, if it has kept any. */
+    PagedManifests pagedManifestsIfAny(int tblId) {
+      return paged.get(tblId);
+    }
+
+    /**
+     * Has what the catalog keeps of where table {@code tblId}'s sealed manifests are follow the
+     * table's {@code version}, whose {@code sealed} blocks' pages are in {@code store}.
+     */
+    void pagesOf(
+        int tblId, int version, Map<Long, SnapshotPages.SealedBlock> sealed, String prefix,
+        org.intentlog.PageStore store) {
+      PagedManifests index = paged.get(tblId);
+      if (index == null || !index.before(version)) {
+        return;
+      }
+      Map<String, SnapshotPages.SealedBlock> live = new HashMap<>();
+      for (SnapshotPages.SealedBlock block : sealed.values()) {
+        live.put(block.pageName(tblId), block);
+      }
+      index.retain(version, live, block -> pageAt(store, tblId, block, prefix));
     }
 
     /**
      * Forgets what it keeps of each table that {@code state}, the newest state its catalog has
      * read, holds no inline table of: dropped (by any writer), or moved to a metadata file (Bug
-     * 159). Once a state: a load of the same state finds nothing new to forget.
+     * 159); and where the pages of a table with no sealed block in {@code state} are (every block
+     * expired). Not what a commit removed (PagedManifests#retire), which that commit's cleanup
+     * reads. Once a state: a load of the same state finds nothing new to forget.
      */
     void forgetGone(CatalogState state) {
       if (swept.get() == state) {
@@ -3246,15 +3332,168 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       swept = new java.lang.ref.WeakReference<>(state);
       for (Integer tblId : tables.keySet()) {
         if (!state.isInlineTable(tblId)) {
-          forget(tblId);
+          tables.remove(tblId);
+          residency.forget(tblId);
+          forgetPages(tblId);
+        }
+      }
+      for (Integer tblId : paged.keySet()) {
+        if (state.sealedBlocks(tblId).isEmpty()) {
+          forgetPages(tblId);
         }
       }
     }
 
-    /** Forgets what it keeps of table {@code tblId}: the snapshots it made, the pages it read. */
+    /**
+     * Forgets what it keeps of table {@code tblId}, which its catalog dropped: the snapshots it
+     * made, the pages it read and where they are.
+     */
     void forget(int tblId) {
       tables.remove(tblId);
       residency.forget(tblId);
+      paged.remove(tblId);
+    }
+
+    // The pages of table tblId it read, and where they are unless a commit's cleanup needs it
+    private void forgetPages(int tblId) {
+      PagedManifests index = paged.get(tblId);
+      if (index != null && !index.retiring()) {
+        paged.remove(tblId, index);
+      }
+      TableSnapshots held = tables.get(tblId);
+      if (held != null) {
+        synchronized (held) {
+          held.pages.clear();
+        }
+      }
+    }
+
+    /**
+     * The content of the manifests that the snapshots {@code changes} remove name (an expiry's),
+     * those of them that table {@code tblId}'s sealed blocks hold in {@code state}, by path, read
+     * from their pages in {@code store}: what a commit keeps before it is sent, since its cleanup
+     * reads them after the compaction that may follow it deleted the pages, which the catalog may
+     * no longer keep. Best effort: a page it cannot read (collected since the read) leaves its
+     * manifests unread, as files deleted since would be.
+     */
+    Map<String, InlineMetadataFileIO.Held> removedContent(
+        org.intentlog.PageStore store, CatalogState state, int tblId,
+        List<org.apache.iceberg.MetadataUpdate> changes) {
+      Map<Long, SnapshotPages.SealedBlock> sealed = state.sealedBlocks(tblId);
+      if (store == null || sealed.isEmpty()) {
+        return Map.of();
+      }
+      java.util.Set<Long> removed = new java.util.HashSet<>();
+      for (org.apache.iceberg.MetadataUpdate change : changes) {
+        if (change instanceof org.apache.iceberg.MetadataUpdate.RemoveSnapshots) {
+          removed.addAll(
+              ((org.apache.iceberg.MetadataUpdate.RemoveSnapshots) change).snapshotIds());
+        }
+      }
+      if (removed.isEmpty()) {
+        return Map.of();
+      }
+      try {
+        return sealedContent(store, tblId, sealed,
+            state.allManifestPrefixes().getOrDefault(tblId, ""), removed);
+      } catch (RuntimeException e) {
+        LOG.warn("Cannot read the pages of the snapshots a commit to table {} removes", tblId, e);
+        return Map.of();
+      }
+    }
+
+    /** Where the page of {@code block}, a sealed block of table {@code tblId}, is. */
+    static PagedManifests.PageAt pageAt(
+        org.intentlog.PageStore store, int tblId, SnapshotPages.SealedBlock block,
+        String prefix) {
+      if (block.pending != null) {
+        return new PagedManifests.PageAt(block.block, prefix, null, block.pending.bytes(), true);
+      }
+      String name = block.pageName(tblId);
+      String location = store != null ? store.location(name) : null;
+      // a store whose pages are not files (a shared log in memory): a copy reads its bytes
+      byte[] bytes = location == null && store != null ? store.get(name).orElse(null) : null;
+      return new PagedManifests.PageAt(block.block, prefix, location, bytes, false);
+    }
+
+    /**
+     * The page {@code name} of table {@code tblId}, at {@code at}: kept, or read and kept with the
+     * table's, which is weighed again (docs/CLIENT_MEMORY.md).
+     */
+    private SnapshotPages.Page page(
+        org.intentlog.PageStore store, int tblId, String name, PagedManifests.PageAt at) {
+      TableSnapshots held = tables.computeIfAbsent(tblId, id -> new TableSnapshots());
+      SnapshotPages.Page page;
+      synchronized (held) {
+        page = held.pages.get(name);
+      }
+      if (page == null) {
+        byte[] bytes = at.bytes();
+        if (bytes == null) {
+          if (store == null) {
+            throw new SnapshotPages.MissingPage(name, tblId);
+          }
+          bytes = store.get(name).orElseThrow(() -> new SnapshotPages.MissingPage(name, tblId));
+        }
+        page = SnapshotPages.decode(name, tblId, at.block(), bytes, at.prefix());
+        long weight;
+        synchronized (held) {
+          held.pages.put(name, page);
+          weight = held.weight();
+        }
+        evict(residency.touch(tblId, weight));
+      }
+      return page;
+    }
+
+    /**
+     * The content of the manifests of the snapshots {@code removed} names (null: every one) that
+     * {@code sealed}, blocks of table {@code tblId} in {@code store}, hold, by path: what a commit
+     * that removes them (an expiry, a drop with purge) keeps for its cleanup, which reads them
+     * after the compaction that may follow the commit deleted their pages.
+     */
+    Map<String, InlineMetadataFileIO.Held> sealedContent(
+        org.intentlog.PageStore store, int tblId, Map<Long, SnapshotPages.SealedBlock> sealed,
+        String prefix, java.util.Set<Long> removed) {
+      Map<String, InlineMetadataFileIO.Held> content = new HashMap<>();
+      for (SnapshotPages.SealedBlock block : sealed.values()) {
+        boolean holds = removed == null;
+        for (long id : block.liveIds) {
+          if (holds || removed.contains(id)) {
+            holds = true;
+            break;
+          }
+        }
+        if (!holds) {
+          continue;
+        }
+        SnapshotPages.Page page =
+            page(store, tblId, block.pageName(tblId), pageAt(null, tblId, block, prefix));
+        page.lists.forEach((id, list) -> {
+          if (removed == null || removed.contains(id)) {
+            for (ManifestFile manifest : list) {
+              InlineMetadataFileIO.Held held = InlineMetadataFileIO.Held.of(manifest);
+              if (held != null) {
+                content.putIfAbsent(manifest.path(), held);
+              }
+            }
+          }
+        });
+      }
+      return content;
+    }
+
+    /** How many manifests' content it keeps for the pages of every table (tests). */
+    int pagedContentHeld() {
+      int content = 0;
+      for (TableSnapshots held : tables.values()) {
+        synchronized (held) {
+          for (SnapshotPages.Page page : held.pages.values()) {
+            content += page.withContent();
+          }
+        }
+      }
+      return content;
     }
 
     /**
@@ -3324,12 +3563,28 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
     }
 
+    /** Whether it keeps anything of table {@code tblId}'s pages (tests). */
+    boolean holdsPagesOf(int tblId) {
+      PagedManifests index = paged.get(tblId);
+      if (index != null && !index.isEmpty()) {
+        return true;
+      }
+      TableSnapshots held = tables.get(tblId);
+      if (held == null) {
+        return false;
+      }
+      synchronized (held) {
+        return !held.pages.isEmpty();
+      }
+    }
+
     /** The pages of {@code sealed}, blocks of table {@code tblId}, read once each. */
     List<SnapshotPages.Page> pages(
         org.intentlog.PageStore store, int tblId, Map<Long, SnapshotPages.SealedBlock> sealed,
         String prefix) {
       TableSnapshots held = tables.computeIfAbsent(tblId, id -> new TableSnapshots());
       List<SnapshotPages.Page> read = new ArrayList<>(sealed.size());
+      PagedManifests index = pagedManifests(tblId, store);
       for (SnapshotPages.SealedBlock block : sealed.values()) {
         String name = block.pageName(tblId);
         SnapshotPages.Page page;
@@ -3338,18 +3593,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
         if (page == null) {
           page = SnapshotPages.read(store, tblId, block, prefix);
-          Map<String, InlineMetadataFileIO.Held> paged = pagedContent(tblId);
-          for (List<ManifestFile> list : page.lists.values()) {
-            for (ManifestFile manifest : list) {
-              InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
-              if (content != null) {
-                paged.putIfAbsent(manifest.path(), content);
-              }
-            }
-          }
           synchronized (held) {
             held.pages.put(name, page);
           }
+        }
+        if (!index.has(name)) {
+          index.add(name, page, pageAt(store, tblId, block, prefix));
         }
         read.add(page);
       }
@@ -3628,8 +3877,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     Map<TableIdentifier, Purged> purged = new HashMap<>();
     // The pointer views dropped, whose metadata files go once the drop lands (VIEWS.md V9)
     Map<TableIdentifier, ViewMetadata> droppedViews = new HashMap<>();
+    // The content of the sealed manifests its expiries remove, by table id, which their cleanups
+    // read once it lands (INLINE_MANIFESTS.md MD1)
+    Map<Integer, Map<String, InlineMetadataFileIO.Held>> retiring = new HashMap<>();
     try {
-      if (!stageTransaction(commit, current, newCatalog, purged, droppedViews)) {
+      if (!stageTransaction(commit, current, newCatalog, purged, droppedViews, retiring)) {
         return;
       }
       newCatalog.commit(log);
@@ -3638,7 +3890,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       throw e;
     }
 
-    // The commit landed: a purge that cannot read or delete a file logs it (Bug 96)
+    // The commit landed: its expiries' cleanups read what they removed, and a purge that cannot
+    // read or delete a file logs it (Bug 96)
+    retiring.forEach((tblId, content) ->
+        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content));
     purged.forEach(this::purge);
     for (TableChange change : commit.tableChanges()) {
       if (change.dropped()) {
@@ -3658,8 +3913,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   /**
    * Stages {@code commit} on {@code newCatalog}, a transaction on {@code current}, as {@link
    * #commitTransaction} commits it, writing ahead of its record what goes to files ({@link
-   * CatalogMutation#wroteAhead}); adds the tables it drops with purge to {@code purged}, and the
-   * pointer views it drops to {@code droppedViews}. Returns false, staging nothing, if it has no
+   * CatalogMutation#wroteAhead}); adds the tables it drops with purge to {@code purged}, the
+   * pointer views it drops to {@code droppedViews}, and the content of the sealed manifests its
+   * expiries remove to {@code retiring}, by table id. Returns false, staging nothing, if it has no
    * changes, once its reads are checked.
    */
   private boolean stageTransaction(
@@ -3667,7 +3923,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       Replica<CatalogState> current,
       CatalogMutation newCatalog,
       Map<TableIdentifier, Purged> purged,
-      Map<TableIdentifier, ViewMetadata> droppedViews) {
+      Map<TableIdentifier, ViewMetadata> droppedViews,
+      Map<Integer, Map<String, InlineMetadataFileIO.Held>> retiring) {
     boolean witness = LogCatalogProperties.txnReadWitness(catalogProperties);
 
     for (TableRead read : commit.reads()) {
@@ -3732,6 +3989,15 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
 
       TableCommit updates = change.commit();
+      if (updates != null) {
+        Integer tblId = current.state().tableId(tableId);
+        Map<String, InlineMetadataFileIO.Held> removing = tblId == null ? Map.of()
+            : inlineSnapshots.removedContent(log.pages(), current.state(), tblId,
+                updates.updates());
+        if (!removing.isEmpty()) {
+          retiring.put(tblId, removing);
+        }
+      }
       if (updates != null && !stageJudged(ops, newCatalog, current, change.base(), updates)) {
         updates.requirements().forEach(req -> req.validate(currentMetadata));
         // Any other update applies only on the version the transaction first read: checked after

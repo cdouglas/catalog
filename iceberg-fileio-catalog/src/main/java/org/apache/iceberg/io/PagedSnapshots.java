@@ -115,15 +115,16 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
   }
 
   private List<Snapshot> make() {
-    SnapshotPages.Page inlined = SnapshotPages.decode(
-        SnapshotPages.pageName(tableId, 0, -1L, SnapshotPages.digest(inline)), tableId, -1L,
-        inline, prefix);
-    serve(inlined);
+    String inlinedName = SnapshotPages.pageName(tableId, 0, -1L, SnapshotPages.digest(inline));
+    SnapshotPages.Page inlined =
+        SnapshotPages.decode(inlinedName, tableId, -1L, inline, prefix);
+    serve(inlinedName, inlined, new PagedManifests.PageAt(-1L, prefix, null, inline, true));
     List<Snapshot> every = new ArrayList<>(inlined.loaded());
     for (int i = 0; i < blocks.length; i++) {
       byte[] bytes = pending[i] != null ? pending[i] : read(locations[i]);
       SnapshotPages.Page page = SnapshotPages.decode(names[i], tableId, blocks[i], bytes, prefix);
-      serve(page);
+      serve(names[i], page, new PagedManifests.PageAt(
+          blocks[i], prefix, locations[i], pending[i], pending[i] != null));
       for (Snapshot snapshot : page.loaded()) {
         if (Arrays.binarySearch(liveIds[i], snapshot.snapshotId()) >= 0) {
           every.add(snapshot);
@@ -135,15 +136,14 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
   }
 
   /**
-   * Has the table's FileIO serve the content of the manifests {@code page} holds: the snapshots
-   * it makes hold copies of its entries without it (INLINE_MANIFESTS.md MD6). The FileIO is the
-   * table's own where it was shipped with the table, which one serialization of both keeps.
+   * Has the table's FileIO serve the content of the manifests {@code page}, named {@code name} and
+   * at {@code at}, holds: the snapshots it makes hold copies of its entries without it
+   * (INLINE_MANIFESTS.md MD6). The FileIO is the table's own where it was shipped with the table,
+   * which one serialization of both keeps.
    */
-  private void serve(SnapshotPages.Page page) {
+  private void serve(String name, SnapshotPages.Page page, PagedManifests.PageAt at) {
     if (io instanceof InlineMetadataFileIO) {
-      for (List<ManifestFile> list : page.lists.values()) {
-        ((InlineMetadataFileIO) io).servePaged(list);
-      }
+      ((InlineMetadataFileIO) io).servePage(tableId, name, page, at);
     }
   }
 

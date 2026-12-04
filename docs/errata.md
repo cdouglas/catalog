@@ -16,7 +16,7 @@ Flink module, `MaintenanceIT`); on stock Iceberg 1.12.0 C2-C37 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
+D32, D34, D35, D36, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -647,24 +647,6 @@ without either noticing.
 
 **Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
 a mixed fleet of engines, or a format change that older readers must survive.
-
-### D36. A catalog keeps every page's manifest content it reads, and ships it
-
-A sealed page's pool carries its manifests' content (MD6). Iceberg holds
-copies of the entries, without it, so the catalog keeps what the pages it
-read hold, by table and path (`InlineSnapshots.pagedContent`), for the life of
-the catalog: nothing drops it, not a page GC, not a drop of the table. Every
-copy of the table's FileIO holds the same map, so a table shipped to a worker
-(`SerializableTable`) carries all of it, however little the worker reads. A
-long-lived catalog that reads deep history (time travel, expiries) grows by
-the content of every page it read; the page cache beside it is bounded (256
-pages).
-
-Fix, not built: bound the map as the page cache is, reading a page again on
-a miss, and ship only what the copy's snapshots name.
-
-**Trigger to revisit:** stage 2, or a long-lived catalog (a REST server, a
-Spark driver) over paged tables with inline manifests.
 
 ### D37. An inline table's manifest content has no per-table bound
 

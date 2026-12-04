@@ -261,10 +261,11 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   // The catalog's held manifests, or null if it does not inline manifests: a copy serialized to a
   // worker has none
   private transient volatile InlineManifests.Buffers buffers = null;
-  // What the table's sealed blocks' pages read so far hold, by path (INLINE_MANIFESTS.md MD6): the
-  // catalog's for the table, which a copy for a worker takes with it, and adds what the history
-  // shipped with it reads there to (PagedSnapshots)
-  private volatile Map<String, Held> paged = null;
+  // Which page of the table's sealed blocks holds each manifest whose content they hold, as far as
+  // the pages read so far say (INLINE_MANIFESTS.md MD6): the catalog's for the table, which a copy
+  // for a worker takes with it, and adds the pages the history shipped with it reads there to
+  // (PagedSnapshots)
+  private volatile PagedManifests paged = null;
   // The content the table's pool dropped as the last commit through its operations landed (an
   // expiry's: the manifests of the snapshots it removed), by path, until a delete of the manifest
   // (the commit's cleanup) or the operations' next commit: what a cleanup that reads them after
@@ -344,9 +345,9 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     return last != null ? last.manifests : Map.of();
   }
 
-  /** Serves what the table's pages read so far hold too: {@code content}, the catalog's. */
-  void paged(Map<String, Held> content) {
-    this.paged = content;
+  /** Serves what the table's pages read so far hold too, from the pages {@code where} names. */
+  void paged(PagedManifests where) {
+    this.paged = where;
   }
 
   /**
@@ -368,6 +369,10 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     if (!content.isEmpty()) {
       content.remove(path);
     }
+    PagedManifests pages = paged;
+    if (pages != null) {
+      pages.deleted(path);
+    }
   }
 
   // The catalog's counts of what it served, or null (a copy serialized to a worker counts none)
@@ -382,8 +387,8 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   private Held heldAt(String path) {
     Held content = served.manifests.get(path);
     if (content == null) {
-      Map<String, Held> pages = paged;
-      content = pages != null ? pages.get(path) : null;
+      PagedManifests pages = paged;
+      content = pages != null ? pages.held(path, io) : null;
     }
     if (content == null) {
       content = droppedContent.get(path);
@@ -392,26 +397,22 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   }
 
   /**
-   * Serves the content those of {@code manifests} carry: entries of pages a copy's shipped
-   * history read (MD6), which the copies Iceberg holds of them lack.
+   * Serves the content of the manifests {@code page}, named {@code name} and at {@code at}, holds:
+   * a page of table {@code tableId} that a copy's shipped history read (MD6), whose entries the
+   * snapshots it makes hold copies of, without it.
    */
-  void servePaged(Iterable<ManifestFile> manifests) {
-    for (ManifestFile manifest : manifests) {
-      Held content = Held.of(manifest);
-      if (content != null) {
-        Map<String, Held> read = paged;
-        if (read == null) {
-          synchronized (this) {
-            read = paged;
-            if (read == null) {
-              read = new ConcurrentHashMap<>();
-              paged = read;
-            }
-          }
+  void servePage(int tableId, String name, SnapshotPages.Page page, PagedManifests.PageAt at) {
+    PagedManifests where = paged;
+    if (where == null) {
+      synchronized (this) {
+        where = paged;
+        if (where == null) {
+          where = new PagedManifests(tableId, null);
+          paged = where;
         }
-        read.putIfAbsent(manifest.path(), content);
       }
     }
+    where.add(name, page, at);
   }
 
   /** Holds the manifests the table's producers write in {@code held}, its catalog's. */
@@ -525,8 +526,8 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
         source = InlineManifests.Counts.SERVED_POOL;
       }
       if (content == null) {
-        Map<String, Held> pages = paged;
-        content = pages != null ? pages.get(path) : null;
+        PagedManifests pages = paged;
+        content = pages != null ? pages.held(path, io) : null;
         source = InlineManifests.Counts.SERVED_PAGE;
       }
       if (content == null) {
@@ -566,7 +567,8 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
   /** The paths of {@code paths} that are files: what is held here is deleted from here. */
   Iterable<String> files(Iterable<String> paths) {
     InlineManifests.Buffers producers = buffers;
-    if (producers == null && droppedContent.isEmpty()) {
+    PagedManifests pages = paged;
+    if (producers == null && droppedContent.isEmpty() && (pages == null || !pages.retiring())) {
       return paths;
     }
     java.util.List<String> files = new java.util.ArrayList<>();

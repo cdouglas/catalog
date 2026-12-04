@@ -13,8 +13,8 @@
 #   mflistfiles  a commit whose new snapshot has a list file (a writer that keeps lists in files)
 #                writes none of the held manifests it names (MD7)
 #   mfnoschema   a commit removing schemas writes none of their manifests first (MD9)
-#   mfpaged      a page's content is not kept: a sealed snapshot's manifests have nothing to serve
-#                them (MD6)
+#   mfpaged      no page is found to hold a manifest's content: a sealed snapshot's manifests have
+#                nothing to serve them (MD6)
 #   mfheader     the FileIO regenerates a manifest's header from the table's newest schema, not the
 #                one it was written with (MI3: what it serves and writes out is not the writer's file)
 #   mfretired    the content a commit drops from the pool is not kept: an expiry's cleanup cannot
@@ -24,7 +24,16 @@
 #                forgets the manifests it removed (MD1)
 #   mfevictfirst a record past the log's bound evicts a table while an update in it holds
 #                content, rather than writing the largest manifests first (MD3)
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst"
+#   mfsealedkeep an expiry keeps none of the content of the sealed snapshots it removes: its cleanup
+#                reads their manifests after a compaction deleted their pages, which a writer that
+#                keeps no page (fileio.catalog.decoded.budget 0) reads again, and leaves the
+#                data files only they reach (MD1, MD6)
+#   mfpurgekeep  a drop with purge keeps none of its sealed manifests' content: the purge reads
+#                them after a compaction deleted the table's pages, and leaves the files only they
+#                reach (MD1, MD6)
+#   mftxnkeep    as mfsealedkeep, for an expiry in a catalog transaction, whose cleanup runs once
+#                the transaction commits (MD1, MD6)
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -54,8 +63,8 @@ mutant() { # name main-dir test-dir
     mfnoschema) mutate $M/LogCatalog.java "    private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
       if (base == null) {" "    private void writeManifestsOfRemovedSchemas(TableMetadata base, TableMetadata metadata) {
       if (true) {" ;;
-    # pages' content is dropped as read
-    mfpaged) mutate $M/LogCatalog.java "                paged.putIfAbsent(manifest.path(), content);" "" ;;
+    # no page is indexed as holding a manifest
+    mfpaged) mutate $M/PagedManifests.java "          pageOf.putIfAbsent(manifest.path(), name);" "" ;;
     # headers from the newest schema
     mfheader) mutate $M/InlineMetadataFileIO.java \
       "      Schema schema = schemas.get(held.content.schemaId());" \
@@ -69,5 +78,13 @@ mutant() { # name main-dir test-dir
     # the record's bound evicts with content still inline
     mfevictfirst) mutate $M/CatalogLog.java "      if (mutation.shedLargest()) {" \
       "      if (false && mutation.shedLargest()) {" ;;
+    # an expiry's commit keeps nothing of its sealed snapshots' content
+    mfsealedkeep) mutate $M/LogCatalog.java "        retire(read.state(), removing);" "" ;;
+    # a purge keeps nothing of its sealed manifests' content
+    mfpurgekeep) mutate $M/LogCatalog.java \
+      "      ops.keepSealedContent(); // and their manifests' content, which the purge reads" "" ;;
+    # a catalog transaction's commit keeps nothing of its expiries' sealed content
+    mftxnkeep) mutate $M/LogCatalog.java "    retiring.forEach((tblId, content) ->
+        inlineSnapshots.pagedManifests(tblId, log.pages()).retire(content));" "" ;;
   esac
 }

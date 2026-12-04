@@ -402,6 +402,291 @@ class TestInlineManifestContent {
     assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
   }
 
+  // Every snapshot but the newest two sealed, a block each: a page a snapshot
+  private static final Map<String, String> PAGED = Map.of(
+      LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1");
+
+  /**
+   * A table of {@code count} appends of a file each, every snapshot but the newest two sealed in a
+   * page of its own; merges supersede each manifest, which only the older snapshots then name.
+   */
+  private Table pagedHistory(LogCatalog catalog, int count) throws IOException {
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
+    for (int i = 0; i < count; i++) {
+      table.newAppend().appendFile(stored(file(i))).commit();
+    }
+    try {
+      catalog.log().compact(); // puts the pages
+    } catch (UnsupportedOperationException e) {
+      // a log that replaces itself compacted at each commit
+    }
+    CatalogState state = catalog.log().read().state();
+    assertThat(state.sealedBlocks(state.tableId(id))).hasSize(count - 2);
+    assertThat(manifestFiles()).as("every manifest inline").isEmpty();
+    return table;
+  }
+
+  /** The table's id in the catalog {@code catalog} reads. */
+  private int tableId(LogCatalog catalog) {
+    CatalogState state = catalog.log().read().state();
+    return state.tableId(id);
+  }
+
+  /**
+   * A catalog keeps the content of a sealed page's manifests as long as it keeps the page (errata
+   * D36 (paged content kept forever)): a long-lived catalog that reads deep history holds no more
+   * of it than its budget for decoded forms (docs/CLIENT_MEMORY.md), here none.
+   */
+  @Test
+  void aCatalogKeepsTheContentOfOnlyThePagesItsBudgetHolds() throws IOException {
+    pagedHistory(catalog(PAGED), 16);
+    LogCatalog reader = catalog(Map.of(LogCatalogProperties.DECODED_BUDGET, "0"));
+
+    Table read = reader.loadTable(id);
+    assertThat(added(read)).as("every snapshot's manifests, read by path").hasSize(16);
+    assertThat(added(read)).as("read again, its pages read again").hasSize(16);
+    assertThat(reader.inlineSnapshots().pagedContentHeld()).isZero();
+  }
+
+  /**
+   * A drop of a table releases what the catalog keeps of its pages (errata D36 (paged content kept
+   * forever)).
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void aDropReleasesWhatTheCatalogKeptOfTheTablesPages(boolean purge) throws IOException {
+    LogCatalog catalog = catalog(PAGED);
+    pagedHistory(catalog, 6);
+    int tblId = tableId(catalog);
+    assertThat(added(catalog.loadTable(id))).hasSize(6);
+    assertThat(catalog.inlineSnapshots().holdsPagesOf(tblId)).isTrue();
+
+    assertThat(catalog.dropTable(id, purge)).isTrue();
+
+    assertThat(catalog.inlineSnapshots().holdsPagesOf(tblId)).isFalse();
+  }
+
+  /**
+   * A table another writer drops leaves nothing of its pages in a catalog that read them, once that
+   * catalog loads anything from a read in which the table is gone (errata D36 (paged content kept
+   * forever)).
+   */
+  @Test
+  void aTableAnotherWriterDropsLeavesNothingOfItsPagesOnTheNextLoad() throws IOException {
+    LogCatalog writer = catalog(PAGED);
+    pagedHistory(writer, 6);
+    int tblId = tableId(writer);
+    writer.createTable(TableIdentifier.of("ns", "other"), SCHEMA);
+    LogCatalog reader = catalog(Map.of());
+    assertThat(added(reader.loadTable(id))).hasSize(6);
+    assertThat(reader.inlineSnapshots().holdsPagesOf(tblId)).isTrue();
+
+    assertThat(writer.dropTable(id, false)).isTrue();
+    reader.loadTable(TableIdentifier.of("ns", "other"));
+
+    assertThat(reader.inlineSnapshots().holdsPagesOf(tblId)).isFalse();
+  }
+
+  /** The manifests' content a Java serialization of {@code value} writes, as objects. */
+  private static int contentShipped(Object value) throws IOException {
+    int[] content = {0};
+    try (java.io.ObjectOutputStream out =
+        new java.io.ObjectOutputStream(java.io.OutputStream.nullOutputStream()) {
+          {
+            enableReplaceObject(true);
+          }
+
+          @Override
+          protected Object replaceObject(Object obj) {
+            if (obj instanceof InlineManifests.Content) {
+              content[0]++;
+            }
+            return obj;
+          }
+        }) {
+      out.writeObject(value);
+    }
+    return content[0];
+  }
+
+  /**
+   * A copy of a table shipped to a worker carries no more manifest content once the driver has read
+   * the table's history (errata D36 (paged content kept forever)): the copy reads a sealed
+   * manifest's page where it was shipped.
+   */
+  @Test
+  void aShippedCopyCarriesNoContentOfThePagesTheDriverRead() throws IOException {
+    pagedHistory(catalog(PAGED), 8);
+    LogCatalog driver = catalog(Map.of());
+    Table table = driver.loadTable(id);
+    int before = contentShipped(SerializableTable.copyOf(table));
+
+    assertThat(added(table)).hasSize(8);
+
+    assertThat(contentShipped(SerializableTable.copyOf(table))).isEqualTo(before);
+    assertThat(contentShipped(SerializableTable.copyOf(driver.loadTable(id))))
+        .as("a copy of a later load").isEqualTo(before);
+  }
+
+  /**
+   * Spark's actions read manifests on executors by path alone (ReadManifest, of a
+   * ManifestFileBean), through the table's FileIO shipped with a copy whose snapshots the driver
+   * read: each sealed snapshot's manifest reads there as it does in the driver.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"java", "kryo"})
+  void aShippedCopyReadsASealedManifestByPath(String serializer) throws Exception {
+    pagedHistory(catalog(PAGED), 8);
+    LogCatalog driver = catalog(Map.of(LogCatalogProperties.DECODED_BUDGET, "0"));
+    Table table = driver.loadTable(id);
+    Map<String, List<String>> inDriver = new HashMap<>();
+    List<ManifestFile> beans = new ArrayList<>();
+    for (Snapshot snapshot : table.snapshots()) {
+      for (ManifestFile manifest : snapshot.dataManifests(table.io())) {
+        if (!inDriver.containsKey(manifest.path())) {
+          inDriver.put(manifest.path(), entries(manifest, table));
+          // a manifest as a bean carries it: its fields, not its content
+          beans.add(org.apache.iceberg.GenericManifestFile.copyOf(manifest).build());
+        }
+      }
+    }
+    assertThat(inDriver).as("a merged manifest a snapshot").hasSize(8);
+
+    Table copy = SerializableTable.copyOf(table);
+    Table shipped = serializer.equals("kryo")
+        ? TestSerializableInlineTable.kryoRoundTrip(copy)
+        : TestHelpers.roundTripSerialize(copy);
+
+    for (ManifestFile bean : beans) {
+      assertThat(entries(bean, shipped)).as(bean.path()).isEqualTo(inDriver.get(bean.path()));
+    }
+  }
+
+  private static List<String> entries(ManifestFile manifest, Table table) throws IOException {
+    List<String> entries = new ArrayList<>();
+    try (ManifestReader<DataFile> reader =
+        ManifestFiles.read(manifest, table.io(), table.specs())) {
+      reader.forEach(file -> entries.add(file.location()));
+    }
+    return entries;
+  }
+
+  /**
+   * A writer that compacts after each commit, sealing a snapshot a page, and keeps no page: each
+   * read of a sealed manifest reads its page again.
+   */
+  private LogCatalog compactingAfterEachCommit() {
+    // past one record, a writer compacts after its commit
+    return LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of(
+        LogCatalog.INLINE_MANIFEST_CONTENT, "true", LogCatalogProperties.MAX_APPEND_COUNT, "1",
+        LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1",
+        LogCatalogProperties.DECODED_BUDGET, "0"));
+  }
+
+  /**
+   * Appends of {@code removed}, its delete and {@code kept} to {@code table}, and one more, so that
+   * only the two sealed snapshots' manifests reach {@code removed}; returns their pages, stored.
+   */
+  private List<String> sealedRemoval(LogCatalog catalog, Table table, DataFile removed,
+      DataFile kept) throws IOException {
+    table.newAppend().appendFile(removed).commit();
+    table.newDelete().deleteFile(removed).commit();
+    table.newAppend().appendFile(kept).commit();
+    table.newAppend().appendFile(stored(file(2))).commit();
+    CatalogState state = catalog.log().read().state();
+    int tblId = state.tableId(id);
+    List<String> pages = new ArrayList<>();
+    state.sealedBlocks(tblId).values().forEach(block -> pages.add(block.pageName(tblId)));
+    assertThat(pages).as("the pages of the snapshots an expiry removes").hasSize(2);
+    assertThat(catalog.log().pages().list()).as("stored").containsAll(pages);
+    assertThat(manifestFiles()).isEmpty();
+    return pages;
+  }
+
+  /**
+   * An expiry of sealed snapshots whose writer deletes their pages as it compacts after the commit
+   * cleans up the files only their manifests reach: its cleanup reads those manifests after the
+   * commit, with their pages gone from the store and from a catalog that keeps few.
+   */
+  @Test
+  void anExpiryOfSealedSnapshotsCleansUpAfterItsCompactionDeletedTheirPages() throws IOException {
+    LogCatalog catalog = compactingAfterEachCommit();
+    // the merge takes the manifest that deletes the file out of the current list, so only the
+    // snapshots the expiry removes name it
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
+    DataFile removed = stored(file(0));
+    DataFile kept = stored(file(1));
+    List<String> pages = sealedRemoval(catalog, table, removed, kept);
+
+    table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1).commit();
+
+    assertThat(catalog.log().pages().list()).as("the expired snapshots' pages")
+        .doesNotContainAnyElementsOf(pages);
+    assertThat(io.newInputFile(removed.location()).exists()).as("the removed file").isFalse();
+    assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
+  }
+
+  /**
+   * As {@link #anExpiryOfSealedSnapshotsCleansUpAfterItsCompactionDeletedTheirPages}, for an
+   * expiry in a catalog transaction, whose cleanup runs once the transaction commits, through the
+   * operations of the table the transaction loaded.
+   */
+  @Test
+  void aTransactionsExpiryOfSealedSnapshotsCleansUpAfterItsCompactionDeletedTheirPages()
+      throws IOException {
+    LogCatalog catalog = compactingAfterEachCommit();
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
+    DataFile removed = stored(file(0));
+    DataFile kept = stored(file(1));
+    List<String> pages = sealedRemoval(catalog, table, removed, kept);
+
+    org.apache.iceberg.catalog.CatalogTransaction txn = catalog.createTransaction(
+        org.apache.iceberg.catalog.CatalogTransaction.IsolationLevel.SNAPSHOT);
+    txn.asCatalog().loadTable(id).expireSnapshots().expireOlderThan(Long.MAX_VALUE)
+        .retainLast(1).commit();
+    txn.commitTransaction();
+
+    assertThat(catalog.log().pages().list()).as("the expired snapshots' pages")
+        .doesNotContainAnyElementsOf(pages);
+    assertThat(io.newInputFile(removed.location()).exists()).as("the removed file").isFalse();
+    assertThat(io.newInputFile(kept.location()).exists()).as("the kept file").isTrue();
+  }
+
+  /**
+   * A drop with purge of a paged table, whose writer deletes the table's pages as it compacts after
+   * the drop, deletes the files only its sealed snapshots' manifests reach: the purge reads them
+   * after the drop, with their pages gone from the store and from a catalog that keeps few.
+   */
+  @Test
+  void aPurgeReadsTheSealedManifestsAfterItsCompactionDeletedTheirPages() throws IOException {
+    LogCatalog catalog = compactingAfterEachCommit();
+    // the merge takes the manifest that deletes the file out of the current list, so only the
+    // oldest snapshot's manifest names it live
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
+    DataFile removed = stored(file(0));
+    table.newAppend().appendFile(removed).commit();
+    table.newDelete().deleteFile(removed).commit();
+    List<String> data = new ArrayList<>(List.of(removed.location()));
+    for (int i = 1; i <= 3; i++) {
+      DataFile file = stored(file(i));
+      data.add(file.location());
+      table.newAppend().appendFile(file).commit();
+    }
+    CatalogState state = catalog.log().read().state();
+    int tblId = state.tableId(id);
+    List<String> pages = new ArrayList<>();
+    state.sealedBlocks(tblId).values().forEach(block -> pages.add(block.pageName(tblId)));
+    assertThat(pages).hasSize(3);
+    assertThat(catalog.log().pages().list()).as("stored").containsAll(pages);
+    assertThat(manifestFiles()).isEmpty();
+
+    assertThat(catalog.dropTable(id, true)).isTrue();
+
+    assertThat(catalog.log().pages().list()).as("the table's pages")
+        .doesNotContainAnyElementsOf(pages);
+    assertThat(data).as("the table's files").noneMatch(path -> io.newInputFile(path).exists());
+  }
+
   /** The data files each snapshot of {@code table} holds, read through its FileIO. */
   private static Set<String> added(Table table) throws IOException {
     Set<String> files = new TreeSet<>();
