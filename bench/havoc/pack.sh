@@ -67,7 +67,8 @@ dirty() { [[ -n "$(git -C "$1" status --porcelain --untracked-files=no)" ]] && e
 # of its own, into a virtual environment it copies (Dockerfile).
 wheels="$pack/ctx/wheels"
 src=$(mktemp -d -p "$self/bench/build")
-tar -C "$LABBOOK" --exclude=./.venv --exclude=./.git --exclude=__pycache__ -cf - . | tar -C "$src" -xf -
+tar -C "$LABBOOK" --exclude=./.venv --exclude=./.git --exclude=__pycache__ -cf - . \
+  | tar -C "$src" -xf -
 python3 -m pip wheel -q --disable-pip-version-check --no-deps -w "$wheels" "$src"
 rm -rf "$src"
 uv export --project "$LABBOOK" --frozen --no-hashes --no-dev --no-emit-project --no-header \
@@ -102,7 +103,7 @@ for e in "${entries[@]}"; do
   cp_rel="$cp_rel:/app/lib/$name"
 done
 printf '%s\n' "$cp_rel" > "$pack/ctx/app/classpath"
-cp "$here/Dockerfile" "$here/bench-entry" "$pack/ctx/"
+cp "$here/Dockerfile" "$here/bench-entry" "$here/u1" "$pack/ctx/"
 cp "$here/run.sh" "$here/README.md" "$pack/"
 cp "$self"/bench/configs/*.json "$pack/configs/"
 tar -C "$self/bench/build" -cf "$pack.tar" "bench-$stamp"

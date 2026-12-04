@@ -38,7 +38,7 @@ COPY --from=labbook /opt/labbook /opt/labbook
 # lab run records a measurement with no harness of its own (paper u1's JMH runs: run.sh u1)
 RUN ln -s /opt/labbook/bin/lab /usr/local/bin/lab && lab run --help > /dev/null
 COPY app /app
-COPY bench-entry /usr/local/bin/bench-entry
+COPY bench-entry u1 /usr/local/bin/
 # labbook's probe (pack.sh's LABBOOK; its commit in /app/provenance.env): the drivers run it inside
 # the container for each manifest's labbook block (the machine's record) and each run's
 # interference.jsonl (the host's load). The build fails without a python3 that runs it (3.8 on).

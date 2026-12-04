@@ -73,3 +73,66 @@ the host's load falls on all alike:
 
 A build's records are in its own format, so each campaign captures its own logs, and a newer
 build replays an older one's (a format change here only adds fields).
+
+## Paper u1 on a cloud VM
+
+`run.sh u1 [tables...]` runs paper u1 (ReplayBench's stage benchmarks: a record's decode, witness,
+check and apply, on captured logs of inline manifest lists under manifest-window) in one container,
+detached, on whatever host has Docker: a c7a.4xlarge (16 vCPUs, 32 GiB) is the sizing below. For
+each table count (default 100, 1,000 and 10,000), in turn and never two steps at once, the
+container's `u1` script
+
+1. captures `configs/u1-capture-w4.json`'s run at that count (ContentionBench, store `none`, 4
+   writers: at 16 a compaction rarely lands and a capture stalls; the configuration's runs hash as
+   the dev box's cap6 captures did);
+2. checks the capture (`CaptureCheck`): its run finished, `log.bin` holds the records its manifest
+   counts and reached `max_records`, no intention repeats an earlier one's id, and this build made
+   it (the code hash);
+3. runs ReplayBench's stage benchmarks on it as one `lab run` (labbook): labels `u1-t100`,
+   `u1-t1k` and `u1-t10k`, campaign `u1`, the code hash the capture's (the class path's digest,
+   `classpath-sha256`), the package's checkout of the build's commit as repo `fileio`, and as its
+   config files the capture's `manifest.json` (so the run names the capture it replayed) and its
+   `capture-check.json` (with the log's SHA-256). JMH runs as the annotations say (3 forks of 10
+   warmup and 10 measured iterations of 5 s), `-Xmx12g` a fork, `-foe true`.
+
+Under `$OUT/u1/` (`$OUT` default `./out`):
+
+    captures/u1-capture-<config hash>-<SITE>-<UTC date>/<UTC start>-r0/   ContentionBench's run
+    runs/<u1-t100|u1-t1k|u1-t10k>/<UTC stamp>-<hex>/   lab run's: manifest.json, jmh.json,
+                                         stdout.log, stderr.log, interference.jsonl, config/
+    failed/<label>/<UTC stamp>-<hex>/    a lab run that failed or was stopped, out of runs/
+    state/u1.log, state/t<tables>/       the script's log; each count's capture log, check, and
+                                         the capture and run it accepted
+
+`SITE` (default `aws`) names a capture apart from the dev box's capture of the same configuration,
+which has the same config hash. A count whose lab run finished is skipped, and a count whose
+capture passes its check on this build is not captured again: a step that fails stops the script,
+and `run.sh u1` again goes on from that count. The defaults fit a c7a.4xlarge: `CPUS` 16, `HEAP`
+10g (the captures', as on the dev box), `JMH_HEAP` 12g (each fork's, beside the 1g runner) and
+`MEM` 20g (the larger + 8g). On the dev box (cap6) the captures took 45 minutes (40 of them at
+10,000 tables) and JMH 20 minutes a count: about two hours in all. `JMH_ARGS` adds JMH arguments
+after the benchmark's own, e.g. `JMH_ARGS="-f 1 -wi 1 -i 1 -w 1s -r 1s"` for a functional check of
+the runner (not a result; give it its own `CAMPAIGN`).
+
+The package must be of a tree whose changes are committed (or at least tracked): `lab run` reads
+the package's checkout, and `u1` refuses one whose commit and dirty flag are not the build's. On the
+dev box, then on the host (over ssh):
+
+    bench/havoc/pack.sh                                  # bench/build/bench-<stamp>.tar
+    scp bench/build/bench-<stamp>.tar <host>:
+
+    tar xf bench-<stamp>.tar && cd bench-<stamp>
+    ./run.sh build                                       # pulls eclipse-temurin:17-jre
+    ./run.sh u1                                          # detached; ./run.sh u1 100 for one count
+    ./run.sh status u1                                   # the container, and u1's last lines
+    ./run.sh logs u1 0                                   # follow it (Ctrl-C leaves it running)
+
+Back on the dev box, in fileio-catalog: the lab runs into `bench/results/runs/` (lab's runs
+source; nothing else goes there), the captures into `bench/results/captures/` (kept as an extra),
+and `state/` (the script's log, the captures' logs and checks) wherever is convenient:
+
+    rsync -a <host>:bench-<stamp>/out/u1/runs/ bench/results/runs/
+    rsync -a --exclude=.staging <host>:bench-<stamp>/out/u1/captures/ bench/results/captures/
+    rsync -a <host>:bench-<stamp>/out/u1/state/ <somewhere>/u1-state-<site>-<date>/
+
+On a host whose Docker runs as root the results are root's (readable; `sudo rm` them).

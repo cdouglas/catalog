@@ -4,6 +4,8 @@
 #   IngestBench      the ingest benchmark: bench-entry <configs...>
 #   jmh              JMH (IngestFoldBench, ReplayBench): bench-entry <JMH arguments...>, from /out,
 #                    with every campaign's results under /results
+#   u1               paper u1 (/usr/local/bin/u1): bench-entry [tables...], under
+#                    /results/<LAB_CAMPAIGN>
 # Env: HEAP (default 3g); CPUS (default 4), the container's CPU limit, which the JVM sizes its
 # pools to (the JVM may not see a rootless container's quota). Results go to /out.
 # labbook's block in each manifest: the image's probe (LAB_ENVPROBE) describes the machine; the
@@ -30,7 +32,9 @@ case ${MAIN:-ContentionBench} in
   jmh)
     cd /out
     run org.openjdk.jmh.Main "$@" ;;
+  u1)
+    exec u1 "$@" ;;
   *)
-    echo "bench-entry: MAIN is ContentionBench, IngestBench or jmh: $MAIN" >&2
+    echo "bench-entry: MAIN is ContentionBench, IngestBench, jmh or u1: $MAIN" >&2
     exit 2 ;;
 esac

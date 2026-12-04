@@ -1,0 +1,178 @@
+#!/bin/bash
+# Paper u1 in one container (run.sh u1; bench-entry with MAIN=u1): for each table count in turn, a
+# capture of CONFIG's run at that count (ContentionBench, store none), its check (CaptureCheck),
+# and ReplayBench's stage benchmarks on it as one `lab run`. Nothing runs beside anything else.
+#
+#   u1 [tables...]            default 100 1000 10000
+#
+# Under /results/<campaign> (LAB_CAMPAIGN, default u1; run.sh mounts the host's $OUT/<campaign>):
+#   captures/<label>-<config hash>-<SITE>-<UTC date>/<UTC start>-r0/
+#                             each capture's run directory (ContentionBench's, with its labbook
+#                             block and log.bin), named apart from another host's capture of the
+#                             same configuration; captures/.staging/ holds one being made
+#   runs/<u1-t100|u1-t1k|u1-t10k>/<UTC stamp>-<hex>/
+#                             each lab run's (labbook's manifest, jmh.json, stdout.log, stderr.log,
+#                             interference.jsonl, config/: the capture's manifest.json and its
+#                             capture-check.json)
+#   failed/<label>/<UTC stamp>-<hex>/   a lab run that failed, moved out of runs/
+#   state/u1.log, state/t<tables>/      this script's log; per count, the capture's log, its check,
+#                             and the capture and lab run it accepted (capture, run)
+#
+# Idempotent per count: a count whose lab run finished is skipped, and a count whose capture passes
+# its check on this build is not captured again. A step that fails stops the script; run.sh u1
+# again goes on from that count.
+#
+# Env: SITE (default aws), in each capture's directory name; HEAP (default 10g), the capture's and
+# the check's heap; JMH_HEAP (default 12g), each JMH fork's; JMH_ARGS, JMH arguments after the
+# benchmark's own (e.g. "-f 1 -wi 1 -i 1 -w 1s -r 1s" for a functional check, not a result: the
+# stage benchmarks' annotations run 3 forks of 10 warmup and 10 measured iterations of 5 s); CPUS
+# (default 16), the processors the JVMs size their pools to; CONFIG (default
+# /configs/u1-capture-w4.json). bench-entry passes FILEIO_GIT and FILEIO_DIRTY from the package.
+set -euo pipefail
+. /app/provenance.env
+campaign=${LAB_CAMPAIGN:-u1}
+site=${SITE:-aws}
+heap=${HEAP:-10g}
+jmh_heap=${JMH_HEAP:-12g}
+cpus=${CPUS:-16}
+config=${CONFIG:-/configs/u1-capture-w4.json}
+root=/results/$campaign
+captures=$root/captures
+runs=$root/runs
+failed=$root/failed
+state=$root/state
+repo=/app/src/fileio
+cp=$(cat /app/classpath)
+jvm=(-XX:+UseG1GC -XX:ActiveProcessorCount="$cpus" -Dorg.slf4j.simpleLogger.defaultLogLevel=error)
+mkdir -p "$captures" "$runs" "$state"
+
+log() { echo "u1 $(date -u +%Y-%m-%dT%H:%M:%SZ) $*" | tee -a "$state/u1.log"; }
+die() { log "FAILED: $*"; exit 1; }
+# A key of a JSON file: json <file> <python expression of j>
+json() {
+  python3 -c 'import json, sys; j = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
+}
+label() {
+  case $1 in
+    100) echo u1-t100 ;;
+    1000) echo u1-t1k ;;
+    10000) echo u1-t10k ;;
+    *) echo "u1-t$1" ;;
+  esac
+}
+
+# Whether the capture in run directory $1 passes its check on this build, the check in $2
+checked() {
+  java -Xmx"$heap" "${jvm[@]}" -cp "$cp" org.apache.iceberg.io.contention.CaptureCheck "$1" \
+    > "$2" || return 1
+  [ "$(json "$2" 'j["code_hash"] == j["capture_code_hash"]')" = True ]
+}
+
+# Captures the run of $config at $1 tables, checks it, and records it in state/t$1/capture
+capture() {
+  local t=$1 dir=$state/t$1 plan index count name staging made stamp dest
+  # the run's index among the configuration's runs (ContentionBench --shard runs it alone)
+  plan=$(java -Xmx512m "${jvm[@]}" -cp "$cp" org.apache.iceberg.io.contention.ContentionBench \
+      --dry-run "$config" 2> /dev/null | python3 -c '
+import json, re, sys
+tables, found = int(sys.argv[1]), []
+for line in sys.stdin:
+    m = re.match(r"\[(\d+)/(\d+)\] (\S+) (\{.*\})$", line.strip())
+    if m and json.loads(m.group(4)).get("tables") == tables:
+        found.append("%d %s %s" % (int(m.group(1)) - 1, m.group(2), m.group(3)))
+if len(found) != 1:
+    sys.exit("%d runs of the configuration at %d tables" % (len(found), tables))
+print(found[0])' "$t") || die "$config: no one run at $t tables"
+  read -r index count name <<< "$plan"
+  staging=$captures/.staging/t$t
+  rm -rf "$staging"
+  mkdir -p "$staging"
+  log "t$t: capturing $name (run $((index + 1)) of $count of $(basename "$config"), heap $heap)"
+  java -Xmx"$heap" "${jvm[@]}" -Diceberg.worker.num-threads=256 -cp "$cp" \
+    org.apache.iceberg.io.contention.ContentionBench --out "$staging" --shard "$index/$count" \
+    "$config" > "$dir/capture.log" 2>&1 || die "t$t: the capture failed: $dir/capture.log"
+  made=("$staging/$name"/*/)
+  [ ${#made[@]} -eq 1 ] && [ -f "${made[0]}manifest.json" ] \
+    || die "t$t: the capture left no one run directory under $staging/$name"
+  stamp=$(basename "${made[0]}")
+  dest=$captures/$name-$site-${stamp:0:8}/$stamp
+  mkdir -p "$(dirname "$dest")"
+  mv "${made[0]%/}" "$dest"
+  rm -rf "$staging"
+  rmdir "$captures/.staging" 2> /dev/null || true
+  checked "$dest" "$dir/capture-check.json" \
+    || die "t$t: $dest fails its check: $(json "$dir/capture-check.json" 'j["problems"]')"
+  echo "$dest" > "$dir/capture"
+  log "t$t: $dest: $(json "$dir/capture-check.json" '("%(records)d records, %(duplicate_ids)d"
+    " repeated ids, %(captured_copies)d copies dropped" % j)')"
+}
+
+# ReplayBench's stage benchmarks on the capture of $1 tables, as a lab run
+replay() {
+  local t=$1 dir=$state/t$1 capture code_hash name err run_dir code=0 jmh
+  capture=$(cat "$dir/capture")
+  code_hash=$(json "$dir/capture-check.json" 'j["code_hash"]')
+  name=$(label "$t")
+  # runs/ holds only accepted runs: an earlier one this count did not accept (a container stopped
+  # while it ran) goes with the failed ones
+  for run_dir in "$runs/$name"/*/; do
+    [ -d "$run_dir" ] || continue
+    mkdir -p "$failed/$name"
+    mv "${run_dir%/}" "$failed/$name/"
+    log "t$t: moved an unaccepted lab run to $failed/$name/$(basename "$run_dir")"
+  done
+  jmh=(java -Xmx1g "${jvm[@]}" -cp "$cp" org.openjdk.jmh.Main 'ReplayBench.stage'
+    -jvmArgsAppend "-Xmx$jmh_heap -Dorg.slf4j.simpleLogger.defaultLogLevel=warn"
+    -p "log=$capture/log.bin" -p "tables=$t" -p encoding=manifest-window -p mode=ml
+    -p stageRecords=1000 -foe true)
+  # shellcheck disable=SC2206 # JMH_ARGS is words
+  [ -z "${JMH_ARGS:-}" ] || jmh+=($JMH_ARGS)
+  jmh+=(-rf json -rff '{run_dir}/jmh.json')
+  log "t$t: lab run $name on $capture (fork heap $jmh_heap${JMH_ARGS:+, JMH_ARGS $JMH_ARGS})"
+  err=$dir/lab-run.err
+  (cd "$dir" && lab run --root "$runs" --label "$name" --campaign "$campaign" \
+    --code-hash "$code_hash" --code-hash-kind classpath-sha256 --repo "fileio=$repo" \
+    --config "$capture/manifest.json" --config "$dir/capture-check.json" --tool java --quiet \
+    -- "${jmh[@]}") 2> "$err" || code=$?
+  run_dir=$(sed -n 's/^lab run: [^:]*: //p' "$err" | tail -1)
+  [ -n "$run_dir" ] && [ -d "$run_dir" ] || die "t$t: lab run made no run directory: $err"
+  if [ "$code" -eq 0 ] && [ "$(json "$run_dir/jmh.json" 'len(j)' 2> /dev/null)" = 4 ]; then
+    echo "$run_dir" > "$dir/run"
+    log "t$t: $run_dir finished: $(json "$run_dir/jmh.json" '", ".join("%s %d records/s" % (
+      b["benchmark"].rsplit(".", 1)[1], b["secondaryMetrics"]["records"]["score"]) for b in j)')"
+  else
+    mkdir -p "$failed/$name"
+    mv "$run_dir" "$failed/$name/"
+    die "t$t: lab run exited $code (or wrote no 4 benchmarks): $failed/$name/$(basename "$run_dir")"
+  fi
+}
+
+tables=("$@")
+[ ${#tables[@]} -gt 0 ] || tables=(100 1000 10000)
+command -v lab > /dev/null || die "no lab in the image"
+[ -f "$config" ] || die "no configuration $config"
+# lab run names the code by this checkout: its commit and dirty flag must be the package's
+commit=$(git -C "$repo" rev-parse HEAD)
+dirty=false
+[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ] || dirty=true
+[ "$commit" = "$FILEIO_GIT" ] && [ "$dirty" = "$FILEIO_DIRTY" ] \
+  || die "the checkout is $commit dirty=$dirty, the build $FILEIO_GIT dirty=$FILEIO_DIRTY: pack" \
+    "from a tree whose changes are committed or tracked"
+log "campaign $campaign, tables ${tables[*]}, package ${PACKAGE:-?} (fileio $commit dirty=$dirty)"
+for t in "${tables[@]}"; do
+  dir=$state/t$t
+  mkdir -p "$dir"
+  if [ -f "$dir/run" ] && [ -f "$(cat "$dir/run")/manifest.json" ] \
+      && [ "$(json "$(cat "$dir/run")/manifest.json" 'j["labbook"]["run"]["status"]')" = finished ]
+  then
+    log "t$t: done before: $(cat "$dir/run")"
+    continue
+  fi
+  if [ -f "$dir/capture" ] && checked "$(cat "$dir/capture")" "$dir/capture-check.json"; then
+    log "t$t: capture checked before: $(cat "$dir/capture")"
+  else
+    capture "$t"
+  fi
+  replay "$t"
+done
+log "done"

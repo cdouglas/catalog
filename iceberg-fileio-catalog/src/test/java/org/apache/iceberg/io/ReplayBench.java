@@ -73,7 +73,9 @@ import org.openjdk.jmh.infra.Blackhole;
  * commits through a catalog on an in-memory object that every append copies whole, never
  * compacted, so its cost is quadratic in the log's length (20,000 commits over 1,000 tables
  * exhausted an 8 GB heap): it suits a few thousand commits, and a larger log is captured by the
- * contention driver ({@code bench/configs/u1-capture.json}) and given as {@code log}. With {@code
+ * contention driver ({@code bench/configs/u1-capture-w4.json}, paper u1's captures: 4 writers, as
+ * at 16 a compaction rarely lands and a capture stalls; {@link
+ * org.apache.iceberg.io.contention.CaptureCheck} checks one) and given as {@code log}. With {@code
  * log}, the parameters that shape a capture ({@code commits}, {@code op}, {@code expire}, {@code
  * last}, {@code files}, {@code partitions}, {@code block}, {@code window}) are unused (the log's
  * first records fix its encoding and paging); {@code tables} and {@code encoding} must be the
@@ -136,11 +138,15 @@ import org.openjdk.jmh.infra.Blackhole;
  * <pre>{@code
  * java -Xmx2g -cp <test classpath> org.openjdk.jmh.Main ReplayBench -p mode=ml,tm -prof gc
  * java -Xmx1g -cp <test classpath> org.openjdk.jmh.Main 'ReplayBench.stage' \
- *     -jvmArgsAppend '-Xmx8g -Dorg.slf4j.simpleLogger.defaultLogLevel=warn' \
+ *     -jvmArgsAppend '-Xmx12g -Dorg.slf4j.simpleLogger.defaultLogLevel=warn' \
  *     -p log=bench/results/captures/u1-capture-<hash>/<UTC start>-r0/log.bin \
- *     -p tables=10000 -p encoding=manifest-window -p stageRecords=1000 \
- *     -f 3 -wi 10 -w 5 -i 10 -r 5 -rf json -rff u1-t10000.json
+ *     -p tables=10000 -p encoding=manifest-window -p mode=ml -p stageRecords=1000 \
+ *     -rf json -rff u1-t10000.json
  * }</pre>
+ *
+ * <p>Paper u1 is these stage benchmarks on u1-capture-w4's captures at 100, 1,000 and 10,000
+ * tables, each run recorded by labbook's {@code lab run}: {@code bench/havoc/run.sh u1} captures,
+ * checks and runs them in a container on a host of its own (bench/havoc/README.md).
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.Throughput)
