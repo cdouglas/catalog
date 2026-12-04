@@ -35,6 +35,31 @@ cp -r "$build/classes" "$pack/ctx/app/classes"
 cp -r "$build/test-classes" "$pack/ctx/app/test-classes"
 cp "$build/provenance.env" "$pack/ctx/app/"
 cp "$probe" "$pack/ctx/app/labbook/envprobe.py"
+# A checkout of the build's commit at /app/src/fileio, for a run that names its code by a checkout
+# (lab run's --repo; run.sh u1): shallow, with the build's diff applied where the build was dirty
+# (in bench/run.sh's paths), so that its commit and dirty flag are the build's. A build dirty only
+# by untracked files reads clean there, and run.sh u1 refuses it.
+(
+  . "$build/provenance.env"
+  co="$pack/ctx/app/src/fileio"
+  git init -q "$co"
+  git -C "$co" fetch -q --depth 1 "file://$root" "$FILEIO_GIT"
+  if branch=$(git -C "$root" symbolic-ref -q --short HEAD); then
+    git -C "$co" checkout -q -b "$branch" FETCH_HEAD
+  else
+    git -C "$co" checkout -q --detach FETCH_HEAD
+  fi
+  if [ "$FILEIO_DIRTY" = true ]; then
+    git -C "$root" diff --binary --src-prefix=a/ --dst-prefix=b/ "$FILEIO_GIT" -- . \
+      ':!bench/results' ':!lab' > "$co.diff"
+    [ ! -s "$co.diff" ] || git -C "$co" apply "$co.diff"
+    rm "$co.diff"
+    if [ -z "$(git -C "$co" status --porcelain --untracked-files=no)" ]; then
+      echo "pack.sh: the build is dirty by untracked files alone: its checkout reads clean," \
+        "and run.sh u1 refuses the package" >&2
+    fi
+  fi
+)
 dirty() { [[ -n "$(git -C "$1" status --porcelain --untracked-files=no)" ]] && echo true || echo false; }
 # labbook's CLI: a wheel of the checkout, built from a copy of its tree (nothing is written into
 # the checkout), and the wheels of what the CLI imports at its start (lab run and lab manifest

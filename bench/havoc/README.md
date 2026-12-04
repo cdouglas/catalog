@@ -10,7 +10,8 @@ jar they need, and the campaign configurations. Nothing is built on the host.
     bench/havoc/pack.sh        # bench/build/bench-<stamp>.tar (a build of the tree as it is)
 
 The build's commit (and whether the tree was dirty) is in `ctx/app/provenance.env` and in each
-run's manifest.
+run's manifest. The package also holds a checkout of that commit (`ctx/app/src/fileio`, shallow,
+with the build's diff applied if it was dirty), which `lab run` records as the run's repo (`u1`).
 
 The image also carries python3 and labbook, from the labbook checkout `LABBOOK` names (default
 `~/work/labbook`, as it is checked out; its commit, whether its tree was dirty, and the probe's and

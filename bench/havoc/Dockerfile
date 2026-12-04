@@ -24,11 +24,16 @@ RUN py=$(python3 -c 'import sys; print("cp%d%d" % sys.version_info[:2])') \
     && /opt/labbook/bin/pip install -q --no-cache-dir --no-index --no-deps /wheels/labbook-*.whl
 
 FROM ${BASE}
-# python3, for labbook's probe and CLI (the environment's interpreter is the base's python3)
-RUN if ! command -v python3 > /dev/null; then \
-      apt-get update && apt-get install -y --no-install-recommends python3 \
+# python3, for labbook's probe and CLI (the environment's interpreter is the base's python3), and
+# git, with which lab run records the checkout of the build's commit (/app/src/fileio) whoever the
+# container runs as
+RUN missing=""; \
+    for tool in python3 git; do command -v $tool > /dev/null || missing="$missing $tool"; done; \
+    if [ -n "$missing" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends $missing \
       && rm -rf /var/lib/apt/lists/*; \
-    fi
+    fi \
+    && git config --system --add safe.directory '*'
 COPY --from=labbook /opt/labbook /opt/labbook
 # lab run records a measurement with no harness of its own (paper u1's JMH runs: run.sh u1)
 RUN ln -s /opt/labbook/bin/lab /usr/local/bin/lab && lab run --help > /dev/null
