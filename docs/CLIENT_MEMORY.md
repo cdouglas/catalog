@@ -104,12 +104,23 @@ costs its next commit a remake of what that commit needs (the snapshots of its w
 lazily, on first use), not a read.
 
 **Weights.** An estimate in bytes, weighed again at each use and touch (`InlineSnapshots`):
-`TABLE_BYTES` (4,096) a table's head, `SNAPSHOT_BYTES` (2,048) a decoded snapshot (the most of:
+`TABLE_BYTES` (4,096) a table's head, `SNAPSHOT_BYTES` (3,072) a decoded snapshot (the most of:
 the snapshots its last history read made, and those its loads made plus those in its pages) and
-`LIST_ENTRY_BYTES` (8) a manifest list's entry (made lists and the pages' lists). Measured on the shape above (about 50 entries a list):
-45.8 MB for 20,000 snapshots' loaded metadata against an estimate of 48.9. A snapshot's summary
+`LIST_ENTRY_BYTES` (8) a manifest list's entry (made lists and the pages' lists). A snapshot after
+a history read is held about one and a half times (its page's copy and its load's, which share its
+summary), so it weighs half again what the loads' metadata alone measured. A snapshot's summary
 dominates its cost, so a table whose summaries are larger than an append's weighs more than its
-estimate; `RetainedSizes` prints the estimate beside each measurement.
+estimate; `RetainedSizes` prints the estimate beside each measurement. On the shape above, after
+every table's history read, with the handles let go:
+
+| | MB kept beyond the replica | estimate | tables held |
+|---|---:|---:|---:|
+| no bound | 69.6 | 69.5 | 20 |
+| a budget of 32 MiB | 29.6 | 31.3 | 9 |
+| every table evicted | 1.0 | 0 | 0 |
+
+While a handle is held it keeps what its loads made, whatever the catalog evicts: 53.9 MB at
+32 MiB with every handle held.
 
 **Budget.** `fileio.catalog.decoded.budget`, bytes, per catalog: by default an eighth of the JVM's
 maximum heap (provisional, as the other client knobs, errata D14), 0 keeps nothing past each use

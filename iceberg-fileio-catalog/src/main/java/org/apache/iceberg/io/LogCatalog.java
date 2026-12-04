@@ -2810,8 +2810,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   static final class InlineSnapshots {
     /** The estimate of a decoded table's head: its schemas, specs, refs and properties. */
     static final long TABLE_BYTES = 4096;
-    /** The estimate of a decoded snapshot (its summary the most of it), as a load holds it. */
-    static final long SNAPSHOT_BYTES = 2048;
+    /**
+     * The estimate of a decoded snapshot (its summary the most of it), as a catalog holds it after a
+     * history read: its page's and its load's copies, its list (RetainedSizes, docs/CLIENT_MEMORY.md).
+     */
+    static final long SNAPSHOT_BYTES = 3072;
     /** The estimate of an entry of a decoded manifest list. */
     static final long LIST_ENTRY_BYTES = 8;
 
