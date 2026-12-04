@@ -1,0 +1,254 @@
+# The Kafka log (design)
+
+**Status:** design, for review (2026-12-04). Nothing is built yet. Plan v3 of the evaluation needs
+it for its AWS arms: u2's Kafka line, w2 and w3 with Batavia's records in Kafka on MSK, and
+checkpoints in S3 Express or S3 Standard. catalog-bench's arms and the MSK deployment are built
+beside it (catalog-bench, `deploy/aws`).
+
+## Summary
+
+The catalog's records go to one Kafka partition, and its checkpoint to one catalog object on a
+store with conditional writes. Writers produce their records blind, so no writer ever races for
+the end: replay judges each intention where it lands, as on the Azure log
+([AZURE_LOG.md](AZURE_LOG.md)). The catalog object changes only when a checkpoint replaces it (a
+CAS), so on S3 Standard the store's CAS rate bounds compaction alone.
+
+To the runtime the log is a `SharedLog` ([LOG.md](LOG.md)) of blind appends and separate
+checkpoints that reads by position. The commit loop's branch for unconditional appends,
+`compact()` for separate checkpoints, and tail reads are the runtime's already. This document is
+what is particular to Kafka: offsets as positions, a catalog object that holds only the newest
+checkpoint, a trim that lags so that readers in flight can still read by position, and the client
+and topic settings.
+
+| Capability | Value | Why |
+|---|---|---|
+| `append` | yes | a produce |
+| `conditionalAppend` | no | Kafka has no produce conditioned on the end offset |
+| `fusedReplace` | no | records and checkpoint live in different systems |
+| `separateCheckpoints` | yes | the catalog object |
+| `maxRecordBytes` | the topic's `max.message.bytes`, less a batch's overhead | read when the log opens |
+| `positionalReads` | yes | a fetch from an offset returns the records after it |
+
+## Objects
+
+**The partition.** Partition 0 of a topic of its own, `<topic prefix><log id>` (K1). It holds every
+record of the log after the first checkpoint: intentions, GC records, PageOuts. Each Kafka record's
+value is one log.proto `LogRecord`; it has no key and no headers.
+
+**The catalog object** (`<warehouse>/catalog`, as every catalog's) is an `AtomicFileLog` object in
+format 5 (K2):
+
+1. the checkpoint frame: the runtime's `LogCheckpoint`, opaque to the log;
+2. `checkpoint_through`: the offset after the last record the checkpoint covers (K4);
+3. `kafka_partition`: the topic's name, its topic id and the partition, restated by every
+   checkpoint.
+
+It is never appended to. Its creator creates it, and each checkpoint replaces it if its tail is
+unchanged. A client that opens another kind of log refuses format 5, and a Kafka log refuses
+formats 3 and 4, as format 3 and 4 refuse each other.
+
+**Pages** (the committed set's and the state machine's) are objects beside the catalog object,
+`<location>.committed/`, as `AtomicFileLog` keeps them.
+
+## Positions
+
+A position is a Kafka offset: the offset after the last record a read took, which is the
+consumer's position, 8 bytes big-endian (K4). A checkpoint's `checkpoint_through` is the position
+it covers; a view says the offset it fetched from (`LogView.start`). Offsets need not be
+contiguous: a control batch would leave a hole, though this log writes none. Records follow a
+position if a fetch from it returned them, and the consumer is configured so that a fetch from an
+offset Kafka no longer holds fails rather than skipping ahead (`auto.offset.reset` `none`).
+
+A tail continues an earlier one if both are of the same topic id and its offset is at least the
+earlier one's (exact, as a log that cannot replace itself must answer). A topic deleted and created
+again restarts its offsets at 0, so the catalog object records the topic id, the log checks it
+when it opens, and a read that finds the partition's end before a position it already reached
+fails (K10).
+
+## Writing
+
+**An append** produces the record with the idempotent producer, `acks=all` (K3). The receipt is
+the record's offset. Kafka has no conditional produce, so the log presents blind appends, and the
+runtime's rules for unconditional appends apply (LOG.md "Unconditional appends"): a copy that lands
+twice (a send that timed out and landed later, then a resend) applies once, by its id in the
+committed set. The idempotent producer only saves copies from its own retries. Appends never race
+for the end, so no writer waits after a lost race on this log: a rejection is replay's verdict on
+the intention.
+
+**A checkpoint** (`putCheckpoint`) reads the catalog object. If its `checkpoint_through` is past
+the new checkpoint's position, it does nothing: a newer one covers more. At the same position, the
+bytes must be the same (I11), else it fails. Before it, the checkpoint replaces the object
+conditioned on the version read, and reads again after a lost race. The runtime then calls
+`trim`.
+
+**The trim** is lazy (K7). It deletes the records before the smaller of the new checkpoint's
+offset and the offset at T ago, by the broker's append time (`deleteRecords` before the offset
+`offsetsForTimes` finds). Kafka's own retention is off, so nothing else drops a record that no
+checkpoint covers (P5). T keeps records that readers in flight need. A commit reads through its
+write by position, from the replica it staged on, and a reader folds what follows its replica.
+Both read from an offset older than the newest checkpoint, and both fall back to a whole read if
+the trim passed it.
+
+## Reading
+
+Every read is bounded by the high watermark: with `isolation.level` `read_uncommitted` and no
+transactions, a consumer reads up to the offset that every in-sync replica holds (K5). The log
+uses consumers it assigns to the partition itself, with no consumer group, so a read never
+rebalances. Consumers are pooled, since one is not thread-safe.
+
+| Read | Requests | What it returns |
+|---|---|---|
+| `read()` | the catalog object (one GET), then fetches from its `checkpoint_through` | the checkpoint and the records after it, to the high watermark |
+| `readAfter(since)` | fetches from `since` | the records after it; `TrimmedException` if the trim passed it |
+| `readThrough(receipt, since, wait)` | fetches from `since` until the receipt's offset is read | the records after `since`, through the receipt's at least; a whole read if the trim passed `since` |
+| `readThrough(receipt, wait)` | as `read()`, until the receipt's offset is read | `TrimmedException` if the object's checkpoint is past the receipt's record |
+| `probe()` | a lookup of the catalog object and the partition's end offset | the tail |
+
+A fetch returns the high watermark with its records, so a read stops once it reached it
+(`currentLag` 0). With `fetch.max.wait.ms` 0, a reader that is up to date pays one fetch.
+
+A read fetches again from where it stopped when a fetch fails transiently: a leader change, a
+broker restart, a dropped connection (K9). It fails only past the runtime's visibility wait. This
+is Bug 168's lesson (segment read reset fails load): Azure reset long reads under load, and a read
+that never resumed failed the load.
+
+A whole read whose fetch from `checkpoint_through` finds it trimmed reads the catalog object again:
+a compactor replaced it and trimmed in between. After `READ_ATTEMPTS` of those the read fails.
+
+## Creating the log
+
+The runtime creates a log through `putCheckpoint` with a tail that says the log does not exist.
+The creator:
+
+1. names the topic `<topic prefix><log id>`, the log id taken from the checkpoint (K1), unless it
+   was given a topic;
+2. creates the topic with the settings below, or finds it created and empty;
+3. creates the catalog object if absent: the checkpoint, `checkpoint_through` at the partition's
+   end offset (0 for a new topic), and `kafka_partition`.
+
+A creator that loses the object's creation to another log's checkpoint deletes the topic it
+created, which no other log names, and the runtime reads the winner's log. One that loses to its
+own checkpoint was this creation, retried.
+
+## Failures
+
+| What happened | The SPI's outcome |
+|---|---|
+| The producer refused the record before sending it (too large, unauthorized, unknown topic) | `LogRefusedException`: nothing landed |
+| The delivery timed out (`delivery.timeout.ms`), or the connection dropped after the send | unknown: the record may land later, as a delayed append |
+| The broker throttled the producer (quotas) | no exception: Kafka delays the reply; the throttle time is in the producer's metrics |
+| A fetch from an offset the trim passed | `TrimmedException` (`readAfter`), a whole read (`readThrough` after a tail), the object read again (`read`) |
+| A fetch failed transiently | fetched again, until the visibility wait passes |
+| The catalog object's CAS lost | read again: a newer checkpoint covers more, or the same one landed |
+| The partition's end is before a position the log reached | the read fails: the topic was recreated |
+
+## Settings
+
+**Topic:** 1 partition; `replication.factor` 3; `min.insync.replicas` 2;
+`unclean.leader.election.enable` false; `cleanup.policy` `delete`; `retention.ms` -1 and
+`retention.bytes` -1 (P5); `message.timestamp.type` `LogAppendTime` (the trim's clock);
+`max.message.bytes` as large as the cluster permits, up to the catalog's inline update limit
+(about 4 MiB). The runtime sends a larger record's inline updates to metadata files instead, as on
+Azure's segments (K8).
+
+**Producer:** `acks=all`, `enable.idempotence=true`, `max.in.flight.requests.per.connection` 5,
+`linger.ms` 0, `retries` unbounded within `delivery.timeout.ms` (30 s, provisional),
+`request.timeout.ms` 10 s, `max.request.size` at least `max.message.bytes`. One producer per log,
+shared by its commits.
+
+**Consumer:** no `group.id`, `enable.auto.commit` false, `auto.offset.reset` `none`,
+`isolation.level` `read_uncommitted`, `fetch.min.bytes` 1, `fetch.max.wait.ms` 0,
+`max.partition.fetch.bytes` at least `max.message.bytes`.
+
+Every client setting may be overridden by a property, so that MSK's authentication (IAM, TLS)
+passes through.
+
+## Configuration
+
+| Property | Meaning |
+|---|---|
+| `fileio.catalog.log` `kafka` | the catalog's log is this one |
+| `fileio.catalog.log.kafka.bootstrap.servers` | the cluster: client configuration, not recorded |
+| `fileio.catalog.log.kafka.topic.prefix` | the prefix of a new log's topic (default `batavia-`); used only to create a log |
+| `fileio.catalog.log.kafka.topic` | a topic to create the log in instead, which must be empty; used only to create a log |
+| `fileio.catalog.log.kafka.trim.lag.ms` | T (default 5 min, provisional) |
+| `fileio.catalog.log.kafka.<client setting>` | any producer, consumer or admin setting, over the defaults above |
+
+The topic a log uses is the one its catalog object records, whatever a client is configured with,
+as the segmented log's prefix is (LOG_SEGMENTS.md D13).
+
+## Code
+
+| Where | What |
+|---|---|
+| intentlog-core | `RecordStream`: the SPI of an ordered stream of records with offsets. It appends and returns the offset; fetches from an offset to the high watermark; reports the start and end offsets; finds the offset at a time; deletes before an offset; and describes itself (topic id, record limit). |
+| intentlog-fileio | `StreamLog`: the `SharedLog` over a `RecordStream` and an `AtomicFileLog` in format 5 for the catalog object. |
+| intentlog-kafka (new) | `KafkaRecordStream`: the SPI on kafka-clients 3.9.2 (the version the Kafka Connect IT uses), with a producer, a pool of consumers and an admin client. |
+| intentlog-memory | `InMemoryRecordStream`: the SPI in memory, with fault hooks. |
+| iceberg-fileio-catalog | the opener: `fileio.catalog.log` `kafka` builds a `StreamLog` from the properties, as `azure-append` builds a `SegmentedLog`. |
+
+kafka-clients stays out of every module but intentlog-kafka. The runtime jar does not include it
+until an engine needs the Kafka log.
+
+## Testing
+
+1. **The stream contract** (`RecordStreamContract`, intentlog-testkit): offsets, the high
+   watermark, a fetch from a trimmed offset, the offset at a time, a topic recreated. It runs on
+   `InMemoryRecordStream` in `mvn test` and on a real broker in `mvn verify` (Testcontainers'
+   Kafka module, KRaft, one broker), so the in-memory stream is held to Kafka's behavior.
+2. **The log contract** (`SharedLogContract`) on `StreamLog`, over the in-memory stream and over a
+   real broker.
+3. **The commit-protocol fuzzer** on `StreamLog` (`TestStreamCommitProtocol`, through a
+   `StreamLogHarness`). Writes may land and lose their reply, time out and land later, or fail
+   before landing. Reads may fail part way, lag the high watermark, or meet a trim. Compactions
+   race the readers. Its oracles are the testkit's, and calibration set `fuzz/mutants/stream.sh`
+   breaks the log's own rules: a trim past the newest checkpoint, a fetch that skips a trimmed
+   offset, a checkpoint over a newer one, a read through a write that stops before its offset, a
+   positional read of a trimmed tail that returns records.
+4. **The catalog suites** in new `LocalCatalogMode`s on the in-memory stream (`KAFLOG*`), and the
+   fault and race fuzzers draw it beside the one object, the shared log and Append Blobs.
+5. **On MSK**, the log contract once with IAM authentication, before the campaigns (catalog-bench
+   arms).
+
+The shared-log TLA+ model (`SharedLogCommit.tla`) already covers blind appends, separate
+checkpoints and lagging reads. What it does not model is a log that keeps only its newest
+checkpoint, where a read through a write may find that checkpoint past its record.
+
+## Decisions
+
+| | Decision | Why |
+|---|---|---|
+| K1 | A log has a topic of its own, `<topic prefix><log id>`, partition 0. The log's creator creates it; a given topic must be empty. | No two logs can share a partition, so no record carries the log's id. The same reason as LOG_SEGMENTS.md D12 (Bug 100 (sweep deleted another log's segments)). |
+| K2 | The catalog object is `AtomicFileLog`'s, in format 5: the checkpoint, `checkpoint_through`, `kafka_partition`. It is replaced only by a checkpoint. | Reuses the object's code and frames, as the segmented log does (D7). A distinct format keeps clients of one kind of log from reading another's. |
+| K3 | Appends are blind: the idempotent producer, `acks=all`; the receipt is the offset. | Kafka has no conditional produce. Blind appends are the runtime's already. `acks=all` with `min.insync.replicas` 2 is P2. |
+| K4 | Positions are offsets after the last record taken, 8 bytes big-endian, never counts. | The consumer's position is what a fetch resumes from. A count would need every record from the start. |
+| K5 | Reads end at the high watermark, with no transactions. | Only records every in-sync replica holds can be read, and none is read before it is durable (P2). |
+| K6 | `positionalReads`: a read after a tail and a read through a write after one fetch from the tail's offset. | A reader up to date pays one fetch, and a commit one fetch through its record. |
+| K7 | The trim lags: before the smaller of the newest checkpoint's offset and the offset at T ago; Kafka's retention is off. | The object holds only the newest checkpoint. Readers in flight read by position from older offsets, and a trim right behind a checkpoint would send them to whole reads, or make a commit's outcome unknown. |
+| K8 | `maxRecordBytes` is the topic's limit; larger records go to metadata files as on Azure. | Records are never fragmented (SPEC_TM.md "Size Budget"). |
+| K9 | A read resumes after a transient fetch failure, within the visibility wait. | Bug 168 (segment read reset fails load). |
+| K10 | The catalog object records the topic id; the log checks it on opening, and a read that finds the end before a position it reached fails. | A recreated topic restarts its offsets, and equal offsets would join another log's records to a replica. |
+| K11 | The code is `StreamLog` over a `RecordStream` SPI, with Kafka in intentlog-kafka. | As the segmented log over `SegmentStore`: the protocol is fuzzed on the in-memory stream, and the client library stays in one module. |
+
+## Plan
+
+| Stage | Work | Done when |
+|---|---|---|
+| 1 | This design, reviewed | the user agrees |
+| 2 | `RecordStream`, `InMemoryRecordStream`, `StreamLog`, format 5 | both contracts and the commit-protocol fuzzer green in memory; `stream.sh` calibrated |
+| 3 | intentlog-kafka | both contracts green on a real broker |
+| 4 | The opener, `KAFLOG*` modes, the fuzzers' draw | the catalog suites green on the Kafka log; a fuzz round on havoc |
+| 5 | On MSK (with catalog-bench's arms) | the contract on MSK; u2's Kafka line |
+
+## Open questions
+
+1. **T.** 5 minutes is a placeholder. It should come from how long readers hold a replica between
+   reads and how long a commit takes, both observed (errata D14).
+2. **One checkpoint.** A read through a write that cannot read by position finds the object's
+   checkpoint past its record, if a compaction landed in between, and the commit's outcome is
+   unknown. Positional reads make this rare; the fuzzer will say how rare. If it is not rare, the
+   object could also keep the previous checkpoint's position and version.
+3. **Durability against S3 Express.** `acks=all` replicates across MSK's zones on every commit,
+   while S3 Express is one zone. The paper should say which durability each arm pays for.
+4. **Reading from a follower** in the reader's zone (`client.rack`) saves cross-zone reads, at the
+   cost of waiting for the high watermark to reach the follower. Later, if reads cost.
