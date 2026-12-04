@@ -54,10 +54,10 @@ formats 3 and 4, as format 3 and 4 refuse each other.
 
 A position is a Kafka offset: the offset after the last record a read took, which is the
 consumer's position, 8 bytes big-endian (K4). A checkpoint's `checkpoint_through` is the position
-it covers; a view says the offset it fetched from (`LogView.start`). Offsets need not be
-contiguous: a control batch would leave a hole, though this log writes none. Records follow a
-position if a fetch from it returned them, and the consumer is configured so that a fetch from an
-offset Kafka no longer holds fails rather than skipping ahead (`auto.offset.reset` `none`).
+it covers; a view says the offset it fetched from (`LogView.start`). A log's stream starts at
+offset 0 and holds no control batches (no transactions), so its offsets are contiguous, and a read
+whose offsets skip one fails (`LogGapException`). The consumer is configured so that a fetch from
+an offset Kafka no longer holds fails rather than skipping ahead (`auto.offset.reset` `none`).
 
 A tail continues an earlier one if both are of the same topic id and its offset is at least the
 earlier one's (exact, as a log that cannot replace itself must answer). A topic deleted and created
@@ -121,7 +121,7 @@ The runtime creates a log through `putCheckpoint` with a tail that says the log 
 The creator:
 
 1. names the topic `<topic prefix><log id>`, the log id taken from the checkpoint (K1), unless it
-   was given a topic;
+   was given a topic, which must never have been written to (its end offset 0);
 2. creates the topic with the settings below, its preferred leader in the creator's zone (K12), or
    finds it created and empty;
 3. creates the catalog object if absent: the checkpoint, `checkpoint_through` at the partition's
@@ -189,10 +189,10 @@ as the segmented log's prefix is (LOG_SEGMENTS.md D13).
 
 | Where | What |
 |---|---|
-| intentlog-core | `RecordStream`: the SPI of an ordered stream of records with offsets. It appends and returns the offset; fetches from an offset to the high watermark; reports the start and end offsets; finds the offset at a time; deletes before an offset; and describes itself (topic id, record limit). |
+| intentlog-core | `RecordStreams`: the SPI of a store of named, ordered streams of records with offsets. It creates, describes (id, record limit) and deletes a stream; appends and returns the offset; fetches from an offset to the high watermark, resuming after transient failures; reports the start and end offsets; finds the offset at a time; deletes before an offset. |
 | intentlog-fileio | `StreamLog`: the `SharedLog` over a `RecordStream` and an `AtomicFileLog` in format 5 for the catalog object. |
 | intentlog-kafka (new) | `KafkaRecordStream`: the SPI on kafka-clients 3.9.2 (the version the Kafka Connect IT uses), with a producer, a pool of consumers and an admin client. |
-| intentlog-memory | `InMemoryRecordStream`: the SPI in memory, with fault hooks. |
+| intentlog-memory | `InMemoryRecordStreams`: the SPI in memory, with fault hooks. |
 | iceberg-fileio-catalog | the opener: `fileio.catalog.log` `kafka` builds a `StreamLog` from the properties, as `azure-append` builds a `SegmentedLog`. |
 
 kafka-clients stays out of every module but intentlog-kafka. The runtime jar does not include it
@@ -200,9 +200,9 @@ until an engine needs the Kafka log.
 
 ## Testing
 
-1. **The stream contract** (`RecordStreamContract`, intentlog-testkit): offsets, the high
+1. **The stream contract** (`RecordStreamsContract`, intentlog-testkit): offsets, the high
    watermark, a fetch from a trimmed offset, the offset at a time, a topic recreated. It runs on
-   `InMemoryRecordStream` in `mvn test` and on a real broker in `mvn verify` (Testcontainers'
+   `InMemoryRecordStreams` in `mvn test` and on a real broker in `mvn verify` (Testcontainers'
    Kafka module, KRaft, one broker), so the in-memory stream is held to Kafka's behavior.
 2. **The log contract** (`SharedLogContract`) on `StreamLog`, over the in-memory stream and over a
    real broker.
@@ -229,14 +229,14 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | K1 | A log has a topic of its own, `<topic prefix><log id>`, partition 0. The log's creator creates it; a given topic must be empty. | No two logs can share a partition, so no record carries the log's id. The same reason as LOG_SEGMENTS.md D12 (Bug 100 (sweep deleted another log's segments)). |
 | K2 | The catalog object is `AtomicFileLog`'s, in format 5: the checkpoint, `checkpoint_through`, `stream`. It is replaced only by a checkpoint. | Reuses the object's code and frames, as the segmented log does (D7). A distinct format keeps clients of one kind of log from reading another's. |
 | K3 | Appends are blind: the idempotent producer, `acks=all`; the receipt is the offset. | Kafka has no conditional produce. Blind appends are the runtime's already. `acks=all` with `min.insync.replicas` 2 is P2. |
-| K4 | Positions are offsets after the last record taken, 8 bytes big-endian, never counts. | The consumer's position is what a fetch resumes from. A count would need every record from the start. |
+| K4 | Positions are offsets after the last record taken, 8 bytes big-endian. A stream's offsets start at 0 and are contiguous; a read that skips one fails. | The consumer's position is what a fetch resumes from. Contiguity holds for a topic without transactions or compaction, and checking it turns a store that lost records into a failed read, not a replica short of them. |
 | K5 | Reads end at the high watermark, with no transactions. | Only records every in-sync replica holds can be read, and none is read before it is durable (P2). |
 | K6 | `positionalReads`: a read after a tail and a read through a write after one fetch from the tail's offset. | A reader up to date pays one fetch, and a commit one fetch through its record. |
 | K7 | The trim lags: before the smaller of the newest checkpoint's offset and the offset at T ago; Kafka's retention is off. | The object holds only the newest checkpoint. Readers in flight read by position from older offsets, and a trim right behind a checkpoint would send them to whole reads, or make a commit's outcome unknown. |
 | K8 | `maxRecordBytes` is the topic's limit; larger records go to metadata files as on Azure. | Records are never fragmented (SPEC_TM.md "Size Budget"). |
 | K9 | A read resumes after a transient fetch failure, within the visibility wait. | Bug 168 (segment read reset fails load). |
 | K10 | The catalog object records the topic id; the log checks it on opening, and a read that finds the end before a position it reached fails. | A recreated topic restarts its offsets, and equal offsets would join another log's records to a replica. |
-| K11 | The code is `StreamLog` over a `RecordStream` SPI, with Kafka in intentlog-kafka. | As the segmented log over `SegmentStore`: the protocol is fuzzed on the in-memory stream, and the client library stays in one module. |
+| K11 | The code is `StreamLog` over a `RecordStreams` SPI, with Kafka in intentlog-kafka. | As the segmented log over `SegmentStore`: the protocol is fuzzed on the in-memory stream, and the client library stays in one module. |
 | K12 | A creator that names its zone (`client.rack`) assigns the partition's replicas itself, a broker of its zone first, so the preferred leader is in its zone. | Every produce and fetch goes to the leader. Left to Kafka, the leader's zone is chance, and a run's latency with it. Kafka moves leadership back to the preferred replica after a failure (`auto.leader.rebalance.enable`). |
 
 ## Plan
@@ -244,7 +244,7 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | Stage | Work | Done when |
 |---|---|---|
 | 1 | This design, reviewed | the user agrees |
-| 2 | `RecordStream`, `InMemoryRecordStream`, `StreamLog`, format 5 | both contracts and the commit-protocol fuzzer green in memory; `stream.sh` calibrated |
+| 2 | `RecordStreams`, `InMemoryRecordStreams`, `StreamLog`, format 5 | both contracts and the commit-protocol fuzzer green in memory; `stream.sh` calibrated |
 | 3 | intentlog-kafka | both contracts green on a real broker |
 | 4 | The opener, `KAFLOG*` modes, the fuzzers' draw | the catalog suites green on the Kafka log; a fuzz round on havoc |
 | 5 | On MSK (with catalog-bench's arms) | the contract on MSK; u2's Kafka line |

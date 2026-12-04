@@ -59,6 +59,16 @@ class TestReplay {
   }
 
   @Test
+  void replayRefusesAStreamRecordInAView() {
+    byte[] stream = LogEnvelope.encodeStream(
+        new org.intentlog.wire.RecordStreamRef("batavia-x", new byte[] {1, 2}));
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> Replay.replay(MACHINE, null, List.of(stream), null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("provider record");
+  }
+
+  @Test
   void appliesWhatHoldsWhereItLandsOnce() {
     UUID a = id(100);
     UUID b = id(101);

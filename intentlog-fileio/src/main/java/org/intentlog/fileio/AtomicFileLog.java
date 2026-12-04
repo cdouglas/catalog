@@ -128,6 +128,12 @@ public final class AtomicFileLog implements SharedLog {
    * only it; any other refuses it, and never appends to it.
    */
   public static final int SEGMENTED_FORMAT_VERSION = 4;
+  /**
+   * Format 5: format 3's object as a stream log's catalog object (docs/KAFKA_LOG.md), holding the
+   * checkpoint's position and the stream its records are in, and replaced only by a checkpoint. A
+   * log opened as one ({@link #streamed}) reads and writes only it; any other refuses it.
+   */
+  public static final int STREAM_FORMAT_VERSION = 5;
   /** Format 2: frames without trailers, which {@link #decode(byte[])} still reads, for tools. */
   public static final int UNCHECKED_FORMAT_VERSION = 2;
   public static final int HEADER_SIZE = 8; // magic (4) + version (4)
@@ -154,7 +160,8 @@ public final class AtomicFileLog implements SharedLog {
   // Whether a read of a page is one GET: a page is written once, so any read of it reads its one
   // version, on any store
   private final boolean readPagesFirst;
-  // The format this log reads and writes: 3, or 4 as a segmented log's catalog object
+  // The format this log reads and writes: 3, or 4 as a segmented log's catalog object, or 5 as a
+  // stream log's
   private final int format;
 
   public AtomicFileLog(SupportsAtomicOperations io, String location) {
@@ -189,6 +196,16 @@ public final class AtomicFileLog implements SharedLog {
       SupportsAtomicOperations io, String location, LongSupplier incarnations,
       boolean lookupFirst) {
     return new AtomicFileLog(io, location, incarnations, lookupFirst, SEGMENTED_FORMAT_VERSION);
+  }
+
+  /**
+   * A stream log's catalog object at {@code location}: format 5's object, which this log reads and
+   * writes, refusing formats 3's and 4's.
+   */
+  public static AtomicFileLog streamed(
+      SupportsAtomicOperations io, String location, LongSupplier incarnations,
+      boolean lookupFirst) {
+    return new AtomicFileLog(io, location, incarnations, lookupFirst, STREAM_FORMAT_VERSION);
   }
 
   private AtomicFileLog(
@@ -651,7 +668,7 @@ public final class AtomicFileLog implements SharedLog {
     return encode(FORMAT_VERSION, incarnation, checkpoint, records);
   }
 
-  /** The object a replace writes in {@code format} (3, or 4: a segmented log's). */
+  /** The object a replace writes in {@code format} (3; 4, a segmented log's; 5, a stream log's). */
   public static byte[] encode(
       int format, long incarnation, byte[] checkpoint, List<byte[]> records) {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -778,10 +795,11 @@ public final class AtomicFileLog implements SharedLog {
   }
 
   /**
-   * The view of {@code bytes}, every frame checked: format {@code format}'s (0: 3's or 4's), or, if
-   * {@code unchecked} allows it, format 2's (no trailers; the view's incarnation 0 and its trailer
-   * empty). A log of one of formats 3 and 4 refuses the other: a client that keeps no segments
-   * never appends to a segmented log's catalog object, nor reads it as its log.
+   * The view of {@code bytes}, every frame checked: format {@code format}'s (0: 3's, 4's or 5's),
+   * or, if {@code unchecked} allows it, format 2's (no trailers; the view's incarnation 0 and its
+   * trailer empty). A log of one of formats 3, 4 and 5 refuses the others: a client that keeps no
+   * segments never appends to a segmented log's catalog object, nor reads it as its log, and a
+   * client of either kind never takes a stream log's catalog object for its own.
    */
   private static FileView decode(byte[] bytes, LogTail tail, boolean unchecked, int format) {
     if (bytes.length < HEADER_SIZE) {
@@ -798,6 +816,15 @@ public final class AtomicFileLog implements SharedLog {
     if (unchecked && version == UNCHECKED_FORMAT_VERSION) {
       return decodeUnchecked(bytes, tail);
     }
+    if (format != 0 && format != version && version == STREAM_FORMAT_VERSION) {
+      throw new IllegalStateException("This catalog keeps its records in a stream (format 5): open"
+          + " it with its stream store (fileio.catalog.log)");
+    }
+    if (format == STREAM_FORMAT_VERSION && version != format
+        && (version == FORMAT_VERSION || version == SEGMENTED_FORMAT_VERSION)) {
+      throw new IllegalStateException("This catalog keeps no stream (format " + version + "):"
+          + " open it without a stream store");
+    }
     if (format == FORMAT_VERSION && version == SEGMENTED_FORMAT_VERSION) {
       throw new IllegalStateException("This catalog keeps segments (format 4): open it with its"
           + " segment store (fileio.catalog.log)");
@@ -807,7 +834,7 @@ public final class AtomicFileLog implements SharedLog {
           + " a segment store");
     }
     if (format == 0 ? version != FORMAT_VERSION && version != SEGMENTED_FORMAT_VERSION
-        : version != format) {
+        && version != STREAM_FORMAT_VERSION : version != format) {
       throw new IllegalStateException("Unsupported format version: " + version + ", expected: "
           + (format == 0 ? FORMAT_VERSION : format));
     }

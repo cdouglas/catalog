@@ -115,6 +115,31 @@ class TestAtomicFileLog {
         .isInstanceOf(IllegalStateException.class).hasMessageContaining("keeps no segments");
   }
 
+  /**
+   * A stream log's catalog object is format 5 (docs/KAFKA_LOG.md K2): a log of format 3 or 4
+   * refuses it, and a stream log's refuses theirs.
+   */
+  @Test
+  void formatFiveAndTheOthersRefuseEachOther() {
+    AtomicFileLog streamed = AtomicFileLog.streamed(io, LOCATION, () -> INCARNATION, false);
+    streamed.replace(absent(), bytes("chk"), List.of(bytes("through"), bytes("stream")));
+    assertThat(ByteBuffer.wrap(io.bytes(LOCATION), 4, 4).getInt())
+        .isEqualTo(AtomicFileLog.STREAM_FORMAT_VERSION);
+    assertThat(streamed.read().records()).hasSize(2);
+    assertThat(AtomicFileLog.decode(io.bytes(LOCATION)).records()).hasSize(2);
+    assertThatThrownBy(log::read).isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("keeps its records in a stream");
+    assertThatThrownBy(AtomicFileLog.segmented(io, LOCATION, () -> INCARNATION, false)::read)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("keeps its records in a stream");
+
+    InMemoryAtomicFileIO plain = new InMemoryAtomicFileIO();
+    AtomicFileLog three = new AtomicFileLog(plain, LOCATION, () -> INCARNATION);
+    three.replace(AtomicFileLog.tailOf(plain.newInputFile(LOCATION)), bytes("chk"), List.of());
+    assertThatThrownBy(AtomicFileLog.streamed(plain, LOCATION, () -> INCARNATION, false)::read)
+        .isInstanceOf(IllegalStateException.class).hasMessageContaining("keeps no stream");
+  }
+
   @Test
   void aReplaceCreatesTheObjectAndAppendsFollowIt() {
     LogView created = create();

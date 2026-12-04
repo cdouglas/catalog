@@ -69,6 +69,10 @@ public final class LogEnvelope {
   public static final int LOG_RECORD_RETIRED_SEGMENT = 6;
   public static final int LOG_RECORD_CHECKPOINT_THROUGH = 7;
   public static final int LOG_RECORD_SEGMENT_PREFIX = 8;
+  public static final int LOG_RECORD_STREAM = 9;
+
+  public static final int RECORD_STREAM_REF_NAME = 1;
+  public static final int RECORD_STREAM_REF_ID = 2;
 
   public static final int INSTALL_SEGMENT_ORDINAL = 1;
   public static final int INSTALL_SEGMENT_NAME = 2;
@@ -144,7 +148,7 @@ public final class LogEnvelope {
   public static final class Record {
     private enum Kind {
       INTENTION, ADVANCE_HORIZON, PAGE_OUT, INSTALL_SEGMENT, RETIRED_SEGMENT, CHECKPOINT_THROUGH,
-      SEGMENT_PREFIX
+      SEGMENT_PREFIX, STREAM
     }
 
     private final Kind kind;
@@ -156,6 +160,7 @@ public final class LogEnvelope {
     private final RetiredSegment retiredSegment;
     private byte[] checkpointThrough = null;
     private String segmentPrefix = null;
+    private RecordStreamRef stream = null;
 
     private Record(Kind kind, UUID id, byte[] intention, long watermarkMs, PageOut pageOut,
         InstallSegment installSegment, RetiredSegment retiredSegment) {
@@ -200,6 +205,12 @@ public final class LogEnvelope {
       return r;
     }
 
+    public static Record stream(RecordStreamRef stream) {
+      Record r = new Record(Kind.STREAM, null, null, -1L, null, null, null);
+      r.stream = stream;
+      return r;
+    }
+
     /** Whether this is an intention, rather than a record of the committed set (GC, PageOut). */
     public boolean isIntention() {
       return kind == Kind.INTENTION;
@@ -222,6 +233,14 @@ public final class LogEnvelope {
     public boolean isSegmentRecord() {
       return kind == Kind.INSTALL_SEGMENT || kind == Kind.RETIRED_SEGMENT
           || kind == Kind.CHECKPOINT_THROUGH || kind == Kind.SEGMENT_PREFIX;
+    }
+
+    /**
+     * Whether this is a provider record, which a log keeps in its catalog object and leaves out of
+     * every view: a segmented log's, or a stream log's stream.
+     */
+    public boolean isProviderRecord() {
+      return isSegmentRecord() || kind == Kind.STREAM;
     }
 
     /** The intention's id; null for any other record. */
@@ -262,6 +281,11 @@ public final class LogEnvelope {
     /** The prefix a segmented log's segments are named under; null for another record. */
     public String segmentPrefix() {
       return segmentPrefix;
+    }
+
+    /** The stream a stream log's records are in; null for another record. */
+    public RecordStreamRef stream() {
+      return stream;
     }
   }
 
@@ -536,6 +560,20 @@ public final class LogEnvelope {
     }
   }
 
+  /** Encodes a {@code LogRecord} that names the stream a stream log's records are in. */
+  public static byte[] encodeStream(RecordStreamRef stream) {
+    try {
+      ByteArrayOutputStream body = new ByteArrayOutputStream(stream.name().length() + 24);
+      writeString(body, RECORD_STREAM_REF_NAME, stream.name());
+      writeBytes(body, RECORD_STREAM_REF_ID, stream.id());
+      ByteArrayOutputStream out = new ByteArrayOutputStream(body.size() + 3);
+      writeBytes(out, LOG_RECORD_STREAM, body.toByteArray());
+      return out.toByteArray();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
   /**
    * Decodes a {@code LogRecord}. Fails if it has no body, or more than one, or an intention
    * without an id, or any other record with one.
@@ -551,6 +589,7 @@ public final class LogEnvelope {
       RetiredSegment retired = null;
       byte[] through = null;
       String prefix = null;
+      RecordStreamRef stream = null;
       int bodies = 0;
       while (in.available() > 0) {
         int tag = readVarint(in);
@@ -586,6 +625,10 @@ public final class LogEnvelope {
             prefix = readString(in);
             bodies++;
             break;
+          case LOG_RECORD_STREAM:
+            stream = decodeStream(readLengthDelimitedBytes(in));
+            bodies++;
+            break;
           default:
             skipField(in, tag & 0x7);
         }
@@ -601,6 +644,9 @@ public final class LogEnvelope {
       if (pageOut != null) {
         return Record.pageOut(pageOut);
       }
+      if (stream != null) {
+        return Record.stream(stream);
+      }
       if (install != null || retired != null || through != null || prefix != null) {
         if (prefix != null) {
           check(!prefix.isEmpty(), "A segment prefix is empty");
@@ -614,6 +660,28 @@ public final class LogEnvelope {
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  private static RecordStreamRef decodeStream(byte[] bytes) throws IOException {
+    ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+    String name = "";
+    byte[] id = new byte[0];
+    while (in.available() > 0) {
+      int tag = readVarint(in);
+      switch (tag >>> 3) {
+        case RECORD_STREAM_REF_NAME:
+          name = readString(in);
+          break;
+        case RECORD_STREAM_REF_ID:
+          id = readLengthDelimitedBytes(in);
+          break;
+        default:
+          skipField(in, tag & 0x7);
+      }
+    }
+    check(!name.isEmpty(), "A stream record names no stream");
+    check(id.length > 0, "A stream record carries no id");
+    return new RecordStreamRef(name, id);
   }
 
   private static InstallSegment decodeInstallSegment(byte[] bytes) throws IOException {

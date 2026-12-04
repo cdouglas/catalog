@@ -178,7 +178,20 @@ message LogRecord {
     // from the catalog object's own location (docs/LOG_SEGMENTS.md D13), so a
     // log created at its default carries none.
     string segment_prefix = 8;
+    // A stream log's provider record (docs/KAFKA_LOG.md), in its catalog
+    // object only, the frame right after checkpoint_through: the stream its
+    // records are in. Every checkpoint restates it.
+    RecordStreamRef stream = 9;
   }
+}
+
+// The stream a stream log's records are in (docs/KAFKA_LOG.md K1, K10).
+message RecordStreamRef {
+  // Its name in the log's stream store (Kafka: the topic, partition 0).
+  string name = 1;
+  // The store's id of it (Kafka: the topic id), which a stream deleted and
+  // created again under the same name does not share.
+  bytes id = 2;
 }
 
 // Installs segment `ordinal` after the last installed one. Replay of the
