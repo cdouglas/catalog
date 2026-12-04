@@ -56,6 +56,8 @@ warn_linger() {
   fi
 }
 check_limit() {
+  # a container that has already ended (u1 with nothing left to do) has no limit to read
+  [ "$(docker inspect -f '{{.State.Running}}' "$1" 2> /dev/null)" = true ] || return 0
   held=$(docker exec "$1" cat /sys/fs/cgroup/memory.max 2>/dev/null || true)
   if [ -z "$held" ] || [ "$held" = max ]; then
     echo "run.sh: WARNING: the containers have no memory limit (${held:-unreadable}): rootless" \
