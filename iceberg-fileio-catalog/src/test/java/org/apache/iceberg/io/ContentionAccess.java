@@ -57,6 +57,16 @@ public final class ContentionAccess {
     };
   }
 
+  /**
+   * The estimated bytes of decoded forms {@code catalog} keeps of its inline tables, as it goes
+   * (docs/CLIENT_MEMORY.md, the decoded budget's weights): what its budget bounds. The supplier
+   * holds the catalog's residency, not the catalog.
+   */
+  public static java.util.function.LongSupplier decodedHeld(LogCatalog catalog) {
+    DecodedResidency residency = catalog.inlineSnapshots().residency();
+    return residency::held;
+  }
+
   /** The key of each count (InlineManifests.Counts) for a driver's records. */
   static final Map<String, String> MANIFEST_COUNT_KEYS = Map.ofEntries(
       Map.entry(InlineManifests.Counts.INLINED, "inlined"),
