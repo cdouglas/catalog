@@ -1,8 +1,9 @@
 # What a client catalog keeps in memory
 
 Status: design and implementation, 2026-12-03. A catalog keeps every inline table in its
-encoded form, and a checkpoint leaves each table it encodes as bytes. A budget for the rest of
-its tables' decoded forms is next (rule 2).
+encoded form and holds its decoded forms within a budget: a checkpoint leaves each table it
+encodes as bytes, and the catalog evicts the decoded forms of the tables it used least recently,
+weighed by size.
 
 ## What a client holds
 
@@ -68,17 +69,84 @@ nothing is left encoded: a checkpoint's encode of a table with lists reads its f
 lists' order, which the memo spares the tables unchanged since the last, so each checkpoint would
 decode every such table again.
 
+## Rule 2: eviction within a budget
+
+The catalog keeps the decoded forms of its tables, `InlineSnapshots`'s entries and the
+`InlineTable` caches above, within `fileio.catalog.decoded.budget` bytes (estimated, below).
+
+**Unit.** A table: its entry holds its made snapshots, the pages its history reads read (no
+longer a page cache of its own, which kept 256 pages whatever their size), and the caches of the
+`InlineTable` it was last used at. Evicting it drops all of those:
+- its made snapshots and list copies (the next load makes those it needs);
+- its pages (the next history read reads them again: a GET each);
+- from the `InlineTable` of the catalog's newest state and of the version it was last used at, the
+  loaded metadata always; the metadata where the table keeps another form; the fields where it
+  keeps its bytes. A table changed since the catalog's last checkpoint is fields alone and keeps
+  them: it is canonical there. Such tables are bounded by the records between checkpoints, and rule
+  1 encodes them at the next one.
+
+**Policy: segmented LRU.** A plain LRU is flushed by one pass over every table (maintenance
+expiring each table, a reader listing the catalog), the pattern the clients most likely to hold
+many tables run. The catalog keeps two segments, both in recency order:
+- a table enters **probation** on its first use;
+- a **use** is a new handle's first load of the table (`loadTable`, a catalog transaction's load); a
+  second use while the table is held promotes it to **protected**, which takes at most 80% of the
+  budget (its least recent table goes back to probation's most recent end);
+- a handle's refreshes and commits, its history reads and the pages they read only **touch** the
+  table: it moves to the most recent end of its segment and is weighed again;
+- while the catalog holds more than its budget it evicts probation's least recent table, then
+  protected's.
+
+A pass over every table loads each once: those tables stay in probation and evict each other,
+while a Spark session's tables, loaded once per query, are protected. A writer's handle refreshes
+without a new use, so its table stays in probation unless something loads it again; evicting it
+costs its next commit a remake of what that commit needs (the snapshots of its window that it reads:
+lazily, on first use), not a read.
+
+**Weights.** An estimate in bytes, weighed again at each use and touch (`InlineSnapshots`):
+`TABLE_BYTES` (4,096) a table's head, `SNAPSHOT_BYTES` (2,048) a decoded snapshot (the most of:
+the snapshots its last history read made, and those its loads made plus those in its pages) and
+`LIST_ENTRY_BYTES` (8) a manifest list's entry (made lists and the pages' lists). Measured on the shape above (about 50 entries a list):
+45.8 MB for 20,000 snapshots' loaded metadata against an estimate of 48.9. A snapshot's summary
+dominates its cost, so a table whose summaries are larger than an append's weighs more than its
+estimate; `RetainedSizes` prints the estimate beside each measurement.
+
+**Budget.** `fileio.catalog.decoded.budget`, bytes, per catalog: by default an eighth of the JVM's
+maximum heap (provisional, as the other client knobs, errata D14), 0 keeps nothing past each use
+(the test mode), a negative value no bound (the behaviour before, for ablation).
+
 ## Correctness
 
-Every form left is made again from the bytes by the code that made it the first time: fields from
-bytes (the structural codec; I11's round-trip check at every encode), metadata from fields. An
-`InlineTable` always keeps one canonical form: a table is left as its bytes only where it has them.
-The caches are volatile and each reader takes one reference and uses it, so a form dropped while a
-reader uses it stays whole for that reader.
+Every form evicted is made again from a canonical one by the code that made it the first time:
+fields from bytes (the structural codec; I11's round-trip check at every encode), metadata from
+fields, made snapshots from the lists and pool. An `InlineTable` always keeps one canonical form:
+bytes, or fields (or a pending head-only update and the version under it) where it has no bytes,
+or metadata where it was made of metadata alone (`ofMetadata`). The caches are volatile and each
+reader takes one reference and uses it, so a form evicted while a reader uses it stays whole for
+that reader, and one made while the catalog evicts is held until the next eviction. The catalog
+decides what to evict under its own lock and drops it after releasing it, so no table's lock is
+taken under the catalog's.
+
+What is not exact is identity: a load after an eviction makes new `InlineSnapshot`s and list copies,
+equal to the old. Iceberg compares manifests by path and snapshots by id.
 
 ## Testing
 
-`TestClientMemory`: after a checkpoint (one the runtime stores, on a log of one object and on a
-log apart from its checkpoints) a table it encoded is its bytes alone, and reads as before;
-without a memo, it keeps its fields; a table without bytes keeps its fields; an encode keeps no
-metadata.
+- `TestDecodedResidency`: the segmented LRU on its own (admission, promotion, demotion, the order of
+  eviction, weights changing in place, a table over the whole budget).
+- `TestClientMemory`: catalogs over the in-memory store. Rule 1 (after a checkpoint the state's
+  inline tables are bytes alone); the budget (after loads and history reads of many tables the
+  catalog holds at most its budget, and a pass over every table leaves a table used twice resident);
+  each table read back after eviction as before it (`TableViews.physical` and `logical`, its history,
+  a commit on it); a table changed since the last checkpoint keeps its fields.
+- The catalog module's surefire sets `fileio.catalog.test.decoded.budget=0`, so every suite and
+  fuzz round evicts every table after each use, as `fileio.catalog.test.snapshot.block=4` pages
+  every catalog; the tests of reuse (`TestInlineSnapshotReuse`) set no bound. The fault and race
+  fuzzers' writers draw a budget (`WriterKnobs`: the run's, none, 16 KiB). The replay check that
+  test JVMs run encodes every fold, which gives each table its bytes, so there eviction takes the
+  bytes branch: the branches for a table without bytes are `TestClientMemory`'s unit test's.
+- Calibration set `fuzz/mutants/eviction.sh`: eviction that drops a table's fields without its
+  bytes, or its only metadata; a checkpoint that leaves a table without bytes without its fields;
+  a catalog that never evicts, never promotes, or keeps an evicted table's made snapshots.
+- `RetainedSizes` with a budget: the heap after every table's history read stays within the
+  replica and the budget.

@@ -466,6 +466,30 @@ public final class LogCatalogProperties {
   }
 
   /**
+   * The bytes a catalog keeps of its inline tables' decoded forms, estimated: the metadata its loads
+   * made, their snapshots and lists, the pages its history reads read, the fields of tables it can
+   * decode again (docs/CLIENT_MEMORY.md, rule 2). Past it, it drops those of the tables it used
+   * least recently (a segmented LRU). Per catalog; default an eighth of the JVM's maximum heap
+   * (provisional, errata D14), or {@code fileio.catalog.test.decoded.budget} where a test JVM sets
+   * it; 0 keeps nothing past each use; negative, no bound (for ablation).
+   */
+  public static final String DECODED_BUDGET = "fileio.catalog.decoded.budget";
+
+  /** The budget {@code properties} set ({@link #DECODED_BUDGET}). */
+  public static long decodedBudget(Map<String, String> properties) {
+    String value = properties.get(DECODED_BUDGET);
+    if (value != null) {
+      try {
+        return Long.parseLong(value.trim());
+      } catch (NumberFormatException e) {
+        throw new IllegalArgumentException("Invalid " + DECODED_BUDGET + ": " + value, e);
+      }
+    }
+    Long test = Long.getLong("fileio.catalog.test.decoded.budget");
+    return test != null ? test : Runtime.getRuntime().maxMemory() / 8;
+  }
+
+  /**
    * Which log the catalog keeps: {@link #LOG_ATOMIC_FILE}, one object of its FileIO's store (the
    * default, {@code FileIOCatalog}'s), or {@link #LOG_AZURE_APPEND}, a segmented log: the catalog
    * object, which holds the checkpoint and installs segments, and segments on Azure Append Blobs

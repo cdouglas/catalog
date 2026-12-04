@@ -58,6 +58,10 @@ import net.jqwik.api.Tuple;
  *   <li>{@code mismatched}: its properties name another conflict encoding, other buckets and other
  *       snapshot paging than the catalog's first record set: a writer that opens an existing log
  *       judges, buckets and pages by the log's, whatever its properties say.
+ *   <li>{@code decodedBudget}: the bytes of its tables' decoded forms it keeps ({@code
+ *       fileio.catalog.decoded.budget}, docs/CLIENT_MEMORY.md): no bound, or a few tables'
+ *       worth, so that it evicts some; 0 keeps the run's, which the catalog module's test JVM sets to
+ *       0 (it evicts every table after each use).
  * </ul>
  *
  * <p>Not drawn: {@code fileio.catalog.drop.materialize} and {@code .drop.force}, whose ablations
@@ -77,7 +81,8 @@ record WriterKnobs(
     int segmentRecords,
     boolean copies,
     boolean retireAtOnce,
-    boolean mismatched) {
+    boolean mismatched,
+    long decodedBudget) {
 
   /** The committed set's admission window A and page threshold T of a writer that pages. */
   record Paging(long admissionMs, long thresholdBytes) {
@@ -91,12 +96,13 @@ record WriterKnobs(
 
   /** Every knob at its default: what a writer was before the fuzzers drew them. */
   static final WriterKnobs DEFAULTS = new WriterKnobs(
-      0, 0, false, false, true, true, true, true, Paging.EVERY_BLOCK, 0, false, false, false);
+      0, 0, false, false, true, true, true, true, Paging.EVERY_BLOCK, 0, false, false, false, 0);
 
   /** These knobs, with properties that name the catalog's own settings: a creating writer's. */
   WriterKnobs matched() {
     return new WriterKnobs(maxUpdateSize, maxAppendSize, objectBasis, readLookup, lazyLoad,
-        memoize, expiryMerge, readWitness, paging, segmentRecords, copies, retireAtOnce, false);
+        memoize, expiryMerge, readWitness, paging, segmentRecords, copies, retireAtOnce, false,
+        decodedBudget);
   }
 
   /** {@code n} writers', each at {@link #DEFAULTS}. */
@@ -131,12 +137,14 @@ record WriterKnobs(
             .asGeneric(),
         rarely(true),
         rarely(true),
-        rarely(true));
+        rarely(true),
+        Arbitraries.frequency(Tuple.of(3, 0L), Tuple.of(1, -1L), Tuple.of(1, 16_384L))
+            .asGeneric());
     return Combinators.combine(knobs).as(v -> new WriterKnobs(
         (Integer) v.get(0), (Long) v.get(1), (Boolean) v.get(2), (Boolean) v.get(3),
         (Boolean) v.get(4), (Boolean) v.get(5), (Boolean) v.get(6), (Boolean) v.get(7),
         (Paging) v.get(8), (Integer) v.get(9), (Boolean) v.get(10), (Boolean) v.get(11),
-        (Boolean) v.get(12)));
+        (Boolean) v.get(12), (Long) v.get(13)));
   }
 
   /**
@@ -187,6 +195,9 @@ record WriterKnobs(
     }
     if (!readWitness) {
       properties.put(LogCatalogProperties.TXN_READ_WITNESS, "false");
+    }
+    if (decodedBudget != 0) {
+      properties.put(LogCatalogProperties.DECODED_BUDGET, String.valueOf(decodedBudget));
     }
     if (pages) {
       properties.put(LogCatalogProperties.COMMITTED_ADMISSION_MS,

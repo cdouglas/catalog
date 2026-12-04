@@ -307,6 +307,10 @@
                  Only memory depends on it: no byte a writer writes. -->
             <fileio.catalog.test.map.buckets>4</fileio.catalog.test.map.buckets>
             <fileio.catalog.test.map.bucket.target>2</fileio.catalog.test.map.bucket.target>
+            <!-- A catalog keeps no decoded form of a table past each use here (a budget of 0,
+                 docs/CLIENT_MEMORY.md): every load after the first makes again what it reads.
+                 Only memory and work depend on it: no byte a writer writes. -->
+            <fileio.catalog.test.decoded.budget>0</fileio.catalog.test.decoded.budget>
           </systemPropertyVariables>
           <excludes>
             <exclude>**/aws/**</exclude>

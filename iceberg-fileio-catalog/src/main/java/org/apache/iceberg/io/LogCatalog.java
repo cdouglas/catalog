@@ -154,7 +154,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   // What the names its writes bind require of their namespaces (fileio.catalog.create.condition)
   private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
   // The InlineSnapshots this catalog's loads of inline tables made, for later loads to reuse
-  private final InlineSnapshots inlineSnapshots = new InlineSnapshots();
+  private final InlineSnapshots inlineSnapshots = new InlineSnapshots(-1, this::newestState);
   // The inline tables this catalog dropped keeping their files, which their FileIOs read as the
   // files the drops wrote (docs/ENGINE_INTEGRATION.md E4)
   private final InlineMetadataFileIO.Dropped droppedTables = new InlineMetadataFileIO.Dropped();
@@ -275,6 +275,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     ConflictEncodings.Config conflictEncoding =
         LogCatalogProperties.conflictEncoding(catalogProperties);
     LogCatalogProperties.snapshotPaging(catalogProperties); // validates them
+    inlineSnapshots.residency().budget(LogCatalogProperties.decodedBudget(catalogProperties));
 
     // Tables go under the warehouse without its trailing slash, as the catalog object does
     String warehouse = properties.get(CatalogProperties.WAREHOUSE_LOCATION);
@@ -931,6 +932,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     return inlineSnapshots;
   }
 
+  /** The newest state the catalog has read, or null before it read one. */
+  private CatalogState newestState() {
+    CatalogLog current = log;
+    Replica<CatalogState> newest = current != null ? current.newest() : null;
+    return newest != null ? newest.state() : null;
+  }
+
   /** How this catalog stores table metadata, from its {@code fileio.catalog.inline*} properties. */
   private InlineSettings inlineSettings() {
     return new InlineSettings(
@@ -1199,6 +1207,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // Where what a commit through these operations wrote goes once the commit definitely failed
     private final CommitCleanup cleanup;
     private volatile Replica<CatalogState> lastRead = null;
+    // Whether these operations have loaded the table inline: the first load is a use of it
+    // (docs/CLIENT_MEMORY.md, rule 2)
+    private boolean usedInline = false;
     // The replica the last commit through these operations landed in, until commit() adopts it
     private Replica<CatalogState> landed = null;
     // The metadata file this commit wrote, as TableMetadataParser.read returns it: adoptLanded
@@ -1327,6 +1338,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                     return made;
                   })
                 : inlineTable.loaded(loc, parsed -> wrapInlineManifests(parsed, state)));
+        if (inlineSnapshots != null) {
+          // A handle's first load is a use of the table; its refreshes and commits touch it
+          boolean use = !usedInline;
+          usedInline = true;
+          inlineSnapshots.loaded(tblId, inlineTable, use);
+        }
       } else if (loaded || currentMetadataLocation() != null) {
         // Table used to exist but is now missing
         throw new NoSuchTableException("Table %s was deleted", tableId);
@@ -2613,10 +2630,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           inlined = made.wrap(tblId, lists, pool, every, lazy, true);
         }
         if (sealed.isEmpty()) {
-          return inlined;
+          return historyRead(made, tblId, inlined);
         }
         try {
-          return withSealed(inlined, made.pages(store, tblId, sealed, prefix), sealed);
+          return historyRead(
+              made, tblId, withSealed(inlined, made.pages(store, tblId, sealed, prefix), sealed));
         } catch (SnapshotPages.MissingPage e) {
           RuntimeException failure = missing(log, tableId, readVersion, e);
           if (failure instanceof PageCollectedException) {
@@ -2626,6 +2644,15 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           throw failure;
         }
       };
+    }
+
+    /** {@code history}, every snapshot a load of table {@code tblId} made, weighed. */
+    private static List<Snapshot> historyRead(
+        InlineSnapshots made, int tblId, List<Snapshot> history) {
+      if (made != null) {
+        made.historyRead(tblId, history.size());
+      }
+      return history;
     }
 
     /**
@@ -2781,19 +2808,41 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * a writer's CPU under fast appends).
    */
   static final class InlineSnapshots {
+    /** The estimate of a decoded table's head: its schemas, specs, refs and properties. */
+    static final long TABLE_BYTES = 4096;
+    /** The estimate of a decoded snapshot (its summary the most of it), as a load holds it. */
+    static final long SNAPSHOT_BYTES = 2048;
+    /** The estimate of an entry of a decoded manifest list. */
+    static final long LIST_ENTRY_BYTES = 8;
+
     private final Map<Integer, TableSnapshots> tables =
         new java.util.concurrent.ConcurrentHashMap<>();
     // The newest state it forgot the tables gone from (forgetGone), not to look again
     private volatile java.lang.ref.WeakReference<CatalogState> swept =
         new java.lang.ref.WeakReference<>(null);
-    // Pages read, by name: a page never changes. The most recently used, up to a bound
-    private final Map<String, SnapshotPages.Page> pages =
-        java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(16, 0.75f, true) {
-          @Override
-          protected boolean removeEldestEntry(Map.Entry<String, SnapshotPages.Page> eldest) {
-            return size() > 256;
-          }
-        });
+    // Which tables' decoded forms it keeps (docs/CLIENT_MEMORY.md, rule 2)
+    private final DecodedResidency residency;
+    // The newest state its catalog has read, whose inline tables an eviction drops forms of
+    private final java.util.function.Supplier<CatalogState> newest;
+
+    /** With no bound and no catalog: it keeps what it makes (tests). */
+    InlineSnapshots() {
+      this(-1, () -> null);
+    }
+
+    /**
+     * Keeping the decoded forms of its catalog's tables within {@code budget} estimated bytes
+     * (negative: no bound); {@code newest} the newest state its catalog has read, or null.
+     */
+    InlineSnapshots(long budget, java.util.function.Supplier<CatalogState> newest) {
+      this.residency = new DecodedResidency(budget);
+      this.newest = newest;
+    }
+
+    /** Which tables' decoded forms it keeps. */
+    DecodedResidency residency() {
+      return residency;
+    }
 
     /**
      * Forgets what it keeps of each table that {@code state}, the newest state its catalog has
@@ -2815,20 +2864,73 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     /** Forgets what it keeps of table {@code tblId}: the snapshots it made, the pages it read. */
     void forget(int tblId) {
       tables.remove(tblId);
-      synchronized (pages) {
-        pages.values().removeIf(page -> page.tableId == tblId);
-      }
+      residency.forget(tblId);
     }
 
     /**
      * Whether it keeps anything of table {@code tblId}: snapshots it made, pages it read (tests).
      */
     boolean holdsAnythingOf(int tblId) {
-      if (tables.containsKey(tblId)) {
-        return true;
+      return tables.containsKey(tblId);
+    }
+
+    /**
+     * Table {@code tblId} was loaded at {@code table} by its catalog's operations: by a new handle
+     * ({@code use}: the handle's first load) or a handle's refresh or commit. It is weighed and
+     * held, and the tables over the budget are evicted.
+     */
+    void loaded(int tblId, InlineTable table, boolean use) {
+      TableSnapshots held = tables.computeIfAbsent(tblId, id -> new TableSnapshots());
+      long weight;
+      synchronized (held) {
+        InlineTable last = held.table.get();
+        if (last != table) {
+          // the history read was of another version, whose loaded metadata this one does not hold
+          held.history = 0;
+          held.table = new java.lang.ref.WeakReference<>(table);
+        }
+        weight = held.weight();
       }
-      synchronized (pages) {
-        return pages.values().stream().anyMatch(page -> page.tableId == tblId);
+      evict(use ? residency.use(tblId, weight) : residency.touch(tblId, weight));
+    }
+
+    /**
+     * A load of table {@code tblId} made its history: {@code snapshots} snapshots, sealed ones
+     * included. It is weighed again and held, and the tables over the budget are evicted.
+     */
+    void historyRead(int tblId, int snapshots) {
+      TableSnapshots held = tables.computeIfAbsent(tblId, id -> new TableSnapshots());
+      long weight;
+      synchronized (held) {
+        held.history = snapshots;
+        weight = held.weight();
+      }
+      evict(residency.touch(tblId, weight));
+    }
+
+    /**
+     * Drops what it keeps of each of {@code given}, tables its residency gave up: the snapshots it
+     * made and the pages it read, and the forms of the table's last loaded version and of its
+     * version in the newest state that are made again when asked for ({@link
+     * InlineTable#dropDerived}).
+     */
+    private void evict(List<Integer> given) {
+      if (given.isEmpty()) {
+        return;
+      }
+      CatalogState state = newest.get();
+      for (int tblId : given) {
+        TableSnapshots held = tables.remove(tblId);
+        if (held != null) {
+          InlineTable last = held.table.get();
+          if (last != null) {
+            last.dropDerived();
+          }
+        }
+        InlineTable current = state != null ? state.inlineTable(tblId) : null;
+        if (current != null) {
+          current.dropDerived();
+        }
       }
     }
 
@@ -2836,26 +2938,57 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     List<SnapshotPages.Page> pages(
         org.intentlog.PageStore store, int tblId, Map<Long, SnapshotPages.SealedBlock> sealed,
         String prefix) {
+      TableSnapshots held = tables.computeIfAbsent(tblId, id -> new TableSnapshots());
       List<SnapshotPages.Page> read = new ArrayList<>(sealed.size());
       for (SnapshotPages.SealedBlock block : sealed.values()) {
         String name = block.pageName(tblId);
-        SnapshotPages.Page page = pages.get(name);
+        SnapshotPages.Page page;
+        synchronized (held) {
+          page = held.pages.get(name);
+        }
         if (page == null) {
           page = SnapshotPages.read(store, tblId, block, prefix);
-          pages.put(name, page);
+          synchronized (held) {
+            held.pages.put(name, page);
+          }
         }
         read.add(page);
       }
       return read;
     }
 
-    /** What loads of one table made. */
+    /**
+     * What loads of one table made: its snapshots, the pages its history reads read, and how many
+     * snapshots its last history read made; and the version it was last loaded at. Guarded by
+     * itself.
+     */
     private static final class TableSnapshots {
       private final Map<Long, Made> made = new java.util.HashMap<>();
       // pool entry (by identity) -> its copy
       private final Map<ManifestFile, ManifestFile> copies = new java.util.IdentityHashMap<>();
       // the lists of the state the last load was of (by identity), which made's entries hold
       private Map<Long, List<String>> lists;
+      // Pages read, by name: a page never changes
+      private final Map<String, SnapshotPages.Page> pages = new java.util.HashMap<>();
+      // The snapshots the last history read of the version below made, sealed ones included
+      private int history = 0;
+      private java.lang.ref.WeakReference<InlineTable> table =
+          new java.lang.ref.WeakReference<>(null);
+
+      /** The bytes it holds decoded, estimated (docs/CLIENT_MEMORY.md, "Weights"). */
+      long weight() {
+        long snapshots = made.size();
+        long entries = 0;
+        for (Made each : made.values()) {
+          entries += each.paths.size();
+        }
+        for (SnapshotPages.Page page : pages.values()) {
+          snapshots += page.snapshots.size();
+          entries += page.listEntries();
+        }
+        return TABLE_BYTES + SNAPSHOT_BYTES * Math.max(history, snapshots)
+            + LIST_ENTRY_BYTES * entries;
+      }
 
       /** The list {@code made} was made lazily with, of its pool's entries; then it holds none. */
       synchronized List<ManifestFile> manifests(Made made) {

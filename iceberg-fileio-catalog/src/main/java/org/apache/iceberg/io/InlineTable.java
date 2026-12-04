@@ -25,11 +25,12 @@ import org.intentlog.ReplayCheckError;
 /**
  * One version of an inline table's metadata as the catalog's state holds it: encoded (as a
  * checkpoint or a full update carries it), as {@link TableFields} (as replay keeps it), or both,
- * each made from the other only when asked for and kept. A checkpoint decodes to
+ * each made from the other only when asked for and kept until dropped. A checkpoint decodes to
  * bytes, and a table no record touches stays bytes; a record that touches one decodes it once, and
  * the versions after are fields until a checkpoint encodes them, leaving them bytes again. A
- * client's load makes the {@link TableMetadata}, kept for the location it was made at.
- * Immutable as a value: each version is a new instance.
+ * client's load makes the {@link TableMetadata}, kept for the location it was made at. The catalog
+ * drops the forms it can make again of the tables it used least recently ({@link #dropDerived},
+ * docs/CLIENT_MEMORY.md). Immutable as a value: each version is a new instance.
  */
 final class InlineTable {
   private final byte codec;
@@ -134,13 +135,37 @@ final class InlineTable {
    * go. The catalog does this to every table once it encoded a checkpoint to store, which gave each
    * its bytes, so that a catalog that compacts holds after it what a reader of the checkpoint holds
    * (docs/CLIENT_MEMORY.md, rule 1). The next record or load that touches the table decodes it
-   * again. The metadata a load made stays, for the next load of the version.
+   * again. The metadata a load made is the catalog's to drop ({@link #dropDerived}).
    */
   void leaveEncoded() {
     if (bytes != null) {
       fields = null;
       metadata = null;
     }
+  }
+
+  /**
+   * Drops the forms it can make again from one it keeps (docs/CLIENT_MEMORY.md, rule 2): the
+   * metadata a load made, always; its fields where it has its bytes; its metadata where it has its
+   * bytes, its fields or a head-only update to merge. A table changed since the catalog's last
+   * checkpoint is its fields alone, and one made of metadata alone ({@link #ofMetadata}) its
+   * metadata: those it keeps.
+   */
+  void dropDerived() {
+    loaded = null;
+    if (bytes != null) {
+      fields = null;
+      metadata = null;
+    } else if (fields != null || pending != null) {
+      metadata = null;
+    }
+  }
+
+  /** Whether it holds a form it could make again from another (tests). */
+  boolean holdsDerived() {
+    return loaded != null
+        || (bytes != null && (fields != null || metadata != null))
+        || (bytes == null && metadata != null && (fields != null || pending != null));
   }
 
   /** The forms it holds, of bytes, pending, fields, metadata and loaded, in that order (tests). */

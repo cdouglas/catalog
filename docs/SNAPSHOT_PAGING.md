@@ -643,21 +643,22 @@ commit latency (p50 / p99) and the catalog bytes it read:
       did so in `manifestUpdates`, to find the snapshots the commit adds,
       and in `computeDelta`, which compared the two versions' ids. The
       supplier reads every sealed block's page.
-    - Two holders kept the history. The catalog's page cache
-      (`InlineSnapshots.pages`) is bounded at 256 pages, not by bytes, and
-      E3 has 240, so every client kept every page, and with it the 85% of
-      snapshots behind the line. The resolved supplier of each table
-      version's metadata held an `InlineSnapshot` over each of them for as
-      long as the client's replica held that version. The replica's
-      chains hold the inline window.
+    - Two holders kept the history. The catalog's page cache, then bounded
+      at 256 pages, not by bytes, while E3 has 240, so every client kept
+      every page, and with it the 85% of snapshots behind the line. The
+      resolved supplier of each table version's metadata held an
+      `InlineSnapshot` over each of them for as long as the client's replica
+      held that version. The replica's chains hold the inline window. Both
+      holders now count in the catalog's budget for decoded forms
+      ([CLIENT_MEMORY.md](CLIENT_MEMORY.md)).
     - One process per client, as in production, would hold one copy. The
       benchmark's driver hosts all 8 (catalog-bench DESIGN.md, caveats 7
       and 8).
     - Since 2026-11-08 a commit reads only the snapshots it adds (step 3,
       "Still made whole"), so it holds none of this; e3-sp4 measured the
       numbers above it. A load that asks for history, an expiry or a
-      transaction still reads every page, and the page cache, bounded in
-      pages, keeps them ([Open questions](#open-questions)).
+      transaction still reads every page, which the catalog keeps within its
+      budget ([CLIENT_MEMORY.md](CLIENT_MEMORY.md)).
 
 ## What changes in the code
 
@@ -673,7 +674,8 @@ commit latency (p50 / p99) and the catalog bytes it read:
 - **Compaction** (`LogRuntime`'s checkpoint step, R0.3): pages for blocks
   sealed since the last root, put before the root; the sweep.
 - **Loads** (`LogCatalog`, `InlineTableMetadata`, `InlineSnapshots`): the
-  head's metadata with a snapshots supplier, and a page cache.
+  head's metadata with a snapshots supplier, and the pages a history read
+  reads, kept within the catalog's budget (CLIENT_MEMORY.md).
 - **Writers** (`LogCatalog.stageUpdate`): the leaf and proof when a ref moves
   onto a sealed snapshot.
 - **The fork**: a lazy `Builder(base)` and `SerializableTable`, and an
@@ -1091,9 +1093,6 @@ Each step stands alone and is measured before the next:
   Each is a fork change, upstreamable with the lazy loads it completes.
   None is on E3's path: its merge appends and compactions are single
   producers, and an expiry makes every snapshot anyway.
-- **The page cache's bound** is in pages: 256 a catalog, all of E3's 240.
-  A bound in bytes would hold for deep fast-append tables, whose pages are
-  larger.
 - **The sealed ids and log entries.** A sealed snapshot still costs the root
   about 18 B: its id (8 B) and its snapshot-log entry (about 10 B). A table's
   depth is the snapshots it keeps, its commit rate times its retention;

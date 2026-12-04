@@ -156,6 +156,9 @@ final class SnapshotPages {
     /** Each snapshot's manifest list, if it has an inline one. */
     final Map<Long, List<ManifestFile>> lists;
 
+    // How many entries its lists hold, all told
+    private final int listEntries;
+
     // Its snapshots as a load holds them, made once
     private List<Snapshot> loaded;
 
@@ -166,6 +169,16 @@ final class SnapshotPages {
       this.block = block;
       this.snapshots = snapshots;
       this.lists = lists;
+      int entries = 0;
+      for (List<ManifestFile> list : lists.values()) {
+        entries += list.size();
+      }
+      this.listEntries = entries;
+    }
+
+    /** How many entries its lists hold, all told: what a catalog that keeps it weighs. */
+    int listEntries() {
+      return listEntries;
     }
 
     /**

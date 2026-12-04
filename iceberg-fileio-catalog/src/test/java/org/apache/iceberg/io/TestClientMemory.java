@@ -27,6 +27,7 @@ import java.util.Map;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -37,7 +38,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * What a client catalog keeps of its inline tables' decoded forms (docs/CLIENT_MEMORY.md): a
- * checkpoint leaves each table it encodes as bytes (rule 1).
+ * checkpoint leaves each table it encodes as bytes (rule 1), and a catalog keeps decoded forms
+ * within its budget, of the tables it used most recently, a table used twice outlasting a pass over
+ * every table (rule 2); a table evicted reads as before.
  */
 class TestClientMemory {
   private static final Schema SCHEMA =
@@ -50,11 +53,12 @@ class TestClientMemory {
   private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
   private int files = 0;
 
-  /** A catalog in {@code mode} paged in blocks of 2 behind a window of 2. */
-  private LogCatalog catalog(LocalCatalogMode mode) {
+  /** A catalog in {@code mode} paged in blocks of 2 behind a window of 2, with {@code budget}. */
+  private LogCatalog catalog(LocalCatalogMode mode, long budget) {
     Map<String, String> properties = new HashMap<>();
     properties.put(LogCatalogProperties.SNAPSHOT_BLOCK, "2");
     properties.put(LogCatalogProperties.SNAPSHOT_WINDOW, "2");
+    properties.put(LogCatalogProperties.DECODED_BUDGET, String.valueOf(budget));
     return mode.catalog(io, "mem:///wh", "memory", properties);
   }
 
@@ -93,9 +97,22 @@ class TestClientMemory {
     }
   }
 
+  /** Reads {@code table}'s whole history: every snapshot's list, sealed ones included. */
+  private static int readHistory(Table table) {
+    int entries = 0;
+    for (Snapshot snapshot : table.snapshots()) {
+      entries += snapshot.allManifests(table.io()).size();
+    }
+    return entries;
+  }
+
   private static InlineTable newest(LogCatalog catalog, TableIdentifier id) {
     CatalogState state = catalog.log().newest().state();
     return state.inlineTable(state.tableId(id));
+  }
+
+  private static int tblId(LogCatalog catalog, TableIdentifier id) {
+    return catalog.log().newest().state().tableId(id);
   }
 
   /**
@@ -106,7 +123,7 @@ class TestClientMemory {
   @ParameterizedTest
   @EnumSource(value = LocalCatalogMode.class, names = {"COMPACT_TM", "COMPACT_ML", "MEMLOG_ML"})
   void aCheckpointLeavesEachTableItEncodedAsBytes(LocalCatalogMode mode) {
-    LogCatalog writer = catalog(mode);
+    LogCatalog writer = catalog(mode, -1);
     List<TableIdentifier> ids = tables(writer, 2, 1);
     TableIdentifier busy = ids.get(0);
     TableIdentifier other = ids.get(1);
@@ -124,21 +141,21 @@ class TestClientMemory {
     // and it decodes again when next asked for
     append(writer.loadTable(other));
     assertThat(TableViews.physical(writer.loadTable(other), false))
-        .isEqualTo(TableViews.physical(catalog(mode).loadTable(other), false));
+        .isEqualTo(TableViews.physical(catalog(mode, -1).loadTable(other), false));
   }
 
   /** Without a checkpoint memo (for ablation), a checkpoint leaves the tables as they are. */
   @Test
   void aCheckpointWithoutAMemoLeavesTheTablesDecoded() {
     LogCatalog writer = LocalCatalogMode.MEMLOG_ML.catalog(io, "mem:///wh", "memory", Map.of(
-        LogCatalogProperties.CHECKPOINT_MEMOIZE, "false"));
+        LogCatalogProperties.DECODED_BUDGET, "-1", LogCatalogProperties.CHECKPOINT_MEMOIZE, "false"));
     TableIdentifier id = tables(writer, 1, 2).get(0);
     append(writer.loadTable(id));
     compact(writer);
     assertThat(newest(writer, id).forms()).contains("fields");
   }
 
-  /** An encode keeps no metadata, and a table without bytes keeps its fields when left. */
+  /** An inline table keeps the one form it has that is canonical, whatever is dropped. */
   @Test
   void anInlineTableKeepsItsCanonicalForm() {
     org.apache.iceberg.TableMetadata metadata = org.apache.iceberg.TableMetadata.newTableMetadata(
@@ -146,15 +163,114 @@ class TestClientMemory {
     byte codec = InlineMetadataCodecs.TAG_STRUCTURAL;
 
     InlineTable fields = InlineTable.ofFields(TableFields.of(metadata), codec);
+    fields.metadata("inline://a");
+    assertThat(fields.forms()).containsExactly("fields", "metadata");
+    fields.dropDerived();
+    assertThat(fields.forms()).as("changed since a checkpoint").containsExactly("fields");
     fields.leaveEncoded();
     assertThat(fields.forms()).as("no checkpoint encoded it").containsExactly("fields");
 
+    InlineTable made = InlineTable.ofMetadata(metadata, codec);
+    made.dropDerived();
+    assertThat(made.forms()).as("made of metadata").containsExactly("metadata");
+
     byte[] bytes = fields.bytes();
     assertThat(fields.forms()).as("an encode keeps no metadata").containsExactly("bytes", "fields");
-    fields.leaveEncoded();
-    assertThat(fields.forms()).containsExactly("bytes");
-    assertThat(org.apache.iceberg.TableMetadataParser.toJson(fields.metadata(null)))
-        .isEqualTo(org.apache.iceberg.TableMetadataParser.toJson(
-            InlineTable.ofBytes(bytes, codec).metadata(null)));
+    InlineTable decoded = InlineTable.ofBytes(bytes, codec);
+    decoded.loaded("inline://b", loaded -> loaded);
+    assertThat(decoded.forms()).containsExactly("bytes", "metadata", "loaded");
+    decoded.dropDerived();
+    assertThat(decoded.forms()).containsExactly("bytes");
+    assertThat(org.apache.iceberg.TableMetadataParser.toJson(decoded.metadata(null)))
+        .isEqualTo(org.apache.iceberg.TableMetadataParser.toJson(fields.metadata(null)));
+  }
+
+  @Test
+  void aCatalogHoldsAtMostItsBudget() {
+    LogCatalog writer = catalog(LocalCatalogMode.APPEND_ML, -1);
+    List<TableIdentifier> ids = tables(writer, 6, 8);
+    long budget = 3 * (LogCatalog.InlineSnapshots.TABLE_BYTES
+        + 9 * LogCatalog.InlineSnapshots.SNAPSHOT_BYTES + 64 * LogCatalog.InlineSnapshots.LIST_ENTRY_BYTES);
+    LogCatalog reader = catalog(LocalCatalogMode.APPEND_ML, budget);
+    DecodedResidency residency = reader.inlineSnapshots().residency();
+    for (TableIdentifier id : ids) {
+      readHistory(reader.loadTable(id));
+      assertThat(residency.held()).isLessThanOrEqualTo(budget);
+    }
+    int held = 0;
+    for (TableIdentifier id : ids) {
+      int tblId = tblId(reader, id);
+      if (residency.segment(tblId) != null) {
+        held += 1;
+        continue;
+      }
+      assertThat(reader.inlineSnapshots().holdsAnythingOf(tblId)).as("%s made", id).isFalse();
+      // its fields may be back: a test JVM's replay check encodes each fold, which reads them
+      assertThat(newest(reader, id).forms()).as("%s forms", id)
+          .doesNotContain("loaded", "metadata");
+    }
+    assertThat(held).isBetween(1, 3);
+  }
+
+  @Test
+  void aPassOverEveryTableLeavesATableUsedTwiceHeld() {
+    LogCatalog writer = catalog(LocalCatalogMode.APPEND_ML, -1);
+    List<TableIdentifier> ids = tables(writer, 8, 6);
+    long table = LogCatalog.InlineSnapshots.TABLE_BYTES
+        + 7 * LogCatalog.InlineSnapshots.SNAPSHOT_BYTES
+        + 64 * LogCatalog.InlineSnapshots.LIST_ENTRY_BYTES;
+    LogCatalog reader = catalog(LocalCatalogMode.APPEND_ML, 4 * table);
+    DecodedResidency residency = reader.inlineSnapshots().residency();
+    TableIdentifier hot = ids.get(0);
+    readHistory(reader.loadTable(hot));
+    readHistory(reader.loadTable(hot));
+    assertThat(residency.segment(tblId(reader, hot))).isEqualTo(DecodedResidency.Segment.PROTECTED);
+    for (TableIdentifier id : ids.subList(1, ids.size())) {
+      readHistory(reader.loadTable(id)); // an expiry's walk over each table
+    }
+    assertThat(residency.segment(tblId(reader, hot))).isEqualTo(DecodedResidency.Segment.PROTECTED);
+    assertThat(newest(reader, hot).forms()).contains("loaded");
+    assertThat(residency.segment(tblId(reader, ids.get(1)))).as("the pass's first table").isNull();
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = LocalCatalogMode.class,
+      names = {"APPEND_TM", "APPEND_ML", "CAS_ML", "COMPACT_ML", "MEMLOG_ML", "AZLOG_ML"})
+  void aTableEvictedReadsAsBefore(LocalCatalogMode mode) {
+    LogCatalog writer = catalog(mode, -1);
+    List<TableIdentifier> ids = tables(writer, 2, 7);
+    LogCatalog keeping = catalog(mode, -1);
+    LogCatalog evicting = catalog(mode, 0);
+    for (int round = 0; round < 3; round++) {
+      for (TableIdentifier id : ids) {
+        Table kept = keeping.loadTable(id);
+        Table evicted = evicting.loadTable(id);
+        assertThat(readHistory(evicted)).isEqualTo(readHistory(kept));
+        assertThat(evicting.inlineSnapshots().residency().tables()).isEmpty();
+        assertThat(newest(evicting, id).forms()).doesNotContain("loaded", "metadata");
+        assertThat(TableViews.physical(evicted, false))
+            .isEqualTo(TableViews.physical(kept, false));
+        append(evicted); // a commit through the evicting catalog
+        append(kept);
+      }
+    }
+    for (TableIdentifier id : ids) {
+      assertThat(TableViews.physical(evicting.loadTable(id), false))
+          .isEqualTo(TableViews.physical(keeping.loadTable(id), false))
+          .isEqualTo(TableViews.physical(catalog(mode, -1).loadTable(id), false));
+    }
+  }
+
+  @Test
+  void aDroppedTableIsForgotten() {
+    LogCatalog catalog = catalog(LocalCatalogMode.APPEND_ML, -1);
+    TableIdentifier id = tables(catalog, 1, 3).get(0);
+    readHistory(catalog.loadTable(id));
+    int tblId = tblId(catalog, id);
+    assertThat(catalog.inlineSnapshots().residency().segment(tblId)).isNotNull();
+    catalog.dropTable(id, false);
+    assertThat(catalog.inlineSnapshots().residency().segment(tblId)).isNull();
+    assertThat(catalog.inlineSnapshots().residency().held()).isZero();
   }
 }

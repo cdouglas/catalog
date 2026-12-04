@@ -47,9 +47,11 @@ import org.junit.jupiter.params.provider.ValueSource;
  * load of the same log reads, also after a pool entry was replaced (by an equal copy: a record that
  * sends again a manifest the pool holds; a commit that would change one writes a metadata file,
  * LogCatalog.restatesAManifest) and after a compaction (a decoded state shares no list with the
- * last).
+ * last). Its catalogs keep what they make without bound (docs/CLIENT_MEMORY.md), as this is what
+ * they keep.
  */
 class TestInlineSnapshotReuse {
+  private static final String UNBOUNDED = LogCatalogProperties.DECODED_BUDGET;
   private static final TableIdentifier TABLE = TableIdentifier.of("ns", "t");
   private static final Schema SCHEMA =
       new Schema(
@@ -61,7 +63,7 @@ class TestInlineSnapshotReuse {
   private int files = 0;
 
   private LogCatalog catalog(LocalCatalogMode mode) {
-    return mode.catalog(io, "mem:///wh", "reuse", Map.of());
+    return mode.catalog(io, "mem:///wh", "reuse", Map.of(UNBOUNDED, "-1"));
   }
 
   private void append(Table table) {
@@ -133,7 +135,8 @@ class TestInlineSnapshotReuse {
 
   private LogCatalog paged() {
     return LocalCatalogMode.APPEND_ML.catalog(io, "mem:///wh", "reuse", Map.of(
-        LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1"));
+        LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1",
+        UNBOUNDED, "-1"));
   }
 
   /** A drop of a table releases the snapshots its catalog made of it, and its pages (Bug 159). */
@@ -170,7 +173,7 @@ class TestInlineSnapshotReuse {
   void aTableGoneByAnotherWritersCommitLeavesNothingOnTheNextLoad(boolean dropped) {
     LogCatalog writer = LocalCatalogMode.APPEND_ML.catalog(io, "mem:///wh", "reuse", Map.of(
         LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1",
-        LogCatalog.INLINE_MAX_UPDATE_SIZE, "4096"));
+        LogCatalog.INLINE_MAX_UPDATE_SIZE, "4096", UNBOUNDED, "-1"));
     LogCatalog reader = paged();
     int tblId = loadedHistory(writer, reader);
     writer.createTable(TableIdentifier.of("ns", "other"), SCHEMA);
@@ -215,7 +218,7 @@ class TestInlineSnapshotReuse {
 
     LogCatalog eager =
         LocalCatalogMode.APPEND_ML.catalog(
-            io, "mem:///wh", "reuse", Map.of(LogCatalog.LOAD_LAZY, "false"));
+            io, "mem:///wh", "reuse", Map.of(LogCatalog.LOAD_LAZY, "false", UNBOUNDED, "-1"));
     Snapshot made = current(eager.loadTable(TABLE)).snapshots().get(0);
     assertThat(made.toString()).doesNotContain("not yet made");
     assertThat(TableViews.physical(eager.loadTable(TABLE), true))
@@ -265,7 +268,7 @@ class TestInlineSnapshotReuse {
         .containsExactly(lazy.currentSnapshot().snapshotId());
 
     TableMetadata whole = current(LocalCatalogMode.valueOf(mode.name())
-        .catalog(io, "mem:///wh", "reuse", Map.of(LogCatalog.LOAD_LAZY, "false"))
+        .catalog(io, "mem:///wh", "reuse", Map.of(LogCatalog.LOAD_LAZY, "false", UNBOUNDED, "-1"))
         .loadTable(TABLE));
     assertThat(lazy.snapshots()).hasSize(5);
     assertThat(org.apache.iceberg.TableMetadataParser.toJson(lazy))

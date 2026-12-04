@@ -181,7 +181,9 @@ which `TableFields` implements, and which adapts a `TableMetadata` too.
   which the catalog forgets with the pages it read of the table once the
   table is gone: at its drop through the catalog, and at a load of the
   newest state it read that holds no inline table of that id (dropped by
-  another writer, or moved to a metadata file).
+  another writer, or moved to a metadata file). It keeps them, and the rest of
+  its tables' decoded forms, within a budget, evicting those of the tables it
+  used least recently ([CLIENT_MEMORY.md](CLIENT_MEMORY.md)).
 - In the test suites (surefire sets `-Dfileio.catalog.replay.check=true`),
   every native apply also runs through the builder on the whole table
   (`InlineDeltaCodec.applyDelta`) and must give the same metadata, or

@@ -783,7 +783,11 @@ class TestSnapshotPaging {
   @ParameterizedTest
   @EnumSource(names = {"CAS_TM", "CAS_ML"})
   void aStaleHandleReadsCollectedPagesAsTheTableIsNow(LocalCatalogMode mode) throws Exception {
-    LogCatalog writer = mode.catalog(io, WAREHOUSE, "stale", paging(2, 1));
+    // The writer keeps what it reads (docs/CLIENT_MEMORY.md): its drop at the end writes the
+    // version it drops to a file, whose history is in the pages the test deletes as lost
+    Map<String, String> keeping = new java.util.HashMap<>(paging(2, 1));
+    keeping.put(LogCatalogProperties.DECODED_BUDGET, "-1");
+    LogCatalog writer = mode.catalog(io, WAREHOUSE, "stale", keeping);
     writer.createNamespace(Namespace.of("ns"));
     Table table = writer.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
     List<Long> ids = new ArrayList<>();
