@@ -3743,6 +3743,19 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       return content;
     }
 
+    /** The bytes of the content the pages it keeps of every table hold (tests). */
+    long pagedContentBytes() {
+      long bytes = 0;
+      for (TableSnapshots held : tables.values()) {
+        synchronized (held) {
+          for (SnapshotPages.Page page : held.pages.values()) {
+            bytes += page.contentBytes();
+          }
+        }
+      }
+      return bytes;
+    }
+
     /** How many manifests' content it keeps for the pages of every table (tests). */
     int pagedContentHeld() {
       int content = 0;
@@ -3890,12 +3903,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         for (Made each : made.values()) {
           entries += each.paths.size();
         }
+        long content = 0;
         for (SnapshotPages.Page page : pages.values()) {
           snapshots += page.snapshots.size();
           entries += page.listEntries();
+          content += page.contentBytes();
         }
         return TABLE_BYTES + SNAPSHOT_BYTES * Math.max(history, snapshots)
-            + LIST_ENTRY_BYTES * entries;
+            + LIST_ENTRY_BYTES * entries + content;
       }
 
       /** The list {@code made} was made lazily with, of its pool's entries; then it holds none. */

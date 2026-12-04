@@ -158,6 +158,8 @@ final class SnapshotPages {
 
     // How many entries its lists hold, all told
     private final int listEntries;
+    // The bytes of the content its manifests hold (INLINE_MANIFESTS.md MD6), each manifest once
+    private final long contentBytes;
 
     // Its snapshots as a load holds them, made once
     private List<Snapshot> loaded;
@@ -172,10 +174,25 @@ final class SnapshotPages {
       this.snapshots = snapshots;
       this.lists = lists;
       int entries = 0;
+      long content = 0;
+      java.util.Set<ManifestFile> counted =
+          java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
       for (List<ManifestFile> list : lists.values()) {
         entries += list.size();
+        for (ManifestFile entry : list) {
+          InlineManifests.Content held = InlineManifests.contentOf(entry);
+          if (held != null && counted.add(entry)) {
+            content += held.size();
+          }
+        }
       }
       this.listEntries = entries;
+      this.contentBytes = content;
+    }
+
+    /** The bytes of the content its manifests hold: what a catalog that keeps it weighs too. */
+    long contentBytes() {
+      return contentBytes;
     }
 
     /** How many entries its lists hold, all told: what a catalog that keeps it weighs. */

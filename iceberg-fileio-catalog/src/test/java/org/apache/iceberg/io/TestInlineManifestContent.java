@@ -585,6 +585,13 @@ class TestInlineManifestContent {
    * page of its own; merges supersede each manifest, which only the older snapshots then name.
    */
   private Table pagedHistory(LogCatalog catalog, int count) throws IOException {
+    Table table = sealedHistory(catalog, count);
+    assertThat(manifestFiles()).as("every manifest inline").isEmpty();
+    return table;
+  }
+
+  /** As {@link #pagedHistory}, whether or not {@code catalog} holds manifests' content. */
+  private Table sealedHistory(LogCatalog catalog, int count) throws IOException {
     Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
     for (int i = 0; i < count; i++) {
       table.newAppend().appendFile(stored(file(i))).commit();
@@ -596,7 +603,6 @@ class TestInlineManifestContent {
     }
     CatalogState state = catalog.log().read().state();
     assertThat(state.sealedBlocks(state.tableId(id))).hasSize(count - 2);
-    assertThat(manifestFiles()).as("every manifest inline").isEmpty();
     return table;
   }
 
@@ -620,6 +626,31 @@ class TestInlineManifestContent {
     assertThat(added(read)).as("every snapshot's manifests, read by path").hasSize(16);
     assertThat(added(read)).as("read again, its pages read again").hasSize(16);
     assertThat(reader.inlineSnapshots().pagedContentHeld()).isZero();
+  }
+
+  /**
+   * What a catalog keeps of a table's pages weighs the content they hold, in its budget for
+   * decoded forms (docs/CLIENT_MEMORY.md): the same history read from pages without content
+   * weighs that much less.
+   */
+  @Test
+  void aPageWeighsTheContentItHolds() throws IOException {
+    long[] held = new long[2];
+    long content = 0;
+    for (boolean withContent : new boolean[] {false, true}) {
+      io = new InMemoryAtomicFileIO();
+      Map<String, String> writing = new HashMap<>(PAGED);
+      writing.put(LogCatalog.INLINE_MANIFEST_CONTENT, String.valueOf(withContent));
+      sealedHistory(LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", writing), 8);
+      LogCatalog reader = catalog(Map.of(LogCatalogProperties.DECODED_BUDGET, "-1"));
+      assertThat(added(reader.loadTable(id))).hasSize(8);
+      held[withContent ? 1 : 0] = reader.inlineSnapshots().residency().held();
+      if (withContent) {
+        content = reader.inlineSnapshots().pagedContentBytes();
+      }
+    }
+    assertThat(content).isPositive();
+    assertThat(held[1] - held[0]).isEqualTo(content);
   }
 
   /**

@@ -45,9 +45,10 @@ import org.apache.iceberg.types.Types;
  * one's history (every snapshot's list, as an expiry's cleanup does, sealed pages included), lets
  * the handles go, and then evicts every table (a budget of 0, each table loaded once more).
  *
- * <p>Args: tables snapshots files budget block window. Run on the module's test classpath with a
- * capped heap, e.g. {@code java -Xmx6g -cp <test classpath> org.apache.iceberg.io.RetainedSizes
- * 20 1000 8 -1 64 128}.
+ * <p>Args: tables snapshots files budget block window [content]: content (true|false, default
+ * false) has the catalogs hold manifests' content (docs/INLINE_MANIFESTS.md). Run on the module's
+ * test classpath with a capped heap, e.g. {@code java -Xmx6g -cp <test classpath>
+ * org.apache.iceberg.io.RetainedSizes 20 1000 8 -1 64 128 true}.
  */
 public final class RetainedSizes {
   private static final String WAREHOUSE = "mem:///w";
@@ -66,6 +67,7 @@ public final class RetainedSizes {
     long budget = Long.parseLong(args[3]);
     String block = args[4];
     String window = args[5];
+    boolean content = args.length > 6 && Boolean.parseBoolean(args[6]);
 
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     io.recordHistory(false);
@@ -74,6 +76,7 @@ public final class RetainedSizes {
     properties.put(LogCatalogProperties.SNAPSHOT_WINDOW, window);
     properties.put(LogCatalogProperties.MAX_APPEND_COUNT, "1000");
     properties.put(LogCatalogProperties.DECODED_BUDGET, "-1");
+    properties.put(LogCatalog.INLINE_MANIFEST_CONTENT, String.valueOf(content));
 
     long start = System.nanoTime();
     List<TableIdentifier> ids = new ArrayList<>();
@@ -94,8 +97,8 @@ public final class RetainedSizes {
       }
     }
     System.out.printf("made %d tables of %d snapshots of %d files in %.0f s (budget %d, block %s,"
-        + " window %s)%n", tables, snapshots, files, (System.nanoTime() - start) / 1e9, budget,
-        block, window);
+        + " window %s, content %s)%n", tables, snapshots, files, (System.nanoTime() - start) / 1e9,
+        budget, block, window, content);
 
     properties.put(LogCatalogProperties.DECODED_BUDGET, String.valueOf(budget));
     long base = used();

@@ -106,12 +106,14 @@ lazily, on first use), not a read.
 **Weights.** An estimate in bytes, weighed again at each use and touch (`InlineSnapshots`):
 `TABLE_BYTES` (4,096) a table's head, `SNAPSHOT_BYTES` (3,072) a decoded snapshot (the most of:
 the snapshots its last history read made, and those its loads made plus those in its pages) and
-`LIST_ENTRY_BYTES` (8) a manifest list's entry (made lists and the pages' lists). A snapshot after
-a history read is held about one and a half times (its page's copy and its load's, which share its
-summary), so it weighs half again what the loads' metadata alone measured. A snapshot's summary
-dominates its cost, so a table whose summaries are larger than an append's weighs more than its
-estimate; `RetainedSizes` prints the estimate beside each measurement. On the shape above, after
-every table's history read, with the handles let go:
+`LIST_ENTRY_BYTES` (8) a manifest list's entry (made lists and the pages' lists), and, on a
+catalog that holds manifests' content (INLINE_MANIFESTS.md MD6), the bytes of the content its
+pages hold, each manifest once. A snapshot after a history read is held about one and a half
+times (its page's copy and its load's, which share its summary), so it weighs half again what the
+loads' metadata alone measured. A snapshot's summary dominates its cost, so a table whose
+summaries are larger than an append's weighs more than its estimate; `RetainedSizes` prints the
+estimate beside each measurement. On the shape above, after every table's history read, with the
+handles let go:
 
 | | MB kept beyond the replica | estimate | tables held |
 |---|---:|---:|---:|
