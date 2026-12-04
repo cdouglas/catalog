@@ -190,8 +190,8 @@ as the segmented log's prefix is (LOG_SEGMENTS.md D13).
 | Where | What |
 |---|---|
 | intentlog-core | `RecordStreams`: the SPI of a store of named, ordered streams of records with offsets. It creates, describes (id, record limit) and deletes a stream; appends and returns the offset; fetches from an offset to the high watermark, resuming after transient failures; reports the start and end offsets; finds the offset at a time; deletes before an offset. |
-| intentlog-fileio | `StreamLog`: the `SharedLog` over a `RecordStream` and an `AtomicFileLog` in format 5 for the catalog object. |
-| intentlog-kafka (new) | `KafkaRecordStream`: the SPI on kafka-clients 3.9.2 (the version the Kafka Connect IT uses), with a producer, a pool of consumers and an admin client. |
+| intentlog-fileio | `StreamLog`: the `SharedLog` over a `RecordStreams` store and an `AtomicFileLog` in format 5 for the catalog object. |
+| intentlog-kafka (new) | `KafkaRecordStreams`: the SPI on kafka-clients 3.9.2 (the version the Kafka Connect IT uses), with a producer, a pool of consumers and an admin client. |
 | intentlog-memory | `InMemoryRecordStreams`: the SPI in memory, with fault hooks. |
 | iceberg-fileio-catalog | the opener: `fileio.catalog.log` `kafka` builds a `StreamLog` from the properties, as `azure-append` builds a `SegmentedLog`. |
 
