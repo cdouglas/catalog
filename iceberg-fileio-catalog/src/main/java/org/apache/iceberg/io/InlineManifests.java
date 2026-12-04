@@ -347,6 +347,14 @@ final class InlineManifests {
     }
 
     /**
+     * Forgets the manifests held here at {@code paths}, which a table's commit that landed inlined:
+     * its table's pool holds them, or their files do.
+     */
+    void forget(java.util.Collection<String> paths) {
+      paths.forEach(files::remove);
+    }
+
+    /**
      * Forgets every manifest held here that {@code pooled} names, and those a catalog transaction
      * pooled for table {@code table}: a load of the table serves its pool, which holds them.
      */

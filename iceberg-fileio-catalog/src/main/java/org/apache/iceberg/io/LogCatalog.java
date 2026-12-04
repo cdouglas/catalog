@@ -60,6 +60,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.TableRead;
 import org.apache.iceberg.catalog.ViewChange;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -1361,6 +1362,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // The metadata file this commit wrote, as TableMetadataParser.read returns it: adoptLanded
     // takes it where the landed catalog names that file instead of reading it back (errata D26)
     private TableMetadata written = null;
+    // The manifests held in the producers' buffers that this commit's record inlines: once it
+    // lands, the buffers forget them (forgetInlined)
+    private final Set<String> inlining = new HashSet<>();
     // Whether a read found the table: once one has, a read that does not finds it dropped
     private boolean loaded = false;
     // Whether a commit of what Iceberg commits once pins it (LogCatalog.leavingCommitOnceUnpinned)
@@ -1525,6 +1529,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         return manifest;
       }
       inline.manifestCounts.add(InlineManifests.Counts.INLINED);
+      inlining.add(manifest.path());
       return new InlineManifests.WithContent(manifest, content);
     }
 
@@ -2129,8 +2134,34 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       landed = null;
       written = null;
-      doCommit(base, metadata);
-      deleteRemovedRealMetadataFiles(base, adoptLanded());
+      inlining.clear();
+      try {
+        doCommit(base, metadata);
+      } catch (CommitStateUnknownException e) {
+        // Iceberg neither retries the commit nor cleans up after it: if its record landed, its
+        // manifests are where a landed commit's are; if not, nothing names them
+        forgetInlined();
+        throw e;
+      }
+      TableMetadata adopted = adoptLanded();
+      forgetInlined();
+      deleteRemovedRealMetadataFiles(base, adopted);
+    }
+
+    /**
+     * Has the producers' buffers forget the manifests the commit that just ended inlined (MD5):
+     * once it landed, the table's pool holds their content, or, where another writer's commit moved
+     * the table to a metadata file since, their files do (MD7), which the table's load does not
+     * forget them by. Held on, they would be taken for manifests not written yet: a purge or a
+     * cleanup would delete them from the buffers and leave their files. After the load of the
+     * replica the commit landed in, which serves the pool first (Bug 160).
+     */
+    private void forgetInlined() {
+      InlineManifests.Buffers producers = inline.manifestContent;
+      if (producers != null && !inlining.isEmpty()) {
+        producers.forget(inlining);
+      }
+      inlining.clear();
     }
 
     /**

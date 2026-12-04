@@ -40,6 +40,10 @@
 #                once another writer writes them to their files (a commit moving the table to a
 #                metadata file), the catalog takes them for manifests not written yet, and its
 #                purge of the table leaves their files (MD5)
+#   mfcommitforget a table's commit that lands keeps holding the manifests it inlined: once another
+#                writer's commit, landing just after it, writes them to their files (moving the
+#                table to a metadata file), the catalog takes them for manifests not written yet,
+#                and its purge of the table leaves their files (MD5)
 #   mfbudgetnowrite a commit past its writer's budget exports the table's oldest manifests
 #                without writing their files: their entries name files that are not there (MD4,
 #                MI2)
@@ -54,7 +58,7 @@
 #                read it: no read regenerates it, and it has no file (MI2)
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MANIFEST_CONTENT=${MANIFEST_CONTENT:-true}
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfcommitforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -112,6 +116,8 @@ mutant() { # name main-dir test-dir
         inlineSnapshots.pagedManifests(tblId, log.pages()).retire(retired.content, retired.left));" "" ;;
     # a catalog transaction's producers' manifests stay held once it lands
     mftxnforget) mutate $M/LogCatalog.java "    forgetLanded(landed.state(), commit);" "" ;;
+    # a table's commit's inlined manifests stay held once it ends
+    mfcommitforget) mutate $M/LogCatalog.java "        producers.forget(inlining);" "" ;;
     # an export's files are never written
     mfbudgetnowrite) mutate $M/LogCatalog.java \
       "            InlineManifests.Buffers.write(file.getKey(), file.getValue(), tableIO.delegate());" "" ;;

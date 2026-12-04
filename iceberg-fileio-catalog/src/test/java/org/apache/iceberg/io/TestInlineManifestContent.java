@@ -19,6 +19,7 @@
 package org.apache.iceberg.io;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -50,8 +51,10 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TestHelpers;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
+import org.intentlog.memory.InMemorySharedLog;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1022,6 +1025,97 @@ class TestInlineManifestContent {
     pointers.loadTable(id).newFastAppend().appendFile(file(1)).commit();
     List<String> written = manifestFiles();
     assertThat(written).as("the transaction's manifest and the pointer commit's").hasSize(2);
+
+    assertThat(catalog.dropTable(id, true)).isTrue();
+    assertThat(written).as("the purged table's manifests")
+        .noneMatch(path -> io.newInputFile(path).exists());
+  }
+
+  /**
+   * A table's commit that lands forgets the manifests its producers wrote that it inlined, even
+   * where the replica it landed in has the table in a metadata file already: another writer's
+   * commit, landing just after it, moved the table there and wrote them to their files (MD7), so
+   * the table's pool, which its load serves and forgets them by, no longer names them. Held on, a
+   * purge deletes them from the producers' buffers and leaves their files.
+   */
+  @Test
+  void aCommitsManifestsAreNotHeldOnceItLandsWhereAnotherWriterMovedTheTable()
+      throws IOException {
+    Map<String, String> content = Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true");
+    LogCatalog catalog = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", content);
+    Table table = table(catalog, Map.of());
+    table.newFastAppend().appendFile(file(0)).commit();
+    LogCatalog pointers = LocalCatalogMode.MEMLOG.catalog(io, WAREHOUSE, "c", Map.of());
+    InMemorySharedLog log = LocalCatalogMode.sharedLog(io, WAREHOUSE + "/catalog-c");
+    boolean[] armed = {false};
+    log.intercept(new InMemorySharedLog.Interceptor() {
+      @Override
+      public void afterLanding(InMemorySharedLog.Request request) {
+        if (armed[0] && request == InMemorySharedLog.Request.APPEND) {
+          armed[0] = false;
+          // lands before the commit reads through its record
+          pointers.loadTable(id).updateProperties().set("k", "v").commit();
+        }
+      }
+    });
+
+    armed[0] = true;
+    table.newFastAppend().appendFile(file(1)).commit();
+    assertThat(armed[0]).as("the pointer writer's commit ran").isFalse();
+    log.intercept(new InMemorySharedLog.Interceptor() {});
+    CatalogState state = catalog.log().read().state();
+    assertThat(state.isInlineTable(id)).as("moved to a metadata file").isFalse();
+    List<String> written = manifestFiles();
+    assertThat(written).as("both appends' manifests, written by the pointer writer").hasSize(2);
+
+    assertThat(catalog.dropTable(id, true)).isTrue();
+    assertThat(written).as("the purged table's manifests")
+        .noneMatch(path -> io.newInputFile(path).exists());
+  }
+
+  /**
+   * A table's commit whose outcome is unknown forgets the manifests it inlined too: Iceberg neither
+   * retries it nor cleans up after it, so nothing else would. Its record landed here, and another
+   * writer's commit moved the table to a metadata file, writing them to their files (MD7); held
+   * on, a purge would delete them from the producers' buffers and leave their files.
+   */
+  @Test
+  void aCommitsManifestsAreNotHeldOnceItsOutcomeIsUnknown() throws IOException {
+    Map<String, String> content = Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true");
+    LogCatalog catalog = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", content);
+    Table table = table(catalog, Map.of());
+    table.newFastAppend().appendFile(file(0)).commit();
+    InMemorySharedLog log = LocalCatalogMode.sharedLog(io, WAREHOUSE + "/catalog-c");
+    boolean[] lose = {true};
+    boolean[] unreadable = {false};
+    log.intercept(new InMemorySharedLog.Interceptor() {
+      @Override
+      public InMemorySharedLog.WriteFault beforeWrite(
+          InMemorySharedLog.Request request, byte[] payload) {
+        if (lose[0] && request == InMemorySharedLog.Request.APPEND) {
+          lose[0] = false;
+          unreadable[0] = true;
+          return InMemorySharedLog.WriteFault.LOST_REPLY;
+        }
+        return InMemorySharedLog.WriteFault.NONE;
+      }
+
+      @Override
+      public InMemorySharedLog.ReadShape beforeRead(InMemorySharedLog.Request request) {
+        // the log cannot be read to settle whether the record landed
+        return unreadable[0]
+            ? InMemorySharedLog.ReadShape.FAIL
+            : InMemorySharedLog.ReadShape.NORMAL;
+      }
+    });
+
+    AppendFiles append = table.newFastAppend().appendFile(file(1));
+    assertThatThrownBy(append::commit).isInstanceOf(CommitStateUnknownException.class);
+    log.intercept(new InMemorySharedLog.Interceptor() {});
+    LogCatalog pointers = LocalCatalogMode.MEMLOG.catalog(io, WAREHOUSE, "c", Map.of());
+    pointers.loadTable(id).updateProperties().set("k", "v").commit();
+    List<String> written = manifestFiles();
+    assertThat(written).as("both appends' manifests, written by the pointer writer").hasSize(2);
 
     assertThat(catalog.dropTable(id, true)).isTrue();
     assertThat(written).as("the purged table's manifests")
