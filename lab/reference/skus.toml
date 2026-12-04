@@ -1,0 +1,15 @@
+# Cloud machine types the runs name (env.cloud.sku), described once: lab sql's ref_skus, joined
+# on sku. As catalog-bench's lab/reference/skus.toml has them (AWS's from `aws ec2
+# describe-instance-types` in us-west-2, 2026-12-04).
+
+[[skus]]
+sku = "c7a.4xlarge"
+provider = "aws"
+role = "driver (deploy/aws)"
+vcpus = 16
+threads_per_core = 1
+memory_gib = 32
+cpu = "AMD EPYC 9R14 (4th generation), 3.7 GHz sustained"
+network = "up to 12.5 Gbit/s"
+ebs_baseline_mbps = 5000
+hypervisor = "nitro"
