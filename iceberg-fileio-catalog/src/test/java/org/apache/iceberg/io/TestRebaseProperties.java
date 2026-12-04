@@ -435,6 +435,28 @@ class TestRebaseProperties {
   }
 
   /**
+   * A soak round's failure (p46b-s-3, seed 4693771576957757802): the window's replace drops the
+   * source column of the spec R's merge append writes in, so the manifest Iceberg's retry writes
+   * there carries a schema its own spec does not bind to. Read with the table's specs, R's retry
+   * adds the files the subject's merged record adds.
+   */
+  @Example
+  void aMergedAppendInASpecAReplaceUnboundIsWhatItsRetryWouldCommit() {
+    aMergedAppendAfterAnUpgradeIsWhatItsRetryWouldCommit(false, LocalCatalogMode.APPEND_ML,
+        List.of(cmd(TableScript.Kind.BRANCH_APPEND, 2, 0, 11),
+            cmd(TableScript.Kind.UPGRADE, 0, 0, 0),
+            cmd(TableScript.Kind.RETENTION, 11, 4, 4),
+            cmd(TableScript.Kind.UPDATE_COLUMN, 10, 1, 1),
+            cmd(TableScript.Kind.OVERWRITE_PARTITION, 5, 3, 5),
+            cmd(TableScript.Kind.ADD_PARTITION_FIELD, 7, 9, 3)),
+        List.of(cmd(TableScript.Kind.CREATE_TAG, 0, 3, 4),
+            cmd(TableScript.Kind.REPLACE, 5, 5, 7),
+            cmd(TableScript.Kind.FAST_APPEND, 1, 0, 3)),
+        cmd(TableScript.Kind.MERGE_APPEND, 11, 6, 4),
+        true, 0);
+  }
+
+  /**
    * A local run's failure, shrunk (seed 6660590359269485550): the window's last step, an equality
    * delete, merges onto the inner racer's removal of the table's data files and keeps the
    * manifests that removal left without live files, which Iceberg's retry drops. R, a transaction

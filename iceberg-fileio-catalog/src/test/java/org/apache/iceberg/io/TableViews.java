@@ -828,14 +828,21 @@ final class TableViews {
     return String.join(" ", fields);
   }
 
-  /** The data and delete files {@code s} added and removed, as incremental scans read them. */
+  /**
+   * The data and delete files {@code s} added and removed, read with the table's specs as
+   * incremental scans read them: a manifest's own spec need not bind to the schema the manifest
+   * carries (one Iceberg writes in an older spec after a replace dropped that spec's source
+   * column), and Snapshot#addedDataFiles(FileIO) and its kin read with it.
+   */
   private static String changes(Table table, Snapshot s) {
     List<String> out = new ArrayList<>();
     try {
-      s.addedDataFiles(table.io()).forEach(f -> out.add("+data " + f.location()));
-      s.removedDataFiles(table.io()).forEach(f -> out.add("-data " + f.location()));
-      s.addedDeleteFiles(table.io()).forEach(f -> out.add("+delete " + f.location()));
-      s.removedDeleteFiles(table.io()).forEach(f -> out.add("-delete " + f.location()));
+      org.apache.iceberg.SnapshotChanges changes =
+          org.apache.iceberg.SnapshotChanges.builderFor(table).snapshot(s).build();
+      changes.addedDataFiles().forEach(f -> out.add("+data " + f.location()));
+      changes.removedDataFiles().forEach(f -> out.add("-data " + f.location()));
+      changes.addedDeleteFiles().forEach(f -> out.add("+delete " + f.location()));
+      changes.removedDeleteFiles().forEach(f -> out.add("-delete " + f.location()));
     } catch (RuntimeException e) {
       return "fails: " + e;
     }
