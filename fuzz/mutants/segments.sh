@@ -52,8 +52,7 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
         return w;
       }" ;;
     # TLA+ voidack: the read through an append takes a copy past its segment's end for the record
-    voidack) mutate $SL "        return VOID; // its segment ended before it" "        return acc.extend(new View(acc.tail, null, acc.tail.position, List.of(record),
-            new long[] {cp.ordinal}, new long[] {cp.offset}));" ;;
+    voidack) mutate $SL "        return VOID; // its segment ended before it" "        return acc.extend(new View(acc.tail, null, acc.tail.position, List.of(record)));" ;;
     # TLA+ createonmissing: a writer that finds its segment gone creates it and sends again
     createonmissing) mutate $SL "        // a stale catalog object: the segment was retired and swept. Never create it (SG4)." "        store.create(path(seg));
         if (Boolean.TRUE) {
