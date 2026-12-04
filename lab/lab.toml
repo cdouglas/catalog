@@ -199,3 +199,15 @@ file = "fields.jsonl"
 format = "jsonl"
 mode = "table"
 only_finished = true
+
+[archive]
+path = "bench/archive"    # relative to the project root, beside bench/results; outside git
+
+# Paths no run holds, backed up as one object each (extra/<path>.tar.zst) and kept here: JMH
+# results (a jmh source, which the archive does not import), the build snapshots runs name,
+# the ingest benchmark's captured logs, the log generator's traces, and endive's predictions'
+# configs, version and log (not its .venv).
+[backup]
+extras = ["bench/results/jmh", "bench/results/builds/*", "bench/results/captures/*",
+          "bench/results/traces/*", "bench/results/endive/configs",
+          "bench/results/endive/endive-version.txt", "bench/results/endive/run.log"]

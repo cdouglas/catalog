@@ -30,3 +30,6 @@ lab/__pycache__/
 
 # Python bytecode (the smoke test's script)
 __pycache__/
+
+# labbook archive (lab/lab.toml [archive]); backed up by lab backup
+bench/archive/
