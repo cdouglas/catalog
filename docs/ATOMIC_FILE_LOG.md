@@ -148,7 +148,11 @@ asks for that version (`If-Match`). Elsewhere (GCS, whose reads record none,
 or `fileio.catalog.read.lookup`) the lookup that binds its tail chooses the
 version, and the GET asks for it (GCS's `if-generation-match`). A write that
 lands between two requests of a read fails the later one as stale
-(`StaleReadException`) rather than return part of another object. One read
+(`StaleReadException`) rather than return part of another object, and so does
+one that lands while a single request streams, which ADLS reports whether or
+not the request asked for a version (409 BlobModifiedWhileReading, which the
+fork's `ADLSInputStream` throws as stale: Bug 167 (ADLS concurrent-append read
+failed)); the read then reads again. One read
 may be several requests: ADLS's SDK downloads blocks of 4 MiB, each after the
 first asking for the version the first found, so under steady appends a read
 of more than a block seldom finds a quiet stretch as long as its blocks. A
