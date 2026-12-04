@@ -8,32 +8,63 @@
 # builds side by side), with this tree's harness and configurations; the tar is
 # bench-<stamp>-<commit>.tar in this tree's bench/build.
 #
-# LABBOOK (default ~/work/labbook-provenance) names the labbook checkout whose probe, envprobe.py,
-# the image carries: inside the container it describes the machine for each manifest's labbook
-# block and samples the host's load into each run's interference.jsonl. Its commit, whether its
-# tree was dirty and the probe's digest are in provenance.env, with the package's name.
+# LABBOOK (default ~/work/labbook) names the labbook checkout the image carries, as it is checked
+# out: its probe, envprobe.py, which inside the container describes the machine for each manifest's
+# labbook block and samples the host's load into each run's interference.jsonl; and its CLI, lab
+# (lab run, lab manifest check), installed from a wheel of the checkout with the wheels of what the
+# CLI imports at its start, pinned as the checkout's uv.lock pins them, for linux x86_64 and the
+# Python versions LAB_PY names (default 3.14, the default base's python3: eclipse-temurin:17-jre is
+# Ubuntu 26.04; "3.12" for havoc's ce-fuzz:latest, Ubuntu 24.04; "3.14 3.12" for both). Making the
+# wheels needs pip, uv and the network. The checkout's commit, whether its tree was dirty, and the
+# probe's and the wheel's digests are in provenance.env, with the package's name.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 self=$(cd "$here/../.." && pwd)
 root=$(cd "${ROOT:-$self}" && pwd)
-LABBOOK=${LABBOOK:-$HOME/work/labbook-provenance}
+LABBOOK=${LABBOOK:-$HOME/work/labbook}
+LAB_PY=${LAB_PY:-3.14}
 probe=$LABBOOK/src/labbook/envprobe.py
 [ -f "$probe" ] || { echo "pack.sh: no labbook probe at $probe (LABBOOK: a labbook checkout)" >&2; exit 2; }
+command -v uv > /dev/null || { echo "pack.sh: no uv, which reads labbook's uv.lock" >&2; exit 2; }
 # BUILD: a snapshot bench/run.sh already built (e.g. while a suite runs in the tree)
 build=${BUILD:-$("$root/bench/run.sh" --build-only | tail -1)}
 stamp=$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$root" rev-parse --short=9 HEAD)
 pack="$self/bench/build/bench-$stamp"
-mkdir -p "$pack/ctx/app/lib" "$pack/ctx/app/labbook" "$pack/configs"
+mkdir -p "$pack/ctx/app/lib" "$pack/ctx/app/labbook" "$pack/ctx/wheels" "$pack/configs"
 cp -r "$build/classes" "$pack/ctx/app/classes"
 cp -r "$build/test-classes" "$pack/ctx/app/test-classes"
 cp "$build/provenance.env" "$pack/ctx/app/"
 cp "$probe" "$pack/ctx/app/labbook/envprobe.py"
 dirty() { [[ -n "$(git -C "$1" status --porcelain --untracked-files=no)" ]] && echo true || echo false; }
+# labbook's CLI: a wheel of the checkout, built from a copy of its tree (nothing is written into
+# the checkout), and the wheels of what the CLI imports at its start (lab run and lab manifest
+# check need no more), at the versions labbook's uv.lock pins. The image installs them in a stage
+# of its own, into a virtual environment it copies (Dockerfile).
+wheels="$pack/ctx/wheels"
+src=$(mktemp -d -p "$self/bench/build")
+tar -C "$LABBOOK" --exclude=./.venv --exclude=./.git --exclude=__pycache__ -cf - . | tar -C "$src" -xf -
+python3 -m pip wheel -q --disable-pip-version-check --no-deps -w "$wheels" "$src"
+rm -rf "$src"
+uv export --project "$LABBOOK" --frozen --no-hashes --no-dev --no-emit-project --no-header \
+  --no-annotate > "$wheels/constraints.txt"
+printf '%s\n' duckdb pandas pyarrow requests altair vl-convert-python tomlkit click jsonschema \
+  tabulate > "$wheels/requirements.txt"
+for py in $LAB_PY; do
+  python3 -m pip download -q --disable-pip-version-check --only-binary=:all: --implementation cp \
+    --python-version "$py" --platform manylinux_2_28_x86_64 --platform manylinux_2_27_x86_64 \
+    --platform manylinux_2_24_x86_64 --platform manylinux_2_17_x86_64 \
+    --platform manylinux2014_x86_64 -c "$wheels/constraints.txt" -r "$wheels/requirements.txt" \
+    -d "$wheels"
+done
+wheel=$(cd "$wheels" && ls labbook-*.whl)
 cat >> "$pack/ctx/app/provenance.env" <<EOF
 PACKAGE=bench-$stamp
 LABBOOK_GIT=$(git -C "$LABBOOK" rev-parse --short=12 HEAD)
 LABBOOK_DIRTY=$(dirty "$LABBOOK")
 LABBOOK_ENVPROBE_SHA256=$(sha256sum "$probe" | cut -d' ' -f1)
+LABBOOK_WHEEL=$wheel
+LABBOOK_WHEEL_SHA256=$(sha256sum "$wheels/$wheel" | cut -d' ' -f1)
+LAB_PY="$LAB_PY"
 EOF
 cp_rel="/app/test-classes:/app/classes"
 IFS=: read -ra entries < "$build/classpath.snapshot" || true

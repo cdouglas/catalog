@@ -12,12 +12,20 @@ jar they need, and the campaign configurations. Nothing is built on the host.
 The build's commit (and whether the tree was dirty) is in `ctx/app/provenance.env` and in each
 run's manifest.
 
-The image also carries python3 and labbook's probe, `envprobe.py`, from the labbook checkout
-`LABBOOK` names (default `~/work/labbook-provenance`; its commit, whether its tree was dirty and
-the probe's digest are in `provenance.env`, with the package's name). Inside the container the
-drivers run it for each manifest's labbook block (`labbook`: the machine's record, the code hash,
-repos, configuration file, store) and to sample the host's load every 10 s into each run's
-`interference.jsonl`, never with the host's own tools. `run.sh` passes what the container cannot
+The image also carries python3 and labbook, from the labbook checkout `LABBOOK` names (default
+`~/work/labbook`, as it is checked out; its commit, whether its tree was dirty, and the probe's and
+the wheel's digests are in `provenance.env`, with the package's name): its probe, `envprobe.py`,
+and its CLI, `lab`. Inside the container the drivers run the probe for each manifest's labbook
+block (`labbook`: the machine's record, the code hash, repos, configuration file, store) and to
+sample the host's load every 10 s into each run's `interference.jsonl`, never with the host's own
+tools; `lab run` records a measurement that has no harness of its own (paper u1's JMH runs, below).
+The CLI is a wheel of the checkout and the wheels of what it imports at its start (duckdb, pandas,
+pyarrow, altair, vl-convert and the rest, about 130 MB for linux x86_64), at the versions its
+`uv.lock` pins; the image installs them into a virtual environment in a stage of its own. They are
+for the Python versions `LAB_PY` names (default `3.14`, the python3 of the default base,
+`eclipse-temurin:17-jre`, which is Ubuntu 26.04): a base with another python3 fails the build
+saying so, and `LAB_PY=3.12 bench/havoc/pack.sh` packs for havoc's `ce-fuzz:latest` (Ubuntu 24.04),
+`LAB_PY="3.14 3.12"` for both. Packing needs pip, uv and the network. `run.sh` passes what the container cannot
 see of its host: `LAB_HOST` (its name), `LAB_IMAGE` (the image's id), `LAB_CLOCK_SYNCED` (from
 `timedatectl`, where it answers) and its `/etc/os-release`, mounted at `/run/host/os-release`;
 and `LAB_CAMPAIGN` (the campaign's name), with `LAB_OPERATOR` and `LAB_SESSION` when set. The
