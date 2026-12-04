@@ -1,7 +1,8 @@
 # Inline manifests (measurements and design)
 
-Status: measured and designed 2026-11-30 ([Design](#design)); stage 1 of the [Plan](#plan) is
-prototyped on branch `inline-manifests` (2026-12-01). It stands alone, and
+Status: measured and designed 2026-11-30 ([Design](#design)); stages 1 and 2 of the
+[Plan](#plan) are on main (2026-12-04), behind `fileio.catalog.inline.manifest.content` (default
+false); stage 3 is measuring, and stage 4 is not started. It stands alone, and
 [INLINE_DATA.md](INLINE_DATA.md) requires it
 ([What inline data needs from it](#what-inline-data-needs-from-it)).
 
