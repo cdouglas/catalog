@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -76,6 +77,9 @@ import org.intentlog.streams.RecordStreams;
  * land in a new one at offset 0, which the log's next read refuses as a stream that went back
  * (docs/KAFKA_LOG.md K10). Its consumers refuse it themselves.
  *
+ * <p>It counts its requests of Kafka on each calling thread, by kind ({@link #requests}): what a
+ * caller that runs a writer a thread attributes to it (catalog-bench's u2 media benchmark).
+ *
  * <p>The settings of the topics it creates are {@link Topics}'; a creator that names its zone
  * ({@link Topics#clientRack}) puts a broker of that zone first among the partition's replicas, its
  * preferred leader (K12). Client settings pass through as given, over this store's defaults.
@@ -126,6 +130,81 @@ public final class KafkaRecordStreams implements RecordStreams {
       new ConcurrentLinkedQueue<>();
   private final ListOffsetsOptions uncommitted =
       new ListOffsetsOptions(IsolationLevel.READ_UNCOMMITTED);
+
+  /** A produce: one append ({@link #append}). */
+  public static final String PRODUCE = "produce";
+  /** A fetch: one poll of a consumer ({@link #fetch} polls until it reaches the high watermark). */
+  public static final String FETCH = "fetch";
+  /** A lookup of an offset: the start, the end, or the offset at a time. */
+  public static final String LIST_OFFSETS = "list_offsets";
+  /** A deletion of the records before an offset (the trim). */
+  public static final String DELETE_RECORDS = "delete_records";
+  /** A topic's creation (an attempt: a topic still being deleted is created again). */
+  public static final String CREATE_TOPIC = "create_topic";
+  /** A topic's deletion. */
+  public static final String DELETE_TOPIC = "delete_topic";
+  /** A description: a topic's id and configuration, or the cluster's brokers (K12). */
+  public static final String DESCRIBE = "describe";
+
+  /**
+   * One kind of request's counts on a thread: the requests ({@code n}), the bytes of records they
+   * sent and received, their wall time (the client's own retries included), and how they ended
+   * other than in success: {@code errors}, refused or failed with nothing landed (an admin
+   * request: any failure); {@code timeouts}, a produce of unknown outcome; {@code empty}, a fetch
+   * that brought no record. A produce that succeeded is {@code n - errors - timeouts}.
+   */
+  public record Count(long n, long bytesOut, long bytesIn, long nanos, long errors,
+      long timeouts, long empty) {}
+
+  private static final int N = 0;
+  private static final int OUT = 1;
+  private static final int IN = 2;
+  private static final int NANOS = 3;
+  private static final int ERRORS = 4;
+  private static final int TIMEOUTS = 5;
+  private static final int EMPTY = 6;
+
+  // each thread's counts by kind, since its last reset
+  private final ThreadLocal<Map<String, long[]>> counts =
+      ThreadLocal.withInitial(LinkedHashMap::new);
+
+  /** The calling thread's requests of Kafka through this store since its last reset, by kind. */
+  public Map<String, Count> requests() {
+    Map<String, Count> out = new LinkedHashMap<>();
+    counts.get().forEach((kind, c) ->
+        out.put(kind, new Count(c[N], c[OUT], c[IN], c[NANOS], c[ERRORS], c[TIMEOUTS], c[EMPTY])));
+    return out;
+  }
+
+  /** Resets the calling thread's counts. */
+  public void resetRequests() {
+    counts.get().clear();
+  }
+
+  /** Counts a request of {@code kind} that began at {@code startNanos}. */
+  private void count(String kind, long startNanos, long out, long in, int ended) {
+    long[] c = counts.get().computeIfAbsent(kind, k -> new long[7]);
+    c[N]++;
+    c[OUT] += out;
+    c[IN] += in;
+    c[NANOS] += System.nanoTime() - startNanos;
+    if (ended >= 0) {
+      c[ended]++;
+    }
+  }
+
+  /** An admin request of {@code kind}, counted; a failure counts as an error. */
+  private <T> T counted(String kind, java.util.function.Supplier<T> request) {
+    long start = System.nanoTime();
+    boolean failed = true;
+    try {
+      T result = request.get();
+      failed = false;
+      return result;
+    } finally {
+      count(kind, start, 0L, 0L, failed ? ERRORS : -1);
+    }
+  }
 
   /**
    * A store on the cluster {@code client} names ({@code bootstrap.servers} and any client setting,
@@ -198,7 +277,8 @@ public final class KafkaRecordStreams implements RecordStreams {
     long deadline = System.nanoTime() + SETTLE.toNanos();
     while (true) {
       try {
-        get(admin.createTopics(List.of(newTopic(name).configs(configs))).all());
+        NewTopic topic = newTopic(name).configs(configs);
+        counted(CREATE_TOPIC, () -> get(admin.createTopics(List.of(topic)).all()));
         awaitDescribed(name, deadline);
         return true;
       } catch (TopicExistsException e) {
@@ -221,7 +301,8 @@ public final class KafkaRecordStreams implements RecordStreams {
     if (topics.clientRack() == null) {
       return new NewTopic(name, 1, factor);
     }
-    List<Node> nodes = new ArrayList<>(get(admin.describeCluster().nodes()));
+    List<Node> nodes =
+        new ArrayList<>(counted(DESCRIBE, () -> get(admin.describeCluster().nodes())));
     List<Integer> replicas = new ArrayList<>();
     nodes.stream().filter(n -> topics.clientRack().equals(n.rack()))
         .findFirst().ifPresent(n -> replicas.add(n.id()));
@@ -251,10 +332,11 @@ public final class KafkaRecordStreams implements RecordStreams {
   @Override
   public Description describe(String name) {
     try {
-      TopicDescription d = get(admin.describeTopics(List.of(name)).allTopicNames()).get(name);
-      Config config = get(admin.describeConfigs(List.of(
-          new ConfigResource(ConfigResource.Type.TOPIC, name))).all())
-          .get(new ConfigResource(ConfigResource.Type.TOPIC, name));
+      ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, name);
+      TopicDescription d = counted(DESCRIBE,
+          () -> get(admin.describeTopics(List.of(name)).allTopicNames()).get(name));
+      Config config = counted(DESCRIBE,
+          () -> get(admin.describeConfigs(List.of(resource)).all()).get(resource));
       ConfigEntry max = config.get("max.message.bytes");
       long limit = max == null ? topics.maxMessageBytes() : Long.parseLong(max.value());
       return new Description(bytes(d.topicId()), limit - BATCH_OVERHEAD);
@@ -271,7 +353,7 @@ public final class KafkaRecordStreams implements RecordStreams {
   @Override
   public void delete(String name) {
     try {
-      get(admin.deleteTopics(List.of(name)).all());
+      counted(DELETE_TOPIC, () -> get(admin.deleteTopics(List.of(name)).all()));
     } catch (UnknownTopicOrPartitionException e) {
       // already gone
     }
@@ -283,16 +365,24 @@ public final class KafkaRecordStreams implements RecordStreams {
 
   @Override
   public long append(String name, byte[] record) {
+    long start = System.nanoTime();
+    RuntimeException failure;
     try {
-      return producer.send(new ProducerRecord<>(name, 0, null, record)).get().offset();
+      long offset = producer.send(new ProducerRecord<>(name, 0, null, record)).get().offset();
+      count(PRODUCE, start, record.length, 0L, -1);
+      return offset;
     } catch (ExecutionException e) {
-      throw appendFailure(name, e.getCause());
+      failure = appendFailure(name, e.getCause());
     } catch (KafkaException e) {
-      throw appendFailure(name, e);
+      failure = appendFailure(name, e);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new UncheckedIOException(new IOException("Interrupted appending to " + name, e));
+      failure = new UncheckedIOException(new IOException("Interrupted appending to " + name, e));
     }
+    // refused or missing: nothing landed; anything else: of unknown outcome
+    boolean landedNothing = failure instanceof Refused || failure instanceof NotFound;
+    count(PRODUCE, start, record.length, 0L, landedNothing ? ERRORS : TIMEOUTS);
+    throw failure;
   }
 
   /**
@@ -335,9 +425,14 @@ public final class KafkaRecordStreams implements RecordStreams {
       long deadline = System.nanoTime() + patience.toNanos();
       while (true) {
         ConsumerRecords<byte[], byte[]> polled;
+        long polling = System.nanoTime();
         try {
           polled = consumer.poll(POLL);
-        } catch (OffsetOutOfRangeException e) {
+        } catch (RuntimeException e) {
+          count(FETCH, polling, 0L, 0L, ERRORS);
+          if (!(e instanceof OffsetOutOfRangeException)) {
+            throw e;
+          }
           long start = startOffset(name);
           if (from < start) {
             throw new Trimmed("A fetch of " + name + " from " + from + ", which starts at "
@@ -347,9 +442,13 @@ public final class KafkaRecordStreams implements RecordStreams {
           reusable = true;
           return new Fetched(List.of(), from, endOffset(name));
         }
-        for (ConsumerRecord<byte[], byte[]> r : polled.records(tp)) {
+        long bytes = 0L;
+        List<ConsumerRecord<byte[], byte[]>> took = polled.records(tp);
+        for (ConsumerRecord<byte[], byte[]> r : took) {
           records.add(new Record(r.offset(), r.timestamp(), r.value()));
+          bytes += r.value().length;
         }
+        count(FETCH, polling, 0L, bytes, took.isEmpty() ? EMPTY : -1);
         OptionalLong lag = consumer.currentLag(tp);
         if (lag.isPresent() && lag.getAsLong() <= 0L) {
           long next = consumer.position(tp);
@@ -398,7 +497,8 @@ public final class KafkaRecordStreams implements RecordStreams {
   private long listOffset(String name, OffsetSpec spec) {
     TopicPartition tp = partition(name);
     try {
-      return get(admin.listOffsets(Map.of(tp, spec), uncommitted).partitionResult(tp)).offset();
+      return counted(LIST_OFFSETS,
+          () -> get(admin.listOffsets(Map.of(tp, spec), uncommitted).partitionResult(tp))).offset();
     } catch (UnknownTopicOrPartitionException e) {
       throw new NotFound("No topic " + name);
     }
@@ -408,7 +508,8 @@ public final class KafkaRecordStreams implements RecordStreams {
   public void deleteBefore(String name, long offset) {
     TopicPartition tp = partition(name);
     try {
-      get(admin.deleteRecords(Map.of(tp, RecordsToDelete.beforeOffset(offset))).all());
+      counted(DELETE_RECORDS,
+          () -> get(admin.deleteRecords(Map.of(tp, RecordsToDelete.beforeOffset(offset))).all()));
     } catch (UnknownTopicOrPartitionException e) {
       throw new NotFound("No topic " + name);
     }

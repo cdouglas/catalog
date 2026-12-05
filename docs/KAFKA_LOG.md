@@ -125,6 +125,23 @@ that never resumed failed the load.
 A whole read whose fetch from `checkpoint_through` finds it trimmed reads the catalog object again:
 a compactor replaced it and trimmed in between. After `READ_ATTEMPTS` of those the read fails.
 
+## Request counts
+
+`KafkaRecordStreams` counts its requests of Kafka on each calling thread, by kind: what a caller
+that runs a writer a thread attributes to it (catalog-bench's u2). `requests()` returns the
+calling thread's counts since its last `resetRequests()`, each kind a `Count`: requests, bytes of
+records sent and received, wall time (the client's retries included), and how they ended other
+than in success.
+
+| Kind | One is | Ends other than in success |
+|---|---|---|
+| `produce` | an append | `errors`: refused or the topic missing, nothing landed; `timeouts`: of unknown outcome (a delivery timeout); acked = n - errors - timeouts |
+| `fetch` | a consumer's poll (a read polls until it reaches the high watermark) | `empty`: a poll that brought no record (a read through a write waiting for its record polls again); `errors`: a poll that failed |
+| `list_offsets` | a lookup of the start, the end, or the offset at a time | `errors` |
+| `delete_records` | a trim's deletion | `errors` |
+| `create_topic`, `delete_topic` | a topic's creation (an attempt) or deletion | `errors` |
+| `describe` | a topic's id or configuration, or the cluster's brokers | `errors` |
+
 ## Creating the log
 
 The runtime creates a log through `putCheckpoint` with a tail that says the log does not exist.
