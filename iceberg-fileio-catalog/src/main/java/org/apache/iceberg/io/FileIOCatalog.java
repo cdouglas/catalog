@@ -44,11 +44,14 @@ import org.intentlog.fileio.AtomicFileLog;
  *   <li>{@code fileio.catalog.inline}: inline table metadata (default false)
  *   <li>{@code fileio.catalog.inline.manifests}: inline manifest lists too (default false)
  *   <li>{@code fileio.catalog.inline.max.update.size}: the largest inline table update, in bytes
- *   <li>{@code fileio.catalog.log}: {@code atomic-file} (the default: the one object) or {@code
+ *   <li>{@code fileio.catalog.log}: {@code atomic-file} (the default: the one object); {@code
  *       azure-append}, a segmented log: the catalog object at {@code <warehouse>/catalog}, its
  *       segments Azure Append Blobs where the catalog object says, which its creator set from
  *       {@code fileio.catalog.log.location}, or by default beside the object (docs/LOG_SEGMENTS.md
- *       D13, docs/AZURE_LOG.md "Configuration"; {@link AzureLogs})
+ *       D13, docs/AZURE_LOG.md "Configuration"; {@link AzureLogs}); or {@code kafka}, a stream
+ *       log: the catalog object at {@code <warehouse>/catalog}, its records in the Kafka topic the
+ *       catalog object names, on the cluster {@code fileio.catalog.log.kafka.bootstrap.servers}
+ *       (docs/KAFKA_LOG.md "Configuration"; {@link KafkaLogs})
  * </ul>
  */
 public class FileIOCatalog extends LogCatalog {
@@ -119,6 +122,14 @@ public class FileIOCatalog extends LogCatalog {
       // a segmented log (docs/LOG_SEGMENTS.md): the catalog object here, its segments on Append
       // Blobs; the tables' files stay in the FileIO
       open(AzureLogs.open(fileIO, catalogLocation, properties), fileIO);
+      return;
+    }
+    if (LogCatalogProperties.log(properties).equals(LogCatalogProperties.LOG_KAFKA)) {
+      // a stream log (docs/KAFKA_LOG.md): the catalog object here, its records in a Kafka topic;
+      // the tables' files stay in the FileIO
+      KafkaLogs.Opened kafka = KafkaLogs.open(fileIO, catalogLocation, properties);
+      closeWithCatalog(kafka.store()::close);
+      open(kafka.log(), fileIO);
       return;
     }
     open(new AtomicFileLog(fileIO, catalogLocation, LogCatalogProperties.readLookup(properties)),

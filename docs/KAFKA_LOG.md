@@ -4,7 +4,9 @@
 log in memory, with its contract, its own tests and the commit-protocol fuzzer, calibrated
 (`fuzz/mutants/stream.sh`); and the stream store on Kafka (intentlog-kafka), with the stream
 contract and the log contract green on a real broker (`KafkaRecordStreamsIT`,
-`StreamLogOnKafkaIT`). The opener and the catalog suites (stage 4) are next. Plan v3 of the evaluation needs
+`StreamLogOnKafkaIT`). Stage 4's opener is built: `FileIOCatalog` opens the log from its
+properties (`KafkaLogs`), end to end on a broker (`KafkaLogCatalogIT`); the catalog suites' modes
+and the fuzzers' draw are next. Plan v3 of the evaluation needs
 it for its AWS arms: u2's Kafka line, w2 and w3 with Batavia's records in Kafka on MSK, and
 checkpoints in S3 Express or S3 Standard. catalog-bench's arms and the MSK deployment are built
 beside it (catalog-bench, `deploy/aws`).
@@ -276,6 +278,10 @@ CD: we should probably not bother to trim it unless we tune the policy.
    checkpoint past its record, if a compaction landed in between, and the commit's outcome is
    unknown. Positional reads make this rare; the fuzzer will say how rare. If it is not rare, the
    object could also keep the previous checkpoint's position and version.
+
+CD: Yes, this is the point of the decoupled log (in contrast to single object
+or segmented): checkpoints just bound the read time.
+
 3. **Durability against S3 Express.** `acks=all` replicates across MSK's zones on every commit,
    while S3 Express is one zone. The paper should say which durability each arm pays for.
 4. **Reading from a follower** in the reader's zone (`client.rack`, with the brokers'

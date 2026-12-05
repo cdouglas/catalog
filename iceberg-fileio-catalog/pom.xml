@@ -54,6 +54,12 @@
       <optional>true</optional>
     </dependency>
     <dependency>
+      <groupId>org.intentlog</groupId>
+      <artifactId>intentlog-kafka</artifactId>
+      <version>${project.version}</version>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
       <!-- The contention driver's shared parts (StoreProfile, Requests, BenchConfig, Operations,
            Draws, TxnSupport), from catalog-bench (../../catalog-bench: mvn -pl bench-core
            install) -->
@@ -230,6 +236,12 @@
       <version>${testcontainers.version}</version>
       <scope>test</scope>
     </dependency>
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>kafka</artifactId>
+      <version>${testcontainers.version}</version>
+      <scope>test</scope>
+    </dependency>
 
     <!-- AWS dependencies for integration tests -->
     <dependency>
@@ -316,6 +328,7 @@
             <exclude>**/aws/**</exclude>
             <exclude>**/gcp/**</exclude>
             <exclude>**/azure/**</exclude>
+            <exclude>**/kafka/**</exclude>
           </excludes>
         </configuration>
       </plugin>
@@ -353,6 +366,7 @@
             <include>**/aws/**</include>
             <include>**/gcp/**</include>
             <include>**/azure/**</include>
+            <include>**/kafka/**</include>
           </includes>
         </configuration>
         <executions>

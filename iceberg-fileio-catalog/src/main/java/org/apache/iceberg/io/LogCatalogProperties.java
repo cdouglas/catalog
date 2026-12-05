@@ -491,14 +491,47 @@ public final class LogCatalogProperties {
 
   /**
    * Which log the catalog keeps: {@link #LOG_ATOMIC_FILE}, one object of its FileIO's store (the
-   * default, {@code FileIOCatalog}'s), or {@link #LOG_AZURE_APPEND}, a segmented log: the catalog
+   * default, {@code FileIOCatalog}'s); {@link #LOG_AZURE_APPEND}, a segmented log: the catalog
    * object, which holds the checkpoint and installs segments, and segments on Azure Append Blobs
-   * that writers append to blind (docs/LOG_SEGMENTS.md, docs/AZURE_LOG.md).
+   * that writers append to blind (docs/LOG_SEGMENTS.md, docs/AZURE_LOG.md); or {@link #LOG_KAFKA},
+   * a stream log: the catalog object, which holds the checkpoint, and the records in a Kafka topic
+   * that writers produce to blind (docs/KAFKA_LOG.md).
    */
   public static final String LOG = "fileio.catalog.log";
 
   public static final String LOG_ATOMIC_FILE = "atomic-file";
   public static final String LOG_AZURE_APPEND = "azure-append";
+  public static final String LOG_KAFKA = "kafka";
+
+  /**
+   * The Kafka log's settings' prefix (docs/KAFKA_LOG.md "Configuration"). Every property under it
+   * but the log's own ({@code topic.*}, {@code trim.lag.ms}) is a Kafka client setting, passed to
+   * its producer, consumers and admin client over the log's defaults: {@code bootstrap.servers},
+   * authentication, {@code client.rack} (the creator's zone, K12).
+   */
+  public static final String LOG_KAFKA_PREFIX = "fileio.catalog.log.kafka.";
+
+  /** The prefix of the topic a Kafka log this catalog creates is named under (default batavia-). */
+  public static final String LOG_KAFKA_TOPIC_PREFIX = LOG_KAFKA_PREFIX + "topic.prefix";
+
+  /** A topic, never written to, to create a Kafka log in instead of one named after it. */
+  public static final String LOG_KAFKA_TOPIC = LOG_KAFKA_PREFIX + "topic";
+
+  /** The replication factor of the topic a Kafka log this catalog creates (default 3). */
+  public static final String LOG_KAFKA_TOPIC_REPLICATION = LOG_KAFKA_PREFIX + "topic.replication.factor";
+
+  /** {@code min.insync.replicas} of the topic a Kafka log this catalog creates (default 2). */
+  public static final String LOG_KAFKA_TOPIC_MIN_INSYNC = LOG_KAFKA_PREFIX + "topic.min.insync.replicas";
+
+  /** {@code max.message.bytes} of the topic a Kafka log this catalog creates (default 4 MiB). */
+  public static final String LOG_KAFKA_TOPIC_MAX_MESSAGE_BYTES =
+      LOG_KAFKA_PREFIX + "topic.max.message.bytes";
+
+  /**
+   * T, how far a Kafka log's trim lags behind its newest checkpoint, in ms (K7; default 5 minutes,
+   * provisional).
+   */
+  public static final String LOG_KAFKA_TRIM_LAG_MS = LOG_KAFKA_PREFIX + "trim.lag.ms";
 
   /**
    * Where an Azure log this catalog creates keeps its segments: {@code
@@ -560,8 +593,9 @@ public final class LogCatalogProperties {
     if (log == null) {
       return LOG_ATOMIC_FILE;
     }
-    Preconditions.checkArgument(log.equals(LOG_ATOMIC_FILE) || log.equals(LOG_AZURE_APPEND),
-        "%s must be %s or %s, got %s", LOG, LOG_ATOMIC_FILE, LOG_AZURE_APPEND, log);
+    Preconditions.checkArgument(log.equals(LOG_ATOMIC_FILE) || log.equals(LOG_AZURE_APPEND)
+            || log.equals(LOG_KAFKA),
+        "%s must be %s, %s or %s, got %s", LOG, LOG_ATOMIC_FILE, LOG_AZURE_APPEND, LOG_KAFKA, log);
     return log;
   }
 
