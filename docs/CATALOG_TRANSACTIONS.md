@@ -143,6 +143,25 @@ name of a free name would hold. (A table's create of a name its transaction drop
 stages, for every catalog: `BaseCatalogTransaction` creates through the origin's table builder,
 which still finds the table.)
 
+**Staging checks.** `BaseCatalogTransaction` checks what it stages as it stages it, as early
+failures: a create's name free and its namespace present, a rename's target free, a namespace
+absent before its create and empty before its drop. It checks them against the catalog's names as
+of one read (the fork's `CatalogNames`, core-perf a0fc958364), taken the first time it checks a
+name and kept until it ends, with its own staged changes applied; `namespaceExists` and the
+listings of `asCatalog()` and `asViewCatalog()` answer from them too, the same each time. Where
+those names would refuse an operation, the transaction asks the catalog again first, so it refuses
+only what the catalog would now, with the exception it threw before; an operation they let through
+that another writer has since made impossible (a name taken, a namespace dropped or filled) fails
+at the commit, by the conditions above, as it did when the race fell between the stage and the
+commit. Loads (`loadTable`, `tableExists`, `loadView`, `viewExists`, `loadNamespaceMetadata`)
+read the catalog as it is now. FileIOCatalog's names are one read of its log, `CatalogLog.read()`
+(a tail read after the newest replica the catalog holds, as its listings read), whose state
+answers every check (`CatalogStateNames`: each namespace's tables, views and children grouped once,
+in the catalog's listing order; a namespace the state lacks lists nothing). So staging any number
+of namespaces, tables and views reads the catalog once for their names. Iceberg's table builder,
+through which the transaction creates a table, still looks each table up: a read of its own. JDBC
+reads its names in two queries.
+
 The transaction sees its own changes: a dropped table no longer loads, a renamed one loads under its
 new name only, a created one loads and takes updates, listings include them. Every table it loads is
 the transaction's, its changes staged into the transaction, including one another writer creates
@@ -221,3 +240,7 @@ that does not fit with none left.
   files added alone.
 - The race fuzzer's catalog transactions draw scans and catalog changes, under its serial-run oracle;
   `TableScript`'s catalog transactions likewise.
+- Reads while staging (`TestCommitReads.aTreeCopiedInOneTransactionStagesOnOneRead`): a copy of
+  Polaris' default tree (15 namespaces, 40 tables, 24 views: catalog-bench's `create_tree`) in one
+  transaction, counting the requests that reach the catalog's log; `TestCatalogStateNames`: the
+  names answer as the catalog's own calls do on their read.

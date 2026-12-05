@@ -20,7 +20,9 @@ package org.apache.iceberg.io;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.iceberg.DataFile;
@@ -32,7 +34,9 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.catalog.CatalogTransaction;
 import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
 import org.intentlog.fileio.AtomicFileLog;
@@ -156,6 +160,121 @@ class TestCommitReads {
     reads.forEach((name, read) ->
         assertThat(catalogRequests(io, object, read)).as("%s reads the catalog once", name)
             .isEqualTo(1));
+  }
+
+  /**
+   * Reads of {@code mode}'s catalog log while {@code action} runs: on one object, the requests that
+   * reach it ({@link #catalogRequests}); on a shared log, its reads (of the log, through a write,
+   * after a tail, and probes).
+   */
+  private static int logReads(
+      LocalCatalogMode mode, InMemoryAtomicFileIO io, String object, Runnable action) {
+    if (!mode.sharedLog) {
+      return catalogRequests(io, object, action);
+    }
+    AtomicInteger reads = new AtomicInteger();
+    InMemorySharedLog log = LocalCatalogMode.sharedLog(io, object);
+    log.intercept(new InMemorySharedLog.Interceptor() {
+      @Override
+      public InMemorySharedLog.ReadShape beforeRead(InMemorySharedLog.Request request) {
+        reads.incrementAndGet();
+        return InMemorySharedLog.ReadShape.NORMAL;
+      }
+    });
+    try {
+      action.run();
+    } finally {
+      log.intercept(null);
+    }
+    return reads.get();
+  }
+
+  /**
+   * A catalog transaction checks the names it stages against one read of the catalog's names
+   * (the fork's {@code CatalogNames}), which the catalog takes from one read of its log
+   * ({@link CatalogStateNames}): a copy of Polaris' default tree (width 2 and depth 4: 15
+   * namespaces, five tables and three views in each of its 8 leaves), catalog-bench's {@code
+   * create_tree}, checks every namespace, table and view name on one read, where it read the
+   * catalog for each namespace, and Iceberg's table builder looks each table up (a refresh of its
+   * operations: a read). Its commit reads the catalog once more, to stage its record on, and on a
+   * shared log reads through its append. The setup reads the catalog after its commits, so the
+   * transaction's read follows on from it (on a shared log, a read after a compaction's checkpoint
+   * reads the log whole: a second request).
+   */
+  @ParameterizedTest
+  @EnumSource(value = LocalCatalogMode.class, names = {"APPEND", "APPEND_TM", "APPEND_ML", "CAS",
+      "CAS_TM", "CAS_ML", "MEMLOG", "MEMLOG_TM", "MEMLOG_ML"})
+  void aTreeCopiedInOneTransactionStagesOnOneRead(LocalCatalogMode mode) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", Map.of());
+    String object = WAREHOUSE + "/catalog-c";
+    catalog.createNamespace(Namespace.of("db"));
+    catalog.createTable(TABLE, SCHEMA);
+    catalog.listTables(Namespace.of("db"));
+
+    // the tree's namespaces, each after its parent: node n's children are 2n + 1 and 2n + 2
+    int width = 2;
+    int depth = 4;
+    List<Namespace> namespaces = new ArrayList<>();
+    for (int n = 0; n < 15; n++) {
+      List<String> levels = new ArrayList<>();
+      for (int at = n; ; at = (at - 1) / width) {
+        levels.add(0, at == 0 ? "tree" : "ns" + at);
+        if (at == 0) {
+          break;
+        }
+      }
+      namespaces.add(Namespace.of(levels.toArray(new String[0])));
+    }
+    List<Namespace> leaves = namespaces.stream()
+        .filter(namespace -> namespace.length() == depth)
+        .toList();
+    assertThat(leaves).hasSize(8);
+
+    CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+    List<TableIdentifier> tables = new ArrayList<>();
+    List<TableIdentifier> views = new ArrayList<>();
+    int staging = logReads(mode, io, object, () -> {
+      for (Namespace namespace : namespaces) {
+        ((SupportsNamespaces) txn.asCatalog()).createNamespace(namespace);
+      }
+      for (Namespace leaf : leaves) {
+        for (int t = 0; t < 5; t++) {
+          TableIdentifier table = TableIdentifier.of(leaf, "t" + t);
+          txn.asCatalog().buildTable(table, SCHEMA).withProperty("k", "v").create();
+          tables.add(table);
+        }
+      }
+      for (Namespace leaf : leaves) {
+        for (int v = 0; v < 3; v++) {
+          TableIdentifier view = TableIdentifier.of(leaf, "v" + v);
+          txn.asViewCatalog().buildView(view)
+              .withSchema(SCHEMA)
+              .withDefaultNamespace(leaf)
+              .withQuery("spark", "SELECT * FROM t" + v)
+              .create();
+          views.add(view);
+        }
+      }
+    });
+    int committing = logReads(mode, io, object, txn::commitTransaction);
+
+    assertThat(staging).as("staging the tree reads the catalog once, and once a table's lookup")
+        .isEqualTo(1 + tables.size());
+    assertThat(committing).as("the commit reads the catalog once")
+        .isEqualTo(mode.sharedLog ? 2 : 1);
+    LogCatalog reader = mode.catalog(io, WAREHOUSE, "c", Map.of());
+    for (Namespace namespace : namespaces) {
+      assertThat(reader.namespaceExists(namespace)).as("%s", namespace).isTrue();
+    }
+    for (Namespace leaf : leaves) {
+      assertThat(reader.listTables(leaf)).hasSize(5);
+      assertThat(reader.listViews(leaf)).hasSize(3);
+    }
+    tables.forEach(table ->
+        assertThat(reader.loadTable(table).properties()).containsEntry("k", "v"));
+    views.forEach(view -> assertThat(reader.loadView(view).sqlFor("spark").sql())
+        .startsWith("SELECT * FROM t"));
   }
 
   /** GETs of metadata files while {@code action} runs. */

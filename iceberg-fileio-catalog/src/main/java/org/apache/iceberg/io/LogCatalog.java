@@ -4660,8 +4660,18 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     }
   }
 
+  /**
+   * Creates a catalog transaction of either isolation level ({@link BaseCatalogTransaction}),
+   * whose checks of the names it stages (a create's name free, its namespace present, a namespace
+   * empty before its drop) and listings read the catalog's names from one read of its log ({@link
+   * CatalogStateNames}), as {@link #state()} reads it, the first time the transaction checks a
+   * name: so staging any number of creates reads the catalog once for its names. The transaction
+   * asks the catalog again before it refuses an operation on them, and the commit checks every name
+   * where it lands (docs/CATALOG_TRANSACTIONS.md).
+   */
   @Override
   public CatalogTransaction createTransaction(CatalogTransaction.IsolationLevel isolationLevel) {
-    return new BaseCatalogTransaction(this, isolationLevel);
+    return new BaseCatalogTransaction(
+        this, isolationLevel, () -> new CatalogStateNames(state()));
   }
 }
