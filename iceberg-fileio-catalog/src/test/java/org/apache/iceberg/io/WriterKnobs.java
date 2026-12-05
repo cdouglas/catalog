@@ -225,6 +225,10 @@ record WriterKnobs(
         properties.put(LogCatalogProperties.LOG_RETIRE_TTL_MS, "0");
       }
     }
+    if (retireAtOnce) {
+      // on a stream log, its trim follows its checkpoints (no lag); other logs ignore it
+      properties.put(LogCatalogProperties.LOG_KAFKA_TRIM_LAG_MS, "-1");
+    }
     if (contentBudget > 0) {
       properties.put(LogCatalog.INLINE_MANIFEST_CONTENT_TABLE_BYTES, String.valueOf(contentBudget));
     }

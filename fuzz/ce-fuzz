@@ -2,7 +2,7 @@
 # The fuzz image's driver: runs fileio-catalog's fuzz rounds and calibrations on commits of a git
 # bundle, against a chosen build of the Iceberg fork, offline.
 #
-#   ce-fuzz round <fork> <commit> <name>        a phase-exit round: the eleven jobs below
+#   ce-fuzz round <fork> <commit> <name>        a phase-exit round: the twelve jobs below
 #   ce-fuzz calib <fork> <commit> <name> <set>  a calibration: each mutant of mutants/<set>.sh,
 #                                               put back in its own worktree, against the oracles
 #   ce-fuzz test <fork> <commit> <name> <tests> one job: mvn test -Dtest=<tests>, tries as written
@@ -25,7 +25,7 @@
 # shrink shrinks it); SHRINK_HEAP (default 16g) and SHRINK_SECONDS (default 1800), a shrink's heap
 # and how long jqwik shrinks; JOB_TIMEOUT, a limit on each job's time (as timeout(1) takes it;
 # default none, a shrink's twice SHRINK_SECONDS and an hour); SMOKE=1 sets every property's
-# tries to 3 (to check the image, not the code); ROUND_JOBS, a round's jobs (default all eleven);
+# tries to 3 (to check the image, not the code); ROUND_JOBS, a round's jobs (default all twelve);
 # SNAPSHOT_BLOCK and SNAPSHOT_WINDOW, the snapshot paging every catalog the tests make is created
 # with (docs/SNAPSHOT_PAGING.md; LocalCatalogMode; unset, the catalog's default, which seals
 # nothing in the fuzzers' short schedules, except in a round's faultA2 and faultB2, which page at
@@ -51,13 +51,16 @@
 #              aCommitRacingItsGuardsIsWhatItsRetryWouldCommit (#6) 20,000 (phase4.sh's opaqueok,
 #              1,641; phase3.sh's blindnoreset, 1,741) (REBASE_TRIES: each in turn)
 #   contract   the ConflictEncodingContract subclasses, 2,000 each
+#   stream     TestStreamCommitProtocol (the Kafka log in memory, docs/KAFKA_LOG.md) 500,000 (its
+#              calibration's slowest first failure: stream.sh's overnewer at 756; ~6 ms a try)
 #
 # A job runs as SHARDS says ("<job>=<n> ...", a bare <n> for every job it doesn't name; 1: none),
 # each shard its own worktree and JVM, with its own random seed and 1/n of each property's tries
 # (rounded up), named <job>.<k> (logs <job>.<k>.log): a round takes its longest shard's time, not
 # its longest job's (p15-r1's azure job: 13.6 h on one core). The default, from p16g-r0's times
 # (43 JVMs on a host loaded to ~100), brings each to about an hour and a quarter: azure=12 race=6
-# rebase=11 faultA2=6 mw=4 faultB2=4 diff=6 faultA1=3 faultB1=2 proto=2 contract=2, 58 JVMs (an
+# rebase=11 faultA2=6 mw=4 faultB2=4 diff=6 faultA1=3 faultB1=2 proto=2 contract=2, and stream=4
+# since the Kafka log (its tries a shard's half hour or so), 62 JVMs (an
 # unsharded job there, proto or contract, took twice its p15-r1 time). jqwik sizes generation by
 # a property's tries, so a
 # shard's (at least a calibration's, for every job) are what a shrink or a replay of its seed
@@ -70,7 +73,7 @@ SRC=/work/src
 T=iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io
 HEAP=${HEAP:-4g}
 SHRINKING=${SHRINKING:-OFF}
-SHARDS=${SHARDS:-"azure=12 race=6 rebase=11 faultA2=6 mw=4 faultB2=4 diff=6 faultA1=3 faultB1=2 proto=2 contract=2"}
+SHARDS=${SHARDS:-"azure=12 race=6 rebase=11 faultA2=6 mw=4 faultB2=4 diff=6 faultA1=3 faultB1=2 proto=2 contract=2 stream=4"}
 
 # die <message>: to stderr, and to the run's summary once it has one (a container's log is
 # gone with the container)
@@ -205,7 +208,7 @@ status() {
 }
 
 # A round's jobs (ROUND_JOBS: some of them, to rerun)
-ROUND_JOBS=${ROUND_JOBS:-"faultA1 faultB1 faultA2 faultB2 race mw proto azure rebase contract diff"}
+ROUND_JOBS=${ROUND_JOBS:-"faultA1 faultB1 faultA2 faultB2 race mw proto azure rebase contract diff stream"}
 
 # shards <job>: how many shards SHARDS gives a round's job
 shards() {
@@ -245,6 +248,7 @@ tests_of() {
     mw) echo TestMultiWriterProperties ;;
     proto) echo TestMemoryCommitProtocol,TestAtomicFileCommitProtocol ;;
     azure) echo TestSegmentedCommitProtocol ;;
+    stream) echo TestStreamCommitProtocol ;;
     rebase) echo TestRebaseProperties ;;
     contract) echo 'Test*Encoding' ;;
     diff) echo TestInlineDifferentialProperties,TestInlineDeltaProperties ;;
@@ -267,6 +271,7 @@ setup() {
       tries $2/intentlog-memory/src/test/java/org/intentlog/memory/TestMemoryCommitProtocol.java 300000
       tries $2/intentlog-fileio/src/test/java/org/intentlog/fileio/TestAtomicFileCommitProtocol.java 1000000 ;;
     azure) tries $2/intentlog-fileio/src/test/java/org/intentlog/fileio/TestSegmentedCommitProtocol.java 1000000 ;;
+    stream) tries $2/intentlog-fileio/src/test/java/org/intentlog/fileio/TestStreamCommitProtocol.java 500000 ;;
     rebase)
       # shellcheck disable=SC2206
       local r=(${REBASE_TRIES:-3000 3000 7000 3000 3000 20000 3000 3000 3000 3000 3000 3000})

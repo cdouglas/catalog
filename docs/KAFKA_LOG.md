@@ -4,9 +4,11 @@
 branch `kafka-log`: the log in memory with its contract, its own tests and the commit-protocol
 fuzzer, calibrated (`fuzz/mutants/stream.sh`) (stage 2); the stream store on Kafka
 (intentlog-kafka), the stream and log contracts green on a real broker (`KafkaRecordStreamsIT`,
-`StreamLogOnKafkaIT`) (stage 3); and the opener: `FileIOCatalog` opens the log from its
-properties (`KafkaLogs`), end to end on a broker (`KafkaLogCatalogIT`). The catalog suites' modes
-and the fuzzers' draw are next (stage 4).
+`StreamLogOnKafkaIT`) (stage 3); and stage 4: `FileIOCatalog` opens the log from its properties
+(`KafkaLogs`), end to end on a broker (`KafkaLogCatalogIT`); the catalog suites run on it in
+memory (`KAFLOG*`); the fault and race fuzzers draw it (clean locally on it alone: 1,000 tries of
+each fault property, 2,000 of each race property); rounds gain a `stream` job. A round on havoc
+is what stage 4 still lacks.
 
 Plan v3 of the evaluation needs the log for its AWS arms: u2's Kafka line, and w2 and w3 with
 Batavia's records in Kafka and its checkpoints in S3 Express or S3 Standard. The arms and Kafka's
@@ -237,8 +239,12 @@ until an engine needs the Kafka log.
    breaks the log's own rules: a trim past the newest checkpoint, a fetch that skips a trimmed
    offset, a checkpoint over a newer one, a read through a write that stops before its offset, a
    positional read of a trimmed tail that returns records.
-5. **The catalog suites** in new `LocalCatalogMode`s on the in-memory stream (`KAFLOG*`), and the
-   fault and race fuzzers draw it beside the one object, the shared log and Append Blobs.
+5. **The catalog suites** in `LocalCatalogMode`s on the in-memory stream (`KAFLOG*`; the whole log
+   checked after each test, `CheckpointRoundTrip.assertEveryStreamCheckpoint`), and the fault and
+   race fuzzers draw it a fifth of the time beside the one object, the shared log and Append
+   Blobs: its requests meet their faults (Kafka throttles none: a throttle lands as a lost reply
+   or fails before), and a writer whose knobs retire at once trims at once. A round's `stream`
+   job runs the commit-protocol fuzzer (500,000 tries, 4 shards).
 6. **On AWS**, the log contract once on the deployment's brokers, before the campaigns
    (catalog-bench arms).
 

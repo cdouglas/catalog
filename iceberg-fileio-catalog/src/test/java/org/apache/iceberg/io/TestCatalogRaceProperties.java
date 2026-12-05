@@ -366,6 +366,8 @@ class TestCatalogRaceProperties {
         ? LocalCatalogMode.sharedLog(io, CATALOG) : null;
     InMemoryAppendBlobStore blobs = catalogLog == LocalCatalogMode.Log.AZURE
         ? LocalCatalogMode.azureStore(io, CATALOG) : null;
+    org.intentlog.memory.InMemoryRecordStreams streams = catalogLog == LocalCatalogMode.Log.STREAM
+        ? LocalCatalogMode.streamStore(io, CATALOG) : null;
     if (blobs != null) {
       // A's writes are its commits' sends (the trace's SEND), each just before its first append,
       // which may find its segment ended and install the next before it lands. A compaction's
@@ -380,6 +382,20 @@ class TestCatalogRaceProperties {
           }
         }
         return InMemoryAppendBlobStore.Fault.NONE;
+      });
+    } else if (streams != null) {
+      // As on Append Blobs: A's writes are its commits' sends, each just before its append; a
+      // compaction's appends (its GC record, PageOuts) are no commit's sends
+      streams.intercept((op, name) -> {
+        if (!nested[0]) {
+          observe.accept(CommitTrace.drain());
+          afterALanded.run();
+          if (sending[0] && op == org.intentlog.memory.InMemoryRecordStreams.Op.APPEND) {
+            sending[0] = false;
+            beforeAWrite.run();
+          }
+        }
+        return org.intentlog.memory.InMemoryRecordStreams.Fault.NONE;
       });
     } else if (log != null) {
       // A's writes are its intention records: the GC record of a compaction after its commit
@@ -445,6 +461,9 @@ class TestCatalogRaceProperties {
     }
     if (blobs != null) {
       blobs.intercept(null);
+    }
+    if (streams != null) {
+      streams.intercept(null);
     }
     if (d.kind != null && resultD[0] == null) {
       resultD[0] = d.run(writerD, "D"); // no send of A's landed, or no request followed it
@@ -609,7 +628,10 @@ class TestCatalogRaceProperties {
       CheckpointRoundTrip.assertEveryCheckpoint(LocalCatalogMode.azureHistory(
           io, new LocalCatalogMode.AzureStore(CATALOG, blobs)), "the segmented log" + context);
     }
-    Statistics.label("PageOut records").collect(pageOuts(io, log, blobs) > 0);
+    if (streams != null) {
+      CheckpointRoundTrip.assertEveryStreamCheckpoint(io, CATALOG, streams);
+    }
+    Statistics.label("PageOut records").collect(pageOuts(io, log, blobs, streams) > 0);
   }
 
   /** A clock off the system's by {@code offsetMs}; null (the system's) if it is not off. */
@@ -629,10 +651,12 @@ class TestCatalogRaceProperties {
 
   /** The PageOut records the catalog's log ever held. */
   private static long pageOuts(InMemoryAtomicFileIO io, InMemorySharedLog log,
-      InMemoryAppendBlobStore blobs) {
+      InMemoryAppendBlobStore blobs, org.intentlog.memory.InMemoryRecordStreams streams) {
     List<byte[]> records = new java.util.ArrayList<>();
     if (log != null) {
       records.addAll(log.records());
+    } else if (streams != null) {
+      streams.landed().forEach(landed -> records.add(landed.value()));
     } else if (blobs != null) {
       LocalCatalogMode.azureHistory(io, new LocalCatalogMode.AzureStore(CATALOG, blobs)).records()
           .forEach(landed -> records.add(landed.record()));
@@ -862,13 +886,17 @@ class TestCatalogRaceProperties {
     return Arbitraries.of(LocalCatalogMode.fileModes());
   }
 
-  /** The catalog's log: one object half the time, a shared log or Append Blobs a quarter each. */
+  /**
+   * The catalog's log: one object two times in five; a shared log, Append Blobs or a stream a
+   * fifth each.
+   */
   @Provide
   Arbitrary<LocalCatalogMode.Log> logs() {
     return Arbitraries.frequency(
         net.jqwik.api.Tuple.of(2, LocalCatalogMode.Log.OBJECT),
         net.jqwik.api.Tuple.of(1, LocalCatalogMode.Log.SHARED),
-        net.jqwik.api.Tuple.of(1, LocalCatalogMode.Log.AZURE));
+        net.jqwik.api.Tuple.of(1, LocalCatalogMode.Log.AZURE),
+        net.jqwik.api.Tuple.of(1, LocalCatalogMode.Log.STREAM));
   }
 
   /**

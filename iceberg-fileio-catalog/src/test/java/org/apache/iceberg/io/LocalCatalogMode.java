@@ -257,7 +257,7 @@ enum LocalCatalogMode {
     return new StreamLog(
         AtomicFileLog.streamed(io, location, () -> java.util.concurrent.ThreadLocalRandom.current()
             .nextLong(), LogCatalogProperties.readLookup(properties)),
-        streamStore(io, location), StreamLog.Options.defaults());
+        streamStore(io, location), KafkaLogs.options(properties));
   }
 
   /**

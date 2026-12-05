@@ -80,6 +80,7 @@ import org.apache.iceberg.types.Types;
 import org.intentlog.Replica;
 import org.intentlog.fileio.SegmentedLogHistory;
 import org.intentlog.azure.InMemoryAppendBlobStore;
+import org.intentlog.memory.InMemoryRecordStreams;
 import org.intentlog.fileio.AtomicFileLog;
 import org.intentlog.memory.InMemorySharedLog;
 import org.intentlog.wire.LogEnvelope;
@@ -356,16 +357,17 @@ class TestCatalogFaultProperties {
   }
 
   /**
-   * The catalog's log: one object half the time, which most of the other draws are about (read
-   * modes, segment limits, fused writers); a shared log in memory or Append Blobs in memory
-   * (docs/AZURE_LOG.md) a quarter each.
+   * The catalog's log: one object two times in five, which most of the other draws are about
+   * (read modes, segment limits, fused writers); a shared log in memory, Append Blobs in memory
+   * (docs/AZURE_LOG.md) or a stream in memory (docs/KAFKA_LOG.md) a fifth each.
    */
   @Provide
   Arbitrary<LocalCatalogMode.Log> logs() {
     return Arbitraries.frequency(
         Tuple.of(2, LocalCatalogMode.Log.OBJECT),
         Tuple.of(1, LocalCatalogMode.Log.SHARED),
-        Tuple.of(1, LocalCatalogMode.Log.AZURE));
+        Tuple.of(1, LocalCatalogMode.Log.AZURE),
+        Tuple.of(1, LocalCatalogMode.Log.STREAM));
   }
 
   @Provide
@@ -1568,6 +1570,8 @@ class TestCatalogFaultProperties {
     // The Append Blobs of the catalog's log, or null if it keeps another log, and the blocks a
     // blob of it holds.
     private final InMemoryAppendBlobStore azure;
+    // The stream store of a stream log (docs/KAFKA_LOG.md); null on another log
+    private final InMemoryRecordStreams streams;
     // Whether its segments' blocks are smaller than AZURE_BLOCK_BYTES: about an append's record,
     // which a catalog transaction's record of several actions may pass however small each goes
     private final boolean smallBlocks;
@@ -1717,6 +1721,8 @@ class TestCatalogFaultProperties {
         this.azure = null;
         this.smallBlocks = false;
       }
+      this.streams = modes.get(0).streamLog
+          ? LocalCatalogMode.streamStore(io, CATALOG_LOCATION) : null;
       this.writers = new Writer[modes.size()];
       for (int i = 0; i < modes.size(); i++) {
         Map<String, String> writerProperties = new HashMap<>(properties);
@@ -1813,13 +1819,17 @@ class TestCatalogFaultProperties {
         }
       }
       Statistics.label("log").collect(
-          sharedLog != null ? "shared log" : azure != null ? "Append Blobs" : "one object");
+          sharedLog != null ? "shared log" : azure != null ? "Append Blobs"
+              : streams != null ? "a stream" : "one object");
       io.injectFaults(this::onWrite);
       io.injectReadFaults(this::onRead);
       io.injectPlainFaults((request, location) ->
           onPlain(request, location, location != null && location.contains(".committed/")));
       if (azure != null) {
         azure.intercept(this::onAzure);
+      }
+      if (streams != null) {
+        streams.intercept(this::onStream);
       }
       if (sharedLog != null) {
         // The log's requests meet the faults and preemption the catalog object's would.
@@ -2047,7 +2057,7 @@ class TestCatalogFaultProperties {
 
     /** Compacts the catalog's log through {@code catalog}, if it is not one object (which did). */
     private void compact(LogCatalog catalog) {
-      if (sharedLog != null || azure != null) {
+      if (sharedLog != null || azure != null || streams != null) {
         catalog.log().compact();
       }
     }
@@ -2070,6 +2080,8 @@ class TestCatalogFaultProperties {
         records.addAll(sharedLog.records());
       } else if (azure != null) {
         azureHistory().records().forEach(landed -> records.add(landed.record()));
+      } else if (streams != null) {
+        streams.landed().forEach(landed -> records.add(landed.value()));
       } else {
         for (InMemoryAtomicFileIO.Write write : io.history()) {
           if (write.location().equals(CATALOG_LOCATION)) {
@@ -2240,6 +2252,39 @@ class TestCatalogFaultProperties {
               return InMemoryAppendBlobStore.Fault.LANDED_THROTTLED;
             default: // LOST_REPLY, LOST_REPLY_RUNTIME, LANDED_AS_CONFLICT
               return InMemoryAppendBlobStore.Fault.LOST_REPLY;
+          }
+      }
+    }
+
+    /**
+     * What a request of the stream log's stream meets (its catalog object's requests meet the
+     * store's faults as one object's do): its fetches and offset lookups are the catalog's reads,
+     * which a preempting command may run before, as before a read of the catalog object; its
+     * appends and deletes the plan's writes. Kafka reports no throttle (it delays the reply) and a
+     * blind append no conflict, so a write the plan has land throttled, or as a conflict, lands
+     * with its reply lost, and one it has throttled before landing fails before it.
+     */
+    private InMemoryRecordStreams.Fault onStream(InMemoryRecordStreams.Op op, String name) {
+      switch (op) {
+        case CREATE:
+        case DELETE:
+        case DESCRIBE:
+          return InMemoryRecordStreams.Fault.NONE;
+        case FETCH:
+        case START:
+        case END:
+        case OFFSET_AT:
+          return onRead(CATALOG_LOCATION) == ReadFault.NONE
+              ? InMemoryRecordStreams.Fault.NONE : InMemoryRecordStreams.Fault.FAIL_BEFORE;
+        default: // APPEND, DELETE_BEFORE
+          switch (onWrite(CATALOG_LOCATION, AtomicOutputFile.Strategy.APPEND)) {
+            case NONE:
+              return InMemoryRecordStreams.Fault.NONE;
+            case FAIL_BEFORE:
+            case THROTTLED:
+              return InMemoryRecordStreams.Fault.FAIL_BEFORE;
+            default: // LANDED_THROTTLED, LOST_REPLY, LOST_REPLY_RUNTIME, LANDED_AS_CONFLICT
+              return InMemoryRecordStreams.Fault.LOST_REPLY;
           }
       }
     }
@@ -4754,10 +4799,12 @@ class TestCatalogFaultProperties {
      * shared log, every checkpoint stored against a replay of the log through it.
      */
     private void checkCheckpoints() {
-      if (sharedLog != null || azure != null) {
+      if (sharedLog != null || azure != null || streams != null) {
         try {
           if (sharedLog != null) {
             CheckpointRoundTrip.assertEveryCheckpoint(sharedLog);
+          } else if (streams != null) {
+            CheckpointRoundTrip.assertEveryStreamCheckpoint(io, CATALOG_LOCATION, streams);
           } else {
             CheckpointRoundTrip.assertEveryCheckpoint(azureHistory(), "the Azure log");
           }
@@ -4844,6 +4891,10 @@ class TestCatalogFaultProperties {
           : azure != null
               ? new CatalogLog(
                   AzureLogs.open(io, CATALOG_LOCATION, azure, CATALOG_LOCATION, readerProperties),
+                  LogCatalogProperties.runtimeConfig(PROPERTIES))
+          : streams != null
+              ? new CatalogLog(
+                  LocalCatalogMode.streamLog(io, CATALOG_LOCATION, readerProperties),
                   LogCatalogProperties.runtimeConfig(PROPERTIES))
               : CatalogTestSupport.log(io, CATALOG_LOCATION, PROPERTIES)).read().state();
       for (TableIdentifier id : file.tables()) {
