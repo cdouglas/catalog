@@ -419,6 +419,30 @@ compaction's encode and decode as the catalog grows.
 **Trigger to revisit:** a deployment on a store other than S3 Express, or
 the contention benchmark's Azure and GCS profiles.
 
+### D43. A segment's record limit and its install-ahead margin are not derived from the store
+
+The segmented log's K defaults to 5,000 records on Append Blobs (`AppendBlobSegments.defaultLimit`,
+provisional): Azure's reads of an Append Blob slow as it gains blocks while appends land on it,
+and with segments of the blob's 50,000 blocks catalog-bench's w1 on Azure Standard (campaign
+`w1segk`, AZURE_LOG.md "Measurements") had each commit's three reads grow from ~100 ms to ~480 ms
+through a run; at 5,000 they stayed flat. One point was measured: a sweep of K (1,000 to 50,000,
+at w1's rates) should derive it, from the read cost per block under appends against an Install's
+cost a rotation.
+
+A writer installs the next segment ahead when its copy's index is within a margin of K (the last
+1%, LOG_SEGMENTS.md "Installs"), and installs need not be scarce (D11: several segments may be
+open). At w1's rates every writer near the end does: in `w1segk` each rotation created 40 segment
+blobs at 300 commits a second and 97 at 1,000, all but one losing the Install and deleting its
+blob, about three requests each. Throughput did not dip at 300 (303 commits a second in the 3 s
+after a rotation, 301 elsewhere) and dipped ~6% at 1,000, where the driver was the limit; the
+requests are the cost. A rule: one writer installs ahead (the one whose copy lands at K minus the
+margin, or the margin drawn per writer so that installs spread), or a writer that sees an Install
+ahead of its own sends none; the TLA+ model's `Ahead` and Install race cover the protocol, not
+how many writers race.
+
+**Trigger to revisit:** the next Azure campaigns (w1-w4 on the segmented log), before the paper's
+runs.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention
