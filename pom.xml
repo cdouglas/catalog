@@ -36,6 +36,7 @@
     <module>intentlog-memory</module>
     <module>intentlog-fileio</module>
     <module>intentlog-azure</module>
+    <module>intentlog-kafka</module>
     <module>iceberg-fileio-catalog</module>
     <module>iceberg-fileio-catalog-runtime</module>
   </modules>

@@ -170,13 +170,19 @@ public abstract class RecordStreamsContract {
     assertThat(f.highWatermark()).isLessThan(2L);
   }
 
+  /**
+   * The record limit a stream describes is safe, the largest record the runtime sends (it rejects
+   * a larger one before sending it): a record of the limit lands, and one far past it (twice) is
+   * refused, landing nothing. Kafka's own limit is a batch's, a little more than its record's.
+   */
   @Test
-  void aRecordLargerThanTheStreamTakesIsRefused() {
+  void aRecordOfTheLimitLandsAndOneFarPastItIsRefused() {
     store.create(name);
     long limit = store.describe(name).maxRecordBytes();
-    assertThatThrownBy(() -> store.append(name, new byte[(int) Math.min(limit + 1, 64L << 20)]))
+    assertThat(store.append(name, new byte[(int) limit])).isZero();
+    assertThatThrownBy(() -> store.append(name, new byte[(int) Math.min(2 * limit, 64L << 20)]))
         .isInstanceOf(RecordStreams.Refused.class);
-    assertThat(store.endOffset(name)).isZero();
+    assertThat(store.endOffset(name)).isEqualTo(1L);
   }
 
   @Test

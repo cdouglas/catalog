@@ -1,8 +1,10 @@
 # The Kafka log (design)
 
-**Status:** design, for review (2026-12-04). Stage 2 is built on branch `kafka-log`: the log in
-memory, with its contract, its own tests and the commit-protocol fuzzer, calibrated
-(`fuzz/mutants/stream.sh`); the Kafka client (stage 3) is next. Plan v3 of the evaluation needs
+**Status:** design, for review (2026-12-04). Stages 2 and 3 are built on branch `kafka-log`: the
+log in memory, with its contract, its own tests and the commit-protocol fuzzer, calibrated
+(`fuzz/mutants/stream.sh`); and the stream store on Kafka (intentlog-kafka), with the stream
+contract and the log contract green on a real broker (`KafkaRecordStreamsIT`,
+`StreamLogOnKafkaIT`). The opener and the catalog suites (stage 4) are next. Plan v3 of the evaluation needs
 it for its AWS arms: u2's Kafka line, w2 and w3 with Batavia's records in Kafka on MSK, and
 checkpoints in S3 Express or S3 Standard. catalog-bench's arms and the MSK deployment are built
 beside it (catalog-bench, `deploy/aws`).
@@ -166,6 +168,11 @@ shared by its commits.
 Every client setting may be overridden by a property, so that MSK's authentication (IAM, TLS)
 passes through.
 
+**Brokers** must not create topics on their own (`auto.create.topics.enable` false, MSK's
+default). The 3.9 producer cannot refuse it, so an append to a topic deleted under a log would
+land at offset 0 of a new one; the log's next read refuses that, as a stream that went back (K10).
+The consumers refuse auto-creation themselves (`allow.auto.create.topics` false).
+
 **MSK:** provisioned brokers, not MSK Serverless, which reportedly refuses `DeleteRecords` (the
 trim) and allows two topic-admin requests a second. The brokers' `message.max.bytes`,
 `replica.fetch.max.bytes` and `socket.request.max.bytes` must be at least the topic's
@@ -259,6 +266,12 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 
 1. **T.** 5 minutes is a placeholder. It should come from how long readers hold a replica between
    reads and how long a commit takes, both observed (errata D14).
+
+CD: 5 minutes seems tight? I'm ambivalent: it's similar to what we support in other experiments, but it's
+CD: not a realistic bound on execution latency. Actually, other experiments assume a time bound or number
+CD: of snapshots per table, right? Unless we know that Kafka performance is sensitive to this parameter,
+CD: we should probably not bother to trim it unless we tune the policy.
+
 2. **One checkpoint.** A read through a write that cannot read by position finds the object's
    checkpoint past its record, if a compaction landed in between, and the commit's outcome is
    unknown. Positional reads make this rare; the fuzzer will say how rare. If it is not rare, the
