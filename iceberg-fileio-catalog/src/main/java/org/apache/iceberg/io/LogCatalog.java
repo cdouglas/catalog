@@ -739,6 +739,22 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     return newTableOps(tableIdentifier, null);
   }
 
+  /**
+   * Whether a catalog transaction's create of a table its names found absent stages without looking
+   * the table up ({@link #createTransactionOfAbsentTable}). Here it may: the transaction stages
+   * the table's snapshots through these operations, which use nothing of a read (a refresh that
+   * finds no table leaves them as made), and its commit stages the create on its own read, through
+   * operations of its own ({@link #commitTransaction}), where the name is checked. But not where
+   * this catalog inlines manifest lists: the fork wraps the operations of such a create in its
+   * own, which do not pass on that they are a {@code ManifestListSink} (as Iceberg's transactions
+   * do), so a snapshot the transaction adds to the table would write its manifest list to a file.
+   * Such a create looks the table up, as Iceberg's builder does: a read of the catalog each.
+   */
+  @Override
+  protected boolean createsAbsentTablesUnread() {
+    return !inlineSettings().manifests;
+  }
+
   @Override
   public TableBuilder buildTable(TableIdentifier identifier, Schema schema) {
     return new LogTableBuilder(identifier, schema);

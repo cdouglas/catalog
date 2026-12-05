@@ -64,10 +64,12 @@ public class TestLocalCatalogTransaction {
       return Map.of();
     }
 
+    private String warehouse;
+
     @BeforeEach
     public void before() {
       io = new InMemoryAtomicFileIO();
-      String warehouse = "mem:///warehouse-" + UUID.randomUUID();
+      warehouse = "mem:///warehouse-" + UUID.randomUUID();
       catalog = mode().catalog(io, warehouse, "test", logProperties(warehouse, "test"));
     }
 
@@ -135,6 +137,53 @@ public class TestLocalCatalogTransaction {
             .containsExactlyInAnyOrder(FILE_A.location(), FILE_C.location());
         assertThat(files(other)).isEmpty();
       }
+    }
+
+    /**
+     * A table a transaction creates, which its names found absent, stages its snapshots as the
+     * catalog stores them, whether or not its operations read the catalog first ({@code
+     * createsAbsentTablesUnread}): in an inline-ML catalog its manifest lists go inline, through
+     * operations that are a {@code ManifestListSink}, and no list is written to a file; in any
+     * other, each list is a file. Created through {@code create()} and through {@code
+     * createTransaction()}, an append to each.
+     */
+    @ParameterizedTest
+    @EnumSource(CatalogTransaction.IsolationLevel.class)
+    public void aTableCreatedInATransactionStagesItsSnapshotsAsTheCatalogStoresThem(
+        CatalogTransaction.IsolationLevel isolation) {
+      TableIdentifier created = TableIdentifier.of("ns", "created");
+      TableIdentifier staged = TableIdentifier.of("ns", "staged");
+      catalog.createNamespace(Namespace.of("ns"));
+
+      CatalogTransaction txn = catalog.createTransaction(isolation);
+      txn.asCatalog().buildTable(created, SCHEMA).withPartitionSpec(SPEC).create()
+          .newFastAppend().appendFile(FILE_A).commit();
+      org.apache.iceberg.Transaction create =
+          txn.asCatalog().buildTable(staged, SCHEMA).withPartitionSpec(SPEC).createTransaction();
+      create.newFastAppend().appendFile(FILE_B).commit();
+      create.commitTransaction();
+      txn.commitTransaction();
+
+      assertThat(files(created)).containsExactly(FILE_A.location());
+      assertThat(files(staged)).containsExactly(FILE_B.location());
+      LogCatalog reader = mode().catalog(io, warehouse, "test", logProperties(warehouse, "test"));
+      for (TableIdentifier table : java.util.List.of(created, staged)) {
+        org.apache.iceberg.Snapshot snapshot = reader.loadTable(table).currentSnapshot();
+        if (mode().inlineML) {
+          assertThat(snapshot).as("%s's list is inline", table)
+              .isInstanceOf(org.apache.iceberg.InlineSnapshot.class);
+        } else {
+          assertThat(snapshot.manifestListLocation()).as("%s's list is a file", table)
+              .isNotNull();
+        }
+      }
+      int lists = 0;
+      for (FileInfo file : io.listPrefix(warehouse)) {
+        if (file.location().contains("/metadata/snap-")) {
+          lists += 1;
+        }
+      }
+      assertThat(lists).as("manifest list files").isEqualTo(mode().inlineML ? 0 : 2);
     }
 
     private Set<String> files(TableIdentifier table) {

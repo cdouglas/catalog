@@ -195,9 +195,10 @@ class TestCommitReads {
    * ({@link CatalogStateNames}): a copy of Polaris' default tree (width 2 and depth 4: 15
    * namespaces, five tables and three views in each of its 8 leaves), catalog-bench's {@code
    * create_tree}, checks every namespace, table and view name on one read, where it read the
-   * catalog for each namespace, and Iceberg's table builder looks each table up (a refresh of its
-   * operations: a read). Its commit reads the catalog once more, to stage its record on, and on a
-   * shared log reads through its append. The setup reads the catalog after its commits, so the
+   * catalog for each namespace, and stages each table's create without looking it up ({@code
+   * createsAbsentTablesUnread}), where Iceberg's table builder looked each up (a refresh of its
+   * operations: a read), as it still does in an inline-ML catalog. Its commit reads the catalog
+   * once more, to stage its record on, and on a shared log reads through its append. The setup reads the catalog after its commits, so the
    * transaction's read follows on from it (on a shared log, a read after a compaction's checkpoint
    * reads the log whole: a second request).
    */
@@ -259,8 +260,8 @@ class TestCommitReads {
     });
     int committing = logReads(mode, io, object, txn::commitTransaction);
 
-    assertThat(staging).as("staging the tree reads the catalog once, and once a table's lookup")
-        .isEqualTo(1 + tables.size());
+    assertThat(staging).as("staging reads the catalog once (inline-ML: and a lookup a table)")
+        .isEqualTo(mode.inlineML ? 1 + tables.size() : 1);
     assertThat(committing).as("the commit reads the catalog once")
         .isEqualTo(mode.sharedLog ? 2 : 1);
     LogCatalog reader = mode.catalog(io, WAREHOUSE, "c", Map.of());

@@ -157,10 +157,15 @@ commit. Loads (`loadTable`, `tableExists`, `loadView`, `viewExists`, `loadNamesp
 read the catalog as it is now. FileIOCatalog's names are one read of its log, `CatalogLog.read()`
 (a tail read after the newest replica the catalog holds, as its listings read), whose state
 answers every check (`CatalogStateNames`: each namespace's tables, views and children grouped once,
-in the catalog's listing order; a namespace the state lacks lists nothing). So staging any number
-of namespaces, tables and views reads the catalog once for their names. Iceberg's table builder,
-through which the transaction creates a table, still looks each table up: a read of its own. JDBC
-reads its names in two queries.
+in the catalog's listing order; a namespace the state lacks lists nothing). So checking any number
+of names reads the catalog once. A table the names found absent stages its create without
+Iceberg's table builder looking it up (`createsAbsentTablesUnread`, which JDBC sets too): the
+transaction stages the table's snapshots through operations that read nothing, and the commit
+stages the create through operations of its own, on its own read. Except in an inline-ML catalog:
+the fork's operations for such a create (`BaseMetastoreCatalog`'s `AbsentTableOperations`) do not
+pass on that the catalog's are a `ManifestListSink`, so a snapshot the transaction added to the
+table would write its manifest list to a file; there each create looks its table up, a read of the
+catalog each. JDBC reads its names in two queries.
 
 The transaction sees its own changes: a dropped table no longer loads, a renamed one loads under its
 new name only, a created one loads and takes updates, listings include them. Every table it loads is
@@ -243,4 +248,7 @@ that does not fit with none left.
 - Reads while staging (`TestCommitReads.aTreeCopiedInOneTransactionStagesOnOneRead`): a copy of
   Polaris' default tree (15 namespaces, 40 tables, 24 views: catalog-bench's `create_tree`) in one
   transaction, counting the requests that reach the catalog's log; `TestCatalogStateNames`: the
-  names answer as the catalog's own calls do on their read.
+  names answer as the catalog's own calls do on their read; `TestLocalCatalogTransaction`'s
+  `aTableCreatedInATransactionStagesItsSnapshotsAsTheCatalogStoresThem`: a table a transaction
+  creates and appends to, in every mode, has its manifest lists inline in an inline-ML catalog
+  and in files in any other.
