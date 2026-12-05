@@ -1,14 +1,13 @@
 # The Kafka log (design)
 
-**Status:** reviewed (2026-12-04): the user's answers are decisions K7, K13 and K14. Built on
-branch `kafka-log`: the log in memory with its contract, its own tests and the commit-protocol
-fuzzer, calibrated (`fuzz/mutants/stream.sh`) (stage 2); the stream store on Kafka
-(intentlog-kafka), the stream and log contracts green on a real broker (`KafkaRecordStreamsIT`,
-`StreamLogOnKafkaIT`) (stage 3); and stage 4: `FileIOCatalog` opens the log from its properties
-(`KafkaLogs`), end to end on a broker (`KafkaLogCatalogIT`); the catalog suites run on it in
-memory (`KAFLOG*`); the fault and race fuzzers draw it (clean locally on it alone: 1,000 tries of
-each fault property, 2,000 of each race property); rounds gain a `stream` job. A round on havoc
-is what stage 4 still lacks.
+**Status:** reviewed (2026-12-04): the user's answers are decisions K7, K13 and K14. On main
+(2026-12-05): the log in memory, with its contract, its own tests and the commit-protocol fuzzer,
+calibrated (`fuzz/mutants/stream.sh`) (stage 2); the stream store on Kafka (intentlog-kafka), the
+stream and log contracts green on a real broker (`KafkaRecordStreamsIT`, `StreamLogOnKafkaIT`)
+(stage 3); `FileIOCatalog` opening it from its properties (`KafkaLogs`), end to end on a broker
+(`KafkaLogCatalogIT`), the catalog suites on it in memory (`KAFLOG*`), the fault and race fuzzers
+drawing it, and a round's `stream` job (stage 4): round p51k-r0 clean, 62 of 62 jobs. Stage 5,
+the deployment in S3 Express's zone and catalog-bench's arms, is catalog-bench's.
 
 Plan v3 of the evaluation needs the log for its AWS arms: u2's Kafka line, and w2 and w3 with
 Batavia's records in Kafka and its checkpoints in S3 Express or S3 Standard. The arms and Kafka's
