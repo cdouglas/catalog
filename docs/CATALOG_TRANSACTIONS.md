@@ -160,12 +160,10 @@ answers every check (`CatalogStateNames`: each namespace's tables, views and chi
 in the catalog's listing order; a namespace the state lacks lists nothing). So checking any number
 of names reads the catalog once. A table the names found absent stages its create without
 Iceberg's table builder looking it up (`createsAbsentTablesUnread`, which JDBC sets too): the
-transaction stages the table's snapshots through operations that read nothing, and the commit
-stages the create through operations of its own, on its own read. Except in an inline-ML catalog:
-the fork's operations for such a create (`BaseMetastoreCatalog`'s `AbsentTableOperations`) do not
-pass on that the catalog's are a `ManifestListSink`, so a snapshot the transaction added to the
-table would write its manifest list to a file; there each create looks its table up, a read of the
-catalog each. JDBC reads its names in two queries.
+transaction stages the table's snapshots through operations that read nothing (and, in an
+inline-ML catalog, pass on that the catalog's are a `ManifestListSink`, so the snapshots' lists stay
+inline: the fork's `BaseMetastoreCatalog.AbsentTableOperations`), and the commit stages the create
+through operations of its own, on its own read. JDBC reads its names in two queries.
 
 The transaction sees its own changes: a dropped table no longer loads, a renamed one loads under its
 new name only, a created one loads and takes updates, listings include them. Every table it loads is
