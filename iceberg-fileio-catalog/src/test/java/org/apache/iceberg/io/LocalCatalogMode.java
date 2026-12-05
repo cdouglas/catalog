@@ -29,6 +29,9 @@ import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.io.AtomicOutputFile.Strategy;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.intentlog.azure.InMemoryAppendBlobStore;
+import org.intentlog.fileio.AtomicFileLog;
+import org.intentlog.fileio.StreamLog;
+import org.intentlog.memory.InMemoryRecordStreams;
 import org.intentlog.fileio.SegmentedLogHistory;
 import org.intentlog.memory.InMemorySharedLog;
 
@@ -56,6 +59,11 @@ import org.intentlog.memory.InMemorySharedLog;
  *       fileio.catalog.log.location} and an account key, the catalog is instead a {@link
  *       FileIOCatalog} that opens its log on that account from its properties, as a deployment's
  *       does ({@link AzureLogCatalogIT}).
+ *   <li>{@code KAFLOG*}: a {@link LogCatalog} whose log is a stream log (docs/KAFKA_LOG.md): its
+ *       catalog object at the catalog's location in the store, in format 5, its records in an
+ *       {@link InMemoryRecordStreams} (the data stays in the store), each catalog an instance of
+ *       its own: every commit appends blind, and the writer whose commit takes the log to 3
+ *       records past its checkpoint compacts it; the trim deletes nothing, as by default.
  * </ul>
  *
  * <p>The suffix selects table metadata storage: none for metadata.json pointers, {@code _TM} for
@@ -76,7 +84,10 @@ enum LocalCatalogMode {
   MEMLOG_ML(3, true, true, true),
   AZLOG(3, false, false, false, true),
   AZLOG_TM(3, true, false, false, true),
-  AZLOG_ML(3, true, true, false, true);
+  AZLOG_ML(3, true, true, false, true),
+  KAFLOG(3, false, false, false, false, true),
+  KAFLOG_TM(3, true, false, false, false, true),
+  KAFLOG_ML(3, true, true, false, false, true);
 
   final int maxAppendCount;
   final boolean inlineTM;
@@ -85,6 +96,8 @@ enum LocalCatalogMode {
   final boolean sharedLog;
   /** The catalog's log is a segmented log, its segments on Append Blobs in memory. */
   final boolean azureLog;
+  /** The catalog's log is a stream log, its records in a stream in memory. */
+  final boolean streamLog;
 
   LocalCatalogMode(int maxAppendCount, boolean inlineTM, boolean inlineML, boolean sharedLog) {
     this(maxAppendCount, inlineTM, inlineML, sharedLog, false);
@@ -92,11 +105,17 @@ enum LocalCatalogMode {
 
   LocalCatalogMode(int maxAppendCount, boolean inlineTM, boolean inlineML, boolean sharedLog,
       boolean azureLog) {
+    this(maxAppendCount, inlineTM, inlineML, sharedLog, azureLog, false);
+  }
+
+  LocalCatalogMode(int maxAppendCount, boolean inlineTM, boolean inlineML, boolean sharedLog,
+      boolean azureLog, boolean streamLog) {
     this.maxAppendCount = maxAppendCount;
     this.inlineTM = inlineTM;
     this.inlineML = inlineML;
     this.sharedLog = sharedLog;
     this.azureLog = azureLog;
+    this.streamLog = streamLog;
   }
 
   /** The blocks a segment of the {@code AZLOG*} modes' store holds. */
@@ -104,17 +123,18 @@ enum LocalCatalogMode {
 
   /**
    * The log a catalog keeps, which the fuzzers draw: one object of the store ({@code
-   * AtomicFileLog}), a shared log in memory, or Append Blobs in memory.
+   * AtomicFileLog}), a shared log in memory, Append Blobs in memory, or a stream in memory.
    */
   enum Log {
     OBJECT,
     SHARED,
-    AZURE
+    AZURE,
+    STREAM
   }
 
   /** The log this mode's catalog keeps. */
   Log log() {
-    return sharedLog ? Log.SHARED : azureLog ? Log.AZURE : Log.OBJECT;
+    return sharedLog ? Log.SHARED : azureLog ? Log.AZURE : streamLog ? Log.STREAM : Log.OBJECT;
   }
 
   /** The mode a fuzzer's setup creates a catalog on {@code log} with: appends, pointer tables. */
@@ -124,6 +144,8 @@ enum LocalCatalogMode {
         return MEMLOG;
       case AZURE:
         return AZLOG;
+      case STREAM:
+        return KAFLOG;
       default:
         return APPEND;
     }
@@ -136,6 +158,8 @@ enum LocalCatalogMode {
         return onSharedLog();
       case AZURE:
         return inlineML ? AZLOG_ML : inlineTM ? AZLOG_TM : AZLOG;
+      case STREAM:
+        return inlineML ? KAFLOG_ML : inlineTM ? KAFLOG_TM : KAFLOG;
       default:
         return this;
     }
@@ -149,12 +173,18 @@ enum LocalCatalogMode {
 
   /** The modes whose catalog is one object of the store. */
   static List<LocalCatalogMode> fileModes() {
-    return Arrays.stream(values()).filter(m -> !m.sharedLog && !m.azureLog).toList();
+    return Arrays.stream(values()).filter(m -> !m.sharedLog && !m.azureLog && !m.streamLog)
+        .toList();
   }
 
   /** The modes whose catalog is a log on Append Blobs. */
   static List<LocalCatalogMode> azureLogModes() {
     return Arrays.stream(values()).filter(m -> m.azureLog).toList();
+  }
+
+  /** The modes whose catalog is a stream log. */
+  static List<LocalCatalogMode> streamLogModes() {
+    return Arrays.stream(values()).filter(m -> m.streamLog).toList();
   }
 
   /** The modes whose catalog is a shared log. */
@@ -201,6 +231,33 @@ enum LocalCatalogMode {
   /** The Append Blob stores of catalogs over {@code io}. */
   static List<AzureStore> azureStores(InMemoryAtomicFileIO io) {
     return io.attachments(AZURE_STORE, AzureStore.class);
+  }
+
+  /** The key of the stream store of the catalog at a location over a store, as above. */
+  private static final String STREAM_STORE = "stream store ";
+
+  /** A catalog's stream store, with the location of its catalog object. */
+  record StreamStore(String location, InMemoryRecordStreams store) {}
+
+  /** The stream store of the catalog at {@code location} over {@code io}. */
+  static InMemoryRecordStreams streamStore(InMemoryAtomicFileIO io, String location) {
+    return io.<StreamStore>attachment(STREAM_STORE + location,
+        key -> new StreamStore(location, new InMemoryRecordStreams(4L << 20, location.hashCode())))
+        .store();
+  }
+
+  /** The stream stores of catalogs over {@code io}. */
+  static List<StreamStore> streamStores(InMemoryAtomicFileIO io) {
+    return io.attachments(STREAM_STORE, StreamStore.class);
+  }
+
+  /** The stream log of the catalog at {@code location} over {@code io}, a new instance. */
+  static StreamLog streamLog(InMemoryAtomicFileIO io, String location,
+      Map<String, String> properties) {
+    return new StreamLog(
+        AtomicFileLog.streamed(io, location, () -> java.util.concurrent.ThreadLocalRandom.current()
+            .nextLong(), LogCatalogProperties.readLookup(properties)),
+        streamStore(io, location), StreamLog.Options.defaults());
   }
 
   /**
@@ -278,7 +335,8 @@ enum LocalCatalogMode {
   /** A mode to read the catalog at {@code location} over {@code io} with, whichever log it has. */
   static LocalCatalogMode readerFor(InMemoryAtomicFileIO io, String location) {
     return io.hasAttachment(SHARED_LOG + location) ? MEMLOG
-        : io.hasAttachment(AZURE_STORE + location) ? AZLOG : APPEND;
+        : io.hasAttachment(AZURE_STORE + location) ? AZLOG
+        : io.hasAttachment(STREAM_STORE + location) ? KAFLOG : APPEND;
   }
 
   /** The shared logs of catalogs over {@code io}. */
@@ -320,6 +378,8 @@ enum LocalCatalogMode {
     boolean onAccount = azureLog && properties.containsKey(LogCatalogProperties.LOG_LOCATION);
     LogCatalog catalog = sharedLog
         ? new LogCatalog(name, sharedLog(io, location), io, Maps.newHashMap())
+        : streamLog
+        ? new LogCatalog(name, streamLog(io, location, properties), io, Maps.newHashMap())
         : azureLog && !onAccount
             ? new LogCatalog(name,
                 AzureLogs.open(io, location, azureStore(io, location), location, properties), io,
@@ -365,6 +425,10 @@ enum LocalCatalogMode {
       properties.put(LogCatalogProperties.LOG, LogCatalogProperties.LOG_AZURE_APPEND);
       properties.put(LogCatalogProperties.LOG_CHECKPOINT_RECORDS, String.valueOf(maxAppendCount));
     }
+    if (streamLog) {
+      properties.put(LogCatalogProperties.LOG, LogCatalogProperties.LOG_KAFKA);
+      properties.put(LogCatalogProperties.LOG_CHECKPOINT_RECORDS, String.valueOf(maxAppendCount));
+    }
     properties.putAll(extra);
     // where the catalog inlines manifest lists, as the mode and the test's properties have it
     if (MANIFEST_CONTENT
@@ -404,6 +468,15 @@ enum LocalCatalogMode {
               .as("%s, a conditional write's object, is a segmented log's", location).isTrue());
       azureStores(io).forEach(a -> CheckpointRoundTrip.assertEveryCheckpoint(
           azureHistory(io, a), "the segmented log at " + a.location()));
+      return;
+    }
+    if (streamLog) {
+      // The store took conditional writes only of the catalogs' objects, in format 5
+      io.conditionalWrites().keySet().forEach(location ->
+          assertThat(CheckpointRoundTrip.streamed(io.bytes(location)))
+              .as("%s, a conditional write's object, is a stream log's", location).isTrue());
+      streamStores(io).forEach(st -> CheckpointRoundTrip.assertEveryStreamCheckpoint(
+          io, st.location(), st.store()));
       return;
     }
     io.conditionalWrites()

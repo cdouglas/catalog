@@ -322,4 +322,28 @@ public class TestLocalCatalogTransaction {
       return LocalCatalogMode.AZLOG_ML;
     }
   }
+
+  @Nested
+  class KafkaLog extends Suite {
+    @Override
+    LocalCatalogMode mode() {
+      return LocalCatalogMode.KAFLOG;
+    }
+  }
+
+  @Nested
+  class KafkaLogInlineTM extends Suite {
+    @Override
+    LocalCatalogMode mode() {
+      return LocalCatalogMode.KAFLOG_TM;
+    }
+  }
+
+  @Nested
+  class KafkaLogInlineML extends Suite {
+    @Override
+    LocalCatalogMode mode() {
+      return LocalCatalogMode.KAFLOG_ML;
+    }
+  }
 }

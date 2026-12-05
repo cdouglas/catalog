@@ -97,8 +97,9 @@ public final class CheckpointRoundTrip {
     List<InMemoryAtomicFileIO.Write> history = io.history();
     for (int i = 0; i < history.size(); i++) {
       InMemoryAtomicFileIO.Write write = history.get(i);
-      if (segmented(write.after())) {
-        continue; // a segmented log's catalog object: its log is checked whole (SegmentedLogHistory)
+      if (segmented(write.after()) || streamed(write.after())) {
+        // a segmented or stream log's catalog object: its log is checked whole
+        continue;
       }
       String difference = difference(write);
       if (difference != null) {
@@ -120,7 +121,7 @@ public final class CheckpointRoundTrip {
   public static void assertContentServes(InMemoryAtomicFileIO io) {
     for (String location : io.conditionalWrites().keySet()) {
       byte[] file = io.bytes(location);
-      if (file == null || segmented(file) || location.contains(".committed/")) {
+      if (file == null || segmented(file) || streamed(file) || location.contains(".committed/")) {
         continue;
       }
       String problem = contentProblem(CatalogTestSupport.replay(file).state(), io::bytes);
@@ -139,7 +140,7 @@ public final class CheckpointRoundTrip {
   public static void assertPagesExist(InMemoryAtomicFileIO io) {
     for (String location : io.conditionalWrites().keySet()) {
       byte[] file = io.bytes(location);
-      if (file == null || segmented(file)) {
+      if (file == null || segmented(file) || streamed(file)) {
         continue;
       }
       String problem = pagesProblem(CatalogTestSupport.replay(file),
@@ -271,6 +272,54 @@ public final class CheckpointRoundTrip {
     return object != null && object.length >= AtomicFileLog.HEADER_SIZE
         && java.nio.ByteBuffer.wrap(object, 4, 4).getInt()
             == AtomicFileLog.SEGMENTED_FORMAT_VERSION;
+  }
+
+  /** Whether {@code object} is a stream log's catalog object (format 5). */
+  static boolean streamed(byte[] object) {
+    return object != null && object.length >= AtomicFileLog.HEADER_SIZE
+        && java.nio.ByteBuffer.wrap(object, 4, 4).getInt()
+            == AtomicFileLog.STREAM_FORMAT_VERSION;
+  }
+
+  /**
+   * As {@link #assertEveryCheckpoint(InMemorySharedLog)}, for the stream log whose catalog object
+   * is at {@code location} in {@code io} and whose records are in {@code streams}: every version
+   * of its catalog object a checkpoint at the offset it names (its stream's records, from 0, are
+   * the log's), each against a replay of the first and the records before it.
+   */
+  public static void assertEveryStreamCheckpoint(InMemoryAtomicFileIO io, String location,
+      org.intentlog.memory.InMemoryRecordStreams streams) {
+    Map<Integer, byte[]> byCount = new java.util.TreeMap<>();
+    String stream = null;
+    for (InMemoryAtomicFileIO.Write w : io.history()) {
+      if (!w.location().equals(location) || w.after() == null) {
+        continue;
+      }
+      org.intentlog.LogView object = AtomicFileLog.decode(w.after());
+      byte[] through = LogEnvelope.decodeRecord(object.records().get(0)).checkpointThrough();
+      stream = LogEnvelope.decodeRecord(object.records().get(1)).stream().name();
+      byCount.put((int) java.nio.ByteBuffer.wrap(through).getLong(),
+          object.checkpoint().orElseThrow());
+    }
+    if (byCount.isEmpty()) {
+      return;
+    }
+    java.util.TreeMap<Long, byte[]> byOffset = new java.util.TreeMap<>();
+    for (org.intentlog.memory.InMemoryRecordStreams.Landed l : streams.landed()) {
+      if (l.name().equals(stream)) {
+        byOffset.put(l.offset(), l.value());
+      }
+    }
+    Map<String, byte[]> pages = new java.util.TreeMap<>();
+    String prefix = location + ".committed/";
+    for (FileInfo f : io.listPrefix(prefix)) {
+      byte[] page = io.bytes(f.location());
+      if (page != null) {
+        pages.put(f.location().substring(prefix.length()), page);
+      }
+    }
+    assertEveryCheckpoint("the stream log at " + location, new ArrayList<>(),
+        new ArrayList<>(byOffset.values()), byCount, pages);
   }
 
   /**
