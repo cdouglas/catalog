@@ -17,7 +17,7 @@ in its catalog object, which it reads itself and leaves out of every view replay
 | In | the records after a log's checkpoint: `AtomicFileLog`'s frames, a shared log's entries, a segmented log's segments and catalog object |
 | Written by | a commit (an intention, by [`LogRuntime`][LogRuntime]); a compaction (an `AdvanceHorizon` with its checkpoint, a `PageOut` for each block it pages); the segmented log (its own entries) |
 | Read by | replay ([`Replay`][Replay]): an intention applies if its id is above the committed set's floor and not in it, and the state machine's verify passes; an `AdvanceHorizon` or a `PageOut` changes the committed set |
-| Fails the read | no body, or two; an intention without an id, or whose id is not a UUIDv7; any other record with an id; an `AdvanceHorizon` without its watermark; a `PageOut` without a 16-byte digest, of a node off the grid, or of no ids; a segment entry with an id, or in a view; an empty segment prefix; a Retired entry without its segment's end, or with one in another segment; and, for an intention, whatever the state machine fails the read on |
+| Fails the read | no body, or two; an intention without an id, or whose id is not a UUIDv7; any other record with an id; an `AdvanceHorizon` without its watermark; a `PageOut` without a 16-byte digest, of a node off the grid, or of no ids; a segment entry or a stream record with an id, or in a view; an empty segment prefix; a stream record without a name or an id; a Retired entry without its segment's end, or with one in another segment; and, for an intention, whatever the state machine fails the read on |
 
 ### Fields
 
@@ -33,6 +33,7 @@ in its catalog object, which it reads itself and leaves out of every view replay
 |   6 | `retired_segment`    | RetiredSegment, oneof `body`                    |                                                                                                                                                                                                                                                                                                                                                                                                           |
 |   7 | `checkpoint_through` | bytes, oneof `body`                             | The position the catalog object's checkpoint covers (LogTail.position's encoding), the frame right after the checkpoint: a checkpoint is opaque to its log, and the runtime checks the one it wrote against this.                                                                                                                                                                                         |
 |   8 | `segment_prefix`     | string, oneof `body`                            | Where the log's segments are: the prefix their objects are named under, <prefix>/<log id>/<name>, as the log's creator wrote it (on Azure, a Blob URL). The frame right after checkpoint_through, and only there; every checkpoint restates it. Absent: the default every client derives from the catalog object's own location (docs/LOG_SEGMENTS.md D13), so a log created at its default carries none. |
+|   9 | `stream`             | RecordStreamRef, oneof `body`                   | A stream log's provider record (docs/KAFKA_LOG.md), in its catalog object only, the frame right after checkpoint_through: the stream its records are in. Every checkpoint restates it.                                                                                                                                                                                                                    |
 
 <!-- end generated -->
 
@@ -175,13 +176,32 @@ never meets one; none carries an id.
 
 <!-- end generated -->
 
+### A stream log's entry
+
+A stream log ([KAFKA_LOG.md](../../KAFKA_LOG.md)) keeps its records in a stream, a Kafka topic's
+partition 0, and in its catalog object (format 5), after the checkpoint, only the position the
+checkpoint covers (`checkpoint_through`, the stream's offset after the last record it covers,
+8 bytes big-endian) and the stream (`stream`: its name and the id its store gave it, which a
+stream created again under that name does not share). Every checkpoint restates both. The log
+reads them there and leaves them out of every view, so replay never meets one; neither carries an
+id.
+
+<!-- generated: fields RecordStreamRef -->
+
+|   # | Field  | Type   | log.proto says                                                                                                           |
+| --: | ------ | ------ | ------------------------------------------------------------------------------------------------------------------------ |
+|   1 | `name` | string | Its name in the log's stream store (Kafka: the topic, partition 0).                                                      |
+|   2 | `id`   | bytes  | The store's id of it (Kafka: the topic id), which a stream deleted and created again under the same name does not share. |
+
+<!-- end generated -->
+
 ### Code
 
 | | |
 |---|---|
 | Encode, decode | [`LogEnvelope#encodeRecord`][LogEnvelope], [`LogEnvelope#encodeAdvanceHorizon`][LogEnvelope], [`LogEnvelope#encodePageOut`][LogEnvelope], [`LogEnvelope#decodeRecord`][LogEnvelope] |
 | Replay | [`Replay`][Replay], [`CommittedSet#advanceHorizon`][CommittedSet], [`CommittedSet#pagedOut`][CommittedSet] |
-| Tests | [`TestLogRuntime`][TestLogRuntime], [`TestSharedLogPaging`][TestSharedLogPaging], [`TestSegmentWire`][TestSegmentWire] |
+| Tests | [`TestLogRuntime`][TestLogRuntime], [`TestSharedLogPaging`][TestSharedLogPaging], [`TestSegmentWire`][TestSegmentWire], [`TestStreamWire`][TestStreamWire] |
 
 [logproto]: ../../../intentlog-core/src/main/proto/log.proto
 [LogEnvelope]: ../../../intentlog-core/src/main/java/org/intentlog/wire/LogEnvelope.java
@@ -191,3 +211,4 @@ never meets one; none carries an id.
 [TestLogRuntime]: ../../../intentlog-core/src/test/java/org/intentlog/TestLogRuntime.java
 [TestSharedLogPaging]: ../../../intentlog-memory/src/test/java/org/intentlog/memory/TestSharedLogPaging.java
 [TestSegmentWire]: ../../../intentlog-core/src/test/java/org/intentlog/segments/TestSegmentWire.java
+[TestStreamWire]: ../../../intentlog-core/src/test/java/org/intentlog/streams/TestStreamWire.java

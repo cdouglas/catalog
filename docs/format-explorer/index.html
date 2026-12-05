@@ -632,7 +632,14 @@
           {"number": 5, "name": "install_segment", "type": "InstallSegment", "repeated": false, "packed": false, "oneof": "body", "comment": "A segmented log's provider records (docs/LOG_SEGMENTS.md), in its catalog object only: the log reads them there and leaves them out of every view, so the runtime's replay never sees one. Neither carries an id. A segment holding one is malformed."},
           {"number": 6, "name": "retired_segment", "type": "RetiredSegment", "repeated": false, "packed": false, "oneof": "body", "comment": ""},
           {"number": 7, "name": "checkpoint_through", "type": "bytes", "repeated": false, "packed": false, "oneof": "body", "comment": "The position the catalog object's checkpoint covers (LogTail.position's encoding), the frame right after the checkpoint: a checkpoint is opaque to its log, and the runtime checks the one it wrote against this."},
-          {"number": 8, "name": "segment_prefix", "type": "string", "repeated": false, "packed": false, "oneof": "body", "comment": "Where the log's segments are: the prefix their objects are named under, \u003cprefix>/\u003clog id>/\u003cname>, as the log's creator wrote it (on Azure, a Blob URL). The frame right after checkpoint_through, and only there; every checkpoint restates it. Absent: the default every client derives from the catalog object's own location (docs/LOG_SEGMENTS.md D13), so a log created at its default carries none."}
+          {"number": 8, "name": "segment_prefix", "type": "string", "repeated": false, "packed": false, "oneof": "body", "comment": "Where the log's segments are: the prefix their objects are named under, \u003cprefix>/\u003clog id>/\u003cname>, as the log's creator wrote it (on Azure, a Blob URL). The frame right after checkpoint_through, and only there; every checkpoint restates it. Absent: the default every client derives from the catalog object's own location (docs/LOG_SEGMENTS.md D13), so a log created at its default carries none."},
+          {"number": 9, "name": "stream", "type": "RecordStreamRef", "repeated": false, "packed": false, "oneof": "body", "comment": "A stream log's provider record (docs/KAFKA_LOG.md), in its catalog object only, the frame right after checkpoint_through: the stream its records are in. Every checkpoint restates it."}
+        ]
+      },
+      "RecordStreamRef": {
+        "fields": [
+          {"number": 1, "name": "name", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": "Its name in the log's stream store (Kafka: the topic, partition 0)."},
+          {"number": 2, "name": "id", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": "The store's id of it (Kafka: the topic id), which a stream deleted and created again under the same name does not share."}
         ]
       },
       "InstallSegment": {

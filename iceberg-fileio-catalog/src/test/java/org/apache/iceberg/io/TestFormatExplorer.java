@@ -113,6 +113,7 @@ public class TestFormatExplorer {
     envelope.put("COMMITTED_PAGE_", "CommittedPage");
     envelope.put("INSTALL_SEGMENT_", "InstallSegment");
     envelope.put("RETIRED_SEGMENT_", "RetiredSegment");
+    envelope.put("RECORD_STREAM_REF_", "RecordStreamRef");
     PREFIXES.put("LogEnvelope", envelope);
 
     Map<String, String> delta = new LinkedHashMap<>();

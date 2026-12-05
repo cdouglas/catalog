@@ -2058,7 +2058,7 @@ public class TestCatalogRegressions {
 
       // The commit reads the catalog, checks the read on it, then writes its record. Another
       // writer changes the read table just before that write: of the catalog object, or an
-      // append to the shared log or to the Append Blob log.
+      // append to the shared log, to the Append Blob log or to the stream log's stream.
       int[] writes = {0};
       Thread committer = Thread.currentThread();
       Runnable race = () -> {
@@ -2085,6 +2085,13 @@ public class TestCatalogRegressions {
           }
           return org.intentlog.azure.InMemoryAppendBlobStore.Fault.NONE;
         });
+      } else if (mode.streamLog) {
+        LocalCatalogMode.streamStore(io, "mem:///w/catalog-c").intercept((op, name) -> {
+          if (op == org.intentlog.memory.InMemoryRecordStreams.Op.APPEND) {
+            race.run();
+          }
+          return org.intentlog.memory.InMemoryRecordStreams.Fault.NONE;
+        });
       } else {
         io.injectFaults(
             (location, strategy) -> {
@@ -2102,6 +2109,9 @@ public class TestCatalogRegressions {
       }
       if (mode.azureLog) {
         LocalCatalogMode.azureStore(io, "mem:///w/catalog-c").intercept(null);
+      }
+      if (mode.streamLog) {
+        LocalCatalogMode.streamStore(io, "mem:///w/catalog-c").intercept(null);
       }
 
       assertThat(first.loadTable(written).currentSnapshot()).isNull();
