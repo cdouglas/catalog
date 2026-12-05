@@ -195,6 +195,7 @@ select = ["where:label = 'd17-expiry' AND started_at < TIMESTAMP '2026-11-18 00:
 [campaigns.u1]
 title = "u1: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage*, JMH, lab run on AWS c7a.4xlarge)"
 select = ["u1-t*"]
+finding = "Replay applies 99k records/s at 100 tables, 85k at 1k and 66k at 10k (one thread, c7a.4xlarge), while decode (~385k), witness (~355k) and check (~280k) barely depend on the catalog's size: the cost that grows with the catalog is outside those stages. Its captures (cap6's three logs) hold records of 191 B at the median and 562 B at p99, u2's two record sizes (catalog-bench docs/MEDIA.md)"
 
 # d17-expiry rerun after Bug 117 (merged expiry cleans stale base): an expiry no longer merges
 # past another snapshot removal (fileio 6a4c762, havoc, 2026-11-18)
