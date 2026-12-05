@@ -159,7 +159,14 @@ of more than a block seldom finds a quiet stretch as long as its blocks. A
 read cut after it read some bytes keeps them and reads on from there, with a
 GET of the version live then, joining what it read before (Bug 114 (big ADLS
 reads fail under appends)); a read cut before it read a byte, or whose join
-fails a check, reads again from the start (up to `READ_ATTEMPTS`). An append
+fails a check, reads again from the start (up to `READ_ATTEMPTS`). A tail read
+that found the object replaced reads it whole, asking for the version its GET
+found; if that read fails, the next attempt reads the live object whole rather
+than from the replica's tail again, which would find another incarnation again
+(a replace is never undone) and ask for a version that an object appended to as
+often as it is read has superseded by then (Bug 169 (replaced-replica read
+fails stale): w2 on S3 Express, a maintenance writer's replica from before a
+compaction failed every attempt under 16 writers' appends). An append
 leaves the bytes before the cut as they were, so the join is the live
 version. A replace does not, and its join fails the frames' checks: every
 frame must check and name one incarnation, so a cut after any frame meets

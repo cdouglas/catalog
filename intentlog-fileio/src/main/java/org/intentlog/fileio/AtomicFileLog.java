@@ -315,7 +315,11 @@ public final class AtomicFileLog implements SharedLog {
         if (failures >= READ_ATTEMPTS) {
           throw e;
         }
-        reading = new Reading(from);
+        // A read that found the object replaced reads it whole: a tail read from the same place
+        // would find another incarnation again (a replace is never undone), then ask for the
+        // version it found, which on an object appended to as often as it is read a write has
+        // superseded again by then (Bug 169 (replaced-replica read fails stale))
+        reading = new Reading(reading.foundReplaced ? null : from);
       }
     }
   }
@@ -339,6 +343,7 @@ public final class AtomicFileLog implements SharedLog {
    */
   private final class Reading {
     private FileTail from; // the view a tail read continues; null for a whole read
+    private boolean foundReplaced; // a tail read found another incarnation
     private long base;
     private byte[] bytes = new byte[0];
     private int size = 0;
@@ -372,6 +377,7 @@ public final class AtomicFileLog implements SharedLog {
               || (length > from.length && !appends))) {
             // shorter, or longer on a store without appends, where every change is a replace:
             // read whole, not the 20 bytes before the tail first
+            foundReplaced = true;
             return whole(file);
           }
           if (length < at) {
@@ -390,6 +396,7 @@ public final class AtomicFileLog implements SharedLog {
           bytes, 0, TRAILER_SIZE, from.view.trailer, 0, TRAILER_SIZE) : !cut)) {
         // Not X's bytes at N, or nothing there: replaced. Read it whole: this version, unless the
         // read was cut, which a write since superseded
+        foundReplaced = true;
         return cut ? restartWhole() : whole(file);
       }
       if (cut) {

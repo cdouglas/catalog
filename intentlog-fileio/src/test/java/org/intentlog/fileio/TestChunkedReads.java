@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.iceberg.io.AtomicOutputFile;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
@@ -291,6 +292,44 @@ class TestChunkedReads {
     assertThat(strings(busy)).hasSize(1 + appends.get()).startsWith("r0", "w1", "w2");
     // each cut costs the stale GET and nothing else: every block is read once
     assertThat(gets.get()).isEqualTo((object.length + CHUNK - 1) / CHUNK + stale.get());
+  }
+
+  /**
+   * A tail read from a replica a replace has since superseded, on an object another writer
+   * appends to before every GET the store serves (S3 Express under a hot table: w2's 64 writers
+   * append every few milliseconds): the tail GET finds another incarnation, and the whole read
+   * of the version it found fails as stale, the append before its GET having superseded it. The
+   * next attempt must read the live object whole, not the replica's tail again, and the read end
+   * holding the object as it is (Bug 169 (replaced-replica read fails stale): every attempt went
+   * back to the tail, found the replace again and asked for a superseded version, and the read
+   * failed).
+   */
+  @Test
+  void aTailReadFromAReplacedReplicaReadsTheLiveObjectPastAppends() {
+    seedCatalog(CHUNK / 4);
+    AtomicFileLog reader = new AtomicFileLog(io, LOCATION);
+    LogView held = reader.read();
+    AtomicFileLog writer = new AtomicFileLog(io, LOCATION);
+    LogView before = writer.read();
+    writer.replace(before.tail(), random(CHUNK / 2, 7), List.of(bytes("c0")));
+
+    AtomicInteger appends = new AtomicInteger();
+    AtomicBoolean writing = new AtomicBoolean();
+    io.injectReadFaults(location -> {
+      if (writing.compareAndSet(false, true)) {
+        try {
+          appendNow(writer, "w" + appends.incrementAndGet());
+        } finally {
+          writing.set(false);
+        }
+      }
+      return InMemoryAtomicFileIO.ReadFault.NONE;
+    });
+    LogView after = reader.readAfter(held.tail());
+    io.injectReadFaults(location -> InMemoryAtomicFileIO.ReadFault.NONE);
+
+    assertSameView(after, now());
+    assertThat(strings(after)).startsWith("c0", "w1");
   }
 
   /** As above, for a log whose reads look the object up first (GCS, or for ablation). */
