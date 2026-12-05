@@ -1,6 +1,8 @@
 # The Kafka log (design)
 
-**Status:** design, for review (2026-12-04). Nothing is built yet. Plan v3 of the evaluation needs
+**Status:** design, for review (2026-12-04). Stage 2 is built on branch `kafka-log`: the log in
+memory, with its contract, its own tests and the commit-protocol fuzzer, calibrated
+(`fuzz/mutants/stream.sh`); the Kafka client (stage 3) is next. Plan v3 of the evaluation needs
 it for its AWS arms: u2's Kafka line, w2 and w3 with Batavia's records in Kafka on MSK, and
 checkpoints in S3 Express or S3 Standard. catalog-bench's arms and the MSK deployment are built
 beside it (catalog-bench, `deploy/aws`).
@@ -206,16 +208,20 @@ until an engine needs the Kafka log.
    Kafka module, KRaft, one broker), so the in-memory stream is held to Kafka's behavior.
 2. **The log contract** (`SharedLogContract`) on `StreamLog`, over the in-memory stream and over a
    real broker.
-3. **The commit-protocol fuzzer** on `StreamLog` (`TestStreamCommitProtocol`, through a
+3. **The log's own rules** (`TestStreamLog`): the stream named after the log, a creator that
+   loses deleting its stream, a log created only in a stream no one wrote to, a stream created
+   again failing reads (K10), a fetch that skips an offset failing the read (K4), the trim's lag
+   (K7) and a trim no checkpoint covers refused, a read through a write waiting for its record.
+4. **The commit-protocol fuzzer** on `StreamLog` (`TestStreamCommitProtocol`, through a
    `StreamLogHarness`). Writes may land and lose their reply, time out and land later, or fail
    before landing. Reads may fail part way, lag the high watermark, or meet a trim. Compactions
    race the readers. Its oracles are the testkit's, and calibration set `fuzz/mutants/stream.sh`
    breaks the log's own rules: a trim past the newest checkpoint, a fetch that skips a trimmed
    offset, a checkpoint over a newer one, a read through a write that stops before its offset, a
    positional read of a trimmed tail that returns records.
-4. **The catalog suites** in new `LocalCatalogMode`s on the in-memory stream (`KAFLOG*`), and the
+5. **The catalog suites** in new `LocalCatalogMode`s on the in-memory stream (`KAFLOG*`), and the
    fault and race fuzzers draw it beside the one object, the shared log and Append Blobs.
-5. **On MSK**, the log contract once with IAM authentication, before the campaigns (catalog-bench
+6. **On MSK**, the log contract once with IAM authentication, before the campaigns (catalog-bench
    arms).
 
 The shared-log TLA+ model (`SharedLogCommit.tla`) already covers blind appends, separate

@@ -15,8 +15,10 @@ The catalog is one state machine (`CatalogStateMachine`, specified in
   [ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) describes), whose commits append to
   the object or replace it with a checkpoint;
 - a shared log whose checkpoints are stored apart from its records
-  (`InMemorySharedLog`). Kafka, SQS and ledgers map onto the SPI on paper
-  ([Providers](#providers)).
+  (`InMemorySharedLog`);
+- records in a stream (a Kafka topic's partition) and the checkpoint in one
+  object (`StreamLog`, [KAFKA_LOG.md](KAFKA_LOG.md)). SQS and ledgers map onto
+  the SPI on paper ([Providers](#providers)).
 
 This document specifies what every state machine and every provider share:
 the SPIs and their obligations, the envelope of checkpoints and records,
@@ -1104,7 +1106,7 @@ it does not.
 | `AtomicFileLog`, CAS only (GCS, S3 standard) | no | – | the same | in the object | what the replace wrote | the version written |
 | `InMemorySharedLog` | yes | optional | no | a store apart, and a trim point | from a checkpoint before the record | a position |
 | `SegmentedLog` (Azure Append Blobs, in memory) | blind | no | no | in the catalog object, by CAS; the sweep deletes retired segments | from the checkpoint, sealing earlier segments; void past a segment's end (`LogVoidException`) | each copy's segment, offset and index |
-| Kafka (one partition) and an object store | idempotent produce | no | no | `chk/<offset>` objects; `deleteRecords` | wait for the high watermark | an offset |
+| `StreamLog`: a Kafka topic's partition and a catalog object | blind (the idempotent producer) | no | no | in the catalog object, by CAS; `deleteRecords` behind it, lagging by T | fetches through the receipt's offset, by position from the reader's tail | the offset |
 | SQS FIFO and an archiver | `SendMessage`, deduplication id = record id | no | no | the archiver's: it appends GC records, checkpoints and trims | poll the archive | a sequence number |
 | A ledger (BookKeeper, Pulsar, a confidential ledger) | append | no | no | external, or in the ledger | wait for commit | an entry id |
 
@@ -1144,21 +1146,28 @@ checkpoint or past the record, lag one behind the tail, or serve one with a
 gap after its checkpoint or tail (which the runtime must refuse). It keeps every record ever appended,
 trimmed ones included, for oracles to replay.
 
-**Kafka, SQS and ledgers** are mapped on paper only. What each must provide:
+**`StreamLog`** keeps its records in a stream of a `RecordStreams` store (a
+Kafka topic's partition 0, one topic per log) and its checkpoint in a catalog
+object, an `AtomicFileLog` object in format 5 that only a checkpoint replaces.
+Appends are blind; a read fetches by offset up to the high watermark; a trim
+deletes records only behind the newest checkpoint and T ago, so readers in
+flight still read by position ([KAFKA_LOG.md](KAFKA_LOG.md)).
+
+**SQS and ledgers** are mapped on paper only. What each must provide (as
+`StreamLog` does on Kafka):
 
 - P3 and read lag: a read through an offset waits until a replica has it, and
   starts from a checkpoint before it. A replica that lags is legal (P1); the
   commit loop waits for its floor (`visibilityWait`), then treats the log as
   unreadable.
 - P5: no time- or size-based retention that drops records no checkpoint
-  covers. Kafka trims by `deleteRecords` through a checkpointed offset.
+  covers.
 - `putCheckpoint` is create-if-absent per position, so concurrent compactors
   write the same bytes or nothing (I11).
-- `maxRecordBytes`: the largest record it stores (Kafka's `max.message.bytes`,
-  SQS's message size). Such a log cannot replace itself, so the commit loop
+- `maxRecordBytes`: the largest record it stores (SQS's message size). Such a log cannot replace itself, so the commit loop
   rejects a larger record before sending it (`TOO_LARGE`).
-- A producer's own deduplication (Kafka's idempotent producer, SQS's
-  deduplication id) only saves copies: replay's committed set dedups records
+- A producer's own deduplication (SQS's deduplication id, as Kafka's
+  idempotent producer for `StreamLog`) only saves copies: replay's committed set dedups records
   whatever the producer does.
 - SQS is not a log: a message received is gone, and retention is at most 14
   days. The archiver is the log: it receives in order, appends to an archive
