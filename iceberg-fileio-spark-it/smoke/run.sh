@@ -113,7 +113,7 @@ PY
     adls)
       eval "$(python3 -I - "$CLOUD" <<'PY'
 import glob, json, os, shlex, sys
-d = json.load(open(sorted(glob.glob(os.path.join(sys.argv[1], 'azure', 'lstnsgym-*.json')))[-1]))
+d = json.load(open(max(glob.glob(os.path.join(sys.argv[1], 'azure', 'lstnsgym-*.json')), key=os.path.getmtime)))
 print('export AZURE_STORAGE_ACCOUNT=' + shlex.quote(d['account']))
 print('export AZURE_TEST_CONTAINER=' + shlex.quote(d['container']))
 print('export AZURE_STORAGE_SAS_TOKEN=' + shlex.quote('?' + d['sasToken'].lstrip('?')))
