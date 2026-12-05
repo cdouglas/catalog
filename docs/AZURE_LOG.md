@@ -195,7 +195,7 @@ segment changes, so under appends it fails where the store's own reading on succ
 | `fileio.catalog.log.location` | the default: beside the catalog object | where a log this catalog creates keeps its segments, `https://<account>.blob.core.windows.net/<container>/<path>`; each log's segments are under `<path>/<log id>/`, so catalogs may share one. The catalog object records it (LOG_SEGMENTS.md D13), so a client opening a log needs none, and one given another is warned that it is ignored. Its default, for a catalog object `abfs[s]://<container>@<account>.dfs.<suffix>/<path>` (or `wasb[s]://`, `.blob.`), is `https://<account>.blob.<suffix>/<container>/<path>.segments`, which the object doesn't record; a catalog object elsewhere has none, and a client creating its log needs this |
 | `adls.auth.shared-key.account.name`, `.key` | one of these two: required | the account key a container's requests are signed with, if the container is of that account |
 | `adls.sas-token.<account>` (or `.<account>.dfs.core.windows.net`, `.blob.`) | | a shared access signature for the account's containers, used where no key of the account is given |
-| `fileio.catalog.log.segment.records` | the store's block limit (provisional) | K, the record limit each Install sets |
+| `fileio.catalog.log.segment.records` | 5,000 (provisional; at most the blob's 50,000 blocks) | K, the record limit each Install sets: Azure's reads of an Append Blob slow as it gains blocks under appends (Measurements) |
 | `fileio.catalog.log.copies` | false | whether an append of an intention near its segment's end also sends a copy to the next (D11) |
 | `fileio.catalog.log.retire.ttl.ms` | 60,000 | how long a retired segment stays before it is deleted |
 | `fileio.catalog.log.checkpoint.share`, `.min.bytes`, `.records` | 1.0, 1 MiB, 10,000 | when to compact: once the records since the checkpoint reach that share of its bytes, no fewer than the floor, nor more than `max.append.size` or that many records (`CompactionPolicy.share`); each writer at a point it draws past that |
@@ -239,6 +239,16 @@ segment changes, so under appends it fails where the store's own reading on succ
   `AZURE_STORAGE_SAS`).
 
 ## Measurements
+
+**Reads slow as a segment fills under appends** (catalog-bench `w1segk`, 2026-12-05, Azure Standard,
+West US, an F32as_v6 driver in the region). w1's ten tables at 300 and 1,000 commits a second offered:
+with segments of the blob's 50,000 blocks, each commit's three GETs of the log took ~100 ms at a
+run's start and ~480 ms (64 writers) or ~750 ms (128) at its end, the same requests and bytes
+throughout; with segments of 5,000 records they stayed at ~95 and ~140 ms, and the log took 300
+commits a second where it took 189 (300 offered), and 531 where it took 175 (1,000 offered; the
+driver CPU-bound then). Without appends in flight a tail read barely slows: ~101 ms at 0 blocks and
+~113 ms at 40,000 from outside the region (`lab run` azure-tailread-blocks). Hence K's default of
+5,000 (`AppendBlobSegments.defaultLimit`), provisional until a sweep of K derives it.
 
 Reads of a segment, on a real account (westus, Standard, 2026-12-04; `AppendBlobReadsUnderAppends`
 in intentlog-azure's tests, from an F16as_v6 in the region):

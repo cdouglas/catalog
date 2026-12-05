@@ -42,6 +42,8 @@ import org.intentlog.Receipt;
 import org.intentlog.Replica;
 import org.intentlog.RuntimeConfig;
 import org.intentlog.TrimmedException;
+import org.intentlog.azure.AppendBlobSegments;
+import org.intentlog.azure.InMemoryAppendBlobStore;
 import org.intentlog.testkit.EntityVersionsMachine;
 import org.intentlog.memory.InMemorySegmentStore;
 import org.intentlog.segments.SegmentFrames;
@@ -69,6 +71,35 @@ class TestSegmentedLog {
   private SegmentedLog log(long limit, SegmentedLog.Options options) {
     return new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false), store,
         "segs", options.withLimit(limit).withRetireTtlMs(0).withClock(() -> 0L));
+  }
+
+  /**
+   * K's default is the store's: on Append Blobs 5,000, not the blob's 50,000 blocks, since Azure's
+   * reads of a blob slow as it gains blocks under appends (AZURE_LOG.md, Measurements); at most the
+   * store's blocks (a store of 8 takes 8); a configured K wins.
+   */
+  @Test
+  void aLogsDefaultRecordLimitIsItsStores() {
+    SegmentedLog azure = new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false),
+        new AppendBlobSegments(new InMemoryAppendBlobStore(50_000)), "segs",
+        SegmentedLog.Options.defaults());
+    assertThat(azure.limit()).isEqualTo(AppendBlobSegments.DEFAULT_LIMIT).isEqualTo(5_000);
+
+    SegmentedLog small = new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false),
+        new AppendBlobSegments(new InMemoryAppendBlobStore(8)), "segs",
+        SegmentedLog.Options.defaults());
+    assertThat(small.limit()).isEqualTo(8);
+
+    SegmentedLog configured = new SegmentedLog(
+        AtomicFileLog.segmented(io, LOCATION, () -> 7L, false),
+        new AppendBlobSegments(new InMemoryAppendBlobStore(50_000)), "segs",
+        SegmentedLog.Options.defaults().withLimit(20_000));
+    assertThat(configured.limit()).isEqualTo(20_000);
+
+    SegmentedLog generic = new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false),
+        store, "segs", SegmentedLog.Options.defaults());
+    assertThat(generic.limit()).as("a store that says nothing: its block limit")
+        .isEqualTo(store.maxBlocks());
   }
 
   private static byte[] checkpoint(int n, LogTail through) {

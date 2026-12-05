@@ -101,6 +101,24 @@ public final class AppendBlobSegments implements SegmentStore {
     return store.maxBlocks();
   }
 
+  /**
+   * The record limit a segment is installed with by default (provisional, errata D14): 5,000, not
+   * the blob's 50,000 blocks. Azure's reads of an Append Blob slow as it gains blocks while appends
+   * land on it: catalog-bench's w1 on Azure Standard (campaign w1segk, 2026-12-05) had each commit's
+   * three reads of its segment grow from ~100 ms to ~480 ms through a run at 64 writers' ~270
+   * appends a second, at a constant size; with segments of 5,000 records they stayed at ~95 ms, and
+   * the log took 300 commits a second where it took 189, and 531 where it took 175. At 1,000 a
+   * second a segment of 5,000 lasts 5 s: its Install, one conditional append to the catalog
+   * object, is cheap beside that.
+   */
+  @Override
+  public long defaultLimit() {
+    return Math.min(maxBlocks(), DEFAULT_LIMIT);
+  }
+
+  /** {@link #defaultLimit}'s value where the store allows it. */
+  public static final long DEFAULT_LIMIT = 5_000;
+
   @Override
   public long maxBlockBytes() {
     return store.maxBlockBytes();

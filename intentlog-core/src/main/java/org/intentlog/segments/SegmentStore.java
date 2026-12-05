@@ -80,6 +80,15 @@ public interface SegmentStore {
   /** The most blocks a segment holds (Azure: 50,000). */
   long maxBlocks();
 
+  /**
+   * The record limit K a log installs its segments with when it is not configured with one: at
+   * most {@link #maxBlocks}, which it is by default. A store whose reads slow as a segment fills
+   * says less.
+   */
+  default long defaultLimit() {
+    return maxBlocks();
+  }
+
   /** The largest block one append takes. */
   long maxBlockBytes();
 

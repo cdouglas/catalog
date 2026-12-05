@@ -512,8 +512,9 @@ public final class LogCatalogProperties {
   public static final String LOG_LOCATION = "fileio.catalog.log.location";
 
   /**
-   * K, the record limit each Install sets for its segment (default: the store's block limit,
-   * 50,000 on Azure, provisional). At most the block limit.
+   * K, the record limit each Install sets for its segment (default: the store's, 5,000 on Azure,
+   * where reads of an Append Blob slow as it fills under appends; provisional). At most the store's
+   * block limit (50,000 on Azure).
    */
   public static final String LOG_SEGMENT_RECORDS = "fileio.catalog.log.segment.records";
 

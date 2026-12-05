@@ -102,7 +102,8 @@ public final class SegmentedLog implements SharedLog {
   /**
    * How the log behaves.
    *
-   * @param limit K, the record limit each Install sets (0: the store's block limit)
+   * @param limit K, the record limit each Install sets (0: the store's default, {@link
+   *     SegmentStore#defaultLimit}: its block limit, or less where its reads slow as a segment fills)
    * @param readAttempts how many times a read starts again before the log could not be read
    * @param sendAttempts how many segments one append, Install or checkpoint tries
    * @param retireTtlMs how long a retired segment stays before it is deleted
@@ -214,7 +215,7 @@ public final class SegmentedLog implements SharedLog {
     this.configured = trimSlash(prefix);
     this.defaultPrefix = trimSlash(defaultPrefix);
     this.options = options;
-    this.limit = options.limit() > 0 ? options.limit() : store.maxBlocks();
+    this.limit = options.limit() > 0 ? options.limit() : store.defaultLimit();
     if (limit > store.maxBlocks()) {
       // SG8: a segment must have room for its seal frame until it ends
       throw new IllegalArgumentException("A record limit of " + limit + " is past the store's "
