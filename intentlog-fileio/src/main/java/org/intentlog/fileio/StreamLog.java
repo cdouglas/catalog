@@ -53,9 +53,10 @@ import org.intentlog.wire.RecordStreamRef;
  * <p>To the runtime it is a log of blind appends and separate checkpoints that reads by position:
  * a position is the stream's offset after the last record a read took (8 bytes, big-endian). A
  * stream holds this log's records alone (K1), from offset 0, contiguously: a read whose offsets
- * skip fails ({@link LogGapException}). A trim deletes records only before the smaller of the newest
- * checkpoint's position and the offset the stream appended at T ago (K7), so that readers in
- * flight still read by position.
+ * skip fails ({@link LogGapException}). The catalog object holds only the newest checkpoint, which
+ * bounds what a whole read replays (K13). By default the log deletes no record; given a lag T, a
+ * trim deletes records only before the smaller of the newest checkpoint's position and the offset
+ * the stream appended at T ago (K7), so that readers in flight still read by position.
  */
 public final class StreamLog implements SharedLog {
 
@@ -68,18 +69,21 @@ public final class StreamLog implements SharedLog {
    */
   static final int ATTEMPTS = 10;
 
+  /** A trim lag that never deletes a record: the default (K7). */
+  public static final long NEVER = Long.MAX_VALUE;
+
   /**
    * The log's settings, none recorded: the prefix of a new log's stream name (K1), or the stream
    * to create the log in instead (which must never have been written to); the trim's lag T, in ms
-   * (K7); the clock the trim reads T against; and how long a fetch resumes after transient
-   * failures (K9).
+   * ({@link #NEVER}, the default, deletes nothing; K7); the clock the trim reads T against; and
+   * how long a fetch resumes after transient failures (K9).
    */
   public record Options(
       String streamPrefix, String stream, long trimLagMs, LongSupplier clock,
       Duration fetchPatience) {
 
     public static Options defaults() {
-      return new Options("batavia-", null, 300_000L, System::currentTimeMillis,
+      return new Options("batavia-", null, NEVER, System::currentTimeMillis,
           Duration.ofSeconds(10));
     }
 
@@ -600,6 +604,9 @@ public final class StreamLog implements SharedLog {
     if (c.through() < t.offset) {
       throw new IllegalStateException("P5: no checkpoint of " + this + " covers position "
           + t.offset);
+    }
+    if (options.trimLagMs() == NEVER) {
+      return; // checkpoints bound read time; the stream keeps every record (K7)
     }
     String name = c.stream().name();
     long lagged = store.offsetAt(name, options.clock().getAsLong() - options.trimLagMs());

@@ -191,6 +191,20 @@ class TestStreamLog {
     assertThat(log.read().records()).hasSize(1);
   }
 
+  /** K7: by default a trim deletes nothing, however old the records its checkpoint covers. */
+  @Test
+  void byDefaultATrimDeletesNothing() {
+    StreamLog log = log();
+    streams.clock(now::get);
+    create(log, UuidV7.newUuidV7());
+    log.append(record(), null);
+    LogView read = log.read();
+    log.putCheckpoint(read.tail(), log.read().checkpoint().orElseThrow());
+    now.addAndGet(365L * 24 * 3600 * 1000);
+    log.trim(read.tail());
+    assertThat(streams.startOffset(log.stream().name())).isZero();
+  }
+
   /** P5: a trim no checkpoint covers is refused, whatever the lag. */
   @Test
   void aTrimPastTheCheckpointIsRefused() {

@@ -1106,7 +1106,7 @@ it does not.
 | `AtomicFileLog`, CAS only (GCS, S3 standard) | no | – | the same | in the object | what the replace wrote | the version written |
 | `InMemorySharedLog` | yes | optional | no | a store apart, and a trim point | from a checkpoint before the record | a position |
 | `SegmentedLog` (Azure Append Blobs, in memory) | blind | no | no | in the catalog object, by CAS; the sweep deletes retired segments | from the checkpoint, sealing earlier segments; void past a segment's end (`LogVoidException`) | each copy's segment, offset and index |
-| `StreamLog`: a Kafka topic's partition and a catalog object | blind (the idempotent producer) | no | no | in the catalog object, by CAS; `deleteRecords` behind it, lagging by T | fetches through the receipt's offset, by position from the reader's tail | the offset |
+| `StreamLog`: a Kafka topic's partition and a catalog object | blind (the idempotent producer) | no | no | in the catalog object, by CAS; no trim by default, or `deleteRecords` lagging T behind it | fetches through the receipt's offset, by position from the reader's tail | the offset |
 | SQS FIFO and an archiver | `SendMessage`, deduplication id = record id | no | no | the archiver's: it appends GC records, checkpoints and trims | poll the archive | a sequence number |
 | A ledger (BookKeeper, Pulsar, a confidential ledger) | append | no | no | external, or in the ledger | wait for commit | an entry id |
 
@@ -1149,8 +1149,9 @@ trimmed ones included, for oracles to replay.
 **`StreamLog`** keeps its records in a stream of a `RecordStreams` store (a
 Kafka topic's partition 0, one topic per log) and its checkpoint in a catalog
 object, an `AtomicFileLog` object in format 5 that only a checkpoint replaces.
-Appends are blind; a read fetches by offset up to the high watermark; a trim
-deletes records only behind the newest checkpoint and T ago, so readers in
+Appends are blind; a read fetches by offset up to the high watermark; a
+checkpoint bounds read time, and the trim deletes nothing unless given a lag
+T, and then only records behind the newest checkpoint and T old, so readers in
 flight still read by position ([KAFKA_LOG.md](KAFKA_LOG.md)).
 
 **SQS and ledgers** are mapped on paper only. What each must provide (as

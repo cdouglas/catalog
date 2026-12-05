@@ -60,7 +60,7 @@ class TestStreamCommitProtocol {
     for (int i = 0; i <= instances; i++) {
       long lag = lags.get(i % lags.size());
       if (i < instances) {
-        Statistics.label("trim lag").collect(lag);
+        Statistics.label("trim lag").collect(lag == StreamLog.NEVER ? "never" : String.valueOf(lag));
       }
       AtomicFileLog catalog =
           AtomicFileLog.streamed(io, "mem:///log", random.split()::nextLong, false);
@@ -79,12 +79,13 @@ class TestStreamCommitProtocol {
   }
 
   /**
-   * Each instance's trim lag T: none (-1: the trim follows the checkpoint), or a few or many of the
-   * schedule's steps (each advances its clock by 1 ms or more).
+   * Each instance's trim lag T: never (the default: it deletes nothing), none (-1: the trim follows
+   * the checkpoint), or a few or many of the schedule's steps (each advances its clock by 1 ms or
+   * more).
    */
   @Provide
   Arbitrary<List<Long>> lags() {
-    return Arbitraries.of(-1L, 0L, 20L, 200L).list().ofSize(3);
+    return Arbitraries.of(StreamLog.NEVER, -1L, 0L, 20L, 200L).list().ofSize(3);
   }
 
   @Provide

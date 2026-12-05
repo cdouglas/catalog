@@ -59,7 +59,16 @@ class TestStreamLogContract {
     }
   }
 
-  /** A trim that lags by the default, 5 minutes: no record is deleted in a case. */
+  /** The default: a trim deletes no record. */
+  @Nested
+  class TrimNever extends OnStreams {
+    @Override
+    protected SharedLog newLog() {
+      return log(streams, StreamLog.NEVER);
+    }
+  }
+
+  /** A trim that lags by 5 minutes: no record is deleted in a case. */
   @Nested
   class TrimLags extends OnStreams {
     @Override
