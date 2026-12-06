@@ -192,7 +192,9 @@ its index: the reply's block count (Azure's `x-ms-blob-committed-block-count`).
 
 - **Past the end.** An index above K, or a store that refuses the append at its block
   limit, means the copy is void, with no read. The writer sends the record to the
-  next open segment, installing one if there is none.
+  next open segment. If the catalog object it holds names none, it reads the catalog
+  object, which names the one a writer installed ahead, and installs one only if that
+  names none either.
 - **Copies.** A writer may also send copies of an intention to later open segments,
   for example near the first one's limit, so that a void copy costs no extra round
   trip. The receipt lists every copy. Copies are safe by the log's rules for
@@ -219,9 +221,19 @@ ordinal but the next, so each Install adds exactly one segment. A checkpoint or 
 also makes an Install retry; that costs one read. Installing several in one write is
 [Later](#later).
 
-A writer installs the next segment ahead when its copy's index is within a margin of
-K (provisional: the last 1%), so that a rotation doesn't wait for an Install. Installs
-needn't be scarce: a segment opened in excess is ended by a seal frame, below.
+The next segment is installed ahead, so that a rotation doesn't wait for an Install,
+by the writer whose append lands at the first index of a margin before K (provisional:
+the last 1% of the segment's K, at least one index, the same for every writer of it).
+One append lands at each index, so one writer installs it; the others learn of it when
+they next read the catalog object, at the latest past the end. Should that writer fail
+(it crashed, its Install was throttled, its append's reply was lost), the writer whose
+append lands at the margin's midpoint reads the catalog object and installs the next
+segment if no Install of it landed: at most two writers try a rotation's Install,
+however many write. Installs needn't be scarce for safety: a segment opened in excess
+is ended by a seal frame, below. A store whose replies don't say the index installs
+nothing ahead; its writers install on need, past the end. With copies, an append in
+the margin copies an intention to the next segment if the catalog object it holds
+names one, and reads none for it.
 
 **Ending a segment early.** The limit is an implicit seal at the Kth record. A seal
 frame closes a segment earlier, so that the next segment's records can count. It

@@ -76,9 +76,12 @@ import org.intentlog.wire.RetiredSegment;
  *       only after every earlier segment has ended. Several segments may be open at once (D11).
  *   <li>An append goes to the first segment this log knows open, blind. The reply's block count
  *       is the frame's index: past the limit, the append is void with no read, and it goes to the
- *       next segment, installing one if there is none. Near the limit it installs the next ahead,
- *       and (with {@link Options#copies}) sends a copy of an intention there too: replay applies
- *       an intention once, by its id, and a GC record, which has none, would apply again.
+ *       next segment, reading the catalog object for it and installing one if there is none. The
+ *       append at the first index of a margin before the limit installs the next ahead (and the
+ *       one at the margin's midpoint, if a read finds none), so one writer installs each segment;
+ *       with {@link Options#copies}, an append in the margin sends a copy of an intention to the
+ *       next if it knows it: replay applies an intention once, by its id, and a GC record, which
+ *       has none, would apply again.
  *   <li>A read through an append takes its copies in order: each needs the segments before its own
  *       ended, and seals one that hasn't; the first copy the log holds is the record, and if none
  *       does, the append is void, a {@link LogConflictException} (D4).
@@ -110,7 +113,9 @@ public final class SegmentedLog implements SharedLog {
    * @param clockMs the clock a retirement is stamped with, and the TTL measured on
    * @param copies whether an append of an intention near its segment's limit also sends a copy to
    *     the next
-   * @param aheadMargin how near the limit an append installs the next segment ahead (0: 1% of K)
+   * @param aheadMargin the margin: how many of a segment's last indices copy an intention to the
+   *     next segment, the appends at its first index and its midpoint installing the next ahead
+   *     (0: 1% of the segment's K)
    */
   public record Options(
       long limit,
@@ -694,8 +699,14 @@ public final class SegmentedLog implements SharedLog {
   // Appends
   // ============================================================
 
-  private long margin() {
-    return options.aheadMargin() > 0 ? options.aheadMargin() : Math.max(1, limit / 100);
+  /**
+   * How many of {@code seg}'s last indices are its margin, where an append installs the next
+   * segment ahead (and copies an intention there): of the segment's own limit, not this log's, so
+   * that writers whose K differ agree on where it starts.
+   */
+  private long margin(Seg seg) {
+    long m = options.aheadMargin() > 0 ? options.aheadMargin() : seg.limit() / 100;
+    return Math.max(1, Math.min(m, seg.limit()));
   }
 
   /** The first segment from where this log's newest view ends that it doesn't know ended. */
@@ -722,10 +733,12 @@ public final class SegmentedLog implements SharedLog {
     long o = firstOpen(c);
     int ended = behind ? 2 : 0;
     behind = false;
+    boolean read = false; // whether c is a read of the catalog object this append made
     for (int attempt = 0; attempt < options.sendAttempts(); attempt++) {
       if (ended >= 2) {
         // this log is behind: past the segments it knew, go to the newest a fresh read installs
         c = existing();
+        read = true;
         o = Math.max(o, c.last().ordinal());
         ended = 0;
       }
@@ -740,7 +753,16 @@ public final class SegmentedLog implements SharedLog {
           o = firstOpen(c);
           continue;
         }
-        c = install(c, o);
+        if (!read) {
+          // the catalog object held names a segment only once this log reads it: another writer
+          // has likely installed it ahead, which a read finds, where an Install from the object
+          // held would create a blob, lose, read and delete the blob (LOG_SEGMENTS.md "Installing")
+          c = existing();
+          read = true;
+        }
+        if (c.seg(o) == null) {
+          c = install(c, o);
+        }
         if (c.seg(o) == null) {
           o = firstOpen(c);
         }
@@ -764,6 +786,7 @@ public final class SegmentedLog implements SharedLog {
               + ", which does not exist", e);
         }
         c = fresh;
+        read = true;
         o = Math.max(o, firstOpen(fresh));
         continue;
       } catch (SegmentStore.Throttled e) {
@@ -782,11 +805,20 @@ public final class SegmentedLog implements SharedLog {
       List<Copy> copies = new ArrayList<>();
       copies.add(new Copy(o, seg.name(), a.offset(), a.blocks(), frame.length,
           SegmentFrames.crcOf(frame)));
-      if (a.blocks() + margin() > seg.limit()) {
+      long margin = margin(seg);
+      if (a.blocks() + margin > seg.limit()) {
         Cat next = c;
-        if (c.seg(o + 1) == null) {
+        // The next segment, ahead of need, so a rotation doesn't wait for it. One append lands at
+        // each index, so one writer installs it: the one at the margin's first index, from the
+        // catalog object it holds; and, should that fail, the one at its midpoint, if a read finds
+        // no Install of it. Others learn of it when they read the catalog object (LOG_SEGMENTS.md
+        // "Installing").
+        long start = seg.limit() - margin + 1;
+        boolean first = a.blocks() == start;
+        if (c.seg(o + 1) == null && (first || a.blocks() == start + margin / 2)) {
           try {
-            next = install(c, o + 1); // ahead of need, so a rotation doesn't wait for it
+            Cat now = first || read ? c : existing();
+            next = now.seg(o + 1) != null ? now : install(now, o + 1);
           } catch (RuntimeException e) {
             // the next append that needs it installs it
           }

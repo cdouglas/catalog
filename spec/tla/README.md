@@ -1200,7 +1200,11 @@ configurations are `sg-*`, through `MCSegments.tla`.
   index: past the segment's limit K, the copy is void with no read. Faults: a lost reply,
   nothing sent, and an append in flight that lands later. A writer installs a segment
   whenever it sends (`Ahead`; else only when no segment it knows takes the record): it
-  creates a blob under a fresh name, then appends the Install with limit K.
+  creates a blob under a fresh name, then appends the Install with limit K. The Java installs
+  ahead only at two indices of a segment's margin, and reads the catalog object before an
+  Install at the second and on need (LOG_SEGMENTS.md "Installing"): a subset of `Ahead`'s
+  installs, whose reads change only the writer's own catalog object, a read that finds the
+  segment installed leaving the writer where a lost Install does, less the blob it created.
 - **The read-through** takes the copies in ordinal order. Each needs the segments before its
   own ended: the writer reads each one it hasn't seen end, and appends a seal frame to one that
   hasn't. A copy is acknowledged if its segment hadn't ended before it; else the next copy, or

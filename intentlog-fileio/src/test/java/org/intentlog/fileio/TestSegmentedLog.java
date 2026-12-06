@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -717,16 +718,99 @@ class TestSegmentedLog {
   @Test
   void anInstallThatLostDeletesItsBlob() {
     SegmentedLog writer = created(1);
-    SegmentedLog stale = log(1);
-    stale.read(); // knows segment 0 alone
-    writer.readThrough(writer.append(record(), null), Duration.ZERO); // ends 0, installs 1 ahead
-    stale.readThrough(stale.append(record(), null), Duration.ZERO); // void in 0; loses Install 1
+    SegmentedLog other = log(1);
+    other.read(); // knows segment 0 alone
+    // as the writer creates its blob for segment 1, the other's Install of 1 lands
+    List<String> created = new ArrayList<>();
+    store.intercept((op, name) -> {
+      if (op == InMemorySegmentStore.Op.CREATE && created.add(name) && created.size() == 1) {
+        other.readThrough(other.append(record(), null), Duration.ZERO); // void in 0; installs 1
+      }
+      return InMemorySegmentStore.Fault.NONE;
+    });
+    writer.readThrough(writer.append(record(), null), Duration.ZERO); // ends 0; loses Install 1
+    store.intercept(null);
     LogView view = log(1).read();
     SegmentedLog.Cat cat = SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION)));
     List<String> named =
         cat.segs().stream().map(seg -> SegmentedLog.path("segs", LOG_ID, seg.name())).toList();
+    assertThat(named).doesNotContain(created.get(0)).hasSize(3); // the other installed 1 and 2
     assertThat(store.names()).containsExactlyInAnyOrderElementsOf(named);
     assertThat(view.records()).hasSize(2);
+  }
+
+  /**
+   * Should the Install at the margin's first index fail, the append at the margin's midpoint
+   * installs the next segment, finding none in its read, so the rotation still doesn't wait for
+   * one; the appends between install nothing.
+   */
+  @Test
+  void theMarginsMidpointInstallsTheNextShouldTheFirstFail() {
+    SegmentedLog log = log(8, SegmentedLog.Options.defaults().withAheadMargin(4)); // 5 to 8; 7
+    LogTail absent = log.probe();
+    log.putCheckpoint(absent, checkpoint(0, absent));
+    List<String> creates = new ArrayList<>();
+    store.intercept((op, name) -> {
+      if (op != InMemorySegmentStore.Op.CREATE) {
+        return InMemorySegmentStore.Fault.NONE;
+      }
+      creates.add(name);
+      return creates.size() == 1
+          ? InMemorySegmentStore.Fault.THROTTLED : InMemorySegmentStore.Fault.NONE;
+    });
+    for (int index = 1; index <= 8; index++) {
+      log.readThrough(log.append(record(), null), Duration.ZERO);
+      assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).last().ordinal())
+          .as("segments installed after the append at %s", index).isEqualTo(index < 7 ? 0 : 1);
+      assertThat(creates).hasSize(index < 5 ? 0 : index < 7 ? 1 : 2);
+    }
+    store.intercept(null);
+  }
+
+  /**
+   * One writer creates each segment. A writer's catalog object names no next segment until it
+   * reads one, so when every writer whose append landed in the margin installed the next ahead,
+   * each rotation created a blob for nearly every writer, all but one losing the Install
+   * (catalog-bench's w1segk on Azure: 40 at 300 commits a second, 97 at 1,000; recorded in errata
+   * D43 (segment limit and install margin not derived)). The append at the margin's first index
+   * installs it; a writer past the end whose catalog object names no next segment reads it again
+   * before it installs one.
+   */
+  @Test
+  void oneWriterCreatesEachSegment() {
+    long k = 1_600; // the default margin, 1%: 16 appends, one for each writer
+    InMemorySegmentStore large = new InMemorySegmentStore(k, 1 << 16, 1 << 26);
+    List<SegmentedLog> writers = new ArrayList<>();
+    for (int i = 0; i < 16; i++) {
+      writers.add(new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false), large,
+          "segs", SegmentedLog.Options.defaults().withLimit(k).withRetireTtlMs(0)
+              .withClock(() -> 0L)));
+    }
+    LogTail absent = writers.get(0).probe();
+    writers.get(0).putCheckpoint(absent, checkpoint(0, absent));
+    List<LogTail> tails = new ArrayList<>();
+    for (SegmentedLog w : writers) {
+      tails.add(w.read().tail()); // each holds a catalog object naming segment 0 alone
+    }
+    Map<Long, Integer> creates = new TreeMap<>();
+    large.intercept((op, name) -> {
+      if (op == InMemorySegmentStore.Op.CREATE) {
+        creates.merge(SegmentedLog.ordinalAt("segs", LOG_ID, name), 1, Integer::sum);
+      }
+      return InMemorySegmentStore.Fault.NONE;
+    });
+    for (int i = 0; i < 4 * k; i++) {
+      int n = i % writers.size();
+      SegmentedLog w = writers.get(n);
+      tails.set(n, w.readThrough(w.append(record(), null), tails.get(n), Duration.ZERO).tail());
+    }
+    // segments 0 to 3 full, 4 installed ahead
+    assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).last().ordinal())
+        .isEqualTo(4);
+    assertThat(creates).as("blobs created, by ordinal")
+        .isEqualTo(Map.of(1L, 1, 2L, 1, 3L, 1, 4L, 1));
+    assertThat(large.names()).hasSize(5);
+    assertThat(writers.get(0).read().records()).hasSize((int) (4 * k));
   }
 
   /**

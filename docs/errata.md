@@ -429,16 +429,11 @@ through a run; at 5,000 they stayed flat. One point was measured: a sweep of K (
 at w1's rates) should derive it, from the read cost per block under appends against an Install's
 cost a rotation.
 
-A writer installs the next segment ahead when its copy's index is within a margin of K (the last
-1%, LOG_SEGMENTS.md "Installs"), and installs need not be scarce (D11: several segments may be
-open). At w1's rates every writer near the end does: in `w1segk` each rotation created 40 segment
-blobs at 300 commits a second and 97 at 1,000, all but one losing the Install and deleting its
-blob, about three requests each. Throughput did not dip at 300 (303 commits a second in the 3 s
-after a rotation, 301 elsewhere) and dipped ~6% at 1,000, where the driver was the limit; the
-requests are the cost. A rule: one writer installs ahead (the one whose copy lands at K minus the
-margin, or the margin drawn per writer so that installs spread), or a writer that sees an Install
-ahead of its own sends none; the TLA+ model's `Ahead` and Install race cover the protocol, not
-how many writers race.
+The next segment is installed ahead by the writer whose append lands at the first index of a
+margin before K (LOG_SEGMENTS.md "Installing"); the margin, 1% of K, is provisional too. It should
+cover an Install (a blob's create and a conditional append to the catalog object) at the log's
+rate: at K's 5,000 and 1,000 commits a second it is 50 appends, ~50 ms, and writers that pass the
+end before the Install lands install on need.
 
 **Trigger to revisit:** the next Azure campaigns (w1-w4 on the segmented log), before the paper's
 runs.
