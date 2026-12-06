@@ -63,6 +63,12 @@ import org.apache.iceberg.io.SupportsPrefixOperations;
  * after the GET sends nothing, as the fork's S3 and ADLS files keep what a GET reported. A file
  * made with its length (a manifest's) is bound from the start, as a client's file given a length
  * sends no lookup.
+ *
+ * <p>The store keeps only its live versions' bytes ({@link InMemoryAtomicFileIO#keepOnlyLiveBytes},
+ * which this FileIO turns on): a bound file keeps its version's tag, as a real store's file keeps
+ * a version and a length, and a read of a version a write superseded fails as stale. Else every
+ * replica a client holds would hold a copy of the catalog object it read, which the benchmark
+ * would charge the driver's memory and no deployment pays.
  */
 public final class LatencyFileIO implements SupportsAtomicOperations, SupportsPrefixOperations {
   /** The longest forward seek an open GET reads through, as S3FileIO's default skip size. */
@@ -99,6 +105,7 @@ public final class LatencyFileIO implements SupportsAtomicOperations, SupportsPr
       InMemoryAtomicFileIO store, StoreProfile profile, String catalogLocation, double timeScale,
       long seed, Clock clock) {
     this.store = store;
+    store.keepOnlyLiveBytes();
     this.profile = profile;
     this.catalogLocation = catalogLocation;
     this.timeScale = timeScale;

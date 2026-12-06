@@ -55,6 +55,14 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
  * returning its bytes, as on real storage: GCS reads by generation, and S3 and ADLS with If-Match;
  * and looking it up ({@code exists}) finds nothing, as GCS's lookup of a generation does.
  *
+ * <p>By default an input file bound to a version keeps its bytes, which lets the read modes below
+ * serve a superseded version on purpose. With {@link #keepOnlyLiveBytes}, it keeps only the
+ * version's tag (its generation, length and writes), as a real store's file keeps an ETag or a
+ * generation and a length, so the store holds the bytes of live versions alone (and those a read
+ * in flight was served); a read of a superseded version fails as stale. A benchmark keeps it on:
+ * a client that holds a file of the version it last read (a log's replica does) holds no copy of
+ * the object, as no deployment's does.
+ *
  * <p>{@link #readMode} chooses how a stream reads (TAIL_READS.md "Testing", errata T6). By default
  * ({@link ReadMode#OPEN}) a stream binds its file's version as it opens, one request, so no write
  * lands between a lookup and the bytes it reads. In the other modes a stream opens as S3's does,
@@ -206,17 +214,37 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
     int offset(byte[] bound, byte[] live);
   }
 
-  /** One version of an object; a new instance per write. */
+  /**
+   * One version of an object; a new instance per write. Generations are unique in the store, so a
+   * version is its generation: a tag of it ({@link #tag}) stands for it but for its bytes.
+   */
   private static final class Version {
+    /** The version's bytes; null in a tag ({@link #keepOnlyLiveBytes}). */
     final byte[] bytes;
     final long generation;
     /** Writes the object holds: 1 for the write that made it, plus 1 per append since. */
     final int segments;
+    final long length;
 
     Version(byte[] bytes, long generation, int segments) {
+      this(bytes, generation, segments, bytes.length);
+    }
+
+    private Version(byte[] bytes, long generation, int segments, long length) {
       this.bytes = bytes;
       this.generation = generation;
       this.segments = segments;
+      this.length = length;
+    }
+
+    /** This version without its bytes. */
+    Version tag() {
+      return bytes == null ? this : new Version(null, generation, segments, length);
+    }
+
+    /** Whether {@code other} is this version (or a tag of it). */
+    boolean is(Version other) {
+      return other != null && other.generation == generation;
     }
   }
 
@@ -264,6 +292,7 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
   private volatile ReadFaults readFaults = location -> ReadFault.NONE;
   private volatile PlainFaults plainFaults = (request, location) -> Fault.NONE;
   private volatile boolean failSupersededReads = false;
+  private volatile boolean keepOnlyLiveBytes = false;
   private volatile ReadMode readMode = ReadMode.OPEN;
   private volatile boolean readsRecordVersion = false;
   private final java.util.SplittableRandom spliceRandom = new java.util.SplittableRandom(0);
@@ -438,6 +467,25 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
   }
 
   /**
+   * From now on, an input file bound to a version keeps only the version's tag (its generation,
+   * length and writes), not its bytes (the class comment); by default it keeps them. The store
+   * then holds the bytes of live versions alone, and those a read in flight was served; a read of
+   * a version a write superseded (or a delete removed) fails as {@link
+   * SupportsAtomicOperations.StaleReadException}, as {@link #failSupersededReads} makes it, since
+   * nothing holds its bytes; {@link ReadMode#LIVE} still serves the live version. A lookup ({@code
+   * exists}, {@code getLength}) answers as before, from the tag. It cannot be turned off, and
+   * {@link ReadMode#SPLICE}, which serves a superseded version's bytes, cannot be on with it. Turn
+   * it on before reading: a file bound before keeps the bytes it bound, though its reads of them
+   * fail as stale once superseded.
+   */
+  public void keepOnlyLiveBytes() {
+    if (readMode == ReadMode.SPLICE) {
+      throw new IllegalStateException("A spliced read serves a superseded version's bytes");
+    }
+    this.keepOnlyLiveBytes = true;
+  }
+
+  /**
    * Whether a file's first GET has seen the version it bound, as S3's and ADLS's record the version
    * a read found; by default it has not, as on GCS (the class comment). Set it before reading.
    */
@@ -452,6 +500,10 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
 
   /** Reads streams as {@code mode} says, from now on ({@link ReadMode#OPEN} by default). */
   public void readMode(ReadMode mode) {
+    if (mode == ReadMode.SPLICE && keepOnlyLiveBytes) {
+      throw new IllegalStateException(
+          "A spliced read serves a superseded version's bytes, which this store does not keep");
+    }
     this.readMode = mode;
   }
 
@@ -536,6 +588,16 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
   public byte[] bytes(String location) {
     Version v = objects.get(location);
     return v == null ? null : v.bytes.clone();
+  }
+
+  /**
+   * A weak reference to the bytes the live version at {@code location} holds (the store's own
+   * array, not a copy), or null if there is none: for tests of what keeps a version's bytes
+   * reachable once a write superseded it.
+   */
+  public java.lang.ref.WeakReference<byte[]> liveBytesWeakly(String location) {
+    Version v = objects.get(location);
+    return v == null ? null : new java.lang.ref.WeakReference<>(v.bytes);
   }
 
   /** Number of objects currently stored. */
@@ -627,9 +689,15 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
     return v;
   }
 
+  /** What an input file keeps of the version it binds: all of it, or its tag. */
+  private Version held(Version version) {
+    return keepOnlyLiveBytes && version != null ? version.tag() : version;
+  }
+
   private class BoundInputFile implements InputFile {
     private final String location;
     private boolean bound = false;
+    // The bound version: with keepOnlyLiveBytes, its tag
     private Version version = null;
     // Whether a write returned the bound version or a lookup found it: what a conditional write
     // from this snapshot expects
@@ -642,7 +710,7 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
     BoundInputFile(String location, Version version) {
       this.location = location;
       this.bound = true;
-      this.version = version;
+      this.version = held(version);
       this.seen = true;
     }
 
@@ -668,9 +736,12 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
       }
     }
 
-    private void bind() {
-      version = objects.get(location);
+    /** Binds the live version, keeping what {@link #held} says; returns it whole. */
+    private Version bind() {
+      Version found = objects.get(location);
+      version = held(found);
       bound = true;
+      return found;
     }
 
     /** The bound version, which a lookup has now seen. */
@@ -702,7 +773,7 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
       if (v == null) {
         throw new NotFoundException("File does not exist: %s", location);
       }
-      return v.bytes.length;
+      return v.length;
     }
 
     @Override
@@ -728,29 +799,29 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
       boolean wasBound;
       synchronized (this) {
         wasBound = bound;
-        if (!bound) {
-          bind();
-        }
+        // a version this GET binds is served whole, whatever the file keeps of it
+        v = bound ? version : bind();
         if (readsRecordVersion) {
           seen = true; // the response reported the version and its length
         }
-        v = version;
       }
       if (v == null) {
         throw new NotFoundException("File does not exist: %s", location);
       }
       byte[] bytes = v.bytes;
       Version live = objects.get(location);
-      if (wasBound && live != v) {
+      if (wasBound && !v.is(live)) {
         if (live != null && (mode == ReadMode.LIVE || mode == ReadMode.SPLICE)) {
           bytes = mode == ReadMode.LIVE ? live.bytes : splice(v.bytes, live.bytes);
           synchronized (InMemoryAtomicFileIO.this) {
             servedReads.merge(mode, 1, Integer::sum);
           }
-        } else if (failSupersededReads || mode == ReadMode.PINNED) {
+        } else if (failSupersededReads || keepOnlyLiveBytes || mode == ReadMode.PINNED) {
           throw new SupportsAtomicOperations.StaleReadException(
               "Generation " + v.generation + " of " + location + " was replaced", null);
         }
+      } else if (bytes == null) {
+        bytes = live.bytes; // a tag of the live version
       }
       ServedStream stream = new ServedStream(bytes);
       return fault == ReadFault.FAIL_MID_STREAM
@@ -766,7 +837,7 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
     @Override
     public boolean exists() {
       Version v = lookUp();
-      if (v != null && failSupersededReads && objects.get(location) != v) {
+      if (v != null && failSupersededReads && !v.is(objects.get(location))) {
         return false; // a lookup of the generation, which a later write replaced
       }
       return v != null;

@@ -24,18 +24,33 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.TreeMap;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.io.AtomicOutputFile;
 import org.apache.iceberg.io.CAS;
+import org.apache.iceberg.io.FileIOCatalog;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.SupportsAtomicOperations;
 import org.junit.jupiter.api.BeforeEach;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The latency model's reads: a GET is priced by the bytes it asks for (TAIL_READS.md). */
 class TestLatencyFileIO {
@@ -304,5 +319,63 @@ class TestLatencyFileIO {
     clock.after(0.2, () -> replaceWith(SIZE + 3));
     assertThatThrownBy(() -> early.writeAtomic(second, () -> new ByteArrayInputStream(record)))
         .isInstanceOf(SupportsAtomicOperations.AppendException.class);
+  }
+  /**
+   * The store keeps only its live versions' bytes ({@link InMemoryAtomicFileIO#keepOnlyLiveBytes},
+   * which the latency model turns on). A client's replica holds a file of the version it last read
+   * or wrote; here each of a dozen catalogs, held with the table it loaded, commits once, so each
+   * holds a replica of the version its commit wrote, which the next commit supersedes. Through the
+   * latency model none of those versions' bytes stays reachable; on the store alone, as the
+   * fuzzers run it, every held catalog keeps its own.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void catalogsHeldAcrossCommitsKeepNoSupersededVersionsBytes(boolean model) throws Exception {
+    InMemoryAtomicFileIO bare = new InMemoryAtomicFileIO(true);
+    bare.recordHistory(false);
+    String warehouse = "mem:///held";
+    String object = warehouse + "/catalog";
+    SupportsAtomicOperations fileIO =
+        model ? new LatencyFileIO(bare, StoreProfile.named("none"), object, 0, 1) : bare;
+    Map<String, String> properties = Map.of(
+        "fileio.catalog.inline", "true",
+        "fileio.catalog.inline.manifests", "true",
+        "fileio.catalog.race.retry.min-wait-ms", "0");
+    TableIdentifier id = TableIdentifier.of("ns", "t");
+
+    List<Object> held = new ArrayList<>();
+    FileIOCatalog admin = new FileIOCatalog("admin", object, fileIO, new HashMap<>());
+    admin.initialize("admin", properties);
+    admin.createNamespace(Namespace.of("ns"));
+    admin.createTable(id, new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
+    held.add(admin);
+    List<WeakReference<byte[]>> committed = new ArrayList<>();
+    for (int i = 0; i < 12; i++) {
+      FileIOCatalog client = new FileIOCatalog("c" + i, object, fileIO, new HashMap<>());
+      client.initialize("c" + i, properties);
+      Table table = client.loadTable(id);
+      table.newAppend().appendFile(DataFiles.builder(PartitionSpec.unpartitioned())
+          .withPath(warehouse + "/data/" + i + ".parquet")
+          .withFileSizeInBytes(10)
+          .withRecordCount(1)
+          .build()).commit();
+      committed.add(bare.liveBytesWeakly(object));
+      held.add(client);
+      held.add(table);
+    }
+
+    List<WeakReference<byte[]>> superseded = committed.subList(0, committed.size() - 1);
+    for (int i = 0; model && i < 50 && superseded.stream().anyMatch(r -> r.get() != null); i++) {
+      System.gc();
+      Thread.sleep(20);
+    }
+    if (model) {
+      assertThat(superseded).as("superseded versions' bytes").allMatch(r -> r.get() == null);
+    } else {
+      System.gc();
+      assertThat(superseded).as("on the store alone").allMatch(r -> r.get() != null);
+    }
+    assertThat(committed.get(committed.size() - 1).get()).as("the live version").isNotNull();
+    Reference.reachabilityFence(held);
   }
 }
