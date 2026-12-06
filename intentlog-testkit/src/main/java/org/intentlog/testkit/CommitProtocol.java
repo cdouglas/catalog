@@ -2004,6 +2004,7 @@ public final class CommitProtocol {
         landPageOut(record.pageOut(), "copy");
         return;
       }
+      harness.settle(); // what changes, the copy changes
       Replica<State> before = oracle.read();
       String original = original(copy, before);
       trace.append("duplicate record #").append(pick % landed.size()).append(" (")

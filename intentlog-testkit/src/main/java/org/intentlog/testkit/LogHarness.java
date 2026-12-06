@@ -130,6 +130,16 @@ public interface LogHarness {
    */
   void appendCopy(byte[] record);
 
+  /**
+   * Lets every record that landed count, unfaulted, where the log holds records back until an
+   * append it takes later (a segmented log's records in a segment after one that hasn't ended,
+   * docs/LOG_SEGMENTS.md D11: it ends that one, as a reader that needs those records would): so
+   * that what an append changes, which the fuzzer judges by reads before and after it, is its own
+   * record's doing. Nothing by default.
+   */
+  default void settle() {
+  }
+
   /** The pages the log's page store holds now, by name, read without faults; empty if none. */
   Map<String, byte[]> storedPages();
 

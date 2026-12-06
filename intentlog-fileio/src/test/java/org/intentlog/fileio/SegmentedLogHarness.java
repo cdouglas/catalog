@@ -581,16 +581,7 @@ final class SegmentedLogHarness implements LogHarness {
    * ordinal order, each up to its end, through the first that hasn't ended.
    */
   private List<Landed> landed() {
-    Map<Long, SegmentedLog.Seg> installed = new TreeMap<>();
-    for (SegmentedLog.Cat c : catalogs()) {
-      for (SegmentedLog.Seg s : c.segs()) {
-        SegmentedLog.Seg was = installed.putIfAbsent(s.ordinal(), s);
-        if (was != null && !was.name().equals(s.name())) {
-          throw new AssertionError("SG4: two Installs of segment " + s.ordinal() + ": "
-              + was.name() + " and " + s.name());
-        }
-      }
-    }
+    Map<Long, SegmentedLog.Seg> installed = installed();
     List<Landed> out = new ArrayList<>();
     List<Segments.Landed> appends = store.appends();
     for (long o = 0; installed.containsKey(o); o++) {
@@ -620,6 +611,76 @@ final class SegmentedLogHarness implements LogHarness {
       }
     }
     return out;
+  }
+
+  /** Every segment any catalog object installed, by ordinal. */
+  private Map<Long, SegmentedLog.Seg> installed() {
+    Map<Long, SegmentedLog.Seg> installed = new TreeMap<>();
+    for (SegmentedLog.Cat c : catalogs()) {
+      for (SegmentedLog.Seg s : c.segs()) {
+        SegmentedLog.Seg was = installed.putIfAbsent(s.ordinal(), s);
+        if (was != null && !was.name().equals(s.name())) {
+          throw new AssertionError("SG4: two Installs of segment " + s.ordinal() + ": "
+              + was.name() + " and " + s.name());
+        }
+      }
+    }
+    return installed;
+  }
+
+  /**
+   * Ends, with a seal frame each, the segments that haven't ended before the last that holds a
+   * frame, as a writer reading through a record there would: a record in a later segment counts
+   * once those end (D11), so an append that ended one would let it count, as no copy may.
+   */
+  @Override
+  public void settle() {
+    Map<Long, SegmentedLog.Seg> installed = installed();
+    Map<Long, String> names = new TreeMap<>();
+    installed.forEach((o, seg) -> names.put(o, SegmentedLog.path(seg.prefix(), seg.logId(),
+        seg.name())));
+    long last = -1;
+    for (Segments.Landed a : store.appends()) {
+      for (Map.Entry<Long, String> e : names.entrySet()) {
+        if (e.getValue().equals(a.name())) {
+          last = Math.max(last, e.getKey());
+        }
+      }
+    }
+    Hooks was = hooks;
+    hooks = null;
+    try {
+      for (long o = 0; o < last && installed.containsKey(o); o++) {
+        if (!ended(installed.get(o), names.get(o))) {
+          try {
+            store.store().append(names.get(o), SegmentFrames.seal(o));
+          } catch (SegmentStore.Full | SegmentStore.NotFound e) {
+            // ended at its block limit, or retired and swept, which only an ended one is
+          }
+        }
+      }
+    } finally {
+      hooks = was;
+    }
+  }
+
+  /** Whether {@code seg}, named {@code name} in the store, has ended: its limit or a seal. */
+  private boolean ended(SegmentedLog.Seg seg, String name) {
+    long count = 0;
+    for (Segments.Landed a : store.appends()) {
+      if (!a.name().equals(name)) {
+        continue;
+      }
+      if (count >= seg.limit()) {
+        return true;
+      }
+      if (SegmentFrames.parse(a.block(), a.block().length, a.offset(), seg.ordinal()).get(0)
+          .seal()) {
+        return true;
+      }
+      count++;
+    }
+    return count >= seg.limit();
   }
 
   @Override

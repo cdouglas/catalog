@@ -479,14 +479,20 @@ As LOG.md "Testing a provider", per stage:
   - appends delayed until after an end;
   - one to three instances with stale catalog objects, each given the prefix, another, or none,
     with or without a default (D13: the catalog object's prefix must never move), and in two
-    runs of three its own K up to the block limit, and copying or not on its own (writers
-    whose properties differ: each Install's K is the installer's), taking
+    runs of three its own K up to the block limit, copying or not on its own, and its own
+    install-ahead margin (the default, two, or the whole segment) (writers whose properties
+    differ: each Install's K is the installer's), taking
     requests in stretches drawn from the seed, so one may sleep through several
     checkpoints, retirements and sweeps; the oracle reads its own instance;
   - retirement TTLs of 0, 20 or 200 ms on the schedule's clock, and a store that refuses
     listings (a SAS without list) a quarter of the time;
   - another log at the same prefix of the same store, which must read its records at the
     drain.
+
+  A copy of a landed record must change nothing a read finds. Before the oracle reads the
+  log ahead of a copy, the harness ends each segment that hasn't ended before the last that
+  holds a frame (a seal frame, as a reader of a record there would): a record in a later
+  segment counts once those end, so the copy filling one would let it count.
 
   At the drain, every replica a read returned must read on to the end (as
   `staleReaders` did for the log v1), and every segment ever installed that the store still

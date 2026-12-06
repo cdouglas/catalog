@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.SplittableRandom;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
+import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
@@ -42,8 +43,9 @@ import org.intentlog.testkit.CommitProtocol;
  * their limit, by seal frames and at the block limit), Installs ahead, copies near a segment's
  * end, appends delayed until after an end, one to three instances with stale catalog objects, each
  * given its own segment prefix, the default or none (the catalog object's wins: D13), its own K
- * up to the block limit, and copying or not, as writers' properties set them, and sweeps
- * at a retirement TTL of 0. At the drain, every read must read on to the log's end.
+ * up to the block limit, its own install-ahead margin, and copying or not, as writers' properties
+ * set them, and sweeps at a retirement TTL of 0. At the drain, every read must read on to the
+ * log's end.
  */
 class TestSegmentedCommitProtocol {
 
@@ -66,6 +68,7 @@ class TestSegmentedCommitProtocol {
       @ForAll boolean copies,
       @ForAll("ownLimits") List<Long> ownLimits,
       @ForAll @IntRange(min = 0, max = 7) int otherCopiers,
+      @ForAll("margins") List<Long> margins,
       @ForAll("stores") String stores,
       @ForAll("instances") int instances,
       @ForAll("prefixes") String prefixes,
@@ -74,8 +77,8 @@ class TestSegmentedCommitProtocol {
       @ForAll long seed,
       @ForAll("settings") CommitProtocol.Settings settings,
       @ForAll("schedules") List<CommitProtocol.Cmd> schedule) {
-    run(limit, extraBlocks, copies, ownLimits, otherCopiers, stores, instances, prefixes, ttl,
-        listable, seed, settings, schedule);
+    run(limit, extraBlocks, copies, ownLimits, otherCopiers, margins, stores, instances, prefixes,
+        ttl, listable, seed, settings, schedule);
   }
 
   /**
@@ -83,11 +86,13 @@ class TestSegmentedCommitProtocol {
    * K, as a writer's properties do ({@code fileio.catalog.log.segment.records}): {@code limit}, or
    * {@code ownLimits.get(i)} where that is not 0, at most the block limit; and each copies an
    * append near its segment's end to the next as {@code copies} says, or the other way if bit
-   * {@code i} of {@code otherCopiers} is set.
+   * {@code i} of {@code otherCopiers} is set; and each installs ahead in a margin of
+   * {@code margins.get(i)} indices (0: the default).
    */
   static void run(long limit, long extraBlocks, boolean copies, List<Long> ownLimits,
-      int otherCopiers, String stores, int instances, String prefixes, long ttl, boolean listable,
-      long seed, CommitProtocol.Settings settings, List<CommitProtocol.Cmd> schedule) {
+      int otherCopiers, List<Long> margins, String stores, int instances, String prefixes,
+      long ttl, boolean listable, long seed, CommitProtocol.Settings settings,
+      List<CommitProtocol.Cmd> schedule) {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     SegmentedLogHarness.Segments segments = stores.equals("segments")
         ? SegmentedLogHarness.Segments.of(
@@ -106,9 +111,11 @@ class TestSegmentedCommitProtocol {
       long own = i < instances && ownLimits.get(i) > 0 ? Math.min(ownLimits.get(i), blockLimit)
           : limit;
       boolean copying = i < instances && (otherCopiers >> i & 1) == 1 ? !copies : copies;
+      long margin = i < instances ? margins.get(i) : 0;
       if (i < instances) {
         Statistics.label("instance K").collect(own == limit ? "the run's" : "its own");
         Statistics.label("instance copies").collect(copying == copies ? "the run's" : "its own");
+        Statistics.label("instance margin").collect(margin == 0 ? "the default" : margin);
       }
       AtomicFileLog catalog =
           AtomicFileLog.segmented(io, "mem:///log", random.split()::nextLong, false);
@@ -119,13 +126,32 @@ class TestSegmentedCommitProtocol {
       };
       logs.add(new SegmentedLog(catalog, store, prefix, defaultPrefix,
           SegmentedLog.Options.defaults().withLimit(own).withRetireTtlMs(ttl)
-              .withClock(clock).withCopies(copying)));
+              .withClock(clock).withCopies(copying).withAheadMargin(margin)));
     }
     SegmentedLog oracle = logs.remove(instances);
     CommitProtocol.run(new SegmentedLogHarness(io, segments, "mem:///log", "segments",
         defaultPrefix, logs, oracle, clock, ttl, listable, random.nextLong(),
         CommitProtocol.MACHINE),
         settings, schedule);
+  }
+
+  /**
+   * A record in a segment after one that hasn't ended counts once that one ends (D11), and the
+   * duplicate's oracle took one a copy let count so for the copy's doing: a writer behind the log
+   * sent a GC record to the newest segment, installed ahead while the one before had room, and
+   * its read through failed; the copy then filled the one before, and the GC record moved the
+   * horizon. The harness settles the log before the oracle reads it (found by this fuzzer once
+   * its instances drew their margins, try 10,481 of 20,000).
+   */
+  @Example
+  void aCopyIsJudgedApartFromTheRecordsItLetsCount() {
+    run(3, 0, false, List.of(0L, 0L, 0L), 0, List.of(2L, 0L, 0L), "segments", 3, "mixed", 0, true,
+        412, new CommitProtocol.Settings(2, true, 0, 0, -1, -1, 24, 0),
+        List.of(new CommitProtocol.Cmd(CommitProtocol.Step.BEGIN, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.COMMIT, 1, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.DUPLICATE, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.COMPACT, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.DUPLICATE, 0, 0, 0, 0, 0, 0, 0)));
   }
 
   /**
@@ -178,6 +204,17 @@ class TestSegmentedCommitProtocol {
     return Arbitraries.frequencyOf(
         Tuple.of(1, Arbitraries.just(List.of(0L, 0L, 0L))),
         Tuple.of(2, Arbitraries.of(0L, 1L, 2L, 3L, 1000L).list().ofSize(3)));
+  }
+
+  /**
+   * Each instance's install-ahead margin (LOG_SEGMENTS.md "Installing"): the default (1% of K, one
+   * index at the run's small limits), two, or the whole segment, so that a segment is installed
+   * while the one before has room; instances whose margins differ install at their own indices,
+   * and race.
+   */
+  @Provide
+  Arbitrary<List<Long>> margins() {
+    return Arbitraries.of(0L, 2L, 1000L).list().ofSize(3);
   }
 
   /** Blocks past K a segment holds: none (K is the block limit), or room for void appends. */
