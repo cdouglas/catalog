@@ -3248,13 +3248,16 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       String prefix = state.allManifestPrefixes().getOrDefault(tblId, "");
       org.intentlog.PageStore store = sealed.isEmpty() ? null : log.pages();
       // A copy for a worker ships the inline snapshots and where the pages are, if they are files,
-      // with the table's FileIO, which serves what the pages hold
+      // with the table's index of what its pages hold, which every FileIO of the table serves
+      // from (these operations' among them: serveHeldManifests). Not these operations' FileIO,
+      // which holds them and so their last read: the metadata is kept on the version's
+      // InlineTable for every later load, as allSnapshots says (Bug 171)
       FileIO pagesIO = tableIO.delegate();
-      InlineMetadataFileIO shippedIO = tableIO;
+      PagedManifests index = sealed.isEmpty() ? null : made.pagedManifests(tblId, store);
       java.util.function.Supplier<org.apache.iceberg.util.SerializableSupplier<List<Snapshot>>>
           shipped = sealed.isEmpty() ? null
               : () -> PagedSnapshots.of(fields.uuid, tblId, prefix, List.copyOf(snapshots), lists,
-                  pool, sealed, store, shippedIO);
+                  pool, sealed, store, pagesIO, index);
       LazySnapshots all = new LazySnapshots(
           allSnapshots(log, tableId, pagesIO, inline, made, tblId, state.tableVersion(tblId),
               snapshots, listed, lists, pool, lazy, sealed, store, prefix),

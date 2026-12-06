@@ -476,7 +476,7 @@ failed deletes); nothing in the catalog calls it.
   commit as failed (Bug 96 (transaction purge fails its commit)). A page of that history
   lost from the store fails nothing: the table is dropped and its files
   left, as with a lost metadata file (Bug 88).
-- A copy shipped to a worker reads its version's pages through the table's
+- A copy shipped to a worker reads its version's pages through the catalog's
   FileIO and has no catalog to ask: a page collected since fails there, as
   a lost one does. That takes a job outliving its table's move past the
   version it shipped, and a compaction after (open).
@@ -987,8 +987,11 @@ Each step stands alone and is measured before the next:
      not loaded ships the snapshots its load holds and a supplier a worker
      calls (the fork's `ShippableSnapshots`, atomicio 8ad653ae75): the inline
      snapshots and their lists as a page, and where each sealed block's page
-     is, read through the table's FileIO (`PagedSnapshots`); a block no
-     compactor has stored goes with its page's bytes. A log whose pages are
+     is, read through the catalog's FileIO (`PagedSnapshots`), each page read
+     joining the table's index of what its pages hold, which the copy's FileIO
+     serves from; a block no compactor has stored goes with its page's bytes.
+     The supplier holds no FileIO of the operations whose load made it, which
+     would hold their last read (Bug 171 (paged metadata held its loader)). A log whose pages are
      not files (`PageStore.location`) ships every snapshot, as before.
    - Testing: `TestSnapshotPages`, `TestSnapshotPaging`, the suites with
      `-Dfileio.catalog.test.snapshot.block=4` (window 8) in the test JVM, and

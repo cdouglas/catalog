@@ -33,9 +33,12 @@ import org.apache.iceberg.util.SerializableSupplier;
  * A paged table's snapshots as a copy of the table carries them to a worker
  * (org.apache.iceberg.ShippableSnapshots; docs/SNAPSHOT_PAGING.md, "Loads"): its inline snapshots
  * and their lists, encoded as a page, and where each sealed block's page is, which the worker
- * reads through the table's FileIO when something asks for the history. A block the driver
- * sealed that no compactor has stored yet goes with its page's bytes. Only data and a FileIO, so
- * Java serialization and Kryo both copy it.
+ * reads through the catalog's FileIO when something asks for the history. A block the driver
+ * sealed that no compactor has stored yet goes with its page's bytes. Each page read there joins
+ * the table's index of what its pages hold ({@link PagedManifests}), the one every FileIO of the
+ * table serves from: one serialization of a table keeps the index its FileIO and this share. It
+ * holds no FileIO of the operations whose load made it, which would hold their last read
+ * (Bug 171). Only data and FileIOs, so Java serialization and Kryo both copy it.
  */
 final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
   private final int tableId;
@@ -47,12 +50,15 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
   private final String[] locations;
   private final byte[][] pending;
   private final long[][] liveIds;
+  // The catalog's FileIO, which reads the pages
   private final FileIO io;
+  // The table's index of what its pages hold, which its FileIOs serve from; null if none
+  private final PagedManifests paged;
   private transient volatile List<Snapshot> made;
 
   private PagedSnapshots(
       int tableId, String prefix, byte[] inline, long[] blocks, String[] names,
-      String[] locations, byte[][] pending, long[][] liveIds, FileIO io) {
+      String[] locations, byte[][] pending, long[][] liveIds, FileIO io, PagedManifests paged) {
     this.tableId = tableId;
     this.prefix = prefix;
     this.inline = inline;
@@ -62,17 +68,20 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
     this.pending = pending;
     this.liveIds = liveIds;
     this.io = io;
+    this.paged = paged;
   }
 
   /**
    * The shipped form of table {@code tableId}'s snapshots: {@code inlineSnapshots} with their
    * {@code lists} of {@code pool}'s entries, and the {@code sealed} blocks' pages, as {@code
-   * store} places them for {@code io}; null if the store's pages are not files.
+   * store} places them for {@code io}, the catalog's FileIO, the pages read joining {@code paged},
+   * the table's index of what its pages hold; null if the store's pages are not files.
    */
   static PagedSnapshots of(
       String uuid, int tableId, String prefix, List<Snapshot> inlineSnapshots,
       Map<Long, List<String>> lists, Map<String, ManifestFile> pool,
-      Map<Long, SnapshotPages.SealedBlock> sealed, org.intentlog.PageStore store, FileIO io) {
+      Map<Long, SnapshotPages.SealedBlock> sealed, org.intentlog.PageStore store, FileIO io,
+      PagedManifests paged) {
     int count = sealed.size();
     long[] blocks = new long[count];
     String[] names = new String[count];
@@ -96,7 +105,8 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
     byte[] page = SnapshotPages.seal(
             uuid, tableId, 0, -1L, inlineSnapshots, lists, pool, prefix)
         .pending.bytes();
-    return new PagedSnapshots(tableId, prefix, page, blocks, names, locations, pending, live, io);
+    return new PagedSnapshots(
+        tableId, prefix, page, blocks, names, locations, pending, live, io, paged);
   }
 
   @Override
@@ -136,14 +146,14 @@ final class PagedSnapshots implements SerializableSupplier<List<Snapshot>> {
   }
 
   /**
-   * Has the table's FileIO serve the content of the manifests {@code page}, named {@code name} and
+   * Has the table's FileIOs serve the content of the manifests {@code page}, named {@code name} and
    * at {@code at}, holds: the snapshots it makes hold copies of its entries without it
-   * (INLINE_MANIFESTS.md MD6). The FileIO is the table's own where it was shipped with the table,
-   * which one serialization of both keeps.
+   * (INLINE_MANIFESTS.md MD6). The index is the one the table's FileIO serves from where it was
+   * shipped with the table, which one serialization of both keeps.
    */
   private void serve(String name, SnapshotPages.Page page, PagedManifests.PageAt at) {
-    if (io instanceof InlineMetadataFileIO) {
-      ((InlineMetadataFileIO) io).servePage(tableId, name, page, at);
+    if (paged != null) {
+      paged.add(name, page, at);
     }
   }
 

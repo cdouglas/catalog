@@ -549,25 +549,6 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     return reach != null && reach.gone(path, held.sequenceNumber);
   }
 
-  /**
-   * Serves the content of the manifests {@code page}, named {@code name} and at {@code at}, holds:
-   * a page of table {@code tableId} that a copy's shipped history read (MD6), whose entries the
-   * snapshots it makes hold copies of, without it.
-   */
-  void servePage(int tableId, String name, SnapshotPages.Page page, PagedManifests.PageAt at) {
-    PagedManifests where = paged;
-    if (where == null) {
-      synchronized (this) {
-        where = paged;
-        if (where == null) {
-          where = new PagedManifests(tableId, null);
-          paged = where;
-        }
-      }
-    }
-    where.add(name, page, at);
-  }
-
   /** Lets a copy of this built again by name open the table's catalog as {@code catalog} says. */
   void reaches(CatalogReach catalog) {
     this.reach = catalog;

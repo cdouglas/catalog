@@ -5927,6 +5927,140 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Bug 171: a paged table's metadata held the operations that loaded it. A load of a table with
+   * sealed blocks gives its metadata the form of its snapshots that a copy of the table ships to a
+   * worker (PagedSnapshots), whose supplier held the loading operations' FileIO, to read the
+   * pages there and serve their manifests' content. That FileIO holds the operations (what it
+   * asks whether the catalog's newest read still reaches a manifest is made by them), and they
+   * their last read: a replica, the catalog object's bytes and state. As in Bug 83, the metadata
+   * is kept on the version's InlineTable, which later states share while the table is unchanged,
+   * so an unchanged paged table's metadata held an old read, whose other tables' kept metadata
+   * held older ones in turn, past the catalog's budget for decoded forms, which weighs none of
+   * it. Bug 83's test reads no sealed table, and the test JVM's budget of 0 drops each load's
+   * metadata. catalog-bench's im2-window found it: every run at block 64 and window 256 with
+   * manifests' content on S3 Express ran out of a 12 GiB heap, where 502 replicas were live in 28
+   * clients, 5.1 GB of the 9.3 GB live held through these suppliers alone. The supplier now holds
+   * the catalog's FileIO and the table's index of its pages, which every FileIO of the table
+   * serves from, a shipped copy's too.
+   */
+  @Nested
+  class PagedLoadsHoldNoOperations {
+    private final TableIdentifier a = TableIdentifier.of("ns", "a");
+    private final TableIdentifier b = TableIdentifier.of("ns", "b");
+
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "APPEND_ML", "MEMLOG_ML", "COMPACT_ML"})
+    void anUnchangedPagedTableHoldsNeitherTheReadNorTheOperationsThatLoadedIt(
+        LocalCatalogMode mode) throws InterruptedException {
+      Map<String, String> properties = paged(Map.of());
+      LogCatalog writer = writeTables(mode, properties);
+
+      // The reader's load is the first of b's version in its catalog: the metadata it makes is
+      // kept on the version
+      LogCatalog reader = mode.catalog(io, "mem:///w", "c", properties);
+      List<java.lang.ref.WeakReference<Object>> loadedBy = load(reader);
+      CatalogState read = reader.log().newest().state();
+      assertThat(read.sealedBlocks(read.tableId(b))).as("b's sealed blocks").isNotEmpty();
+      read = null;
+      // The writer commits to a, and the reader reads past those commits, its later states
+      // sharing b's version (where a read folds the new records onto the last)
+      for (int i = 1; i <= 3; i++) {
+        writer.loadTable(a).newFastAppend().appendFile(file("a" + i)).commit();
+        assertThat(reader.loadTable(a).currentSnapshot()).isNotNull();
+      }
+      // A load of b's version reuses the kept metadata
+      Table again = reader.loadTable(b);
+      assertThat(again.currentSnapshot()).isNotNull();
+
+      for (int i = 0; i < 50 && loadedBy.stream().anyMatch(ref -> ref.get() != null); i++) {
+        System.gc();
+        Thread.sleep(20);
+      }
+      assertThat(loadedBy).as(mode.name()).allMatch(ref -> ref.get() == null);
+    }
+
+    /**
+     * A copy of a later load, which reuses the metadata the first load made, shipped before its
+     * history is read, reads each sealed snapshot's manifests, whose content the catalog holds and
+     * no file has, where it is shipped: the pages its history reads there join the index its
+     * FileIO serves from.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"java", "kryo"})
+    void aCopyOfALaterLoadReadsItsSealedManifestsWhereItIsShipped(String serializer)
+        throws Exception {
+      Map<String, String> properties =
+          paged(Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true"));
+      writeTables(LocalCatalogMode.APPEND_ML, properties);
+      LogCatalog reader = LocalCatalogMode.APPEND_ML.catalog(io, "mem:///w", "c", properties);
+      assertThat(reader.loadTable(b).currentSnapshot()).isNotNull();
+      Table copy = org.apache.iceberg.SerializableTable.copyOf(reader.loadTable(b));
+      Table shipped = serializer.equals("kryo")
+          ? TestSerializableInlineTable.kryoRoundTrip(copy)
+          : org.apache.iceberg.TestHelpers.roundTripSerialize(copy);
+
+      Table driver =
+          LocalCatalogMode.APPEND_ML.catalog(io, "mem:///w", "c", properties).loadTable(b);
+      Map<Long, List<String>> expected = new HashMap<>();
+      for (org.apache.iceberg.Snapshot snapshot : driver.snapshots()) {
+        expected.put(snapshot.snapshotId(), added(snapshot, driver.io()));
+      }
+      Map<Long, List<String>> read = new HashMap<>();
+      for (org.apache.iceberg.Snapshot snapshot : shipped.snapshots()) {
+        read.put(snapshot.snapshotId(), added(snapshot, shipped.io()));
+      }
+      assertThat(read).as(serializer).hasSize(8).isEqualTo(expected);
+    }
+
+    /** {@code extra}, in a catalog paged in blocks of 2 behind a window of 2, with no bound. */
+    private Map<String, String> paged(Map<String, String> extra) {
+      // No bound on decoded forms: a catalog keeps the tables it reads decoded, as one within its
+      // budget does
+      Map<String, String> properties = new HashMap<>(extra);
+      properties.put(LogCatalogProperties.SNAPSHOT_BLOCK, "2");
+      properties.put(LogCatalogProperties.SNAPSHOT_WINDOW, "2");
+      properties.put(LogCatalogProperties.DECODED_BUDGET, "-1");
+      return properties;
+    }
+
+    /** Tables a, of one snapshot, and b, of 8, whose first blocks seal; returns the writer. */
+    private LogCatalog writeTables(LocalCatalogMode mode, Map<String, String> properties) {
+      LogCatalog writer = mode.catalog(io, "mem:///w", "c", properties);
+      writer.createNamespace(Namespace.of("ns"));
+      writer.createTable(a, intSchema).newFastAppend().appendFile(file("a0")).commit();
+      writer.createTable(b, intSchema).newFastAppend().appendFile(file("b0")).commit();
+      for (int i = 1; i < 8; i++) {
+        writer.loadTable(b).newFastAppend().appendFile(file("b" + i)).commit();
+      }
+      return writer;
+    }
+
+    /** The data files {@code snapshot} added, read through {@code fileIO}. */
+    private List<String> added(org.apache.iceberg.Snapshot snapshot, FileIO fileIO) {
+      List<String> files = new ArrayList<>();
+      for (org.apache.iceberg.DataFile file : snapshot.addedDataFiles(fileIO)) {
+        files.add(file.location());
+      }
+      return files;
+    }
+
+    /** Loads b, and returns weakly the operations that loaded it, their read and its state. */
+    private List<java.lang.ref.WeakReference<Object>> load(LogCatalog catalog) {
+      Table table = catalog.loadTable(b);
+      assertThat(table.currentSnapshot()).isNotNull();
+      LogCatalog.FileIOTableOperations ops = (LogCatalog.FileIOTableOperations)
+          ((org.apache.iceberg.HasTableOperations) table).operations();
+      Replica<CatalogState> read = ops.lastRead();
+      return List.of(
+          new java.lang.ref.WeakReference<>(ops),
+          new java.lang.ref.WeakReference<>(read),
+          new java.lang.ref.WeakReference<>(read.state()));
+    }
+  }
+
+  /**
    * Bug 84: a lazy InlineSnapshot held its load's manifest pool until its list was first used. A
    * catalog keeps the InlineSnapshots its loads made, per table, for later loads to reuse; one
    * made lazily (snapshot paging step 3) made its list from the pool of the state it was loaded
