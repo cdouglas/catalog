@@ -83,8 +83,8 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
           a = store.append(path(seg), frame);
         }" ;;
     # TLA+ overlimit: Installs set a limit one past the store's block limit
-    overlimit) mutate $SL "    this.limit = options.limit() > 0 ? options.limit() : store.maxBlocks();
-    if (limit > store.maxBlocks()) {" "    this.limit = options.limit() > 0 ? options.limit() + 1 : store.maxBlocks();
+    overlimit) mutate $SL "    this.limit = options.limit() > 0 ? options.limit() : store.defaultLimit();
+    if (limit > store.maxBlocks()) {" "    this.limit = options.limit() > 0 ? options.limit() + 1 : store.defaultLimit();
     if (limit > store.maxBlocks() + 1) {" ;;
     # Bug 115: a writer sizes its largest record by its own K, not the store's block limit
     kbound) mutate $SL "    long frame = Math.min(store.maxBlockBytes(), blocks > 1 ? room / (blocks - 1) : room);" "    long frame = Math.min(store.maxBlockBytes(), limit > 1 ? room / (limit - 1) : room);" ;;
