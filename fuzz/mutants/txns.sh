@@ -18,13 +18,21 @@
 # rejected, unstaged again; norestagerefusal leaves a change refused on the catalog's newest read
 # refused, unasked of a fresh read; restageupdates applies a pinned table update, staged again on
 # a fresh read after a refusal, to the table as that read has it, not only to the version the
-# transaction read (a wrong commit). Locally (2026-12-07) the regressions catch each, and fail
-# nothing unmutated: norestage in ATransactionRejectedOnItsBlindWrites (each case but the two
-# that must not stage again) and the earlier regressions whose outcome the restage changed;
-# norestagerefusal in ATransactionRenameIntoANameItsCatalogLastSawTaken (faultB2.1's trace);
-# restageupdates in its aTableUpdateStaysBoundToTheTransactionsRead alone. The fault fuzzer (100
-# tries of each) and the race fuzzer (its tries) caught none: they stage again in one try of a
-# hundred, or none.
+# transaction read (a wrong commit). The regressions catch each: norestage in
+# ATransactionRejectedOnItsBlindWrites (each case but the two that must not stage again) and the
+# earlier regressions whose outcome the restage changed; norestagerefusal in
+# ATransactionRenameIntoANameItsCatalogLastSawTaken (faultB2.1's trace); restageupdates in its
+# aTableUpdateStaysBoundToTheTransactionsRead. So do the fuzzers, since their stale commits
+# (the fault fuzzer's splice; the race fuzzer's changes aimed at its racer's): locally
+# (2026-12-07, their default tries, unmutated clean), norestage fails the race fuzzer's
+# aTransactionRaceEndsAsASerialRun at try 4 (a commit rejected on a drop's or rename's version
+# alone, not staged again) and catalogMatchesModel at 5 (the progress rule);
+# norestagerefusal catalogMatchesModel at 3 and faultyStorageNeverMisreportsACommit at 30 (a name
+# refused that the catalog has free); restageupdates catalogMatchesModel at 21 and
+# faultyStorageNeverMisreportsACommit at 50 (a pointer table's update landed past another
+# writer's change of the table: the model holds it to the version the transaction loaded). The
+# race fuzzer's racers run at its writes, after its commit staged, so it never refuses there:
+# norestagerefusal and restageupdates are the fault fuzzer's alone.
 #
 # Not reached at 1,000 tries of each (and the race fuzzer's 1,000/200), so not in the set:
 # keptunknown (a transaction's kept versions deleted when its outcome is unknown too: it needs a
@@ -37,10 +45,11 @@ MUTANTS="nsdropfirst txnpurgeafter norestage norestagerefusal restageupdates"
 # mutation commits, and the mutation keys a table's updates by the name the transaction read, so
 # the order of staging changes nothing (it passed 1,000 tries of each, after)
 EQUIVALENT="renamebeforeuuid"
-ORACLES=TestCatalogFaultProperties,TestCatalogRegressions
+ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestCatalogRegressions
 
 prepare() {
-  # 10,000: txnpurgeafter fails catalogMatchesModel at try 993 (C8: ten times the margin)
+  # 10,000: txnpurgeafter fails catalogMatchesModel at try 993 (C8: ten times the margin); the
+  # race fuzzer at its own tries (norestage at try 4)
   tries $1/$T/TestCatalogFaultProperties.java each 10000
 }
 
@@ -63,8 +72,8 @@ mutant() { # name main-dir test-dir
       }" ;;
     # staged again on a fresh read after a refusal, a pinned table update applies to the table as
     # that read has it, not only to the version the transaction read
-    restageupdates) mutate $M/LogCatalog.java "  volatile Replica<CatalogState> transactionStagedOn = null;
-" "  volatile Replica<CatalogState> transactionStagedOn = null;
+    restageupdates) mutate $M/LogCatalog.java "      new java.util.concurrent.CopyOnWriteArrayList<>();
+" "      new java.util.concurrent.CopyOnWriteArrayList<>();
   private boolean restagedForMutant = false;
 " \
       && mutate $M/LogCatalog.java "    StagedTransaction staged;
