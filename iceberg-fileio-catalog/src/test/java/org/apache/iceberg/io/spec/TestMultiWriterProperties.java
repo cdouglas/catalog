@@ -26,13 +26,17 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
+import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
@@ -60,6 +64,7 @@ import org.apache.iceberg.io.spec.MultiWriterStorage.WriteFault;
 import org.intentlog.Replica;
 import org.intentlog.RuntimeConfig;
 import org.intentlog.fileio.AtomicFileLog;
+import org.intentlog.wire.LogEnvelope;
 
 /**
  * Multi-writer fuzzer for the commit protocol, at the catalog-format layer.
@@ -111,8 +116,11 @@ import org.intentlog.fileio.AtomicFileLog;
  * Iceberg deletes a commit's new files on {@link CommitFailedException} (a {@code
  * CleanableFailure}) and, without strict cleanup, on any failure but {@link
  * CommitStateUnknownException}, so a transaction reported any other way as failed must not have
- * taken effect, and an acknowledged one took effect once. A commit may now retry, so it may write more than once; at most one of its writes changes
- * the state, and that one is checked as above.
+ * taken effect, and an acknowledged one took effect once. A commit may now retry, so it may write
+ * more than once; at most one of its writes changes the state, and that one is checked as above.
+ * On storage that does not fail it writes once, and once more for each record it sends again
+ * under a new id, replay having rejected the one before unread (its id past the log's floor or
+ * horizon, {@code CatalogLog.send}): each write but the last a rejected record, each its own id.
  *
  * <p>Each property runs on one catalog object ({@link MultiWriterStorage.File}, as before the log
  * was split from the catalog) and on a shared log with checkpoints apart ({@link
@@ -227,6 +235,49 @@ class TestMultiWriterProperties {
     new Run(new MultiWriterStorage.Memory(conditional, tailReads), writers, maxAppendCount,
         appendHeadroom,
         false, gc, encoding, true, namespaceWriters).execute(schedule);
+  }
+
+  /**
+   * A local run's failure (seed 6247491152177102667, try 22), the schedule cut after it: on a
+   * shared log with a retention of 0, w2 stages a view's create, and w3 commits just before w2's
+   * first request, then compacts, its GC dropping every id up to its own. w2's record, its id
+   * minted on its read, lands past the horizon, and replay rejects it unread (BEYOND_HORIZON);
+   * CatalogLog.send sends it again under a new id, which applies. Two conditional writes, on
+   * storage that does not fail: the first a rejected record, the second the one that took effect.
+   */
+  @Example
+  void aRecordThatLandedPastTheHorizonIsSentAgainOnce() {
+    Run run = new Run(new MultiWriterStorage.Memory(false, false), 4, 0, 100, false, true,
+        "manifest-window", true, 4);
+    run.execute(List.of(
+        new Cmd(Step.COMMIT, 2, OpKind.UPDATE_TABLE, 0, 6, 8, 3),
+        new Cmd(Step.DUPLICATE, 2, OpKind.CREATE_NAMESPACE, 3, 7, 7, 2),
+        new Cmd(Step.OP, 3, OpKind.READ_TABLE, 10, 4, 10, 6),
+        new Cmd(Step.BEGIN, 0, OpKind.CREATE_NAMESPACE, 1, 0, 0, 0),
+        new Cmd(Step.COMMIT, 0, OpKind.SET_TABLE_PROPERTY, 11, 4, 3, 10),
+        new Cmd(Step.COMMIT, 3, OpKind.DROP_TABLE, 4, 8, 2, 4),
+        new Cmd(Step.COMPACT, 1, OpKind.SET_TABLE_PROPERTY, 10, 6, 10, 0),
+        new Cmd(Step.COMMIT, 2, OpKind.RENAME_VIEW, 2, 9, 0, 4),
+        new Cmd(Step.BEGIN, 0, OpKind.CREATE_NAMESPACE, 2, 0, 0, 0),
+        new Cmd(Step.BEGIN, 0, OpKind.RENAME_VIEW, 10, 2, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.SET_TABLE_LOCATION, 3, 6, 8, 6),
+        new Cmd(Step.DELIVER, 0, OpKind.RENAME_VIEW, 0, 1, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.REMOVE_PROPERTY, 0, 7, 8, 7),
+        new Cmd(Step.BEGIN, 2, OpKind.RENAME_VIEW, 10, 1, 0, 0),
+        new Cmd(Step.OP, 2, OpKind.CREATE_VIEW, 4, 3, 6, 6),
+        new Cmd(Step.DELIVER, 2, OpKind.RENAME_VIEW, 2, 2, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.REMOVE_PROPERTY, 11, 5, 2, 6),
+        new Cmd(Step.OP, 2, OpKind.RENAME_TABLE, 5, 5, 10, 10),
+        new Cmd(Step.OP, 3, OpKind.SET_TABLE_LOCATION, 0, 1, 10, 2),
+        new Cmd(Step.BEGIN, 1, OpKind.CREATE_NAMESPACE, 11, 0, 0, 0),
+        new Cmd(Step.OP, 2, OpKind.RENAME_TABLE, 1, 8, 8, 3),
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 1, 0, 0),
+        new Cmd(Step.OP, 2, OpKind.SET_TABLE_LOCATION, 4, 10, 10, 5),
+        new Cmd(Step.DELIVER, 2, OpKind.DROP_VIEW, 9, 10, 10, 10),
+        new Cmd(Step.COMMIT, 2, OpKind.SET_TABLE_PROPERTY, 7, 8, 9, 10)));
+    if (run.renewedCommits == 0) {
+      throw new AssertionError("no commit sent its record again");
+    }
   }
 
   @Property(tries = 300)
@@ -889,6 +940,8 @@ class TestMultiWriterProperties {
     final ReadFault readFault;
     final List<String> readsFailed = new ArrayList<>();
     final List<int[]> nested = new ArrayList<>();
+    // the records the commits that preempted this one sent again under a new id (CatalogLog.send)
+    long nestedRenewals = 0;
     Writer pending;
     final int preemptAt;
     int preemptedAt = -1;
@@ -935,6 +988,8 @@ class TestMultiWriterProperties {
     // The commits whose sends were delayed, by the record sent; and the one running, if any.
     private final Map<ByteBuffer, Delayed> delayed = new HashMap<>();
     private Delayed running = null;
+    // The commits that sent their record again under a new id (CatalogLog.send)
+    int renewedCommits = 0;
     private int nextValue = 0;
     // The names the operations pick from
     private final Universe universe;
@@ -1090,11 +1145,13 @@ class TestMultiWriterProperties {
       c.preemptedAt = request;
       c.active = false;
       int start = storage.writes();
+      long renewed = log.counts().renewed();
       Delayed was = running;
       trace.append(String.format("  preempted at request #%d by%n", request));
       commit(other, List.of(), -1, ReadFault.NONE, null, -1);
       running = was;
       c.nested.add(new int[] {start, storage.writes()});
+      c.nestedRenewals += log.counts().renewed() - renewed;
       c.active = true;
     }
 
@@ -1424,6 +1481,7 @@ class TestMultiWriterProperties {
       int mark = storage.writes();
       int lostAppends = storage.rejected("APPEND");
       int lostCas = storage.rejected("CAS");
+      long renewedBefore = log.counts().renewed();
       Context ctx = new Context(plan, failingRead, readFault, preempting, preemptAt);
       Delayed self = new Delayed(w.id, ops);
       running = self;
@@ -1528,8 +1586,37 @@ class TestMultiWriterProperties {
           "a commit nothing raced, on storage that did not fail, was %s%s", outcome, reason);
       Statistics.label("commit path").collect(path);
       Statistics.label("operations per transaction").collect(Math.min(ops.size(), 5));
+      // The records this commit sent again under a new id, its floor or horizon passed before any
+      // copy applied (CatalogLog.send), less those of the commits that preempted it
+      long renewals = log.counts().renewed() - renewedBefore - ctx.nestedRenewals;
+      if (renewals > 0) {
+        renewedCommits++;
+      }
+      Statistics.label("records sent again under a new id").collect(
+          renewals == 0 ? "none" : renewals == 1 ? "once" : "more than once");
       if (!faults) {
-        check(writes.size() <= 1, "one commit made %d conditional writes", writes.size());
+        // One conditional write a send: on storage that does not fail, each but the last a record
+        // replay rejected (a send renewed only after its record applied nowhere), each under its
+        // own id
+        StringBuilder each = new StringBuilder();
+        Set<UUID> ids = new HashSet<>();
+        boolean distinct = true;
+        for (MultiWriterStorage.Write wr : writes) {
+          UUID id = wr.record == null ? null : LogEnvelope.decodeRecord(wr.record).id();
+          distinct &= id == null || ids.add(id);
+          each.append(String.format("%n  %s %s, id %s", wr.kind,
+              View.of(parse(wr.after)).equals(View.of(parse(wr.before))) ? "unchanged" : "changed",
+              id));
+        }
+        check(writes.size() <= 1 + renewals,
+            "one commit made %d conditional writes, %d of its records sent again:%s",
+            writes.size(), renewals, each);
+        for (int i = 0; i < writes.size() - 1; i++) {
+          MultiWriterStorage.Write wr = writes.get(i);
+          check(View.of(parse(wr.after)).equals(View.of(parse(wr.before))),
+              "a commit's record took effect and was sent again:%s", each);
+        }
+        check(distinct, "a commit's record was sent again under the same id:%s", each);
       }
       if (!faultsFired.isEmpty()) {
         Statistics.label("outcome after a fault").collect(outcome);
