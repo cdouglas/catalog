@@ -84,7 +84,8 @@ public final class CatalogLog {
 
   /**
    * The newest replica this catalog has read or committed in, or null before its first: however
-   * stale, a replica a {@link #sweep} may act on (a test's).
+   * stale, a replica a {@link #sweep} may act on (a test's); and one at least as new as every read
+   * a catalog transaction of this catalog took, which its commit stages on.
    */
   Replica<CatalogState> newest() {
     return newest.get();

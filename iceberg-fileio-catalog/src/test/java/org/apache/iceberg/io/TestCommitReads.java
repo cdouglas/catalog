@@ -197,10 +197,10 @@ class TestCommitReads {
    * create_tree}, checks every namespace, table and view name on one read, where it read the
    * catalog for each namespace, and stages each table's create without looking it up ({@code
    * createsAbsentTablesUnread}), where Iceberg's table builder looked each up (a refresh of its
-   * operations: a read), in every mode. Its commit reads the catalog
-   * once more, to stage its record on, and on a shared log reads through its append. The setup reads the catalog after its commits, so the
-   * transaction's read follows on from it (on a shared log, a read after a compaction's checkpoint
-   * reads the log whole: a second request).
+   * operations: a read), in every mode. Its commit stages its record on that read, with no read of
+   * its own (docs/CATALOG_TRANSACTIONS.md "One read"; it read the catalog once more), and on a
+   * shared log reads through its append. The setup reads the catalog after its commits, so the
+   * transaction's read follows on from it.
    */
   @ParameterizedTest
   @EnumSource(value = LocalCatalogMode.class, names = {"APPEND", "APPEND_TM", "APPEND_ML", "CAS",
@@ -261,8 +261,8 @@ class TestCommitReads {
     int committing = logReads(mode, io, object, txn::commitTransaction);
 
     assertThat(staging).as("staging reads the catalog once").isEqualTo(1);
-    assertThat(committing).as("the commit reads the catalog once")
-        .isEqualTo(mode.sharedLog ? 2 : 1);
+    assertThat(committing).as("the commit stages on the transaction's read")
+        .isEqualTo(mode.sharedLog ? 1 : 0);
     LogCatalog reader = mode.catalog(io, WAREHOUSE, "c", Map.of());
     for (Namespace namespace : namespaces) {
       assertThat(reader.namespaceExists(namespace)).as("%s", namespace).isTrue();

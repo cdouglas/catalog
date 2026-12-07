@@ -1,9 +1,9 @@
 # Catalog transactions through Iceberg's API
 
-Status (2026-11-17): implemented for FileIOCatalog, JDBC and REST (REST: SNAPSHOT table updates
-only, as its protocol allows). FileIOCatalog judges a scan read by its ref and the schema it read
-with (a read witness), not yet by its filter (errata D12). It replaces errata S2's prototype API
-and narrows D12's serializable reads.
+Status (2026-11-17; one read a transaction, 2026-12-06): implemented for FileIOCatalog, JDBC and
+REST (REST: SNAPSHOT table updates only, as its protocol allows). FileIOCatalog judges a scan read
+by its ref and the schema it read with (a read witness), not yet by its filter (errata D12). It
+replaces errata S2's prototype API and narrows D12's serializable reads.
 
 A catalog transaction groups changes to several tables and to the catalog itself, and commits
 them all or none. FileIOCatalog has done that natively since the start: a `CatalogMutation`
@@ -96,10 +96,10 @@ judged on its own.
 
 **No false negatives.** A catalog may judge a read more coarsely than above, and reject more, but
 never admit a read whose rows, or the schema it read them with, changed. FileIOCatalog judges a
-scan read twice. Its commit's read of the catalog compares the table with the version the
-transaction first read: the snapshot the ref names, and the schema the scan resolves (`read:
-schema`). Its record then holds the read until it lands, judged by the conflict encoding from the
-version the commit read: under `concern-vector` and every encoding built on it (`blind-append`,
+scan read twice. The read its commit stages on (the newest the catalog holds: "One read" below)
+compares the table with the version the transaction first read: the snapshot the ref names, and
+the schema the scan resolves (`read: schema`). Its record then holds the read until it lands,
+judged by the conflict encoding from the version the commit staged on: under `concern-vector` and every encoding built on it (`blind-append`,
 `partition-vector`, `manifest-window`), by the stamps of the refs it read (a commit to one, a
 reset, a removal) and the schema stamp (`concern: schema`); under `lamport-minus-properties`, by
 any change but a property's; under `lamport`, and on a pointer table under every encoding, by the
@@ -154,7 +154,8 @@ only what the catalog would now, with the exception it threw before; an operatio
 that another writer has since made impossible (a name taken, a namespace dropped or filled) fails
 at the commit, by the conditions above, as it did when the race fell between the stage and the
 commit. Loads (`loadTable`, `tableExists`, `loadView`, `viewExists`, `loadNamespaceMetadata`)
-read the catalog as it is now. FileIOCatalog's names are one read of its log, `CatalogLog.read()`
+read the catalog as it is now, but for FileIOCatalog's tables ("One read"). FileIOCatalog's names
+are one read of its log, `CatalogLog.read()`
 (a tail read after the newest replica the catalog holds, as its listings read), whose state
 answers every check (`CatalogStateNames`: each namespace's tables, views and children grouped once,
 in the catalog's listing order; a namespace the state lacks lists nothing). So checking any number
@@ -163,7 +164,46 @@ Iceberg's table builder looking it up (`createsAbsentTablesUnread`, which JDBC s
 transaction stages the table's snapshots through operations that read nothing (and, in an
 inline-ML catalog, pass on that the catalog's are a `ManifestListSink`, so the snapshots' lists stay
 inline: the fork's `BaseMetastoreCatalog.AbsentTableOperations`), and the commit stages the create
-through operations of its own, on its own read. JDBC reads its names in two queries.
+through operations of its own, on the read it stages on. JDBC reads its names in two queries.
+
+**One read (FileIOCatalog).** A FileIOCatalog transaction reads the catalog's log once, when it
+first needs the catalog (a load, a name check or listing, or its commit), and takes everything it
+can from that read: its names, and every table it loads (`LogCatalog.loadTableAsRead`, through the
+fork's `BaseCatalogTransaction.loadFromOrigin`), each at the version that read has, which its
+updates are staged on (errata D12) and its reads recorded against. Its tables are then one state of
+the catalog, not each the state its own load found, as they were (a read a load, so a two-table
+transaction's tables could come from two states with another writer's commit between them). Two
+kinds of question go to the catalog as it is now, each a fresh read: a refusal, as for every
+catalog ("Staging checks"; a name the read holds is confirmed by loading the table from the
+catalog now, `BaseCatalogTransaction`'s check of a create's name or a rename's target); and a load
+of a table the read lacks, since the transaction reports a table absent only where the catalog has
+none now. A table another writer created since the read so loads in the transaction, from the
+fresh read, as any other: the read decides every table it has, and asks about the rest, which
+keeps the Bug 128 test's case (a table created as the transaction looks for it is loaded in the
+transaction) and `CatalogTransactionTests.aTableTheTransactionDroppedOrRenamedAwayKeepsItsNameFromACreate`
+(a table created since the transaction read its names loads). A load of a table whose metadata
+file is gone since the read (a purge) is a fresh one too. Views and namespace metadata load as the
+catalog is now (a read each). The commit stages on the newest read the catalog holds
+(`CatalogLog.newest`): the transaction's own, unless a question above, or another operation of the
+same catalog, read since. That is at least as new as every read the transaction took, so what they
+let it stage, the commit stages too (a create of a name another writer freed since the transaction's
+read, which the catalog confirmed free), and the record is judged where it lands, as any. A commit
+with no changes, only reads (a read-only serializable transaction), still checks them on a fresh
+read, with nothing written: they must hold where it commits, not only where it read. The trade: a
+transaction whose tables or names another writer changed since its read, where no read of this
+catalog has seen it, sends its record and is rejected where it lands (its write, and the metadata
+files of its updates that do not go inline, which the cleanup deletes), where a read of the
+commit's own found the change and wrote nothing. The outcome is the same `CommitFailedException`;
+its reason is the encoding's or the condition's (`whole: ...`, `concern: ...`, `namespace:
+version`) rather than the read check's (`read: ...`), and a namespace drop that another writer's
+create made impossible fails as that rather than as `NamespaceNotEmptyException`. On a log that
+bounds its records, a delta whose table changed unseen is not moved last among the evictions
+(SPEC_TM.md "Size Budget"). The requests
+(`TestSegmentedCommitRequests`, on the segmented log and on one object): a transaction of two
+merge appends reads the log once, and its commit reads through its append only where another
+record landed before it, two GETs at most where it took four (a read a load, the commit's read,
+the read through); `TestCommitReads.aTreeCopiedInOneTransactionStagesOnOneRead`'s commit reads
+nothing more on one object.
 
 The transaction sees its own changes: a dropped table no longer loads, a renamed one loads under its
 new name only, a created one loads and takes updates, listings include them. Every table it loads is

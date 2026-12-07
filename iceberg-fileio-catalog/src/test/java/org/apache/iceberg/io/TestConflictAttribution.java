@@ -390,11 +390,13 @@ class TestConflictAttribution {
   }
 
   /**
-   * A change to the table a serializable transaction scanned, between its scan and its commit: the
-   * commit finds it on the read it stages on, writes nothing, and counts the conflict by what
-   * changed (errata D12: an append to any partition and a rewrite, which a read judged by its
-   * filter would tell apart; a reset; the table dropped or replaced; the schema the scan read with,
-   * Bug 120 (schema change escaped read witness)).
+   * A change to the table a serializable transaction scanned, between its scan and its commit,
+   * which the transaction's catalog has read since: the commit finds it on the read it stages on
+   * (the newest the catalog holds, docs/CATALOG_TRANSACTIONS.md "One read"), writes nothing, and
+   * counts the conflict by what changed (errata D12: an append to any partition and a rewrite,
+   * which a read judged by its filter would tell apart; a reset; the table dropped or replaced; the
+   * schema the scan read with, Bug 120 (schema change escaped read witness)). A change it has not
+   * read fails the record where it lands ({@link #aSerializableReadFailsWhenARefItReadMoves}).
    */
   @ParameterizedTest
   @CsvSource({
@@ -410,7 +412,10 @@ class TestConflictAttribution {
   void aReadChangedBeforeItsRecordIsCountedByWhatChanged(String change, String reason) {
     LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
     w[0].createTable(OTHER, SCHEMA);
-    assertThatThrownBy(() -> readTAppendU(w[0], () -> changeT(w[1], change)))
+    assertThatThrownBy(() -> readTAppendU(w[0], () -> {
+          changeT(w[1], change);
+          w[0].tableExists(ID);
+        }))
         .isInstanceOf(CommitFailedException.class)
         .hasMessageContaining(reason);
 

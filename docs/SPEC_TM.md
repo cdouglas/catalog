@@ -973,7 +973,12 @@ catalog transaction built on a version of its table older than the
 version its commit staged on goes last: a metadata file applies only on
 the version it was built on, so its eviction fails the transaction as a
 conflict (`CommitFailedException`), as the transaction's updates that
-never fit inline fail on a changed table. Its manifests go to their files
+never fit inline fail on a changed table. The commit stages on the newest
+read its catalog holds, often the transaction's own
+(CATALOG_TRANSACTIONS.md "One read"), so a change to the table that no
+read of the catalog has seen does not move its delta last: evicted, it
+conflicts where it lands, and the transaction run again, on a fresh read,
+lands. Its manifests go to their files
 like any other's, since the delta still applies where it lands. A record
 still over the bound with nothing left inline is rejected
 (`RecordTooLargeException`, not retried). The files a record's

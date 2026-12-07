@@ -5380,9 +5380,12 @@ public class TestCatalogRegressions {
       // another writer sets a property, which no requirement of the append names
       catalog(io, LocalCatalogMode.APPEND).loadTable(mixed).updateProperties().set("k", "v").commit();
 
+      // staged on the transaction's read, the pointer table's update applies only on the version it
+      // was built on, and its record is rejected where it lands (docs/CATALOG_TRANSACTIONS.md "One
+      // read"; a commit staged on a read of its own found the change there, and wrote nothing)
       assertThatThrownBy(txn::commitTransaction)
           .isInstanceOf(CommitFailedException.class)
-          .hasMessage("Cannot commit transaction: table ns.t changed since the transaction read it");
+          .hasMessageContaining("whole: a metadata location");
       Table table = catalog(io, LocalCatalogMode.APPEND).loadTable(mixed);
       assertThat(table.properties()).containsEntry("k", "v");
       assertThat(table.currentSnapshot()).isNull();
@@ -7358,6 +7361,8 @@ public class TestCatalogRegressions {
      * A catalog transaction's delta built on a version of its table that changed since goes to a
      * metadata file last: a metadata file applies only on the version it was built on, so its
      * eviction would fail the transaction (or, applied to the version read since, lose the change).
+     * Changed since, that is, by the read the commit stages on: the newest the catalog holds
+     * (docs/CATALOG_TRANSACTIONS.md "One read"), which here has read the other writer's append.
      */
     @Test
     void aDeltaBuiltOnAnOlderVersionIsEvictedLast() {
@@ -7373,6 +7378,7 @@ public class TestCatalogRegressions {
           .set("big", bigValue(5000)).commit();
       txn.asCatalog().loadTable(u).updateProperties().set("k", bigValue(3500)).commit();
       other.loadTable(mixed).newFastAppend().appendFile(dataFile("b")).commit();
+      catalog.loadTable(mixed);
 
       // mixed's delta is the larger, and the transaction read the version before b
       txn.commitTransaction();
@@ -7383,6 +7389,44 @@ public class TestCatalogRegressions {
       assertThat(inline(reader.loadTable(mixed))).as("mixed, merged inline").isTrue();
       assertThat(reader.loadTable(u).properties()).containsEntry("k", bigValue(3500));
       assertThat(inline(reader.loadTable(u))).as("u, evicted").isFalse();
+    }
+
+    /**
+     * As above, where the catalog has not read the other writer's append: the commit, staged on the
+     * transaction's read, finds mixed's delta built on its version there and evicts it, the larger,
+     * to a metadata file, which applies only on the version it was built on, so the record conflicts
+     * where it lands. A transaction run again reads the append, and lands.
+     */
+    @Test
+    void aDeltaWhoseTableChangedUnreadMayBeEvictedAndConflict() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = onBlocks(io, LocalCatalogMode.AZLOG_ML, BLOCK);
+      LogCatalog other = catalog(io, LocalCatalogMode.AZLOG_ML);
+      TableIdentifier u = table("u");
+      catalog.createNamespace(mixedNs);
+      catalog.createTable(mixed, intSchema).newFastAppend().appendFile(dataFile("x")).commit();
+      catalog.createTable(u, intSchema);
+      java.util.function.Consumer<CatalogTransaction> stage = txn -> {
+        txn.asCatalog().loadTable(mixed).newFastAppend().appendFile(dataFile("a"))
+            .set("big", bigValue(5000)).commit();
+        txn.asCatalog().loadTable(u).updateProperties().set("k", bigValue(3500)).commit();
+      };
+      CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      stage.accept(txn);
+      other.loadTable(mixed).newFastAppend().appendFile(dataFile("b")).commit();
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("whole: a metadata location");
+      CatalogTransaction again =
+          catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      stage.accept(again);
+      again.commitTransaction();
+
+      LogCatalog reader = catalog(io, LocalCatalogMode.AZLOG_ML);
+      assertThat(dataFiles(reader.loadTable(mixed))).containsExactly(
+          "mem:///data/a.parquet", "mem:///data/b.parquet", "mem:///data/x.parquet");
+      assertThat(reader.loadTable(u).properties()).containsEntry("k", bigValue(3500));
     }
 
     @Test
@@ -7404,9 +7448,11 @@ public class TestCatalogRegressions {
         before.addAll(catalog.inlineManifestBuffers().paths());
       }
 
+      // staged on the transaction's read, the update goes to a metadata file, which applies only
+      // on the version it was built on: its record conflicts where it lands
       assertThatThrownBy(txn::commitTransaction)
           .isInstanceOf(CommitFailedException.class)
-          .hasMessageContaining("changed since the transaction read it");
+          .hasMessageContaining("whole: a metadata location");
 
       Table read = catalog(io, LocalCatalogMode.AZLOG_ML).loadTable(mixed);
       assertThat(dataFiles(read)).as("b kept")
@@ -8272,7 +8318,10 @@ public class TestCatalogRegressions {
 
     /**
      * Another writer creates a table in the namespace after the transaction's last load and
-     * before its commit, which reads the catalog again: the namespace is not empty there.
+     * before its commit, which stages on the transaction's read (docs/CATALOG_TRANSACTIONS.md "One
+     * read"): its record's drop of the namespace, conditioned on the namespace's version, is
+     * rejected where it lands, where the namespace is not empty; and where the catalog has read
+     * the create since, the commit stages on that read, and finds the namespace not empty there.
      */
     @ParameterizedTest
     @EnumSource(names = {"APPEND", "MEMLOG"})
@@ -8286,9 +8335,23 @@ public class TestCatalogRegressions {
       assertThat(namespaces(txn).dropNamespace(ns)).isTrue();
       catalog(io, mode).createTable(u, SCHEMA);
 
-      assertThatThrownBy(txn::commitTransaction).isInstanceOf(NamespaceNotEmptyException.class);
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("namespace: version");
+      assertThat(catalog(io, mode).listTables(ns)).containsExactlyInAnyOrder(t, u);
+
+      TableIdentifier v = TableIdentifier.of(ns, "v");
+      CatalogTransaction seen =
+          catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      assertThat(seen.asCatalog().dropTable(t, true)).isTrue();
+      assertThat(seen.asCatalog().dropTable(u, true)).isTrue();
+      assertThat(namespaces(seen).dropNamespace(ns)).isTrue();
+      catalog(io, mode).createTable(v, SCHEMA);
+      assertThat(catalog.tableExists(v)).as("the catalog reads the create").isTrue();
+
+      assertThatThrownBy(seen::commitTransaction).isInstanceOf(NamespaceNotEmptyException.class);
       LogCatalog reader = catalog(io, mode);
-      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t, u);
+      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t, u, v);
     }
 
     private org.apache.iceberg.catalog.SupportsNamespaces namespaces(CatalogTransaction txn) {

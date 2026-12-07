@@ -4222,11 +4222,22 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * nothing. Not retried: a change it conflicts with is a real conflict. A commit that fails,
    * unless it may have landed, has what it wrote ahead of its record deleted ({@link
    * CommitCleanup}): the metadata files of the updates and creates that do not go inline, and the
-   * versions of the inline tables it drops keeping their files.
+   * versions of the inline tables it drops keeping their files. A transaction of this catalog
+   * ({@link #createTransaction}) stages its commit on the read it took instead, unless it has no
+   * changes.
    */
   @Override
   public void commitTransaction(CatalogCommit commit) {
-    final Replica<CatalogState> current = log.read();
+    commitTransactionOn(commit, log.read());
+  }
+
+  /**
+   * Commits {@code commit} as {@link #commitTransaction(CatalogCommit)} does, staged on {@code
+   * current}: a read at least as new as every read the transaction took, its loads' and its names'
+   * and those it asked the catalog again before a refusal, so that what they let it stage, the
+   * commit stages too.
+   */
+  private void commitTransactionOn(CatalogCommit commit, Replica<CatalogState> current) {
     final CatalogMutation newCatalog = mutation(current);
     // The tables dropped with purge, each with the version it drops and its history (Bug 96)
     Map<TableIdentifier, Purged> purged = new HashMap<>();
@@ -4703,17 +4714,70 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   }
 
   /**
-   * Creates a catalog transaction of either isolation level ({@link BaseCatalogTransaction}),
-   * whose checks of the names it stages (a create's name free, its namespace present, a namespace
-   * empty before its drop) and listings read the catalog's names from one read of its log ({@link
-   * CatalogStateNames}), as {@link #state()} reads it, the first time the transaction checks a
-   * name: so staging any number of creates reads the catalog once for its names. The transaction
-   * asks the catalog again before it refuses an operation on them, and the commit checks every name
-   * where it lands (docs/CATALOG_TRANSACTIONS.md).
+   * Creates a catalog transaction of either isolation level ({@link BaseCatalogTransaction}) that
+   * reads the catalog's log once, when it first needs the catalog (docs/CATALOG_TRANSACTIONS.md
+   * "One read"): its checks of the names it stages (a create's name free, its namespace present, a
+   * namespace empty before its drop) and its listings read the catalog's names from that read
+   * ({@link CatalogStateNames}), and it loads every table it touches from it ({@link
+   * #loadTableAsRead}), each at the version that read has, which its updates are staged on (errata
+   * D12). It asks the catalog again, as it is now, before it refuses an operation on its names, and
+   * for a table that read lacks: one another writer created since loads in the transaction, as any
+   * other. Its commit stages on the newest read the catalog has, which is that read unless the
+   * transaction or another operation of this catalog read since, and checks every name where it
+   * lands; a commit with no changes checks its reads on a fresh read.
    */
   @Override
   public CatalogTransaction createTransaction(CatalogTransaction.IsolationLevel isolationLevel) {
+    java.util.function.Supplier<Replica<CatalogState>> read =
+        org.apache.iceberg.relocated.com.google.common.base.Suppliers.memoize(log::read);
     return new BaseCatalogTransaction(
-        this, isolationLevel, () -> new CatalogStateNames(state()));
+        this, isolationLevel, () -> new CatalogStateNames(read.get().state())) {
+      @Override
+      protected org.apache.iceberg.Table loadFromOrigin(TableIdentifier identifier) {
+        return loadTableAsRead(identifier, read.get());
+      }
+
+      @Override
+      protected void commitToOrigin(CatalogCommit commit) {
+        if (!commit.hasChanges()) {
+          // its reads alone, which hold where it commits only if they hold on a fresh read
+          commitTransactionOn(commit, log.read());
+          return;
+        }
+        read.get();
+        commitTransactionOn(commit, log.newest());
+      }
+    };
+  }
+
+  /**
+   * Table {@code identifier} as {@code read} holds it, or a metadata table of a table it holds,
+   * for a catalog transaction that took {@code read} ({@link #createTransaction}): its operations
+   * hold that version and stage on that read, with no refresh. A table {@code read} lacks, and one
+   * whose metadata file is gone since it (a purge, or a commit that deletes old metadata files),
+   * loads as the catalog has it now ({@link #loadTable}): a transaction finds a table absent only
+   * where the catalog has none now.
+   */
+  private org.apache.iceberg.Table loadTableAsRead(
+      TableIdentifier identifier, Replica<CatalogState> read) {
+    CatalogState state = read.state();
+    try {
+      if (isValidIdentifier(identifier) && state.containsTable(identifier)) {
+        return new org.apache.iceberg.BaseTable(newTableOps(identifier, read),
+            fullTableName(name(), identifier), metricsReporter());
+      }
+      org.apache.iceberg.MetadataTableType type =
+          org.apache.iceberg.MetadataTableType.from(identifier.name());
+      if (type != null && !identifier.namespace().isEmpty()) {
+        TableIdentifier base = TableIdentifier.of(identifier.namespace().levels());
+        if (isValidIdentifier(base) && state.containsTable(base)) {
+          return org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(
+              newTableOps(base, read), name(), base, identifier, type);
+        }
+      }
+    } catch (org.apache.iceberg.exceptions.NotFoundException gone) {
+      // its metadata file deleted since the read: the table as the catalog has it now, if any
+    }
+    return loadTable(identifier);
   }
 }
