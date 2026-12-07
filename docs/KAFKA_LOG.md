@@ -1,8 +1,8 @@
 # The Kafka log (design)
 
 **Status:** reviewed (2026-12-04): the user's answers are decisions K7, K13 and K14 (K14's
-placement, MSK beside S3 Standard, 2026-12-07); K15 (a read asks the end first), Bug 173 (Kafka
-tail read waits its poll timeout)'s fix, is for review. On main
+placement, MSK beside S3 Standard, 2026-12-07) and K15 (a read asks the end first, 2026-12-07).
+On main
 (2026-12-05): the log in memory, with its contract, its own tests and the commit-protocol fuzzer,
 calibrated (`fuzz/mutants/stream.sh`) (stage 2); the stream store on Kafka (intentlog-kafka), the
 stream and log contracts green on a real broker (`KafkaRecordStreamsIT`, `StreamLogOnKafkaIT`)
