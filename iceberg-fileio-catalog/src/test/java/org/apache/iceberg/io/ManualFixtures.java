@@ -2092,6 +2092,15 @@ class ManualFixtures {
               stamps.layout().hash(), buckets))
           .collect(Collectors.joining(", "))).append('\n');
     }
+    if (witness.kept != null) {
+      boolean removed = stamps.concern(TableChange.Concern.REMOVAL.ordinal()) > base;
+      String why = removed ? witness.kept.rejects(view) : null;
+      out.append('\n').append(pad("kept")).append(why == null ? "○" : "✗")
+          .append(why != null ? "  " + why
+              : removed ? "  snapshots removed since " + base + ", not its parent nor one since"
+                  : "  no snapshot removed since " + base)
+          .append('\n');
+    }
     if (witness.window != null) {
       String why = witness.window.rejects(view);
       out.append('\n').append(pad("window")).append(why == null ? "○" : "✗")

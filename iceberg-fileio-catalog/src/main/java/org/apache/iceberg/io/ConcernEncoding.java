@@ -55,6 +55,11 @@ abstract class ConcernEncoding implements ConflictEncoding<ConcernEncoding.Witne
     /** The partition buckets it reads, by kind of change; {@link PartitionKey#ALL} for every one. */
     final Map<ConcernStamps.Partition, Set<Integer>> partitions =
         new EnumMap<>(ConcernStamps.Partition.class);
+    /**
+     * What it reads of the table's snapshots once snapshots were removed since its base (the
+     * removal stamp moved), judged on the table where it lands; null for nothing.
+     */
+    Kept kept;
     /** What it reads beyond stamps, judged on the table where it lands; null for nothing. */
     Window window;
 
@@ -110,12 +115,88 @@ abstract class ConcernEncoding implements ConflictEncoding<ConcernEncoding.Witne
       return this;
     }
 
+    /**
+     * Reads, once snapshots were removed since its base, that {@code parents} and every snapshot
+     * the table numbered after {@code baseLastSequenceNumber} are still in it ({@link Kept}).
+     */
+    Witness kept(java.util.Collection<Long> parents, long baseLastSequenceNumber) {
+      this.kept = new Kept(parents, baseLastSequenceNumber);
+      return this;
+    }
+
     @Override
     public String toString() {
       return whole ? "version " + base
           : "concerns " + concerns + ", refs " + refs
               + (anyRef.isEmpty() ? "" : ", any ref " + anyRef) + ", partitions " + partitions
-              + (window != null ? ", " + window : "") + " since " + base;
+              + (kept != null ? ", " + kept : "") + (window != null ? ", " + window : "")
+              + " since " + base;
+    }
+  }
+
+  /**
+   * What a blind record merged onto its branch's head reads of the table's snapshots where it
+   * lands, once snapshots were removed since its base (the removal stamp moved): its parents, the
+   * snapshots its new ones were built on, are still in the table (inline, or sealed in a block's
+   * page), and so is every snapshot the table numbered after its base's last sequence number,
+   * none of them behind the sealing line.
+   *
+   * <p>A parent's list is what its delta is a change of. A snapshot added since its base may be
+   * its own retry's (a producer keeps its snapshot id and manifests across retries): a copy of a
+   * record rejected where it landed, judged after its retry's snapshot was removed, would add that
+   * snapshot and its files again. A removal of snapshots older than its base, its parent kept,
+   * changes neither, and its retry validates no history. A validated record's retry does, from a
+   * snapshot the record does not name, which may be older than its parent, so it reads any
+   * removal ({@link ConcernVectorEncoding#keeps}). Lookups in the table's snapshots: the parents by
+   * id, the snapshots since its base among the newest (the table numbers them in the order it
+   * adds them, one apart). A removed snapshot never returns, the table's last sequence number
+   * only grows, and so does the sealing line, so a rejection stays one on any later version
+   * (S2).
+   */
+  static final class Kept {
+    private final java.util.Collection<Long> parents;
+    private final long baseLastSequenceNumber;
+
+    Kept(java.util.Collection<Long> parents, long baseLastSequenceNumber) {
+      this.parents = parents;
+      this.baseLastSequenceNumber = baseLastSequenceNumber;
+    }
+
+    /** Why the table where the record lands lacks what it reads; null if it has it. */
+    String rejects(ReplayView landing) {
+      MetadataView table = landing.table();
+      for (long parent : parents) {
+        if (table.snapshot(parent) == null && !landing.sealed(parent)) {
+          return "removal: its parent";
+        }
+      }
+      long since = table.lastSequenceNumber() - baseLastSequenceNumber;
+      if (since == 0) {
+        return null;
+      }
+      if (landing.sealsPast(baseLastSequenceNumber)) {
+        // a snapshot added since its base may be in a block's page, or gone: which, the inline
+        // snapshots do not say
+        return "sealed: a snapshot added since its base";
+      }
+      List<org.apache.iceberg.Snapshot> snapshots = table.snapshots();
+      int n = snapshots.size();
+      if (since < 0 || since > n) {
+        return "removal: a snapshot added since its base";
+      }
+      // the newest {@code since}, all numbered after its base's last, are those it numbered
+      for (int i = n - (int) since; i < n; i++) {
+        if (snapshots.get(i).sequenceNumber() <= baseLastSequenceNumber) {
+          return "removal: a snapshot added since its base";
+        }
+      }
+      return null;
+    }
+
+    @Override
+    public String toString() {
+      return "kept " + parents + " and every snapshot past sequence number "
+          + baseLastSequenceNumber;
     }
   }
 
@@ -163,6 +244,9 @@ abstract class ConcernEncoding implements ConflictEncoding<ConcernEncoding.Witne
       if (!layout.keepsRef(kind)) {
         return "any ref " + kind.label;
       }
+    }
+    if (witness.kept != null && !layout.keepsConcern(TableChange.Concern.REMOVAL.ordinal())) {
+      return "concern " + TableChange.Concern.REMOVAL.label;
     }
     for (Map.Entry<ConcernStamps.Partition, Set<Integer>> kind : witness.partitions.entrySet()) {
       for (int bucket : kind.getValue()) {
@@ -290,6 +374,13 @@ abstract class ConcernEncoding implements ConflictEncoding<ConcernEncoding.Witne
     for (int c = witness.concerns.nextSetBit(0); c >= 0; c = witness.concerns.nextSetBit(c + 1)) {
       if (stamps.concern(c) > witness.base) {
         return "concern: " + concernName(c);
+      }
+    }
+    if (witness.kept != null
+        && stamps.concern(TableChange.Concern.REMOVAL.ordinal()) > witness.base) {
+      String why = witness.kept.rejects(landing);
+      if (why != null) {
+        return why;
       }
     }
     for (Map.Entry<String, EnumSet<ConcernStamps.Ref>> ref : witness.refs.entrySet()) {

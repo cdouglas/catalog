@@ -850,7 +850,7 @@ public class FormatExplorerFixtures {
         "Writer B's append, from the same version as A's: S2B on S1, adding m3, as B read the "
             + "table (sequence number 2, total-data-files 2). It lands on the version A's record "
             + "made. Under manifest-window an append that validates nothing (its footprint, "
-            + "BLIND) and finds its branch not reset and no snapshot removed since merges: "
+            + "BLIND) and finds its branch not reset and nothing it builds on removed merges: "
             + "replay finalizes it as Iceberg's retry would commit it, S2B's parent S2A, its "
             + "sequence number and m3's 3, total-data-files 3, its list built on S2A's, "
             + "[m3, m2, m1]. Nothing is retried or rewritten: the record is the same bytes "

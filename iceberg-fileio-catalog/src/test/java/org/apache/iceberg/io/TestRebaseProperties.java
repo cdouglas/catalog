@@ -200,7 +200,9 @@ class TestRebaseProperties {
 
   /**
    * Blind-append's own case: appends, and appends that validate (an exactly-once sink's checkpoint
-   * append, an insert-only row delta), racing appends on inline-ML tables.
+   * append, an insert-only row delta), racing appends on inline-ML tables, and a time in four two
+   * appends and an expiry ({@link #expiredHistories}), which may remove R's parent, a snapshot
+   * added since R's base, or only older snapshots.
    */
   @Property(tries = 300)
   void aBlindAppendIsWhatItsRetryWouldCommit(
@@ -262,9 +264,15 @@ class TestRebaseProperties {
 
   /**
    * What the removal of snapshots guards for a validated commit: its retry validates the history
-   * from the snapshot it read to its branch's head, which an expiry can cut while a ref keeps that
-   * snapshot (and its list, which the merge builds on). A branch at main's head; then commits to
-   * main and an expiry of all but each branch's head race a commit that validates from main's head.
+   * from a snapshot to its branch's head, which an expiry can cut while a ref keeps R's parent (and
+   * its list, which the merge builds on). A branch at main's head; then commits to main and an
+   * expiry race a commit that validates from main's head or, a position delete on a v3 table (its
+   * deletion vectors), from the table's first snapshot: half the time an expiry of all but each
+   * branch's head, which removes the first commit (a snapshot added since R's base, between its
+   * parent and main's head: Iceberg's retry fails), half the time one that keeps the last three of
+   * each branch, R's parent and the two commits among them, and removes only older snapshots (a
+   * retry that validates from the table's first snapshot fails; one from R's parent commits). R's
+   * record does not say where its retry validates from, so it conflicts in either.
    */
   @Property(tries = 300)
   void aValidatedCommitWhoseHistoryExpiredIsWhatItsRetryWouldCommit(
@@ -273,7 +281,7 @@ class TestRebaseProperties {
       @ForAll("inlineManifestModes") LocalCatalogMode mode,
       @ForAll("keptHeads") List<TableScript.Cmd> prefix,
       @ForAll("expiredHistories") List<TableScript.Cmd> window,
-      @ForAll("validatingFromTheHead") TableScript.Cmd r,
+      @ForAll("validatingHistory") TableScript.Cmd r,
       @ForAll boolean merging,
       @ForAll("twins") int twin) {
     check(twin, encoding, formatVersion, true, mode, true, merging, List.of(), prefix, window, r);
@@ -956,6 +964,9 @@ class TestRebaseProperties {
     if (outcome[4] != null) {
       Statistics.label("the window's last step").collect(outcome[4]);
     }
+    if (outcome[5] != null && !outcome[5].equals("nothing removed")) {
+      Statistics.label("the window's removals, " + encoding).collect(outcome[5], outcome[0]);
+    }
     Statistics.label("R").collect(outcome[1]);
     Statistics.label("manifests").collect(outcome[2]);
     if (!writers.isEmpty()) {
@@ -1165,7 +1176,7 @@ class TestRebaseProperties {
         !merging ? "not merging"
             : subject.keptOlderFiles ? "merging, R wrote a manifest of older files"
                 : "merging, R wrote no manifest of older files",
-        admission, subject.lastStep};
+        admission, subject.lastStep, subject.removals};
   }
 
   /**
@@ -1502,14 +1513,19 @@ class TestRebaseProperties {
           TableScript.Kind.DELETE_PARTITION, TableScript.Kind.LONG_OVERWRITE,
           TableScript.Kind.REMOVE_ROW_DELTA);
 
-  /** Windows of appends, half the time, else of any single command. */
+  /**
+   * Windows of appends, half the time, else of any single command; a time in four, two appends and
+   * an expiry ({@link #expiredHistories}).
+   */
   @Provide
   Arbitrary<List<TableScript.Cmd>> appendWindows() {
-    return Arbitraries.oneOf(
-            TableScript.commands(APPEND_LIKE::contains),
-            TableScript.windowCommands(TestRebaseProperties::single))
-        .withoutEdgeCases()
-        .list().ofMinSize(1).ofMaxSize(3);
+    return Arbitraries.frequencyOf(
+        Tuple.of(3, Arbitraries.oneOf(
+                TableScript.commands(APPEND_LIKE::contains),
+                TableScript.windowCommands(TestRebaseProperties::single))
+            .withoutEdgeCases()
+            .list().ofMinSize(1).ofMaxSize(3)),
+        Tuple.of(1, expiredHistories()));
   }
 
   private static final java.util.Set<TableScript.Kind> APPEND_LIKE =
@@ -1651,15 +1667,32 @@ class TestRebaseProperties {
     });
   }
 
-  /** Two appends to main, then an expiry of all but each branch's head. */
+  /**
+   * Two appends to main, then an expiry of all but each branch's head, or of all but the last
+   * three of each (R's parent and the appends), which removes only older snapshots.
+   */
   @Provide
   Arbitrary<List<TableScript.Cmd>> expiredHistories() {
     Arbitrary<Integer> small = Arbitraries.integers().between(0, 11);
     Arbitrary<TableScript.Cmd> append = TableScript.commands(
         kind -> kind == TableScript.Kind.FAST_APPEND || kind == TableScript.Kind.MERGE_APPEND);
-    Arbitrary<TableScript.Cmd> headsOnly = Combinators.combine(small, small)
-        .as((a, c) -> new TableScript.Cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, a, 0, c * 2 + 1));
-    return Combinators.combine(append, append, headsOnly).as(List::of).withoutEdgeCases();
+    // EXPIRE_SNAPSHOTS retains the last b % 3 + 1 of each branch
+    Arbitrary<TableScript.Cmd> expiry = Combinators.combine(small, Arbitraries.of(0, 2), small)
+        .as((a, b, c) -> new TableScript.Cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, a, b, c * 2 + 1));
+    return Combinators.combine(append, append, expiry).as(List::of).withoutEdgeCases();
+  }
+
+  /**
+   * Commits whose retries validate the history: from the snapshot they read ({@link
+   * #validatingFromTheHead}), or, a position delete on a v3 table (its deletion vectors), from the
+   * table's first snapshot, none named.
+   */
+  @Provide
+  Arbitrary<TableScript.Cmd> validatingHistory() {
+    return Arbitraries.frequencyOf(
+            Tuple.of(3, validatingFromTheHead()),
+            Tuple.of(1, TableScript.commands(kind -> kind == TableScript.Kind.POSITION_DELETE)))
+        .withoutEdgeCases();
   }
 
   /** Commits whose retries validate the history from the snapshot they read. */
@@ -2033,6 +2066,8 @@ class TestRebaseProperties {
     final boolean keptOlderFiles;
     // how the window's last step went, if an inner racer raced it (Run.of), else null
     String lastStep;
+    // what the window removed of the snapshots R builds on (Run.of), or null if R wrote nothing
+    String removals;
 
     private Run(InMemoryAtomicFileIO io, RuntimeException failure, boolean raced,
         boolean changed, long conflicts, Map<String, Long> reasons, Map<String, String> view,
@@ -2082,6 +2117,8 @@ class TestRebaseProperties {
       // the table just before R's write: its snapshots, which R's commit leaves as they are, and
       // its next row id, from which R's commit gives ids (TableViews.logical)
       TableMetadata[] beforeR = {current(io)};
+      // the table as R read it, just before the window
+      TableMetadata[] atRead = {null};
       // with an inner racer, the table just after its steps: the window's last step lands there,
       // on a table changed since its writer read it, and gives ids as R does (a retry's merged
       // manifests give its new rows other ids), so the view compares from there
@@ -2103,6 +2140,7 @@ class TestRebaseProperties {
           raced[0] = true;
           trace.append("window, just before R's first write:\n");
           before[0] = version(io);
+          atRead[0] = current(io);
           for (int i = 0; i < steps.size(); i++) {
             innerArmed[0] = innerRacer != null && i == steps.size() - 1;
             org.apache.iceberg.catalog.Catalog racing = racers.get(i).catalog();
@@ -2157,7 +2195,31 @@ class TestRebaseProperties {
           keptOlderFiles(io, beforeR[0]));
       run.lastStep = innerRacer == null ? null
           : lastStep[0] != null ? lastStep[0] : "R wrote nothing, so no window ran";
+      run.removals = atRead[0] == null ? null : removals(atRead[0], beforeR[0]);
       return run;
+    }
+
+    /**
+     * What the window removed, from {@code read} (the table R read) to {@code landing} (where R's
+     * record lands), of what a merged record builds on: main's head where R read it (R's parent,
+     * but for a commit to another branch, which this does not tell apart), and the snapshots the
+     * window added.
+     */
+    private static String removals(TableMetadata read, TableMetadata landing) {
+      java.util.Set<Long> had = ids(read);
+      if (landing.snapshots().stream().map(org.apache.iceberg.Snapshot::snapshotId)
+          .collect(java.util.stream.Collectors.toSet()).containsAll(had)) {
+        return "nothing removed";
+      }
+      if (read.currentSnapshot() != null
+          && landing.snapshot(read.currentSnapshot().snapshotId()) == null) {
+        return "main's head as R read it removed";
+      }
+      long added = landing.lastSequenceNumber() - read.lastSequenceNumber();
+      long kept = landing.snapshots().stream()
+          .filter(s -> s.sequenceNumber() > read.lastSequenceNumber()).count();
+      return kept < added ? "a snapshot added since R's base removed"
+          : "only older snapshots removed, main's head as R read it kept";
     }
 
     /** The ids of the snapshots {@code metadata} holds: those a view compares exactly. */

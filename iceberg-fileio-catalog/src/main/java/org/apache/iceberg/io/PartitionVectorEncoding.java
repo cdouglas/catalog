@@ -45,11 +45,13 @@ import org.apache.iceberg.ManifestFile;
  * retry would, never more.
  *
  * <p>A validated record also reads blind-append's guards (its branch not reset, no snapshots
- * removed, its specs and the table unchanged, and in v3 no delete files added in the partitions it
- * adds data files in, or removes them from: Iceberg's retry drops the deletion vectors of the
- * files it removes), and the schema, which its retry binds its filters to. The manifests it removes must be in its
- * branch's head ({@link Landing#unmergeable}): another commit that removed or rewrote one changed
- * what it removes. Any other record is judged as blind-append judges it.
+ * removed: its retry validates the history from a snapshot the record does not name, which may be
+ * older than its parent; its specs and the table unchanged, and in v3 no delete files added in the
+ * partitions it adds data files in, or removes them from: Iceberg's retry drops the deletion
+ * vectors of the files it removes), and the schema, which its retry binds its filters to. The
+ * manifests it removes must be in its branch's head ({@link Landing#unmergeable}): another commit
+ * that removed or rewrote one changed what it removes. Any other record is judged as blind-append
+ * judges it.
  */
 final class PartitionVectorEncoding extends BlindAppendEncoding {
 
@@ -70,7 +72,7 @@ final class PartitionVectorEncoding extends BlindAppendEncoding {
     if (change.blind || !validatedOnOneBranch(change)) {
       return super.reads(base, change, landing);
     }
-    Witness witness = guards(base, change).concern(TableChange.Concern.SCHEMA);
+    Witness witness = guards(base, change, landing).concern(TableChange.Concern.SCHEMA);
     for (Footprint.Check check : change.checks) {
       ConcernStamps.Partition kind = kind(check.kind);
       for (int bucket : PartitionKey.buckets(check.scope, landing.table(), hash(), buckets())) {

@@ -18,6 +18,7 @@
  */
 package org.apache.iceberg.io;
 
+import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -51,6 +52,9 @@ interface MetadataView {
 
   /** The snapshot {@code snapshotId}, or null if the table has none by that id. */
   Snapshot snapshot(long snapshotId);
+
+  /** The table's snapshots, in the order it added them: by sequence number, oldest first. */
+  List<Snapshot> snapshots();
 
   /** The schema {@code schemaId}, or null. */
   Schema schema(int schemaId);
@@ -115,6 +119,11 @@ interface MetadataView {
     @Override
     public Snapshot snapshot(long snapshotId) {
       return metadata.snapshot(snapshotId);
+    }
+
+    @Override
+    public List<Snapshot> snapshots() {
+      return metadata.snapshots();
     }
 
     @Override

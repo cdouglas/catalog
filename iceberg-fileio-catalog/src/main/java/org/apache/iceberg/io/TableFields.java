@@ -449,6 +449,11 @@ final class TableFields implements MetadataView {
   }
 
   @Override
+  public List<Snapshot> snapshots() {
+    return snapshots;
+  }
+
+  @Override
   public Schema schema(int schemaId) {
     return schemasById.get(schemaId);
   }

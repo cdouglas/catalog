@@ -599,7 +599,8 @@ many records conflict, never what a table holds:
    every later position, since a writer that read the log may already
    have reported the rejection (I10). A condition that could flip back
    (a ref rolled back, an id reused, a snapshot expired) is guarded by
-   stamps that only grow.
+   stamps that only grow, or by what never comes back (a removed
+   snapshot).
 3. **Total**: it never throws; what it cannot decode, it coarsens.
 4. **Coarsens when blind**, to the Lamport witness, the version read: a
    pointer table, full metadata, a read pin, a pinned update (a catalog
@@ -797,7 +798,12 @@ no data or deletes were added in it.
 | schema change, append | ↻ | ↻ | ↻ | ✓ | ✓ | ✓ |
 | schema change, overwrite | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
 | partition-spec change, append | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
-| snapshot expiry, append | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| snapshot expiry, append | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
+| append and an expiry of older snapshots, append | ↻ | ↻ | ↻ | ✓ | ✓ | ✓ |
+| append and an expiry of older snapshots, overwrite of another partition | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| two appends and an expiry of the first (a branch keeps R's parent), append | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| two appends and an expiry of the first (a branch keeps R's parent), overwrite of another partition | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| append and an expiry of R's parent, append | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
 | append, snapshot expiry | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
 | property change, snapshot expiry | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | snapshot expiry, snapshot expiry | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
@@ -825,8 +831,17 @@ What the per-encoding matrix says:
    `concern-vector` sees: that main did not move. `manifest-window` reads
    the branch's own history and sees both.
 3. The guards stay whole-table under every encoding: a spec change, a
-   snapshot expiry, a rollback, and (for a record that validates) a
-   schema change.
+   rollback, and (for a record that validates) a schema change and any
+   snapshot expiry: its retry validates the history from a snapshot its
+   record does not name, which may be older than its parent (a v3 row
+   delta's deletion vectors, none named, from the table's first), and
+   Iceberg's retry cannot determine the history where an expiry cut it
+   there (✗; ↻ where it validates from its parent). For a blind R, a
+   snapshot expiry is one only where it took what R builds on: R's
+   parent, or a snapshot added since R's base (where a branch keeps the
+   parent, the first of two appends), which may be R's own retry's (its
+   snapshot id and manifests). An expiry of older snapshots, R's parent
+   kept, a blind R merges past.
 4. An expiry merges as a removal of what it chose on the table it read
    (✓ where its retry would choose again: SPEC.md "Conflict Encodings"),
    after commits that add snapshots, and after any change but a ref's

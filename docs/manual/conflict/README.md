@@ -102,8 +102,9 @@ payload decides which pieces it reads:
 
 - **The kinds of update a table update carries.** Under `concern-vector`, a property change reads
   properties, a sort-order change reads sort orders and the schema, and a commit that adds
-  snapshots reads the table, the schema, the partition specs and snapshot removal. What an update
-  sets does not matter: which property, to what value.
+  snapshots reads the table, the schema and the partition specs, and of snapshot removal (if its
+  producers' retries validate nothing) only what it builds on: its parent and the snapshots added
+  since its base. What an update sets does not matter: which property, to what value.
 - **Which refs it moves, and how.** A branch moved to a snapshot the record adds is advanced; a
   ref moved to a snapshot the table already has, or created on one, is reset; a ref whose
   snapshot stays but whose retention changes is retained, which Iceberg commits only once, so
@@ -150,7 +151,7 @@ that lands first is an append to branch `b`:
 
 ```
                   props schema specs sort table removal
-concerns          ·     ○      ○     ·    ○     ○
+concerns          ·     ○      ○     ·    ○     ·
 
                   0         1
 ref bucket        0123456789012345
@@ -158,6 +159,8 @@ ref bucket        0123456789012345
   RESET           ○···············
   DROP            ○···············
                   main 0, b 3
+
+kept              ○  no snapshot removed since 4
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
@@ -167,8 +170,10 @@ ref bucket        0123456789012345
 
 A row is a kind of stamp, a column one stamp. `○` marks a stamp the witness reads that has not
 moved since version 4, `●` a stamp that moved but that the witness does not read, and `✗` one
-that both moved and is read: a conflict. The append reads the table, the schema, the specs and
-snapshot removal, and three kinds of change to main's bucket, 0. The append to `b` moved
+that both moved and is read: a conflict. The append reads the table, the schema and the specs,
+and three kinds of change to main's bucket, 0; the line `kept` is what it reads of snapshot
+removal: once the removal stamp moved, that its parent and the snapshots added since its base are
+still in the table. The append to `b` moved
 `ADVANCE` in `b`'s bucket, 3, which the record does not read, so replay admits it and merges it
 onto version 5. Had the change been an append to main, `ADVANCE` of bucket 0 would read `✗`. A
 witness that is the version alone (`lamport`'s, or a record an encoding cannot see into) has one
@@ -227,9 +232,21 @@ A data commit (one that adds snapshots) reads, by its footprint:
 
 | Data commit | `concern-vector` | `blind-append` | `partition-vector` | `manifest-window` |
 |---|---|---|---|---|
-| blind (an append, a merge append) on one branch | the table, the schema, the specs, snapshot removal; `ADVANCE`, `RESET`, `DROP` of the branch's bucket | the table, the specs, snapshot removal (its guards); `RESET` of the branch's bucket, and `DROP` if it merged manifests; in v3, `DELETES_ADDED` in its files' partition buckets | as `blind-append` | of one snapshot: as `blind-append`, with its window in place of partition stamps (the snapshots since its parent are its branch's, with inline lists; in v3, no delete files added in its files' partitions) |
-| validated (an overwrite, a delete, a row delta, a rewrite) on one branch | as a blind commit | as `concern-vector` | `blind-append`'s guards and the schema; for each check, its kind of stamp in the partition buckets its scope names (every bucket for a range filter); in v3, `DELETES_ADDED` in the partitions it adds or removes files in | of one snapshot: `blind-append`'s guards and the schema; its window, each check judged on the manifests written since its parent |
-| several branches, a staged snapshot, or `OPAQUE` | as above, for each branch it advances (main's for a staged snapshot) | as `concern-vector` | as `concern-vector` | as `concern-vector` |
+| blind (an append, a merge append) on one branch | the table, the schema, the specs; `kept`; `ADVANCE`, `RESET`, `DROP` of the branch's bucket | the table, the specs, `kept` (its guards); `RESET` of the branch's bucket, and `DROP` if it merged manifests; in v3, `DELETES_ADDED` in its files' partition buckets | as `blind-append` | of one snapshot: as `blind-append`, with its window in place of partition stamps (the snapshots since its parent are its branch's, with inline lists; in v3, no delete files added in its files' partitions) |
+| validated (an overwrite, a delete, a row delta, a rewrite) on one branch | as a blind commit, with snapshot removal in place of `kept` | as `concern-vector` | `blind-append`'s guards, with snapshot removal in place of `kept`, and the schema; for each check, its kind of stamp in the partition buckets its scope names (every bucket for a range filter); in v3, `DELETES_ADDED` in the partitions it adds or removes files in | of one snapshot: `blind-append`'s guards, with snapshot removal in place of `kept`, and the schema; its window, each check judged on the manifests written since its parent |
+| several branches, a staged snapshot, or `OPAQUE` | as above, for each branch it advances (main's for a staged snapshot); snapshot removal in place of `kept` | as `concern-vector` | as `concern-vector` | as `concern-vector` |
+
+`kept` is a read of snapshot removal: where its stamp moved since the version read, the record's
+parents (the snapshots its new ones were built on) must still be in the table, inline or sealed,
+and so must every snapshot the table numbered after its base's last sequence number, none of
+them behind the sealing line ([`ConcernEncoding.Kept`][ConcernEncoding]). An expiry of older
+snapshots, the parent kept, changes neither. A snapshot added since its base may be the record's
+own retry's (a producer keeps its snapshot id and manifests across retries). Only a blind record
+reads `kept`, and only on a v2 or later table (a v1 table numbers no snapshots): any other reads
+snapshot removal itself. A validated record's retry validates the history from the snapshot its
+caller named, which may be older than its parent (a v3 row delta's deletion vectors, none named,
+from the table's first), and fails where an expiry since removed one there, which the record does
+not say.
 
 [The encodings, one at a time](encodings.md) shows each with real replays; design.md's matrix
 "The same table, per conflict encoding" compares them commit by commit.
@@ -247,8 +264,9 @@ A rejected record says why (`Intention.explain`), and writers count conflicts by
 | `ref: <kind>` | a ref bucket the witness reads changed: `advanced`, `reset`, `dropped manifests`; `(any ref)` for an expiry |
 | `partition: <kind>` | a partition bucket the witness reads changed; `(any)` for a scope of every bucket |
 | `window: <why>` | `manifest-window`'s walk of the branch found a manifest the record's checks fail, or could not walk |
+| `removal: <why>` | snapshots were removed since its base, among them what the record builds on (`kept`): `its parent`, or `a snapshot added since its base` |
 | `merge: <why>` | admitted, but the record cannot merge where it lands (among the reasons: it names a parent, a list or a prefix the table no longer has) |
-| `sealed: <why>` | it needs a snapshot the catalog keeps in a page, which it did not bring back |
+| `sealed: <why>` | it needs a snapshot the catalog keeps in a page, which it did not bring back, or (`a snapshot added since its base`) the sealing line passed one of those `kept` reads |
 | `namespace: <why>`, `table: <why>`, `name: <why>`, `view: <why>` | a record the encoding does not judge failed its own check: the version it read moved (`version`), the entry is `gone`, a name is `taken` or `a name freed since` |
 
 ### Code

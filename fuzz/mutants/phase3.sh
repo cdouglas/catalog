@@ -56,8 +56,11 @@ mutant() { # name main-dir test-dir
     retention) mutate $M/Landing.java "    if (!stale || !added.contains(update.snapshotId)) {" "    if (true) {" ;;
     # a blind or validated record does not read its branch's resets
     blindnoreset) mutate $M/BlindAppendEncoding.java "        .ref(change.advanced.iterator().next(), ConcernStamps.Ref.RESET);" "        ;" ;;
-    # a blind or validated record does not read snapshot removal
-    blindnoremoval) mutate $M/BlindAppendEncoding.java "        .concern(TableChange.Concern.REMOVAL)
-" "" ;;
+    # a blind or validated record does not read a removal of snapshots since its base (a blind
+    # one, of its parent or the snapshots added since; a validated one, any); locally, 2026-12-07,
+    # the merging contracts' aRecordWhoseParentWasRemovedIsRejected (by its reason) and
+    # blind-append's and partition-vector's
+    # aRejectedRecordStaysRejectedOnceItsRetrysSnapshotIsRemoved (by S2)
+    blindnoremoval) mutate $M/BlindAppendEncoding.java "    return keeps(witness, change, landing);" "    return witness;" ;;
   esac
 }

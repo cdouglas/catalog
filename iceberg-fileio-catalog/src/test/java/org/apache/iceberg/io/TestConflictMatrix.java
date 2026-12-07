@@ -95,7 +95,9 @@ class TestConflictMatrix {
             cmd(Kind.ADD_COLUMN, 0, 0), cmd(Kind.OVERWRITE_PARTITION, 0, 0)),
         row("partition-spec change", "append", "RRRRRR",
             cmd(Kind.ADD_PARTITION_FIELD, 1, 0), cmd(Kind.FAST_APPEND, 0, 2)),
-        row("snapshot expiry", "append", "RRRRRR",
+        // an expiry that keeps the commit's parent and removes only older snapshots (main's
+        // first: b0 is at main's head) changes nothing the commit reads
+        row("snapshot expiry", "append", "RRMMMM",
             cmd(Kind.EXPIRE_SNAPSHOTS, 0, 1), cmd(Kind.FAST_APPEND, 0, 2)),
         // an expiry lands after commits that add snapshots, removing what it chose (errata D17)
         row("append", "snapshot expiry", "RRMMMM",
@@ -125,6 +127,52 @@ class TestConflictMatrix {
   @MethodSource("pairs")
   void outcomes(String w, String r, String expected, Cmd landed, Cmd stale) {
     assertOutcomes(PREFIX, w, r, expected, landed, stale);
+  }
+
+  /**
+   * A commit after an expiry that removed all but each branch's head (b0 keeps the commit's
+   * parent, main's head when it read the table), with data commits before it. Where the expiry
+   * removed only snapshots older than the commit's parent, the merging encodings merge an append
+   * (an expiry is not a change it reads), and a validated commit conflicts: its retry validates
+   * the history from a snapshot its record does not name, which may be older than its parent
+   * (here it is its parent, so the retry commits). Where the expiry removed a snapshot added since
+   * the commit's base (a gap between the parent and main's head), it conflicts: that snapshot may
+   * have been its own retry's, and a retry that validates from its parent cannot determine the
+   * history there. Where it removed the commit's parent itself (no branch keeps it), it conflicts.
+   */
+  static Stream<Arguments> expiries() {
+    Cmd append = cmd(Kind.FAST_APPEND, 0, 2);
+    Cmd overwrite = cmd(Kind.OVERWRITE_PARTITION, 0, 0);
+    List<Cmd> older = List.of(cmd(Kind.FAST_APPEND, 0, 3), cmd(Kind.EXPIRE_SNAPSHOTS, 0, 1));
+    List<Cmd> gap = List.of(cmd(Kind.FAST_APPEND, 0, 3), cmd(Kind.FAST_APPEND, 1, 3),
+        cmd(Kind.EXPIRE_SNAPSHOTS, 0, 1));
+    List<Cmd> noBranch = PREFIX.subList(0, 2);
+    return Stream.of(
+        Arguments.of("an append and an expiry of older snapshots", "append", "RRRMMM", PREFIX,
+            older, append),
+        Arguments.of("an append and an expiry of older snapshots",
+            "overwrite, another partition", "RRRRRR", PREFIX, older, overwrite),
+        Arguments.of("two appends and an expiry of the first", "append", "RRRRRR", PREFIX, gap,
+            append),
+        Arguments.of("two appends and an expiry of the first", "overwrite, another partition",
+            "FFFFFF", PREFIX, gap, overwrite),
+        Arguments.of("an append and an expiry of its parent", "append", "RRRRRR", noBranch, older,
+            append));
+  }
+
+  @ParameterizedTest(name = "{0} then {1}")
+  @MethodSource("expiries")
+  void expiryOutcomes(
+      String w, String r, String expected, List<Cmd> prefix, List<Cmd> window, Cmd stale) {
+    List<String> actual = new ArrayList<>();
+    for (String encoding : LocalCatalogMode.ENCODINGS) {
+      String outcome = TestRebaseProperties.verify(
+          encoding, 2, true, LocalCatalogMode.APPEND_ML, prefix, window, stale)[0];
+      actual.add(code(outcome));
+    }
+    assertThat(String.join("", actual))
+        .as("%s then %s, under %s", w, r, LocalCatalogMode.ENCODINGS)
+        .isEqualTo(expected);
   }
 
   /**

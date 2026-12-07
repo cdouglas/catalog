@@ -415,8 +415,11 @@ Replay takes the parent's entries where the record lands, in key order, so
 every replica builds the same map. A snapshot's summary never changes, so the
 parent's entries are the writer's wherever the parent is. A record whose
 parent the table no longer has does not apply: on a later version an expiry
-may have removed it, and the merge is refused (`merge: ...`,
-`Landing.unresolved`, a false positive the writer's retry repairs). On its
+may have removed it, and the record is refused (a blind one's `removal:
+its parent`, any other's `concern: snapshot removal`: the concern
+encodings' reads of snapshot removal, SPEC.md "Conflict Encodings"; the
+merge refuses it too, `Landing.unresolved`; a false positive the writer's
+retry repairs). On its
 base the writer's parent is there (sealing keeps a table's version, so the
 table there is as its writer read it), so a writer's record always resolves:
 one on its base that names a parent the table lacks is one no writer sends,

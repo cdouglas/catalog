@@ -690,10 +690,10 @@ The encodings:
 |---|---|---|---|
 | `lamport` | the version read | none | nothing |
 | `lamport-minus-properties` | the version read, and whether the record touches properties | one stamp: the version at which anything other than properties last changed | a record that does not touch properties, on a table whose properties alone changed |
-| `concern-vector` | the concerns the record reads, and the branches it advances; for an expiry, snapshot removal and every ref's resets | 6 + 3 × `ref_buckets` stamps (54 at the default 16): the version at which each concern a witness reads last changed (properties, schema, specs, sort orders, the table itself, snapshot removal; not statistics, which no witness reads), and for each bucket of ref names, the version at which a ref in it last advanced, was last reset, and last dropped manifests | a commit racing property, statistics or sort-order changes, or commits and refs on other branches; an expiry racing commits that add snapshots |
-| `blind-append` | as `concern-vector`; for a blind record (every new snapshot's producer `BLIND`), no base version: its branch not reset (nor, if it merged manifests, dropping manifests), no snapshots removed, specs and the table unchanged, and in v3 no delete files added in its partitions | `concern-vector`'s and `partition_buckets` more (118 at the defaults, 16 and 64): for each partition bucket, the version at which delete files were last added there | concurrent appends to one branch (streaming ingest), each merged onto the one before |
-| `partition-vector` | as `blind-append`; for a validated record (every new snapshot's producer `VALIDATED` or `BLIND`, on one branch), no base version: blind-append's guards and the schema, and for each of its checks, no change of the check's kind in the partition buckets its scope covers | `concern-vector`'s and 3 × `partition_buckets` more (246 at the defaults): for each partition bucket, the version at which delete files were last added, data files added, and data files removed there | as `blind-append`, and overwrites, row deltas (MERGE, UPDATE, DELETE), deletes, rewrites (compaction) and dynamic overwrites racing commits in other partitions, or commits their checks do not read (a compaction racing appends) |
-| `manifest-window` | as `concern-vector`; for a blind or validated record of one snapshot on one branch: blind-append's guards (and the schema, if validated), and its checks, judged against each manifest written by the snapshots from its parent to its branch's head where it lands | `concern-vector`'s (54 at the default 16 ref buckets) | as `partition-vector`, and a check whose scope buckets cannot name (a range filter), and commits on other branches |
+| `concern-vector` | the concerns the record reads, and the branches it advances (for a blind data commit, where snapshots were removed since its base, its parents and the snapshots added since); for an expiry, snapshot removal and every ref's resets | 6 + 3 × `ref_buckets` stamps (54 at the default 16): the version at which each concern a witness reads last changed (properties, schema, specs, sort orders, the table itself, snapshot removal; not statistics, which no witness reads), and for each bucket of ref names, the version at which a ref in it last advanced, was last reset, and last dropped manifests | a commit racing property, statistics or sort-order changes, or commits and refs on other branches; an expiry racing commits that add snapshots |
+| `blind-append` | as `concern-vector`; for a blind record (every new snapshot's producer `BLIND`), no base version: its branch not reset (nor, if it merged manifests, dropping manifests), its parent and the snapshots added since its base not removed, specs and the table unchanged, and in v3 no delete files added in its partitions | `concern-vector`'s and `partition_buckets` more (118 at the defaults, 16 and 64): for each partition bucket, the version at which delete files were last added there | concurrent appends to one branch (streaming ingest), each merged onto the one before |
+| `partition-vector` | as `blind-append`; for a validated record (every new snapshot's producer `VALIDATED` or `BLIND`, on one branch), no base version: blind-append's guards (but no snapshots removed since its base) and the schema, and for each of its checks, no change of the check's kind in the partition buckets its scope covers | `concern-vector`'s and 3 × `partition_buckets` more (246 at the defaults): for each partition bucket, the version at which delete files were last added, data files added, and data files removed there | as `blind-append`, and overwrites, row deltas (MERGE, UPDATE, DELETE), deletes, rewrites (compaction) and dynamic overwrites racing commits in other partitions, or commits their checks do not read (a compaction racing appends) |
+| `manifest-window` | as `concern-vector`; for a blind or validated record of one snapshot on one branch: blind-append's guards (and, if validated, the schema and no snapshots removed since its base), and its checks, judged against each manifest written by the snapshots from its parent to its branch's head where it lands | `concern-vector`'s (54 at the default 16 ref buckets) | as `partition-vector`, and a check whose scope buckets cannot name (a range filter), and commits on other branches |
 
 The concern encodings (`ConcernEncoding`) keep the Lamport witness for
 what Iceberg commits once: a schema or partition-spec update, or a ref
@@ -705,9 +705,35 @@ change through `manageSnapshots`. Its writer pins such an update
 retention, or a ref the table has moved to a new snapshot that starts a
 fresh history: a replace).
 Under `concern-vector` a data commit (one that adds snapshots) reads the
-table, schema, specs and removal, and each branch it advances (main, for a
+table, schema and specs, and each branch it advances (main, for a
 snapshot it stages); a property change reads properties, a location change
-the table, a sort-order change the sort orders and schema. An expiry (a
+the table, a sort-order change the sort orders and schema. Of snapshot
+removal, a blind data commit (every new snapshot's producer `BLIND`: its
+retry validates nothing), under every encoding that merges or stamps
+concerns, reads only what it builds on: where the removal stamp moved
+since its base, its parents (the snapshots its new ones were built on,
+that it does not add) must still be in the table, inline or sealed, and so
+must every snapshot the table numbered after its base's last sequence
+number, none of them behind the sealing line (`ConcernEncoding.Kept`). A
+parent's list is what its delta is a change of. A snapshot added since its
+base may be its own retry's: Iceberg's producers keep a snapshot's id and
+its new manifests across retries, so a copy of a record rejected where it
+landed, judged once its retry's snapshot was removed, would add that
+snapshot and its files a second time. An expiry of older snapshots, the
+commit's parent kept, removes none of these, so a blind commit lands after
+it. Both are lookups in the table where the record lands: the parents by
+id, and the snapshots since its base among its newest (a table numbers its
+snapshots in the order it adds them, one apart). A removed snapshot never
+returns, and the last sequence number and the sealing line only grow, so a
+rejection stays one (S2). Any other data commit reads any removal since
+its base. A validated one's retry validates the history from the snapshot
+its caller named (`validateFromSnapshot`), which may be older than its
+parent, or, none named, from the table's first snapshot (a row delta's
+deletion vectors), and fails where an expiry since removed one there
+(`Cannot determine history`), which its record does not say; an opaque
+one's may read any snapshot (a cherry-pick's source). So does a blind one
+on a table without sequence numbers (v1), which has no snapshots since its
+base to look up. An expiry (a
 delta that removes snapshots, none a ref names on the table it lands on,
 and changes nothing else) reads the table, schema, specs and snapshot
 removal, and the reset stamp of every ref bucket: it lands after commits
@@ -821,7 +847,10 @@ ref names`, `commit once: a schema change`, `pinned (a catalog transaction's
 table)`, `pinned: an expiry (fileio.catalog.expiry.merge off)`, `a read pin`, `full
 metadata`, `a pointer table`, ...); the first stamp it reads that moved
 (`concern: <concern>`, `ref: <advanced | reset | dropped manifests>`,
-`ref: reset (any ref)` for an expiry, `partition: <kind>`);
+`ref: reset (any ref)` for an expiry, `partition: <kind>`); `removal: its
+parent` or `removal: a snapshot added since its base` where a removal
+since took what a blind record builds on, or `sealed: a
+snapshot added since its base` where the sealing line has passed one;
 `window: <why>` for `manifest-window`'s
 walk; or `merge: <Landing's reason>` for a record the encoding admitted that
 cannot merge where it lands (a delta on its base that names what the table

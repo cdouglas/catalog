@@ -149,14 +149,59 @@ class TestConflictAttribution {
     assertThat(reasons(w[0])).containsExactly(Map.entry("concern: properties", 1L));
   }
 
+  /**
+   * An append lands after an expiry that removed only snapshots older than its parent: it reads
+   * its parent and what was added since its base, which the expiry left.
+   */
   @Test
-  void anAppendAfterAnExpiryReadsSnapshotRemoval() {
+  void anAppendAfterAnExpiryOfOlderSnapshotsLands() {
     LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
+    long first = w[0].loadTable(ID).history().get(0).snapshotId();
     beforeAsWrite(() -> w[1].loadTable(ID).expireSnapshots().expireOlderThan(Long.MAX_VALUE)
         .retainLast(1).cleanExpiredFiles(false).commit());
     w[0].loadTable(ID).newFastAppend().appendFile(file("a")).commit();
 
-    assertThat(reasons(w[0])).containsExactly(Map.entry("concern: snapshot removal", 1L));
+    assertThat(reasons(w[0])).isEmpty();
+    Table now = w[1].loadTable(ID);
+    assertThat(now.snapshot(first)).isNull();
+    assertThat(now.snapshots()).hasSize(2);
+  }
+
+  /** ... but not once the expiry removed its parent, whose list its delta is a change of. */
+  @Test
+  void anAppendWhoseParentWasRemovedReadsItsParent() {
+    LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
+    beforeAsWrite(() -> {
+      w[1].loadTable(ID).newFastAppend().appendFile(file("b")).commit();
+      w[1].loadTable(ID).expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+          .cleanExpiredFiles(false).commit();
+    });
+    w[0].loadTable(ID).newFastAppend().appendFile(file("a")).commit();
+
+    assertThat(reasons(w[0])).containsExactly(Map.entry("removal: its parent", 1L));
+    assertThat(rejectedInTheLog()).containsExactly(Map.entry("removal: its parent", 1L));
+  }
+
+  /**
+   * ... nor once it removed a snapshot added since its base, a ref keeping its parent: that one
+   * may be its own retry's, whose snapshot id and files its record names.
+   */
+  @Test
+  void anAppendAfterTheRemovalOfASnapshotSinceItsBaseReadsWhatWasAdded() {
+    LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
+    long head = w[0].loadTable(ID).currentSnapshot().snapshotId();
+    w[0].loadTable(ID).manageSnapshots().createBranch("kept", head).commit();
+    beforeAsWrite(() -> {
+      w[1].loadTable(ID).newFastAppend().appendFile(file("b")).commit();
+      w[1].loadTable(ID).newFastAppend().appendFile(file("c")).commit();
+      w[1].loadTable(ID).expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+          .cleanExpiredFiles(false).commit();
+    });
+    w[0].loadTable(ID).newFastAppend().appendFile(file("a")).commit();
+
+    assertThat(reasons(w[0]))
+        .containsExactly(Map.entry("removal: a snapshot added since its base", 1L));
+    assertThat(w[1].loadTable(ID).snapshot(head)).isNotNull();
   }
 
   /** The expiry A runs: all but main's last snapshot, which removes the table's first. */

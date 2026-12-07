@@ -99,6 +99,22 @@ final class ReplayView {
     return builder.sealedBlockOf(tableId, snapshotId) != null;
   }
 
+  /**
+   * Whether the table's sealing line has passed the snapshot numbered just after {@code
+   * sequenceNumber}: its block, and every block before it, is sealed at the table's last
+   * sequence number (SnapshotPages.sealedThrough), so a snapshot numbered there that no ref
+   * targets is in a block's page, not inline. False where the catalog does not page snapshots.
+   */
+  boolean sealsPast(long sequenceNumber) {
+    int block = builder.snapshotBlock();
+    if (block == 0 || inline == null) {
+      return false;
+    }
+    long last = inline.fields().lastSequenceNumber();
+    return SnapshotPages.sealedThrough(last, block, builder.snapshotWindow())
+        >= SnapshotPages.blockOf(sequenceNumber + 1, block);
+  }
+
   /** Whether the table has an inline manifest list for {@code snapshotId}. */
   boolean hasInlineList(long snapshotId) {
     return builder.hasSnapshotManifests(tableId, snapshotId);

@@ -25,7 +25,7 @@ version 5; otherwise the reason replay gives):
 
 **`append`**
 
-<!-- generated: judge append nothing property append-books append-music append-b rename -->
+<!-- generated: judge append nothing property append-books append-music append-b rename expiry -->
 
 | Lands first                        | `lamport`        | `lamport-minus-properties`       | `concern-vector`  | `blind-append` | `partition-vector` | `manifest-window` |
 | ---------------------------------- | ---------------- | -------------------------------- | ----------------- | -------------- | ------------------ | ----------------- |
@@ -35,20 +35,22 @@ version 5; otherwise the reason replay gives):
 | an append to main in `music`       | `whole: lamport` | `concern: other than properties` | `ref: advanced`   | ✓              | ✓                  | ✓                 |
 | an append to branch `b` in `books` | `whole: lamport` | `concern: other than properties` | ✓                 | ✓              | ✓                  | ✓                 |
 | a column renamed                   | `whole: lamport` | `concern: other than properties` | `concern: schema` | ✓              | ✓                  | ✓                 |
+| an expiry of main's first snapshot | `whole: lamport` | `concern: other than properties` | ✓                 | ✓              | ✓                  | ✓                 |
 
 <!-- end generated -->
 
 **`overwrite`**
 
-<!-- generated: judge overwrite nothing property append-books append-music append-b -->
+<!-- generated: judge overwrite nothing property append-books append-music append-b expiry -->
 
-| Lands first                        | `lamport`        | `lamport-minus-properties`       | `concern-vector` | `blind-append`  | `partition-vector`            | `manifest-window`                               |
-| ---------------------------------- | ---------------- | -------------------------------- | ---------------- | --------------- | ----------------------------- | ----------------------------------------------- |
-| nothing                            | ✓                | ✓                                | ✓                | ✓               | ✓                             | ✓                                               |
-| a property set                     | `whole: lamport` | ✓                                | ✓                | ✓               | ✓                             | ✓                                               |
-| an append to main in `books`       | `whole: lamport` | `concern: other than properties` | `ref: advanced`  | `ref: advanced` | `partition: data files added` | `window: data files added in its checks' scope` |
-| an append to main in `music`       | `whole: lamport` | `concern: other than properties` | `ref: advanced`  | `ref: advanced` | ✓                             | ✓                                               |
-| an append to branch `b` in `books` | `whole: lamport` | `concern: other than properties` | ✓                | ✓               | `partition: data files added` | ✓                                               |
+| Lands first                        | `lamport`        | `lamport-minus-properties`       | `concern-vector`            | `blind-append`              | `partition-vector`            | `manifest-window`                               |
+| ---------------------------------- | ---------------- | -------------------------------- | --------------------------- | --------------------------- | ----------------------------- | ----------------------------------------------- |
+| nothing                            | ✓                | ✓                                | ✓                           | ✓                           | ✓                             | ✓                                               |
+| a property set                     | `whole: lamport` | ✓                                | ✓                           | ✓                           | ✓                             | ✓                                               |
+| an append to main in `books`       | `whole: lamport` | `concern: other than properties` | `ref: advanced`             | `ref: advanced`             | `partition: data files added` | `window: data files added in its checks' scope` |
+| an append to main in `music`       | `whole: lamport` | `concern: other than properties` | `ref: advanced`             | `ref: advanced`             | ✓                             | ✓                                               |
+| an append to branch `b` in `books` | `whole: lamport` | `concern: other than properties` | ✓                           | ✓                           | `partition: data files added` | ✓                                               |
+| an expiry of main's first snapshot | `whole: lamport` | `concern: other than properties` | `concern: snapshot removal` | `concern: snapshot removal` | `concern: snapshot removal`   | `concern: snapshot removal`                     |
 
 <!-- end generated -->
 
@@ -149,9 +151,12 @@ has three stamps, one per kind of change to a ref in it:
 
 **What a record reads** (the full list is in [What each record reads](README.md#what-each-record-reads)):
 
-- a data commit reads the table, the schema, the specs and snapshot removal, and `ADVANCE`,
-  `RESET` and `DROP` of each branch it advances. It does not read properties, sort orders or
-  other refs;
+- a data commit reads the table, the schema and the specs, and `ADVANCE`, `RESET` and `DROP` of
+  each branch it advances. Of snapshot removal it reads, if its producers' retries validate
+  nothing (blind), only what it builds on (`kept`): where snapshots were removed since its base,
+  its parent and every snapshot added since must still be in the table; a validated commit, whose
+  retry validates the history from a snapshot its record does not name, and an opaque one read
+  any removal. It does not read properties, sort orders or other refs;
 - a property change reads properties; a sort-order change reads sort orders and the schema;
 - an expiry reads the table, the schema, the specs, snapshot removal, and `RESET` of every ref
   bucket: it lands after commits that only add snapshots, and removes what it chose on the table
@@ -169,7 +174,7 @@ So an append to main lands after an append to another branch:
 
 ```
                   props schema specs sort table removal
-concerns          ·     ○      ○     ·    ○     ○
+concerns          ·     ○      ○     ·    ○     ·
 
                   0         1
 ref bucket        0123456789012345
@@ -177,6 +182,8 @@ ref bucket        0123456789012345
   RESET           ○···············
   DROP            ○···············
                   main 0, b 3
+
+kept              ○  no snapshot removed since 4
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
@@ -192,7 +199,7 @@ but not after another append to main, which advanced main's bucket:
 
 ```
                   props schema specs sort table removal
-concerns          ·     ○      ○     ·    ○     ○
+concerns          ·     ○      ○     ·    ○     ·
 
                   0         1
 ref bucket        0123456789012345
@@ -200,6 +207,8 @@ ref bucket        0123456789012345
   RESET           ○···············
   DROP            ○···············
                   main 0, b 3
+
+kept              ○  no snapshot removed since 4
 
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✗ rejected: ref: advanced
@@ -217,8 +226,10 @@ branch, last added delete files there.
 
 **What a record reads:** a blind commit, one whose every new snapshot's producer checks nothing
 on retry (an append), reads no version of its branch. It reads only what would make its retry
-fail or commit something else, its guards: its branch not reset, no snapshots removed, the specs
-and the table unchanged, and, if it merged manifests, its branch's `DROP`. In a v3 table it also
+fail or commit something else, its guards: its branch not reset, its parent and the snapshots
+added since its base not removed (an expiry of older snapshots it lands past; one added since may
+be its own retry's, whose snapshot id and files its record names), the specs and the table
+unchanged, and, if it merged manifests, its branch's `DROP`. In a v3 table it also
 reads `DELETES_ADDED` in the partitions of the files it adds, since a delete file added there
 may apply to them. So concurrent appends to one branch all land, each merged onto the one before
 (streaming ingest):
@@ -229,7 +240,7 @@ may apply to them. So concurrent appends to one branch all land, each merged ont
 
 ```
                   props schema specs sort table removal
-concerns          ·     ·      ○     ·    ○     ○
+concerns          ·     ·      ○     ·    ○     ·
 
                   0         1
 ref bucket        0123456789012345
@@ -243,6 +254,8 @@ partition bucket  01234567890123456789012345678901234567890123456789012345678901
   DELETES_ADDED   ································································
                   books 58, music 2, poetry 23
 
+kept              ○  no snapshot removed since 4
+
 ○ read   ● changed since 4   ✗ read and changed: a conflict
 ✓ admitted
 ```
@@ -255,6 +268,38 @@ snapshot takes the other's as its parent where it lands, as Iceberg's retry woul
 blind commit reads no schema either, so it lands after a column rename, as Iceberg's retry
 would.
 
+Nor does an expiry of snapshots older than its parent fail it: it reads only that its parent and
+the snapshots added since its base are still in the table (`kept`), which the expiry of main's
+first snapshot leaves:
+
+<!-- generated: grid append blind-append expiry -->
+
+`append` under `blind-append`, after an expiry of main's first snapshot: the record read `ns.t` at version 4 and lands on version 5.
+
+```
+                  props schema specs sort table removal
+concerns          ·     ·      ○     ·    ○     ●
+
+                  0         1
+ref bucket        0123456789012345
+  ADVANCE         ················
+  RESET           ○···············
+  DROP            ················
+                  main 0, b 3
+
+                  0         1         2         3         4         5         6
+partition bucket  0123456789012345678901234567890123456789012345678901234567890123
+  DELETES_ADDED   ································································
+                  books 58, music 2, poetry 23
+
+kept              ○  snapshots removed since 4, not its parent nor one since
+
+○ read   ● changed since 4   ✗ read and changed: a conflict
+✓ admitted
+```
+
+<!-- end generated -->
+
 Any other record is judged as under `concern-vector`: the `overwrite` of `books` still fails after
 an append to main in `music` (`ref: advanced`, in the second table above).
 
@@ -265,8 +310,11 @@ files a commit's manifests changed there: `DATA_ADDED` and `DATA_REMOVED`.
 
 **What a record reads:** a validated commit, one whose producers say what their retry would check
 (an overwrite, a delete, a row delta, a rewrite, a dynamic overwrite), reads no version of its
-branch either. It reads `blind-append`'s guards and the schema, which its retry binds its filters
-to, and, for each check, that check's kind of stamp in the buckets its scope names:
+branch either. It reads `blind-append`'s guards, but of snapshot removal any removal since its
+base (its retry validates the history from a snapshot its record does not name, which may be
+older than its parent, so it fails after the expiry in the second table above), and the schema,
+which its retry binds its filters to, and, for each check, that check's kind of stamp in the
+buckets its scope names:
 
 | A check's scope      | The buckets it reads                                                                                    |
 | -------------------- | ------------------------------------------------------------------------------------------------------- |

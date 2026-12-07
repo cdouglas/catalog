@@ -38,8 +38,10 @@ import org.apache.iceberg.ManifestFile;
  *   <li>its branch reset (a rollback, a fast-forward, the branch removed or recreated), or, if it
  *       merged manifests, an advance that dropped manifests from the branch's list (a delete, a
  *       rewrite, another merge);
- *   <li>snapshots removed (an expiry), so that a snapshot id or manifest path it names, if gone,
- *       is never new again;
+ *   <li>the removal of its parent, whose list its delta changes, or of a snapshot added since its
+ *       base, which may be its own retry's (its snapshot id and manifests, which its producer
+ *       keeps across retries): an expiry since that removed only older snapshots it reads
+ *       nothing of ({@link ConcernEncoding.Kept});
  *   <li>the table's specs or the table itself (location, format, uuid);
  *   <li>in a v3 table, delete files added in the partitions of the files it adds.
  * </ul>
@@ -76,7 +78,7 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
         || change.stages) {
       return super.reads(base, change, landing);
     }
-    Witness witness = guards(base, change);
+    Witness witness = guards(base, change, landing);
     if (!change.drops.isEmpty()) {
       witness.ref(change.advanced.iterator().next(), ConcernStamps.Ref.DROP);
     }
@@ -93,15 +95,16 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
 
   /**
    * What a record that advances one branch with snapshots its producers judged (blind, or
-   * validated) reads, whatever its producers check: its branch not reset, no snapshots removed,
-   * its specs and the table unchanged.
+   * validated) reads, whatever its producers check: its branch not reset, its specs and the table
+   * unchanged, and of snapshot removal what {@link #keeps} says (a blind record, its parent and the
+   * snapshots added since its base still in the table; a validated one, no removal since).
    */
-  static Witness guards(int base, TableChange change) {
-    return Witness.of(base)
+  static Witness guards(int base, TableChange change, ReplayView landing) {
+    Witness witness = Witness.of(base)
         .concern(TableChange.Concern.TABLE)
         .concern(TableChange.Concern.SPECS)
-        .concern(TableChange.Concern.REMOVAL)
         .ref(change.advanced.iterator().next(), ConcernStamps.Ref.RESET);
+    return keeps(witness, change, landing);
   }
 
   /** The partition buckets. */

@@ -97,6 +97,8 @@ final class TableChange {
   final List<Footprint.Check> checks;
   /** The snapshots it adds, in its order. */
   final List<AddSnapshotUpdate> snapshots;
+  /** The last sequence number of the table its writer read; null where the delta does not say. */
+  final Long baseLastSequenceNumber;
 
   private TableChange(
       EnumSet<Concern> concerns,
@@ -111,7 +113,8 @@ final class TableChange {
       boolean blind,
       boolean validated,
       List<Footprint.Check> checks,
-      List<AddSnapshotUpdate> snapshots) {
+      List<AddSnapshotUpdate> snapshots,
+      Long baseLastSequenceNumber) {
     this.concerns = concerns;
     this.advanced = advanced;
     this.reset = reset;
@@ -125,6 +128,7 @@ final class TableChange {
     this.validated = validated;
     this.checks = checks;
     this.snapshots = snapshots;
+    this.baseLastSequenceNumber = baseLastSequenceNumber;
   }
 
   /**
@@ -263,7 +267,8 @@ final class TableChange {
           }
         });
     return new TableChange(concerns, advanced, reset, retained, !added.isEmpty(), stages,
-        commitOnce, drops, written, blind, validated, checks, action.addedSnapshots());
+        commitOnce, drops, written, blind, validated, checks, action.addedSnapshots(),
+        action.delta().baseLastSequenceNumber);
   }
 
   /**
@@ -292,7 +297,7 @@ final class TableChange {
     }
     return new TableChange(
         concerns, Set.of(), Set.of(), Set.of(), false, false, false, Set.of(), List.of(), false,
-        false, List.of(), List.of());
+        false, List.of(), List.of(), null);
   }
 
   private static com.fasterxml.jackson.databind.node.ObjectNode json(TableMetadata metadata) {
@@ -335,6 +340,24 @@ final class TableChange {
         && reset.isEmpty()
         && retained.isEmpty()
         && !addsSnapshots;
+  }
+
+  /**
+   * The snapshots its new snapshots were built on: the parent of each that it does not add itself
+   * (none for one with no parent).
+   */
+  Set<Long> parents() {
+    Set<Long> added = new HashSet<>();
+    for (AddSnapshotUpdate add : snapshots) {
+      added.add(add.snapshotId);
+    }
+    Set<Long> parents = new HashSet<>();
+    for (AddSnapshotUpdate add : snapshots) {
+      if (add.parentSnapshotId != null && !added.contains(add.parentSnapshotId)) {
+        parents.add(add.parentSnapshotId);
+      }
+    }
+    return parents;
   }
 
   /** Whether it changes nothing but properties. */

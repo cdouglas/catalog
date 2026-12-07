@@ -34,23 +34,27 @@ import org.apache.iceberg.SnapshotRef;
  * changed:
  *
  * <ul>
- *   <li>a data commit (one that adds snapshots) reads the table, the schema, the specs and snapshot
- *       removal, and each branch it advances, which must not have moved (or, for a snapshot it
- *       stages, main); it does not read properties, statistics or sort orders, nor other refs;
+ *   <li>a data commit (one that adds snapshots) reads the table, the schema, the specs, and each
+ *       branch it advances, which must not have moved (or, for a snapshot it stages, main); and
+ *       of snapshot removal, if its producers' retries validate nothing (blind), only that its
+ *       parents and the snapshots added since its base are still in the table ({@link
+ *       ConcernEncoding.Kept}), else any removal since ({@link #keeps}); it does not read
+ *       properties, statistics or sort orders, nor other refs;
  *   <li>a property change reads properties, a location change the table, a sort-order change the
  *       sort orders and the schema.
  * </ul>
  *
  * So it admits a commit racing property, statistics and sort-order changes and commits and tags on
- * other refs (WAP). A serializable catalog transaction's read witness reads the refs it read and
- * the schema ({@link #readWitness}). An expiry (snapshots removed, and nothing else) reads every
- * ref's resets, the table, the schemas, the specs and snapshot removal: it lands after commits that
- * only add snapshots and move branches to them, and removes the snapshots it chose on the table it
- * read, none of which a ref has come to name, where Iceberg's retry would choose again (errata D17
- * until 2026-11-17; LogCatalogProperties.EXPIRY_MERGE); not after another removal, whose snapshots
- * its writer's cleanup, from the table it read, would take for its own (Bug 117). What Iceberg
- * commits once (a schema or spec update, a ref reset or retention change) and other removals (of
- * schemas or specs, or with other changes) have the Lamport witness.
+ * other refs (WAP), and a blind one racing an expiry that keeps its parent and the snapshots added
+ * since its base. A serializable catalog transaction's read witness reads the refs it read and the
+ * schema ({@link #readWitness}). An expiry (snapshots removed, and nothing else) reads every ref's
+ * resets, the table, the schemas, the specs and snapshot removal: it lands after commits that only
+ * add snapshots and move branches to them, and removes the snapshots it chose on the table it read,
+ * none of which a ref has come to name, where Iceberg's retry would choose again (errata D17 until
+ * 2026-11-17; LogCatalogProperties.EXPIRY_MERGE); not after another removal, whose snapshots its
+ * writer's cleanup, from the table it read, would take for its own (Bug 117). What Iceberg commits
+ * once (a schema or spec update, a ref reset or retention change) and other removals (of schemas or
+ * specs, or with other changes) have the Lamport witness.
  */
 class ConcernVectorEncoding extends ConcernEncoding {
 
@@ -119,8 +123,8 @@ class ConcernVectorEncoding extends ConcernEncoding {
       witness
           .concern(TableChange.Concern.TABLE)
           .concern(TableChange.Concern.SCHEMA)
-          .concern(TableChange.Concern.SPECS)
-          .concern(TableChange.Concern.REMOVAL);
+          .concern(TableChange.Concern.SPECS);
+      keeps(witness, change, landing);
     }
     if (change.stages) {
       witness.ref(SnapshotRef.MAIN_BRANCH, ConcernStamps.Ref.ADVANCE, ConcernStamps.Ref.RESET,
@@ -136,6 +140,26 @@ class ConcernVectorEncoding extends ConcernEncoding {
       witness.concern(TableChange.Concern.SORT).concern(TableChange.Concern.SCHEMA);
     }
     return witness;
+  }
+
+  /**
+   * What a data commit reads of snapshot removal. A blind one (its producers' retries validate
+   * nothing) reads that its parents and every snapshot added since its base are still in the
+   * table ({@link ConcernEncoding.Kept}), not that no snapshot was removed. Any other reads any
+   * removal since its base: a validated producer's retry validates the history from the snapshot
+   * its caller named, which may be older than its parent (or, none named, from the table's first
+   * snapshot), and fails where an expiry since removed one there, which the record does not say;
+   * an opaque one's may read any snapshot (a cherry-pick's source). So does a blind one on a table
+   * without sequence numbers (v1), or whose delta does not say its base's last one: it has no
+   * snapshots since its base to look up.
+   */
+  static Witness keeps(Witness witness, TableChange change, ReplayView landing) {
+    if (!change.blind
+        || change.baseLastSequenceNumber == null
+        || landing.table().formatVersion() < 2) {
+      return witness.concern(TableChange.Concern.REMOVAL);
+    }
+    return witness.kept(change.parents(), change.baseLastSequenceNumber);
   }
 
   /**

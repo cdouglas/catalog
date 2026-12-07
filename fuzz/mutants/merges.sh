@@ -31,7 +31,27 @@
 # where that is later (Landing.timestamp; SPEC_TM.md "Late-bound fields"): the snapshot log goes
 # back by the window's length, which only TableViews.logical's order item sees (C5, gap plan 2.7;
 # locally caught at tries 3 to 12 of 300 by five rebase properties).
-MUTANTS="minseqshift blindunguarded listfilestamp sealedlast writertime"
+# keptnoparent and keptnosince weaken what a blind record reads of a removal of snapshots since its
+# base (ConcernEncoding.Kept, which replaced its read of any removal).
+# keptnoparent drops the read of its parent, so a record whose parent an expiry removed passes the
+# encoding and is refused only by the merge ("merge: the parent whose summary entries its snapshot
+# takes is gone", or "its parent has no inline manifest list", which cannot tell a removed parent
+# from one whose list was never inline): only the reasons see it, the contracts' and
+# TestConflictAttribution's (locally, 2026-12-07: the three contracts'
+# aRecordWhoseParentWasRemovedIsRejected; their properties pass at 400 tries). keptnosince drops
+# the read of the snapshots added since its base, so a copy of a record rejected where it landed is
+# admitted once its retry's snapshot (the same id and manifests) is removed (locally, 2026-12-07:
+# blind-append's and partition-vector's aRejectedRecordStaysRejectedOnceItsRetrysSnapshotIsRemoved;
+# manifest-window's window walk from the landing head keeps the copy rejected). validatedkept has a
+# validated record read what a blind one does (ConcernVectorEncoding.keeps), where its retry
+# validates the history from a snapshot the record does not name: a v3 position delete's from the
+# table's first, so an expiry of snapshots older than its parent fails the retry ("Cannot determine
+# history"), which the merge admits (found as a bug by a full local run of the rebase oracle, at
+# try 153 of 300 of aCommitRacingItsGuardsIsWhatItsRetryWouldCommit; locally, 2026-12-07,
+# aValidatedCommitWhoseHistoryExpiredIsWhatItsRetryWouldCommit, which draws such deletes, at try
+# 40; the contracts pass).
+MUTANTS="minseqshift blindunguarded listfilestamp sealedlast writertime keptnoparent keptnosince
+  validatedkept"
 EQUIVALENT="blindnodrop"
 ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding
 
@@ -76,6 +96,21 @@ mutant() { # name main-dir test-dir
     writertime) mutate $M/Landing.java "  long timestamp(long writer) {
     return stale ? Math.max(writer, table.lastUpdatedMillis()) : writer;" "  long timestamp(long writer) {
     return writer;" ;;
+    # a record's parent need not be in the table where it lands, once snapshots were removed
+    keptnoparent) mutate $M/ConcernEncoding.java "      for (long parent : parents) {
+        if (table.snapshot(parent) == null && !landing.sealed(parent)) {
+          return \"removal: its parent\";
+        }
+      }
+" "" ;;
+    # ... nor the snapshots added since its base
+    keptnosince) mutate $M/ConcernEncoding.java "      if (since == 0) {
+        return null;
+      }" "      if (true) {
+        return null;
+      }" ;;
+    # a validated record reads what a blind one does of a removal, not any removal since its base
+    validatedkept) mutate $M/ConcernVectorEncoding.java "    if (!change.blind" "    if (!change.validated" ;;
     # blind-append's read of dropped manifests alone (equivalent, above)
     blindnodrop) mutate $M/BlindAppendEncoding.java "    if (!change.drops.isEmpty()) {
       witness.ref(change.advanced.iterator().next(), ConcernStamps.Ref.DROP);

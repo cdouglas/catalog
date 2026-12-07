@@ -225,6 +225,206 @@ abstract class ConflictEncodingContract {
         extended, -1, null);
   }
 
+  /** Whether the encoding under test merges a blind record onto its branch's head. */
+  private boolean mergesBlindRecords() {
+    return !encoding().equals(LamportEncoding.NAME)
+        && !encoding().equals(LamportMinusPropertiesEncoding.NAME)
+        && !encoding().equals(ConcernVectorEncoding.NAME);
+  }
+
+  /**
+   * An append whose parent an expiry kept, the expiry removing only older snapshots (and, a
+   * branch's case, after an append to its branch): every encoding that merges it there does, and
+   * the copy applies. A removal of snapshots its record does not build on changes nothing it
+   * reads.
+   */
+  @Test
+  void aRecordWhoseParentOutlivesAnExpiryOfOlderSnapshotsMerges() {
+    for (boolean appended : new boolean[] {false, true}) {
+      Stale stale = new Stale(encoding(), LocalCatalogMode.MEMLOG_ML);
+      stale.race(() -> {
+        if (appended) {
+          stale.other.loadTable(Stale.ID).newFastAppend().appendFile(Stale.file("w")).commit();
+        }
+        stale.other.loadTable(Stale.ID).expireSnapshots().expireOlderThan(Long.MAX_VALUE)
+            .retainLast(appended ? 2 : 1).cleanExpiredFiles(false).commit();
+      });
+      boolean merges = appended ? mergesBlindRecords()
+          : !encoding().equals(LamportEncoding.NAME)
+              && !encoding().equals(LamportMinusPropertiesEncoding.NAME);
+      String why = stale.judgedWhereItLanded();
+      assertThat(why == null)
+          .as("%s, %s: %s", encoding(), appended ? "after an append" : "alone", why)
+          .isEqualTo(merges);
+      assertThat(stale.parentKept()).isTrue();
+    }
+  }
+
+  /**
+   * An append whose parent an expiry removed, after an append to its branch: every encoding
+   * rejects it, and a copy of it stays rejected after further appends and expiries (S2). Its
+   * delta is a change of its parent's list.
+   */
+  @Test
+  void aRecordWhoseParentWasRemovedIsRejected() {
+    Stale stale = new Stale(encoding(), LocalCatalogMode.MEMLOG_ML);
+    stale.race(() -> {
+      stale.other.loadTable(Stale.ID).newFastAppend().appendFile(Stale.file("w")).commit();
+      stale.other.loadTable(Stale.ID).expireSnapshots().expireOlderThan(Long.MAX_VALUE)
+          .retainLast(1).cleanExpiredFiles(false).commit();
+    });
+    assertThat(stale.parentKept()).isFalse();
+    String why = stale.judgedWhereItLanded();
+    assertThat(why).isNotNull();
+    if (mergesBlindRecords()) {
+      assertThat(why).isEqualTo("removal: its parent");
+    }
+    stale.other.loadTable(Stale.ID).newFastAppend().appendFile(Stale.file("x")).commit();
+    stale.assertCopyRejected();
+    stale.other.loadTable(Stale.ID).expireSnapshots().expireOlderThan(Long.MAX_VALUE)
+        .retainLast(1).cleanExpiredFiles(false).commit();
+    stale.assertCopyRejected();
+  }
+
+  /**
+   * A record rejected where it landed stays rejected once its retry's snapshot is removed (S2):
+   * R's append, by a writer that inlines manifest lists, lands past a commit by one that does not
+   * (its branch's head has a list file, which the merge cannot build on), and its retry commits
+   * the same snapshot id and manifest (Iceberg's producers keep them across retries). Appends
+   * then give main an inline head and merge R's manifest into another, and an expiry removes R's
+   * retry's snapshot and the next, a tag keeping R's parent. A copy of R's record landing there
+   * must not add R's files a second time: the snapshot its retry added since its base is gone.
+   */
+  @Test
+  void aRejectedRecordStaysRejectedOnceItsRetrysSnapshotIsRemoved() {
+    Stale stale = new Stale(encoding(), LocalCatalogMode.MEMLOG_ML);
+    stale.writer.loadTable(Stale.ID).manageSnapshots().createTag("keep", stale.parent).commit();
+    LogCatalog listFiles = LocalCatalogMode.MEMLOG_TM.catalog(
+        stale.io, WAREHOUSE, "c", Stale.properties(encoding()));
+    stale.race(() -> listFiles.loadTable(Stale.ID).newFastAppend().appendFile(Stale.file("w"))
+        .commit());
+    assertThat(stale.judgedWhereItLanded()).isNotNull();
+    long retried = stale.writer.loadTable(Stale.ID).currentSnapshot().snapshotId();
+    stale.other.loadTable(Stale.ID).newFastAppend().appendFile(Stale.file("y")).commit();
+    long next = stale.other.loadTable(Stale.ID).currentSnapshot().snapshotId();
+    stale.assertCopyRejected();
+    stale.other.loadTable(Stale.ID).newAppend().appendFile(Stale.file("z")).commit(); // merges
+    stale.assertCopyRejected();
+    stale.other.loadTable(Stale.ID).expireSnapshots().expireSnapshotId(retried)
+        .cleanExpiredFiles(false).commit();
+    stale.assertCopyRejected();
+    stale.other.loadTable(Stale.ID).expireSnapshots().expireSnapshotId(next)
+        .cleanExpiredFiles(false).commit();
+    assertThat(stale.parentKept()).isTrue();
+    stale.assertCopyRejected();
+  }
+
+  /**
+   * A table with two appends on a shared log, an append R staged on its head by {@code writer},
+   * and R's first record kept as it is appended, just after a race by other writers.
+   */
+  private static final class Stale {
+    static final TableIdentifier ID = TableIdentifier.of("ns", "s");
+    final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    final InMemorySharedLog log = LocalCatalogMode.sharedLog(io, LOCATION);
+    final LogCatalog writer;
+    final LogCatalog other;
+    final long parent;
+    byte[] record;
+    int position = -1;
+
+    Stale(String encoding, LocalCatalogMode mode) {
+      Map<String, String> properties = properties(encoding);
+      this.writer = mode.catalog(io, WAREHOUSE, "c", properties);
+      writer.createNamespace(Namespace.of("ns"));
+      writer.createTable(ID,
+          new org.apache.iceberg.Schema(org.apache.iceberg.types.Types.NestedField.required(
+              1, "id", org.apache.iceberg.types.Types.LongType.get())),
+          org.apache.iceberg.PartitionSpec.unpartitioned(),
+          Map.of(TableProperties.FORMAT_VERSION, "2"));
+      writer.loadTable(ID).newFastAppend().appendFile(file("a")).commit();
+      writer.loadTable(ID).newFastAppend().appendFile(file("b")).commit();
+      this.parent = writer.loadTable(ID).currentSnapshot().snapshotId();
+      this.other = mode.catalog(io, WAREHOUSE, "c", properties);
+    }
+
+    static Map<String, String> properties(String encoding) {
+      Map<String, String> properties = new HashMap<>();
+      properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+      properties.put(
+          CatalogProperties.TABLE_DEFAULT_PREFIX + TableProperties.COMMIT_MIN_RETRY_WAIT_MS, "0");
+      properties.put(
+          CatalogProperties.TABLE_DEFAULT_PREFIX + TableProperties.MANIFEST_MIN_MERGE_COUNT, "2");
+      return properties;
+    }
+
+    static org.apache.iceberg.DataFile file(String name) {
+      return org.apache.iceberg.DataFiles.builder(org.apache.iceberg.PartitionSpec.unpartitioned())
+          .withPath("mem:///data/" + name + ".parquet").withFileSizeInBytes(10)
+          .withRecordCount(1).build();
+    }
+
+    /** Commits R, an append staged on the table's head, with {@code window} run just before. */
+    void race(Runnable window) {
+      boolean[] in = {false};
+      boolean[] landing = {false};
+      log.intercept(new InMemorySharedLog.Interceptor() {
+        @Override
+        public InMemorySharedLog.WriteFault beforeWrite(
+            InMemorySharedLog.Request request, byte[] payload) {
+          if (request == InMemorySharedLog.Request.APPEND && record == null && !in[0]) {
+            record = payload;
+            in[0] = true;
+            try {
+              window.run();
+            } finally {
+              in[0] = false;
+            }
+            landing[0] = true;
+          }
+          return InMemorySharedLog.WriteFault.NONE;
+        }
+
+        @Override
+        public void afterLanding(InMemorySharedLog.Request request) {
+          if (landing[0] && request == InMemorySharedLog.Request.APPEND) {
+            landing[0] = false;
+            position = log.records().size() - 1;
+          }
+        }
+      });
+      try {
+        writer.loadTable(ID).newFastAppend().appendFile(file("r")).commit();
+      } finally {
+        log.intercept(new InMemorySharedLog.Interceptor() {});
+      }
+      assertThat(record).isNotNull();
+    }
+
+    /** Why R's record was rejected where it landed; null if it applied there. */
+    String judgedWhereItLanded() {
+      CatalogState.Builder there = replay(log, position, null).builder();
+      String why = intention(record).explain(there);
+      boolean applied = replay(log, position + 1, LogEnvelope.decodeRecord(record).id())
+          .outcome() == Replay.Outcome.APPLIED;
+      assertThat(applied).as("the log's replay, against the judgment %s", why)
+          .isEqualTo(why == null);
+      return why;
+    }
+
+    /** Checks that a copy of R's record landing at the log's tail is rejected. */
+    void assertCopyRejected() {
+      CatalogState.Builder tail = replay(log, log.records().size(), null).builder();
+      assertThat(intention(record).explain(tail)).as("a copy of R's record at the tail")
+          .isNotNull();
+    }
+
+    /** Whether the table has R's parent at the log's tail. */
+    boolean parentKept() {
+      return other.loadTable(ID).snapshot(parent) != null;
+    }
+  }
+
   /**
    * One try of the contract's race: R on the table the prefix built, the window committed by the
    * racer just before R's first record, the extension by the extender after it ({@link Fixture}),
