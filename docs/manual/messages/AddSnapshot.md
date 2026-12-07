@@ -109,8 +109,8 @@ apply(a, d, t)                        a: the AddSnapshot, d: its delta, t: the t
   add s to t                          as the builder adds a snapshot (its checks included)
 ```
 
-Past its base, replay finalizes the snapshot's sequence number, row ids, parent and totals there
-([late-bound fields](TableMetadataDelta.md#late-bound-fields)).
+Past its base, replay finalizes the snapshot's sequence number, row ids, parent, totals and
+manifest counts there ([late-bound fields](TableMetadataDelta.md#late-bound-fields)).
 
 ### Example
 

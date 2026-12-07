@@ -115,7 +115,7 @@ final class NativeDelta {
     RuntimeException rejected = null;
     try {
       TableMetadata from = base.toMetadata(baseLocation);
-      Landing landing = Landing.of(delta, MetadataView.of(from), stale);
+      Landing landing = Landing.of(delta, MetadataView.of(from), stale, builder, tableId);
       expected = TableMetadataParser.toJson(reference(from, delta, landing));
     } catch (RuntimeException e) {
       expected = null;
@@ -151,7 +151,7 @@ final class NativeDelta {
       int tableId,
       boolean stale,
       String baseLocation) {
-    Landing landing = Landing.of(delta, base, stale);
+    Landing landing = Landing.of(delta, base, stale, builder, tableId);
     String prefix = builder.manifestListPrefix(tableId);
     if (prefix == null) {
       prefix = "";

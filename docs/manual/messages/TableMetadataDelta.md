@@ -219,7 +219,7 @@ finalizes there what depends on the base, as Iceberg's retry of the operation co
 |---|---|
 | Sequence numbers | the new snapshots numbered after the table's last sequence number, and a manifest they wrote moved by as much (one numbered above `base_last_sequence_number`) |
 | Row ids (v3) | a snapshot's `first_row_id`, and a data manifest's at or above `base_next_row_id`, moved by how far the table's next row id is past the base's |
-| Parent and totals | the first new snapshot of a chain a ref moves takes the branch's head as its parent, and its summary's `total-*` counts are recounted from that head's |
+| Parent, totals and manifest counts | the first new snapshot of a chain a ref moves takes the branch's head as its parent, and its summary's `total-*` counts are recounted from that head's; a new snapshot's `manifests-created` and `manifests-kept`, where its summary has them, count the inline list it lands with (`manifests-replaced`, what the delta itself rewrote, stays the writer's) |
 | Times | the snapshots' times and the table's last-updated time no earlier than the table's |
 | Retention | a branch the delta advances keeps its retention |
 

@@ -58,6 +58,10 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  *   <li>the first new snapshot of a branch takes the branch's head as its parent (main's, for a
  *       branch the table lacks), and its summary's totals start from the branch's head's (from 0
  *       if it has none);
+ *   <li>the manifest counts of an inline-list snapshot's summary, {@code manifests-created} and
+ *       {@code manifests-kept}, count the list it has there, its parent's less the manifests the
+ *       delta removes, with those it adds; {@code manifests-replaced} counts the manifests the
+ *       delta itself rewrote or folded, the same on any version;
  *   <li>their timestamps and the table's last-updated-ms are no earlier than the table's
  *       last-updated-ms;
  *   <li>a branch they advance keeps its retention.
@@ -110,7 +114,8 @@ final class Landing {
   // The first new snapshot of each branch whose head moved, by id: its parent there (null: none).
   private final Map<Long, Long> parents;
   // Each new snapshot's summary where it lands: with its parent's extra entries, if it takes them,
-  // and its totals counted there if the table moved; none if it is the one its update states.
+  // and its totals and manifest counts counted there if the table moved; none if it is the one its
+  // update states.
   private final Map<Long, Map<String, String>> summaries;
 
   private Landing(
@@ -136,9 +141,12 @@ final class Landing {
 
   /**
    * Where {@code delta} lands on {@code table}: its base if not {@code stale}, else a table that
-   * changed since, where it must be mergeable ({@link #unmergeable} is null).
+   * changed since, where it must be mergeable ({@link #unmergeable} is null). {@code builder}
+   * holds the table's manifest lists ({@code tableId}) as they are before the delta applies.
    */
-  static Landing of(DecodedDelta delta, MetadataView table, boolean stale) {
+  static Landing of(
+      DecodedDelta delta, MetadataView table, boolean stale, CatalogState.Builder builder,
+      int tableId) {
     Map<Long, AddSnapshotUpdate> adds = adds(delta);
     Long baseLastSequenceNumber = delta.baseLastSequenceNumber;
     long sequenceShift =
@@ -162,6 +170,8 @@ final class Landing {
     }
     Map<Long, String> branches = stale ? branches(delta, adds, table) : null;
     if (branches != null) {
+      // The size of each new inline list where it lands, for its children's
+      Map<Long, Integer> listSizes = new HashMap<>();
       for (AddSnapshotUpdate add : adds.values()) {
         Map<String, String> summary = own.get(add.snapshotId);
         if (summary == null) {
@@ -170,8 +180,10 @@ final class Landing {
         // SnapshotProducer: the parent is the branch's latest snapshot (main's for a branch the
         // table lacks), and the totals count from the branch's head (from 0 if it has none).
         Map<String, String> previous;
+        Long parent;
         if (adds.containsKey(add.parentSnapshotId)) {
           previous = summaries.get(add.parentSnapshotId);
+          parent = add.parentSnapshotId;
         } else {
           String branch = branches.getOrDefault(first(add.snapshotId, adds), SnapshotRef.MAIN_BRANCH);
           Long head = latest(table, branch);
@@ -180,9 +192,14 @@ final class Landing {
           }
           SnapshotRef ref = table.ref(branch);
           previous = ref == null ? zeros() : summaryOrEmpty(table, ref.snapshotId());
+          parent = head;
         }
         if (previous != null) {
-          summaries.put(add.snapshotId, withTotals(summary, previous));
+          Map<String, String> counted = withTotals(summary, previous);
+          if (add.manifestListSuffix.isEmpty()) {
+            withManifestCounts(counted, add, parent, delta, adds, builder, tableId, listSizes);
+          }
+          summaries.put(add.snapshotId, counted);
         }
       }
     }
@@ -298,7 +315,7 @@ final class Landing {
     if (branches == null) {
       return "a ref it moves to a new snapshot is a tag, or two branches it moves share a chain";
     }
-    Landing landing = of(delta, table, true);
+    Landing landing = of(delta, table, true, builder, tableId);
     boolean moved = landing.sequenceShift != 0 || landing.rowShift != 0;
     if (adds.size() > 1 && (moved || !landing.parents.isEmpty())) {
       // A later snapshot's manifests may hold the earlier ones' entries, with their sequence
@@ -567,7 +584,8 @@ final class Landing {
 
   /**
    * The summary of {@code add}'s snapshot: the writer's, with its totals counted from its branch's
-   * head where it lands, as {@code SnapshotProducer.summary} counts them, if that moved.
+   * head where it lands, as {@code SnapshotProducer.summary} counts them, and its manifest counts
+   * counted on its list there, if the table moved.
    */
   Map<String, String> summary(AddSnapshotUpdate add) {
     Map<String, String> summary = summaries.get(add.snapshotId);
@@ -594,6 +612,62 @@ final class Landing {
       }
     }
     return counted;
+  }
+
+  /**
+   * Counts in {@code summary}, {@code add}'s with its totals counted, the manifests of the inline
+   * list its snapshot has where it lands on {@code parent} ({@code SnapshotProducer
+   * .buildManifestCountSummary}): {@code manifests-created}, those carrying its snapshot's id, and
+   * {@code manifests-kept}, those carrying another, each where the writer's summary has it. The
+   * list is {@code parent}'s inline list there (none if it has none), less the manifests the delta
+   * removes from it, with those it adds ({@code NewSnapshotManifests}), and {@code listSizes} has
+   * its size for a child of the delta to count from. Counted from the parent list's size and the
+   * delta's manifest updates, not from the list: the parent's may be a change of its own parent's
+   * that no read has made yet ({@link ManifestLists#changed}), and each manifest it holds carries an
+   * earlier snapshot's id (a producer's count reads the id of every manifest of the list it
+   * commits). What the delta removed, rewrote or folded is its own, and so is {@code
+   * manifests-replaced}.
+   */
+  private static void withManifestCounts(
+      Map<String, String> summary, AddSnapshotUpdate add, Long parent, DecodedDelta delta,
+      Map<Long, AddSnapshotUpdate> adds, CatalogState.Builder builder, int tableId,
+      Map<Long, Integer> listSizes) {
+    int size;
+    if (parent == null) {
+      size = 0;
+    } else if (adds.containsKey(parent)) {
+      size = listSizes.getOrDefault(parent, 0);
+    } else {
+      size = builder.snapshotManifestPaths(tableId, parent).size();
+    }
+    int created = 0;
+    int kept = size;
+    for (DeltaUpdate update : delta.updates) {
+      if (update instanceof RemoveManifestUpdate
+          && ((RemoveManifestUpdate) update).snapshotId == add.snapshotId) {
+        RemoveManifestUpdate remove = (RemoveManifestUpdate) update;
+        int removed = (remove.manifestPathSuffix != null ? 1 : 0)
+            + (remove.parentIndices != null ? remove.parentIndices.length : 0);
+        size -= removed;
+        kept -= removed;
+      } else if (update instanceof AddManifestUpdate
+          && ((AddManifestUpdate) update).snapshotId == add.snapshotId) {
+        Long writtenBy = ((AddManifestUpdate) update).manifest.snapshotId();
+        size += 1;
+        if (writtenBy != null && writtenBy == add.snapshotId) {
+          created += 1;
+        } else if (writtenBy != null) {
+          kept += 1;
+        }
+      }
+    }
+    listSizes.put(add.snapshotId, size);
+    if (summary.containsKey(SnapshotSummary.CREATED_MANIFESTS_COUNT)) {
+      summary.put(SnapshotSummary.CREATED_MANIFESTS_COUNT, String.valueOf(created));
+    }
+    if (summary.containsKey(SnapshotSummary.KEPT_MANIFESTS_COUNT)) {
+      summary.put(SnapshotSummary.KEPT_MANIFESTS_COUNT, String.valueOf(kept));
+    }
   }
 
   /** The totals a branch with no head starts from. */

@@ -591,9 +591,10 @@ public final class CheckpointRoundTrip {
   /**
    * How {@code state}'s inline manifest lists are malformed, or null if they are not: a table with
    * a pool or lists is inline; each pool entry is under its own path, and some list names it; each
-   * list names manifests of its table's pool (a load skips a path the pool lacks), each once; and
-   * the lists are exactly those of the table's snapshots whose manifest list is inline (an
-   * {@code inline://} sentinel).
+   * list names manifests of its table's pool (a load skips a path the pool lacks), each once; the
+   * lists are exactly those of the table's snapshots whose manifest list is inline (an {@code
+   * inline://} sentinel); and each such snapshot's summary counts its list's manifests as Iceberg
+   * counts them ({@link #manifestCountProblem}).
    */
   static String malformedLists(CatalogState state) {
     List<String> problems = new ArrayList<>();
@@ -640,6 +641,11 @@ public final class CheckpointRoundTrip {
         String list = snapshot.manifestListLocation();
         if (list != null && list.startsWith("inline://")) {
           sentinels.add(snapshot.snapshotId());
+          String counts =
+              manifestCountProblem(snapshot, lists.get(snapshot.snapshotId()), pool);
+          if (counts != null) {
+            problems.add(String.format("table %d %s", id, counts));
+          }
         }
       }
       if (!sentinels.equals(lists.keySet())) {
@@ -653,6 +659,47 @@ public final class CheckpointRoundTrip {
     int shown = Math.min(problems.size(), MAX_REPORTED);
     return "malformed inline manifest lists: " + String.join("; ", problems.subList(0, shown))
         + (problems.size() > shown ? String.format(" (and %d more)", problems.size() - shown) : "");
+  }
+
+  /**
+   * How the manifest counts of {@code snapshot}'s summary differ from those of its inline list
+   * ({@code paths}, entries in {@code pool}), or null if they do not or it states none: {@code
+   * manifests-created} counts the manifests carrying its id, {@code manifests-kept} those carrying
+   * another ({@code SnapshotProducer.buildManifestCountSummary}). A producer counts the list it
+   * commits, and a merge counts the list its snapshot lands with (Landing), which may differ from
+   * the list Iceberg's retry would commit, so the counts are compared with the list, not with a
+   * reference's ({@link TableViews#logical} drops them).
+   */
+  static String manifestCountProblem(
+      Snapshot snapshot, List<String> paths, Map<String, ManifestFile> pool) {
+    Map<String, String> summary = snapshot.summary();
+    if (summary == null || paths == null) {
+      return null;
+    }
+    String created = summary.get(org.apache.iceberg.SnapshotSummary.CREATED_MANIFESTS_COUNT);
+    String kept = summary.get(org.apache.iceberg.SnapshotSummary.KEPT_MANIFESTS_COUNT);
+    if (created == null && kept == null) {
+      return null;
+    }
+    int createdOnList = 0;
+    int keptOnList = 0;
+    for (String path : paths) {
+      ManifestFile manifest = pool.get(path);
+      Long writtenBy = manifest != null ? manifest.snapshotId() : null;
+      if (writtenBy != null && writtenBy == snapshot.snapshotId()) {
+        createdOnList++;
+      } else if (writtenBy != null) {
+        keptOnList++;
+      }
+    }
+    if ((created == null || created.equals(String.valueOf(createdOnList)))
+        && (kept == null || kept.equals(String.valueOf(keptOnList)))) {
+      return null;
+    }
+    return String.format(
+        "snapshot %d (%s) counts %s manifests created and %s kept, its list of %d %d and %d",
+        snapshot.snapshotId(), snapshot.operation(), created, kept, paths.size(), createdOnList,
+        keptOnList);
   }
 
   /**

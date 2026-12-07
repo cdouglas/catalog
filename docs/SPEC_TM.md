@@ -629,12 +629,19 @@ computes them there (`SnapshotProducer.apply` and `summary`), with
   wrote, or one it kept that had none, written before the table's upgrade
   to v3), move by how far the landing table's next row id is past the
   base's.
-- **Parent and totals.** The first new snapshot of a chain a
-  `SetSnapshotRef` moves a branch to takes the branch's head as its parent
-  (main's, for a branch the table lacks, as `SnapshotUtil.latestSnapshot`
-  picks it), and its summary's `total-*` counts are recounted from the
-  branch's head's summary (from 0 if the branch is new), as
-  `SnapshotProducer.summary` counts them. A snapshot with no parent (a
+- **Parent, totals and manifest counts.** The first new snapshot of a
+  chain a `SetSnapshotRef` moves a branch to takes the branch's head as its
+  parent (main's, for a branch the table lacks, as
+  `SnapshotUtil.latestSnapshot` picks it), and its summary's `total-*`
+  counts are recounted from the branch's head's summary (from 0 if the
+  branch is new), as `SnapshotProducer.summary` counts them. The
+  `manifests-created` and `manifests-kept` of a new snapshot with an inline
+  list, where its writer's summary has them, count the list it lands with
+  (its parent's inline list there, less the manifests the delta removes,
+  with those it adds), as `SnapshotProducer.buildManifestCountSummary`
+  counts a list: those carrying the snapshot's id, and those carrying
+  another. `manifests-replaced` counts the manifests the delta itself
+  rewrote or folded, and stays the writer's. A snapshot with no parent (a
   replace's, or a table's first) moved onto a ref the table has where it
   lands starts a fresh history there, which `TableChange` reads as a reset
   (commit once: Bug 73 (replace merged as append)); one moved onto a branch

@@ -11726,4 +11726,144 @@ public class TestCatalogRegressions {
           .containsExactlyInAnyOrder("mem:///data/f1.parquet", "mem:///data/f2.parquet");
     }
   }
+
+  /** The inline-ML modes and merging encodings of Bug 178's merges. */
+  static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments>
+      mergedCountWriters() {
+    List<org.junit.jupiter.params.provider.Arguments> cases = new ArrayList<>();
+    for (LocalCatalogMode mode : List.of(LocalCatalogMode.APPEND_ML, LocalCatalogMode.CAS_ML,
+        LocalCatalogMode.MEMLOG_ML)) {
+      for (String encoding : List.of(PartitionVectorEncoding.NAME, ManifestWindowEncoding.NAME)) {
+        cases.add(org.junit.jupiter.params.provider.Arguments.of(mode, encoding));
+      }
+    }
+    return cases.stream();
+  }
+
+  /**
+   * Bug 178 (merged snapshot keeps base's kept): a snapshot's {@code manifests-kept} counts the
+   * manifests of its list that an earlier snapshot wrote ({@code
+   * SnapshotProducer.buildManifestCountSummary}). A record merged on a table whose branch moved
+   * since its writer read it lands its snapshot on the branch's head, its list the head's less what
+   * it removes, with what it wrote, but kept the count its writer made on its base: off by as many
+   * manifests as the commits since added or folded. Landing now recounts it, and {@code
+   * manifests-created}, on the list where the snapshot lands; {@code manifests-replaced} counts
+   * what the record itself rewrote, the same wherever it lands. Found reading Landing's late-bound
+   * fields against SnapshotProducer.
+   */
+  @Nested
+  class TheManifestCountsOfAMergedSnapshot {
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+
+    /** w0 stages each commit's first attempt on the table its operations hold. */
+    private Map<String, String> properties(String encoding) {
+      return Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding,
+          LogCatalogProperties.COMMIT_REFRESH, "never");
+    }
+
+    private Table create(LogCatalog w0, int formatVersion) {
+      w0.createNamespace(id.namespace());
+      return w0.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION,
+              String.valueOf(formatVersion))
+          // a merge append folds the manifests of its list once there are two
+          .withProperty(org.apache.iceberg.TableProperties.MANIFEST_MIN_MERGE_COUNT, "2")
+          .create();
+    }
+
+    /**
+     * The current snapshot, as a reader loads it: w0's, merged onto {@code head} (w1's) with no
+     * conflict, with the counts its list has, and {@code replaced} as w0 counted it.
+     */
+    private void assertMerged(LocalCatalogMode mode, InMemoryAtomicFileIO io, LogCatalog w0,
+        long head, int created, int kept, int replaced) {
+      assertThat(w0.log().counts().conflicts()).as("w0's record was merged").isZero();
+      Table table = mode.catalog(io, WAREHOUSE, "c", Map.of()).loadTable(id);
+      org.apache.iceberg.Snapshot merged = table.currentSnapshot();
+      assertThat(merged.parentId()).isEqualTo(head);
+      int onList = 0;
+      int keptOnList = 0;
+      for (ManifestFile manifest : merged.allManifests(table.io())) {
+        if (manifest.snapshotId() != null && manifest.snapshotId() == merged.snapshotId()) {
+          onList++;
+        } else if (manifest.snapshotId() != null) {
+          keptOnList++;
+        }
+      }
+      assertThat(merged.summary())
+          .containsEntry(org.apache.iceberg.SnapshotSummary.CREATED_MANIFESTS_COUNT,
+              String.valueOf(onList))
+          .containsEntry(org.apache.iceberg.SnapshotSummary.KEPT_MANIFESTS_COUNT,
+              String.valueOf(keptOnList));
+      assertThat(List.of(onList, keptOnList)).isEqualTo(List.of(created, kept));
+      assertThat(merged.summary())
+          .containsEntry(org.apache.iceberg.SnapshotSummary.REPLACED_MANIFESTS_COUNT,
+              String.valueOf(replaced));
+    }
+
+    /** w0 appends on [m1]; w1 appended twice since: w0's lands on [m3, m2, m1]. */
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#mergedCountWriters")
+    void afterCommitsThatAddedManifests(LocalCatalogMode mode, String encoding) {
+      for (int formatVersion : List.of(2, 3)) {
+        InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+        LogCatalog w0 = mode.catalog(io, WAREHOUSE, "c", properties(encoding));
+        Table t0 = create(w0, formatVersion);
+        LogCatalog w1 = mode.catalog(io, WAREHOUSE, "c", properties(encoding));
+        t0.newFastAppend().appendFile(dataFile("f1")).commit();
+        Table t1 = w1.loadTable(id);
+        t1.newFastAppend().appendFile(dataFile("f2")).commit();
+        t1.newFastAppend().appendFile(dataFile("f3")).commit();
+
+        t0.newFastAppend().appendFile(dataFile("f4")).commit();
+
+        assertMerged(mode, io, w0, t1.currentSnapshot().snapshotId(), 1, 3, 0);
+      }
+    }
+
+    /** w0 appends on [m2, m1]; w1's merge append since folded them: w0's lands on [M]. */
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#mergedCountWriters")
+    void afterACommitThatFoldedManifests(LocalCatalogMode mode, String encoding) {
+      for (int formatVersion : List.of(2, 3)) {
+        InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+        LogCatalog w0 = mode.catalog(io, WAREHOUSE, "c", properties(encoding));
+        Table t0 = create(w0, formatVersion);
+        LogCatalog w1 = mode.catalog(io, WAREHOUSE, "c", properties(encoding));
+        t0.newFastAppend().appendFile(dataFile("f1")).commit();
+        t0.newFastAppend().appendFile(dataFile("f2")).commit();
+        Table t1 = w1.loadTable(id);
+        t1.newAppend().appendFile(dataFile("f3")).commit();
+        assertThat(t1.currentSnapshot().allManifests(t1.io())).hasSize(1);
+
+        t0.newFastAppend().appendFile(dataFile("f4")).commit();
+
+        assertMerged(mode, io, w0, t1.currentSnapshot().snapshotId(), 1, 1, 0);
+      }
+    }
+
+    /**
+     * w0's merge append folds [m4, m2, m1] into [M]; w1 appended since: w0's lands on [m3, m2,
+     * m1], its list [M, m3].
+     */
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#mergedCountWriters")
+    void aRecordThatFoldsManifestsAfterACommitThatAddedOne(LocalCatalogMode mode,
+        String encoding) {
+      for (int formatVersion : List.of(2, 3)) {
+        InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+        LogCatalog w0 = mode.catalog(io, WAREHOUSE, "c", properties(encoding));
+        Table t0 = create(w0, formatVersion);
+        LogCatalog w1 = mode.catalog(io, WAREHOUSE, "c", properties(encoding));
+        t0.newFastAppend().appendFile(dataFile("f1")).commit();
+        t0.newFastAppend().appendFile(dataFile("f2")).commit();
+        Table t1 = w1.loadTable(id);
+        t1.newFastAppend().appendFile(dataFile("f3")).commit();
+
+        t0.newAppend().appendFile(dataFile("f4")).commit();
+
+        assertMerged(mode, io, w0, t1.currentSnapshot().snapshotId(), 1, 1, 2);
+      }
+    }
+  }
 }
