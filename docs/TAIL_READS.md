@@ -604,30 +604,51 @@ what `SnapshotProducer` asks before a commit's first attempt, and only then:
 where it answers true, the attempt stages on `current()` rather than on a
 `refresh()`. It answers false by default, so every other catalog refreshes as
 before. `FileIOTableOperations` overrides it (`fileio.catalog.commit.refresh`,
-default `stale`). A first attempt staged on the table held that fails as it
+default `auto`). A first attempt staged on the table held that fails as it
 applies there (another writer's expiry deleted a manifest list of that
 version, a check fails on it) is applied again on a refresh, as it would have
 been applied had it refreshed: staging on the table held never fails a commit
 that a refresh would let land; it costs the read it saved.
 
-**The rule.** The first attempt stages on the table its operations hold if
-they read it (a load, a refresh, or the replica their last commit landed in)
-less than one read of the log ago, by the log's observed read latency L
-(`LogRuntime.readLatencyNanos`: a moving average of weight 1/8 of the
-runtime's reads, request and replay, as the write latency the race backoff
-follows is); else it refreshes. Why L: a commit conflicts with the records
-that land between the read its changes were staged on and the point its own
-record lands. Staged on a table read a ago, its record lands one read sooner
-than after a refresh (it does not wait for one), and its base is a older, at
-that point, than a refreshed base would be. Bounding a by L makes the trade
-even: at most one read latency more of conflict window for one read latency
-less of commit latency. Past it, the base would be older than the read costs.
-L is the store's and the client's, observed as it runs, so the rule needs no
-setting per store (errata D14's rule); a runtime that has timed no read
-refreshes. In catalog-bench's jobs (a load, then the commit) a is the time to
-build the update, well under a read; in an engine that loads a table, writes
-for minutes and then commits, a is minutes, and the commit refreshes as
-before.
+**The rule** (`auto`) depends on what a stale base costs the log's write.
+
+- On a log whose appends are blind (the segmented log, the stream log:
+  `LogRuntime.appendsBlind`, an append with no condition on the tail), the
+  first attempt always stages on the table its operations hold, however long
+  ago they read it. The record lands either way, and the commit learns its
+  outcome by reading through whatever landed before it, which is what a
+  refresh would have read: the refresh buys no request there. What
+  judges the record is its table's own conflict check, so a stale base costs
+  something only where its table changed in a way the encoding rejects. Then
+  it costs three things: readers decode the rejected record until the next
+  checkpoint, the staging is wasted, and Iceberg waits
+  (`commit.retry.min-wait-ms`, 100 ms by default) before a retry that
+  refreshes.
+- On one object (`AtomicFileLog`: a replace, or an append at an offset), the
+  write is conditioned on the whole object, so a commit to any table since
+  the base was read makes it lose. It then pays a failed write (on a store
+  without appends, an upload of the whole object), the race backoff, the read
+  it skipped, and a resend. So the first attempt stages on the table its
+  operations hold only if they read it (a load, a refresh, or the replica
+  their last commit landed in) less than one read of the log ago, by the
+  log's observed read latency L (`LogRuntime.readLatencyNanos`: a moving
+  average of weight 1/8 of the runtime's reads, request and replay, as the
+  write latency the race backoff follows is); else it refreshes.
+
+Why L on one object: a commit conflicts with the records that land between
+the read its changes were staged on and the point its own record lands.
+Staged on a table read a ago, its record lands one read sooner than after a
+refresh (it does not wait for one), and its base is a older, at that point,
+than a refreshed base would be. Bounding a by L makes the trade even: at most
+one read latency more of conflict window for one read latency less of commit
+latency. Past it, the base would be older than the read costs. L is the
+store's and the client's, observed as it runs, so the rule needs no setting
+per store (errata D14's rule); a runtime that has timed no read refreshes. In
+catalog-bench's jobs (a load, then the commit) a is the time to build the
+update, well under a read; in an engine that loads a table, writes for
+minutes and then commits, a is minutes, and on one object the commit
+refreshes as Iceberg's does, while on a blind log it stages on its load and
+its record is judged against what its table took meanwhile.
 
 A retry refreshes whatever the rule says: it lost to records it has not read
 (errata D44 (loads not served from replicas): it does not adopt the replica
@@ -635,18 +656,25 @@ it lost to, which would make that read free). `Table.refresh()` stays exact,
 a read each time. A table transaction's and a catalog transaction's producers
 stage on the transaction's own state, which the rule does not touch; a
 catalog transaction reads the log once for all its tables
-(CATALOG_TRANSACTIONS.md "One read"). `always` refreshes before every attempt,
-as Iceberg does (for ablation); `never` stages every first attempt on what the
-operations hold, however old (for tests: the catalog module's suites run with
+(CATALOG_TRANSACTIONS.md "One read"). For ablation, `stale` applies the
+read-latency rule on every log, `always` refreshes before every attempt, as
+Iceberg does, and `never` stages every first attempt on what the operations
+hold, however old, on every log. The catalog module's suites run with
 `fileio.catalog.test.commit.refresh=never`, so every first attempt of theirs
-stages on its handle's table, and the fuzzers draw the setting per writer).
+stages on its handle's table, and the fuzzers draw `always`, `stale` or
+`auto` for a fifth of their writers.
 
-**What it saves** (`TestSegmentedCommitRequests`, on the segmented log and on
-one object alike): a fast append through catalog-bench's driver, a load and
-then the append, reads the log once, for the load, where it read twice (the
-load and the refresh), and three times where another writer's record landed
-before its append (the read through the append), now twice. A retry after a
-conflict reads through its first append, then refreshes.
+**What it saves** (`TestSegmentedCommitRequests`, on the segmented log, the
+stream log and one object alike): a fast append through catalog-bench's
+driver, a load and then the append, reads the log once, for the load, where
+it read twice (the load and the refresh), and three times where another
+writer's record landed before its append (the read through the append), now
+twice. A retry after a conflict reads through its first append, then
+refreshes. An append made 200 ms after its load, with reads of 40 ms, reads
+once on the segmented log and twice on one object. The stream log reads one
+fetch more in each case where its append landed with nothing before it: it
+reads through every append it makes, where the segmented log learns the
+append's place from its reply and one object from its conditional write.
 
 ## Pricing
 

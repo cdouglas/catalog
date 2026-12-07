@@ -69,7 +69,8 @@ import net.jqwik.api.Tuple;
  *       0 (it evicts every table after each use).
  *   <li>{@code commitRefresh}: when a commit's first attempt refreshes the table it stages on
  *       ({@code fileio.catalog.commit.refresh}, docs/TAIL_READS.md "A commit's first attempt"):
- *       {@code always} (Iceberg's), or {@code stale} (the default, by the log's read latency);
+ *       {@code always} (Iceberg's), {@code stale} (by the log's read latency), or {@code auto}
+ *       (the default: as {@code never} where the log's appends are blind, else as {@code stale});
  *       empty keeps the run's, which the catalog module's test JVM sets to {@code never} (every
  *       first attempt stages on what its handle holds).
  * </ul>
@@ -156,7 +157,7 @@ record WriterKnobs(
             .asGeneric(),
         Arbitraries.frequencyOf(
             Tuple.of(4, Arbitraries.just("")),
-            Tuple.of(1, Arbitraries.of("always", "stale")))
+            Tuple.of(1, Arbitraries.of("always", "stale", "auto")))
             .asGeneric());
     return Combinators.combine(knobs).as(v -> new WriterKnobs(
         (Integer) v.get(0), (Long) v.get(1), (Boolean) v.get(2), (Boolean) v.get(3),

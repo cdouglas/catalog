@@ -791,6 +791,18 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     return readLatencyNanos.get();
   }
 
+  /**
+   * Whether this log's appends are blind: it appends ({@link Capabilities#append}), and an append
+   * names no tail it expects ({@link Capabilities#conditionalAppend}), so a commit's record lands
+   * whatever landed since the read it was staged on, and replay judges it there. A log whose
+   * writes are conditioned on its tail (one object's appends at an offset, its replaces) refuses
+   * a write once any record has landed since that read. As the log says now.
+   */
+  public boolean appendsBlind() {
+    Capabilities caps = log.capabilities();
+    return caps.append() && !caps.conditionalAppend();
+  }
+
   /** Adds a read's latency, from its request to its replica, to the moving average. */
   private void observeRead(long nanos) {
     observe(readLatencyNanos, nanos);

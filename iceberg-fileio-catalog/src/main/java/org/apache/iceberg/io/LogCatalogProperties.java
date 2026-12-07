@@ -116,22 +116,27 @@ public final class LogCatalogProperties {
    * What a commit's first attempt through Iceberg's snapshot producers stages on (docs/TAIL_READS.md
    * "A commit's first attempt"): Iceberg refreshes the table before each attempt, as a catalog that
    * commits only on the version it read needs; this catalog judges a record where it lands, so the
-   * first attempt may stage on the table as its operations hold it, if they read it recently.
-   * {@code stale} (default): the first attempt refreshes only a table its operations read (by a
-   * load, a refresh or their last commit) longer ago than the log's reads take, by their observed
-   * latency ({@code LogRuntime.readLatencyNanos}): within it, another read would make the table
-   * fresher by at most what it costs. {@code always}: every attempt refreshes, as Iceberg's (for
-   * ablation). {@code never}: the first attempt stages on what its operations hold, however old (for
-   * tests: it lands or fails as any commit staged on an old version does, judged where it lands,
-   * but conflicts more). A first attempt that fails as it applies on the table held (a file of it
-   * deleted since) is applied again on a refresh. A retry refreshes whatever this says, and so does
-   * {@code Table.refresh}.
+   * first attempt may stage on the table as its operations hold it. {@code auto} (default): on a
+   * log whose appends are blind (the segmented log, the stream log: {@code LogRuntime.appendsBlind})
+   * as {@code never}, since the record lands either way and is judged by its table alone; on a log
+   * whose writes are conditioned on the whole catalog object (one object), as {@code stale}, since
+   * a commit to any table since the read makes the write lose. {@code stale}: the first attempt
+   * refreshes only a table its operations read (by a load, a refresh or their last commit) longer
+   * ago than the log's reads take, by their observed latency ({@code LogRuntime.readLatencyNanos}):
+   * within it, another read would make the table fresher by at most what it costs. {@code always}:
+   * every attempt refreshes, as Iceberg's (for ablation). {@code never}: the first attempt stages
+   * on what its operations hold, however old (it lands or fails as any commit staged on an old
+   * version does, judged where it lands, but conflicts more). A first attempt that fails as it
+   * applies on the table held (a file of it deleted since) is applied again on a refresh. A retry
+   * refreshes whatever this says, and so does {@code Table.refresh}.
    */
   public static final String COMMIT_REFRESH = "fileio.catalog.commit.refresh";
-  public static final String DEFAULT_COMMIT_REFRESH = "stale";
+  public static final String DEFAULT_COMMIT_REFRESH = "auto";
 
   /** When a commit's first attempt refreshes the table it stages on ({@link #COMMIT_REFRESH}). */
   enum CommitRefresh {
+    /** As {@link #NEVER} on a log whose appends are blind, else as {@link #STALE}. */
+    AUTO,
     /** When its operations read it longer ago than the log's observed read latency. */
     STALE,
     /** Always, as Iceberg does. */
@@ -153,7 +158,7 @@ public final class LogCatalogProperties {
       return CommitRefresh.valueOf(value.trim().toUpperCase(java.util.Locale.ROOT));
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException(
-          "Invalid " + COMMIT_REFRESH + ": " + value + " (stale, always or never)", e);
+          "Invalid " + COMMIT_REFRESH + ": " + value + " (auto, stale, always or never)", e);
     }
   }
 

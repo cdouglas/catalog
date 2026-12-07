@@ -99,6 +99,14 @@ public final class CatalogLog {
     return runtime.readLatencyNanos();
   }
 
+  /**
+   * Whether this catalog's log appends blind ({@link LogRuntime#appendsBlind}): a commit's record
+   * lands whatever landed since its read, and replay judges it there, table by table.
+   */
+  boolean appendsBlind() {
+    return runtime.appendsBlind();
+  }
+
   /** Records {@code replica}, read or committed in, as the newest this catalog has seen. */
   private Replica<CatalogState> seen(Replica<CatalogState> replica) {
     newest.accumulateAndGet(replica, runtime::newer);

@@ -181,7 +181,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   // What the names its writes bind require of their namespaces (fileio.catalog.create.condition)
   private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
   // When a commit's first attempt refreshes the table it stages on (fileio.catalog.commit.refresh)
-  private LogCatalogProperties.CommitRefresh commitRefresh = LogCatalogProperties.CommitRefresh.STALE;
+  private LogCatalogProperties.CommitRefresh commitRefresh = LogCatalogProperties.CommitRefresh.AUTO;
   // The InlineSnapshots this catalog's loads of inline tables made, for later loads to reuse
   private final InlineSnapshots inlineSnapshots = new InlineSnapshots(-1, this::newestState);
   // The inline tables this catalog dropped keeping their files, which their FileIOs read as the
@@ -1403,7 +1403,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
     // When a commit's first attempt may stage on the table these hold (canStageOnCurrent)
     private LogCatalogProperties.CommitRefresh commitRefresh =
-        LogCatalogProperties.CommitRefresh.STALE;
+        LogCatalogProperties.CommitRefresh.AUTO;
     private static final long NOT_READ = Long.MIN_VALUE;
 
     @Override
@@ -1931,14 +1931,17 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     /**
      * Whether a commit's first attempt through Iceberg's snapshot producers stages on the table as
      * these operations hold it ({@code fileio.catalog.commit.refresh}; docs/TAIL_READS.md "A
-     * commit's first attempt"): where they read it (a load, a refresh, or the replica their last
-     * commit landed in) less than one read of the log ago, by the log's observed read latency
-     * ({@code stale}, the default), or however long ago ({@code never}); never under {@code always},
-     * nor while they hold no table. Its record is judged where it lands, as one raced between a
-     * refresh and its write is: staged on an older version it may conflict more, never land what a
-     * retry would not commit. A first attempt that fails as it applies there (a file of the held
-     * version another writer's expiry deleted) is applied again on a refresh; a retry, and {@code
-     * Table.refresh()}, refresh.
+     * commit's first attempt"): never under {@code always}, nor while they hold no table; else,
+     * under {@code auto} (the default), however long ago they read it where the log's appends are
+     * blind (its record lands either way, and is judged by its table alone), and where they read
+     * it (a load, a refresh, or the replica their last commit landed in) less than one read of the
+     * log ago, by the log's observed read latency, where its writes are conditioned on the whole
+     * catalog object (a commit to any table since the read makes the write lose); under {@code
+     * stale}, by that latency on any log; under {@code never}, however long ago. Its record is
+     * judged where it lands, as one raced between a refresh and its write is: staged on an older
+     * version it may conflict more, never land what a retry would not commit. A first attempt that
+     * fails as it applies there (a file of the held version another writer's expiry deleted) is
+     * applied again on a refresh; a retry, and {@code Table.refresh()}, refresh.
      */
     @Override
     public boolean canStageOnCurrent() {
@@ -1947,6 +1950,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           return false;
         case NEVER:
           return current() != null;
+        case AUTO:
+          return current() != null
+              && (log.appendsBlind() || readWithin(log.readLatencyNanos()));
         default:
           return current() != null && readWithin(log.readLatencyNanos());
       }

@@ -178,8 +178,9 @@ A segment that is gone (swept) is `TrimmedException`, and the runtime reads afre
 
 What an operation through Iceberg's API reads, counted by `TestSegmentedCommitRequests` (and on
 one object alike): a fast append after a load reads the log once, for the load, since its first
-attempt stages on the table the load just read ([TAIL_READS.md](TAIL_READS.md) "A commit's first
-attempt"), and a second time where its append reads through records that landed first; a retry
+attempt stages on the table the load read, however long ago on this log, whose appends are blind
+([TAIL_READS.md](TAIL_READS.md) "A commit's first attempt"), and a second time where its append
+reads through records that landed first; a retry
 after a conflict reads through its first append and refreshes. A catalog transaction reads the log
 once, when it first needs the catalog, loads every table it touches from that read, and stages its
 commit on it, so a transaction of two merge appends is one GET, and a second where its append

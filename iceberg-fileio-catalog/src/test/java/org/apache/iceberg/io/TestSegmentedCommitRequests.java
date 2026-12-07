@@ -19,8 +19,10 @@
 package org.apache.iceberg.io;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +41,8 @@ import org.apache.iceberg.types.Types;
 import org.intentlog.azure.AppendBlobStore;
 import org.intentlog.azure.InMemoryAppendBlobStore;
 import org.intentlog.fileio.AtomicFileLog;
+import org.intentlog.memory.InMemoryRecordStreams;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -46,7 +50,8 @@ import org.junit.jupiter.params.provider.EnumSource;
  * The requests an operation through Iceberg's API makes of the catalog's log, as catalog-bench's
  * jobs run them (a load, then the operation), on the segmented log, where a read of the log is a
  * GET of the open segment from where the reader's replica ends (docs/LOG_SEGMENTS.md "Reading"),
- * and on one object, where it is a GET of the catalog object from where its replica ends
+ * on the stream log, where it is a fetch of the stream from there (docs/KAFKA_LOG.md), and on one
+ * object, where it is a GET of the catalog object from where its replica ends
  * (docs/TAIL_READS.md): {@link TestCommitReads}'s counts, for the operations catalog-bench times,
  * with other writers' records landing around them. Other writers' requests are not counted.
  */
@@ -71,9 +76,14 @@ class TestSegmentedCommitRequests {
         .build();
   }
 
-  /** The logs measured: the segmented log on Append Blobs, and one object. */
+  /**
+   * The logs measured: the segmented log on Append Blobs, the stream log on a record stream in
+   * memory (whose fetches count as reads of the log, and its other requests but appends as
+   * lookups), and one object.
+   */
   enum Log {
     SEGMENTED,
+    STREAM,
     ONE_OBJECT
   }
 
@@ -261,6 +271,23 @@ class TestSegmentedCommitRequests {
         }
         return InMemoryAtomicFileIO.Fault.NONE;
       });
+      if (log == Log.STREAM) {
+        LocalCatalogMode.streamStore(io, object).intercept((op, name) -> {
+          if (op == InMemoryRecordStreams.Op.FETCH) {
+            rec.read("stream");
+          } else if (op == InMemoryRecordStreams.Op.APPEND) {
+            rec.beforeWrite();
+            rec.add("APPEND", "stream");
+          } else if (op == InMemoryRecordStreams.Op.CREATE
+              || op == InMemoryRecordStreams.Op.DELETE_BEFORE
+              || op == InMemoryRecordStreams.Op.DELETE) {
+            rec.add(op.toString(), "stream");
+          } else {
+            rec.add("HEAD", "stream");
+          }
+          return InMemoryRecordStreams.Fault.NONE;
+        });
+      }
     }
 
     private static boolean isGet() {
@@ -281,6 +308,8 @@ class TestSegmentedCommitRequests {
         catalog = new LogCatalog(name,
             AzureLogs.open(io, object, blobs, object, properties), io, Maps.newHashMap());
         catalog.initialize(name, properties);
+      } else if (log == Log.STREAM) {
+        catalog = LocalCatalogMode.KAFLOG_ML.catalog(io, WAREHOUSE, "c", extra);
       } else {
         catalog = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", extra);
       }
@@ -363,6 +392,17 @@ class TestSegmentedCommitRequests {
     a.loadTable(t).newFastAppend().appendFile(file(t)).commit();
   }
 
+  /**
+   * The reads of the log a commit makes on {@code log}, beyond the other logs', through an append
+   * of its own that nothing beat: the stream log reads through every append to learn its outcome
+   * (one fetch), where the segmented log learns it from the append's reply (its block count) and
+   * one object from its conditional write. An append that others' records beat reads through
+   * them on every log.
+   */
+  private static int readsThroughOwnAppend(Log log) {
+    return log == Log.STREAM ? 1 : 0;
+  }
+
   /** The catalog properties of a writer whose commits' first attempts refresh as {@code refresh}. */
   private static Map<String, String> refreshing(String refresh, String... more) {
     Map<String, String> properties = Maps.newHashMap();
@@ -389,7 +429,7 @@ class TestSegmentedCommitRequests {
       fastAppend(a, T0);
       Requests requests = w.measure(() -> fastAppend(a, T0));
       assertThat(requests.reads()).as("%s: %s", refresh, requests)
-          .isEqualTo(refresh.equals("never") ? 1 : 2);
+          .isEqualTo((refresh.equals("never") ? 1 : 2) + readsThroughOwnAppend(log));
       assertThat(requests.writes()).as("%s: %s", refresh, requests).isEqualTo(1);
       assertThat(snapshots(ws[1], T0)).isEqualTo(4);
     }
@@ -444,7 +484,7 @@ class TestSegmentedCommitRequests {
     });
     assertThat(a.log().counts().conflicts() - conflicts).as("its first attempt conflicted")
         .isEqualTo(1);
-    assertThat(requests.reads()).as("%s", requests).isEqualTo(3);
+    assertThat(requests.reads()).as("%s", requests).isEqualTo(3 + readsThroughOwnAppend(log));
     assertThat(snapshots(b, T0)).isEqualTo(4);
   }
 
@@ -477,7 +517,8 @@ class TestSegmentedCommitRequests {
     assertThat(a.log().readLatencyNanos()).as("the reads' observed latency")
         .isGreaterThanOrEqualTo(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40));
     Requests prompt = set.measure(() -> fastAppend(a, T0));
-    assertThat(prompt.reads()).as("committed at once after its load: %s", prompt).isEqualTo(1);
+    assertThat(prompt.reads()).as("committed at once after its load: %s", prompt)
+        .isEqualTo(1 + readsThroughOwnAppend(log));
     Requests late = set.measure(() -> {
       Table table = a.loadTable(T0);
       try {
@@ -487,7 +528,91 @@ class TestSegmentedCommitRequests {
       }
       table.newFastAppend().appendFile(file(T0)).commit();
     });
-    assertThat(late.reads()).as("committed 200 ms after its load: %s", late).isEqualTo(2);
+    assertThat(late.reads()).as("committed 200 ms after its load: %s", late)
+        .isEqualTo(2 + readsThroughOwnAppend(log));
+  }
+
+  /** The test JVM's setting of {@code fileio.catalog.commit.refresh} where a catalog sets none. */
+  private static final String TEST_COMMIT_REFRESH = "fileio.catalog.test.commit.refresh";
+
+  /**
+   * {@code make}, run with the test JVM's {@code fileio.catalog.test.commit.refresh} (the catalog
+   * module's suites set {@code never}) cleared, so that the catalogs it opens without setting
+   * {@code fileio.catalog.commit.refresh} take the property's default.
+   */
+  private static <T> T underTheDefault(java.util.function.Supplier<T> make) {
+    String test = System.getProperty(TEST_COMMIT_REFRESH);
+    System.clearProperty(TEST_COMMIT_REFRESH);
+    try {
+      return make.get();
+    } finally {
+      if (test != null) {
+        System.setProperty(TEST_COMMIT_REFRESH, test);
+      }
+    }
+  }
+
+  /**
+   * The default rule ({@code auto}): where the log's appends are blind (the segmented log, the
+   * stream log), a first attempt stages on the table its operations hold however long ago they
+   * read it, as under {@code never}: its record lands either way, and is judged by its table
+   * alone. So an append made 200 ms after its load, with reads of the log taking 40 ms, reads the
+   * log once, for the load. On one object, whose writes are conditioned on the whole object, it
+   * refreshes a table read longer ago than a read takes, as under {@code stale}, and reads twice;
+   * under {@code stale} it reads twice on every log.
+   */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void byDefaultALateFirstAttemptStagesOnItsTableWhereAppendsAreBlind(Log log) {
+    for (String refresh : Arrays.asList(null, "stale")) {
+      LogCatalog[] ws = new LogCatalog[2];
+      World w = new World(log, refresh == null ? Map.of() : refreshing(refresh));
+      w.rec.readDelayMs = 40;
+      World set = refresh == null ? underTheDefault(() -> setUpOn(w, ws)) : setUpOn(w, ws);
+      LogCatalog a = ws[0];
+      assertThat(a.log().appendsBlind()).as("%s appends blind", log)
+          .isEqualTo(log != Log.ONE_OBJECT);
+      assertThat(a.log().readLatencyNanos()).as("the reads' observed latency")
+          .isGreaterThanOrEqualTo(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40));
+      Requests late = set.measure(() -> {
+        Table table = a.loadTable(T0);
+        try {
+          Thread.sleep(200);
+        } catch (InterruptedException e) {
+          throw new IllegalStateException(e);
+        }
+        table.newFastAppend().appendFile(file(T0)).commit();
+      });
+      String rule = refresh == null ? "the default" : refresh;
+      assertThat(late.reads()).as("%s, committed 200 ms after its load: %s", rule, late)
+          .isEqualTo((refresh == null && log != Log.ONE_OBJECT ? 1 : 2)
+              + readsThroughOwnAppend(log));
+      assertThat(snapshots(ws[1], T0)).isEqualTo(3);
+    }
+  }
+
+  /**
+   * {@code fileio.catalog.commit.refresh} takes {@code auto}, its default, and the ablations'
+   * values, in any case and with spaces around, and refuses anything else, naming what it takes.
+   */
+  @Test
+  void theCommitRefreshPropertyTakesAutoByDefault() {
+    assertThat(LogCatalogProperties.DEFAULT_COMMIT_REFRESH).isEqualTo("auto");
+    assertThat(underTheDefault(() -> LogCatalogProperties.commitRefresh(Map.of())))
+        .isEqualTo(LogCatalogProperties.CommitRefresh.AUTO);
+    for (LogCatalogProperties.CommitRefresh value : LogCatalogProperties.CommitRefresh.values()) {
+      String name = value.name().toLowerCase(java.util.Locale.ROOT);
+      assertThat(LogCatalogProperties.commitRefresh(
+              Map.of(LogCatalogProperties.COMMIT_REFRESH, name)))
+          .isEqualTo(value);
+      assertThat(LogCatalogProperties.commitRefresh(
+              Map.of(LogCatalogProperties.COMMIT_REFRESH, " " + value.name() + " ")))
+          .isEqualTo(value);
+    }
+    assertThatThrownBy(() -> LogCatalogProperties.commitRefresh(
+            Map.of(LogCatalogProperties.COMMIT_REFRESH, "sometimes")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("auto, stale, always or never");
   }
 
   /**
@@ -524,7 +649,8 @@ class TestSegmentedCommitRequests {
       LogCatalog a = ws[0];
       catalogTxn(a, level, T0, T1, () -> { });
       Requests requests = w.measure(() -> catalogTxn(a, level, T0, T1, () -> { }));
-      assertThat(requests.reads()).as("%s: %s", level, requests).isEqualTo(1);
+      assertThat(requests.reads()).as("%s: %s", level, requests)
+          .isEqualTo(1 + readsThroughOwnAppend(log));
       assertThat(requests.lookups()).as("%s: %s", level, requests).isZero();
       assertThat(snapshots(ws[1], T0)).isEqualTo(4);
       assertThat(snapshots(ws[1], T1)).isEqualTo(4);
@@ -605,7 +731,8 @@ class TestSegmentedCommitRequests {
       w.rec.muted(() -> assertThat(snapshots(b, LATE)).as("staged in the transaction").isZero());
       txn.commitTransaction();
     });
-    assertThat(requests.reads()).as("its read, and the catalog's now: %s", requests).isEqualTo(2);
+    assertThat(requests.reads()).as("its read, and the catalog's now: %s", requests)
+        .isEqualTo(2 + readsThroughOwnAppend(log));
     assertThat(snapshots(b, LATE)).isEqualTo(1);
     assertThat(snapshots(b, T0)).isEqualTo(3);
   }

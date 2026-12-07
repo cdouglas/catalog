@@ -444,8 +444,9 @@ Every load through the catalog's API (`loadTable`, `loadView`, the listings) rea
 read from the newest replica the client holds, one GET on the segmented log and on one object.
 Two savings since 2026-12-06: a catalog transaction reads the log once for every table it
 loads and for its commit (CATALOG_TRANSACTIONS.md "One read"), and a commit's first attempt
-stages on what the table's operations read within one read latency rather than refreshing
-(TAIL_READS.md "A commit's first attempt"). With both, catalog-bench's fast append (a load, then
+stages on what the table's operations hold rather than refreshing: on a log whose appends are
+blind however long ago they read it, on one object only within one read latency (TAIL_READS.md "A
+commit's first attempt"). With both, catalog-bench's fast append (a load, then
 the append) reads the log once, for the load, and again only through an append that other
 records beat. The load itself could be served from the client's newest replica, unread, while
 that replica is younger than a bound (the investigation's option B, deferred): then a client
@@ -461,9 +462,10 @@ Its hazards, which the two savings do not have:
   gets: the record is judged where it lands. A bound would have to be derived (errata D14's
   rule), and a read-after-message guarantee given up or kept by a flag.
 - **Wider conflict windows.** A commit staged on a served table is staged on a state up to the
-  bound older than a read's, plus the first attempt's own allowance, so more of its records meet
-  records they did not see: more rejections under `lamport`, and more merges, each judged, under
-  the merging encodings.
+  bound older than a read's, so more of its records meet records they did not see: more
+  rejections under `lamport`, and more merges, each judged, under the merging encodings. On one
+  object each rejection is a lost conditional write of the whole object, whichever table it was
+  for.
 
 A conflict's retry does not adopt the replica its conflict was lost to. The commit loop reads the
 log through the records its commit lost to before it reports the conflict
