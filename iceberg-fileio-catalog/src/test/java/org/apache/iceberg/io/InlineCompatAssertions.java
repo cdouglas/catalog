@@ -151,6 +151,9 @@ public final class InlineCompatAssertions {
     original = catalog.loadTable(tableId);
     assertThat(((BaseTable) original).operations().current().metadataFileLocation())
         .startsWith("inline:");
+    // Its history read now: a lazily loaded handle asked for it once its table is dropped reads it
+    // as the dropped table's (SNAPSHOT_PAGING.md "Page GC"), where its blocks are sealed
+    original.snapshots();
 
     catalog.dropTable(tableId, false /* do not purge */);
 

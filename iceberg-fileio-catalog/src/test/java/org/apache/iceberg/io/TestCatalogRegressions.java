@@ -3644,6 +3644,12 @@ public class TestCatalogRegressions {
       return files;
     }
 
+    /**
+     * A table with four commits, loaded with its whole history read: a lazily loaded handle asked
+     * for its history once its table is dropped reads it as the dropped table's (SNAPSHOT_PAGING.md
+     * "Page GC"), where its blocks are sealed (suites run with snapshot paging on), so the tests
+     * that compare a registered table with the handle as dropped read it first.
+     */
     private Table populated(LogCatalog catalog) {
       catalog.createNamespace(mixedNs);
       Table table = catalog.createTable(mixed, intSchema);
@@ -3651,7 +3657,9 @@ public class TestCatalogRegressions {
       table.newFastAppend().appendFile(dataFile("b")).commit();
       table.newDelete().deleteFile(dataFile("a")).commit();
       table.newFastAppend().appendFile(dataFile("c")).commit();
-      return catalog.loadTable(mixed);
+      Table loaded = catalog.loadTable(mixed);
+      loaded.snapshots();
+      return loaded;
     }
 
     /** What registers from {@code file} is the table as it was dropped, every list a file. */
