@@ -200,6 +200,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   private volatile java.util.Optional<CatalogReach> reach = null;
   // What the catalog's own parallel work runs on (executeWith): null for Iceberg's worker pool
   private volatile java.util.concurrent.ExecutorService workers = null;
+  // The read the last catalog transaction's commit staged on, whose versions its record conditions
+  // on (commitTransactionOn): for tests, which judge its rejection by what moved since
+  volatile Replica<CatalogState> transactionStagedOn = null;
 
   /**
    * A catalog whose subclass opens its log and FileIO when it is initialized ({@link #openLog}).
@@ -4289,6 +4292,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * commit stages too.
    */
   private void commitTransactionOn(CatalogCommit commit, Replica<CatalogState> current) {
+    transactionStagedOn = current;
     final CatalogMutation newCatalog = mutation(current);
     // The tables dropped with purge, each with the version it drops and its history (Bug 96)
     Map<TableIdentifier, Purged> purged = new HashMap<>();

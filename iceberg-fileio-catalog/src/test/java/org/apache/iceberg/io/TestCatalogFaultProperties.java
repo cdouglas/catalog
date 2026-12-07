@@ -1240,9 +1240,10 @@ class TestCatalogFaultProperties {
     List<TableIdentifier> keeping = List.of();
     // For a catalog transaction's commit: whether it changes views
     boolean changesViews = false;
-    // For a catalog transaction's commit: which counter of a namespace its record conditions on
-    // moved between the read it was staged on and the catalog after its rejection (null if none)
-    java.util.function.Supplier<String> namespaceMoved = null;
+    // For a catalog transaction's commit: given its rejection's message, the reason it names if
+    // that is a counter of a namespace its record conditions on which moved between the read its
+    // commit staged on and the catalog after the rejection (null if not)
+    java.util.function.Function<String, String> namespaceMoved = null;
 
     Op(String description, Action action, Effect effect) {
       this.description = description;
@@ -3749,11 +3750,15 @@ class TestCatalogFaultProperties {
               "txn.commit(" + txn.isolationLevel() + ", " + changes
                   + (viewChanges.isEmpty() ? "" : ", views " + viewChanges) + ")",
               () -> {
-                // the read its commit stages on: the newest its catalog holds, as it commits
-                Replica<CatalogState> newest = w.catalog.log().newest();
-                stagedOn[0] = newest != null ? newest.state() : null;
-                txn.commitTransaction();
-                landed[0] = true;
+                // the read its commit staged on, whose versions its record conditions on
+                w.catalog.transactionStagedOn = null;
+                try {
+                  txn.commitTransaction();
+                  landed[0] = true;
+                } finally {
+                  Replica<CatalogState> on = w.catalog.transactionStagedOn;
+                  stagedOn[0] = on != null ? on.state() : null;
+                }
               },
               (m, actual) -> {
                 // All of it, or nothing: the effects apply to the model's copy in the order the
@@ -3770,8 +3775,8 @@ class TestCatalogFaultProperties {
           commit.loaded = loaded;
           commit.keeping = keepingFiles;
           commit.changesViews = !viewChanges.isEmpty();
-          commit.namespaceMoved = () -> namespaceMoved(stagedOn[0], propertyNamespaces,
-              droppedNamespaces, createdNamespaces, bindings, byVersion);
+          commit.namespaceMoved = message -> namespaceMoved(message, stagedOn[0],
+              propertyNamespaces, droppedNamespaces, createdNamespaces, bindings, byVersion);
           return commit;
         default:
           throw new IllegalStateException("Unknown kind " + cmd.kind);
@@ -4576,34 +4581,48 @@ class TestCatalogFaultProperties {
     }
 
     /**
-     * Which counter of a namespace a catalog transaction's record conditions on moved between
-     * {@code stagedOn}, the read its commit staged on, and the catalog now, or null if none did (or
-     * the read is unknown): the version of the properties of each of {@code propertyNamespaces};
-     * the version (its children's) of each of {@code droppedNamespaces}; and for each name it binds
-     * (each of {@code bound}, and each namespace it creates, which it binds under the root), in a
-     * namespace it does not create, the namespace's version if {@code byVersion} or the read holds
-     * the name (the transaction frees it), else its removals. A change of another counter of a
-     * namespace (a property where it binds a name, a table created where it changes properties)
-     * justifies nothing.
+     * The reason {@code message}, a catalog transaction's rejection, names (as {@code (reason)}),
+     * if it is that of a counter of a namespace its record conditions on which moved between
+     * {@code stagedOn}, the read its commit staged on, and the catalog now; null if not (or the
+     * read is unknown, the commit having failed before it staged). The counters: the version of
+     * the properties of each of {@code propertyNamespaces} ({@code namespace: properties}); the
+     * version (its children's) of each of {@code droppedNamespaces} ({@code namespace: version});
+     * and for each name it binds (each of {@code bound}, and each namespace it creates, which it
+     * binds under its parent), in a namespace it does not create, the namespace's version if
+     * {@code byVersion} or the read holds the name (the transaction frees it; {@code namespace:
+     * version}), else its removals ({@code name: a name freed since}); each also by the namespace
+     * gone. A move of another counter of a namespace (a property where it binds a name, a table
+     * created where it changes properties), or of one its rejection does not name, justifies
+     * nothing.
      */
-    private String namespaceMoved(CatalogState stagedOn, List<Namespace> propertyNamespaces,
-        List<Namespace> droppedNamespaces, Set<Namespace> createdNamespaces,
-        List<TableIdentifier> bound, boolean byVersion) {
-      if (stagedOn == null) {
+    private String namespaceMoved(String message, CatalogState stagedOn,
+        List<Namespace> propertyNamespaces, List<Namespace> droppedNamespaces,
+        Set<Namespace> createdNamespaces, List<TableIdentifier> bound, boolean byVersion) {
+      if (stagedOn == null || message == null) {
         return null;
       }
       CatalogState now = checker.log().read().state();
+      Set<String> moved = new java.util.LinkedHashSet<>();
       for (Namespace ns : propertyNamespaces) {
         Integer id = stagedOn.namespaceId(ns);
-        if (id != null && now.namespacePropertiesVersion(id)
-            != stagedOn.namespacePropertiesVersion(id)) {
-          return "properties";
+        if (id == null) {
+          continue;
+        }
+        if (now.namespaceEntry(id) == null) {
+          moved.add("namespace: gone");
+        } else if (now.namespacePropertiesVersion(id) != stagedOn.namespacePropertiesVersion(id)) {
+          moved.add("namespace: properties");
         }
       }
       for (Namespace ns : droppedNamespaces) {
         Integer id = stagedOn.namespaceId(ns);
-        if (id != null && now.namespaceVersion(id) != stagedOn.namespaceVersion(id)) {
-          return "version (a drop)";
+        if (id == null) {
+          continue;
+        }
+        if (now.namespaceEntry(id) == null) {
+          moved.add("namespace: gone");
+        } else if (now.namespaceVersion(id) != stagedOn.namespaceVersion(id)) {
+          moved.add("namespace: version");
         }
       }
       List<Map.Entry<Integer, Boolean>> bindings = new ArrayList<>(); // namespace id, by version
@@ -4626,10 +4645,22 @@ class TestCatalogFaultProperties {
       }
       for (Map.Entry<Integer, Boolean> b : bindings) {
         int id = b.getKey();
-        if (b.getValue()
-            ? now.namespaceVersion(id) != stagedOn.namespaceVersion(id)
-            : now.namespaceRemovals(id) != stagedOn.namespaceRemovals(id)) {
-          return b.getValue() ? "version (a binding)" : "removals";
+        boolean gone = id != CatalogState.ROOT_ID && now.namespaceEntry(id) == null;
+        if (b.getValue()) {
+          if (gone) {
+            moved.add("namespace: gone");
+          } else if (now.namespaceVersion(id) != stagedOn.namespaceVersion(id)) {
+            moved.add("namespace: version");
+          }
+        } else if (gone) {
+          moved.add("name: namespace gone");
+        } else if (now.namespaceRemovals(id) != stagedOn.namespaceRemovals(id)) {
+          moved.add("name: a name freed since");
+        }
+      }
+      for (String reason : moved) {
+        if (message.contains("(" + reason + ")")) {
+          return reason;
         }
       }
       return null;
@@ -4690,7 +4721,7 @@ class TestCatalogFaultProperties {
         // A counter of a namespace its record conditions on, moved since the read it was staged
         // on, rejects it as the spec's witness reads (SPEC.md "Action Verification Rules")
         String moved = failure instanceof CommitFailedException && op.namespaceMoved != null
-            ? op.namespaceMoved.get() : null;
+            ? op.namespaceMoved.apply(failure.getMessage()) : null;
         if (moved != null) {
           Statistics.label("a transaction rejected for a namespace's counter").collect(moved);
           return null;
