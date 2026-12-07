@@ -1384,6 +1384,45 @@ class TestIcebergCoreIssues {
         .containsEntry(org.apache.iceberg.SnapshotSummary.REMOVED_DELETE_FILES_PROP, "1");
   }
 
+  /**
+   * C42: a merging commit's manifest managers counted each manifest they merged or filtered as they
+   * wrote the result, and kept the count across attempts, so a commit retried after another writer
+   * changed the table summarized, in manifests-replaced, the manifests an earlier attempt merged
+   * or filtered that its list does not replace: a merge append whose first attempt merged the
+   * table's two manifests and whose retry merged three said 5; a delete whose first attempt
+   * rewrote a manifest another writer then rewrote said 2.
+   */
+  @Test
+  void aRetriedCommitCountsTheManifestsItsListReplaced() {
+    InMemoryCatalog merges = catalog();
+    Table table = merges.buildTable(ID, SCHEMA)
+        .withProperty(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2")
+        .create();
+    table.newFastAppend().appendFile(file("f0")).commit();
+    table.newFastAppend().appendFile(file("f1")).commit();
+    racing(table, () -> merges.loadTable(ID).newFastAppend().appendFile(file("f2")).commit())
+        .newAppend()
+        .appendFile(file("f3"))
+        .commit(); // merges the table's two manifests, then, retried, its three
+
+    assertThat(merges.loadTable(ID).currentSnapshot().summary())
+        .as(BACK, "C42")
+        .containsEntry(org.apache.iceberg.SnapshotSummary.REPLACED_MANIFESTS_COUNT, "3");
+
+    InMemoryCatalog filters = catalog();
+    Table other = filters.createTable(ID, SCHEMA);
+    other.newFastAppend().appendFile(file("f0")).appendFile(file("f1")).appendFile(file("f2"))
+        .commit();
+    racing(other, () -> filters.loadTable(ID).newDelete().deleteFile(file("f2")).commit())
+        .newDelete()
+        .deleteFile(file("f0"))
+        .commit(); // rewrites the table's manifest, then, retried, the other writer's
+
+    assertThat(filters.loadTable(ID).currentSnapshot().summary())
+        .as(BACK, "C42")
+        .containsEntry(org.apache.iceberg.SnapshotSummary.REPLACED_MANIFESTS_COUNT, "1");
+  }
+
   /** The tables' in-memory FileIO, counting its instances that are open, loaded by name. */
   public static class CountedFileIO extends org.apache.iceberg.inmemory.InMemoryFileIO {
     static final java.util.concurrent.atomic.AtomicInteger OPEN =

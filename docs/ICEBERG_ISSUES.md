@@ -14,7 +14,7 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C41 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C42 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no
 longer work around any of them.
 
@@ -23,8 +23,8 @@ longer work around any of them.
 asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
-`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's and C41's canaries
-are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
+`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's and C42's
+canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -116,7 +116,12 @@ a manifest without live files for data, and keeping a delete file no row
 needs), which fileio-catalog's rebase oracle found on 2026-12-03,
 reproduces on 1.12.0, and the method it changes is unchanged on main at
 `a6bc1f95e3`; upstream has no report of it, and the fork fixed it the same
-day. The Fork column is
+day. C42 (a commit retried after a conflict counting, in its summary's
+`manifests-replaced`, the manifests an earlier attempt replaced), which a
+probe of snapshot summaries found on 2026-12-07, has been in Iceberg since
+1.11.0 (#15003) and is unchanged on main at `a6bc1f95e3`; upstream's open
+PR #19187 fixes it as a part, counting by the rule the fork's fix takes,
+and the fork fixed it the same day. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -162,6 +167,7 @@ day. The Fork column is
 | C39. Flink's operators leave the catalogs they load open | fixed, `core-fixes` e6411ed | yes | yes | not reported as an issue (2026-12-02); PRs #15275 and #16044 (unmerged) closed the dynamic sink's; #18496 (merged after 1.12.0, backported) the Sink V2 aggregator's; #17437 keeps the serializer cache's open by design |
 | C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends | fixed, `core-fixes` 0372749 | yes (since 1.7.0) | yes | not reported (2026-12-02); [#15846](https://github.com/apache/iceberg/issues/15846) (open) reaches the same replace with unaligned checkpoints, whose fix, PR [#15913](https://github.com/apache/iceberg/pull/15913) (closed by the stale bot), does not reach this case |
 | C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs | fixed, `core-fixes` bc5f8aa | yes | yes | not reported (2026-12-03); [#9383](https://github.com/apache/iceberg/issues/9383) (closed by the stale bot) reports delete files kept by the table-wide minimum, not this |
+| C42. A commit retried after a conflict counts the manifests an earlier attempt replaced | fixed, `core-fixes` 72c5271 | yes (since 1.11.0) | yes | not reported as an issue (2026-12-07); open PR [#19187](https://github.com/apache/iceberg/pull/19187) (for [#19186](https://github.com/apache/iceberg/issues/19186), C36's case) fixes it as a part, by the same rule, which its review endorses |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1279,6 +1285,35 @@ commit dropped on a list without that manifest.
   (`Landing.retryChanges`) skips manifests without live files as the fixed
   retry does.
 - **Canary:** `aCommitAfterAFastAppendDropsTheDeletesNoRowNeeds`.
+
+### C42. A commit retried after a conflict counts the manifests an earlier attempt replaced
+
+Details: [iceberg-issues/C42.md](iceberg-issues/C42.md).
+
+A merging commit's summary says how many manifests its list replaced
+(`manifests-replaced`): those its filter managers rewrote and those its
+merge managers folded. Each manager counted them as it wrote a manifest and
+kept the count across the producer's attempts, taking it back only when it
+cleaned up after the commit. A retry on a table another writer changed
+merges a different bin, or no longer finds a manifest an earlier attempt
+filtered, so its summary also counted what the earlier attempts replaced:
+a merge append whose first attempt merged its table's two manifests and
+whose retry merged three said 5; a delete whose first attempt rewrote a
+manifest that another writer then rewrote said 2.
+
+- **Cause:** `ManifestMergeManager.createManifest` and
+  `ManifestFilterManager.filterManifest` count when they write a result,
+  and only `cleanUncommitted` takes the count back, after
+  `MergingSnapshotProducer.apply` built the summary; since #15003 (1.11.0).
+- **Found by:** a probe of snapshot summaries' manifest counts during
+  fileio-catalog's Bug 178 (merged snapshot keeps base's kept), 2026-12-07:
+  a merge append rejected once as a conflict and retried by Iceberg said 5,
+  its list replaced 3.
+- **Fork:** fixed, `core-fixes` 72c5271: each manager counts what the list of
+  its last call replaced, results reused from earlier attempts included.
+- **In fileio-catalog:** nothing to work around; the catalog never reads
+  the count, and a record it merges keeps its writer's count of one attempt.
+- **Canary:** `aRetriedCommitCountsTheManifestsItsListReplaced`.
 
 ## Backports
 
