@@ -79,7 +79,9 @@ import org.intentlog.wire.LogEnvelope;
  * loaded or created): an append, which must keep whatever D did. The race must end as a serial run
  * with D after A, or, if D ran while A's operation did, before it: on a log of blind appends A's
  * record may land, fail its check, and land again after D's. Once D ran, no racer runs before A's
- * writes.
+ * writes. The second commit stages on what the handle holds, so with gc a GC of D's may pass its
+ * id, as a racer's may pass A's (Bug 64): where it names an id at or below the horizon, it may
+ * fail or be unknown, and the race then ends as a serial run with it or without it.
  *
  * <p>The operations are namespace creates (of nested namespaces too, which create their parents),
  * drops and property changes; table creates, drops, renames and property changes; appends and
@@ -156,6 +158,28 @@ class TestCatalogRaceProperties {
         new Op(null, 0, 0), false, true, List.of(0L, 300L, 3L, 0L), "partition-vector",
         InMemoryAtomicFileIO.ReadMode.SPLICE, true, true, false, LocalCatalogMode.CAS,
         new Op(null, 0, 0), false, 13, 0, WriterKnobs.defaults(4), 0);
+  }
+
+  /**
+   * Round p59-r0's race failures (race.2, race.5, race.6), as a focused race: A, a pointer
+   * writer on one object, sets a property of a.t through a handle; D, an inline writer whose clock
+   * is ahead of A's (300 ms, then 100 s), appends to a.t and compacts with a retention of 0 (gc),
+   * dropping every id up to its own. A's second commit through its handle stages on the replica
+   * the handle holds (commit.refresh never), mints its id there, on A's clock, below D's horizon,
+   * loses its conditional write to D's, and cannot learn its outcome: unknown, where the serial
+   * run, on one clock, commits. The race ends as the serial run without it.
+   */
+  @Example
+  void aSecondCommitWhoseIdAGcPassedMayBeUnknown() {
+    for (long ahead : new long[] {300L, 100_000L}) {
+      aRaceEndsAsASerialRun(LocalCatalogMode.APPEND, LocalCatalogMode.APPEND,
+          LocalCatalogMode.APPEND, LocalCatalogMode.APPEND, LocalCatalogMode.Log.OBJECT,
+          new Setup(1, 0, 1, 0, 1, 0), new Op(Kind.SET_TABLE_PROPERTY, 0, 0),
+          new Op(Kind.SET_NAMESPACE_PROPERTY, 0, 1), new Op(null, 0, 0), true, false,
+          List.of(0L, 0L, 0L, ahead), "manifest-window", InMemoryAtomicFileIO.ReadMode.OPEN,
+          true, true, true, LocalCatalogMode.COMPACT_ML, new Op(Kind.FAST_APPEND, 0, 0), true, 0,
+          0, WriterKnobs.defaults(4), 0);
+    }
   }
 
   @Property(tries = 1000)
@@ -471,8 +495,11 @@ class TestCatalogRaceProperties {
     String heldAfterD = dDuring[0] && handle[0] != null && raceA.startsWith("ok")
         ? holdsTheCatalogsVersion(handle[0], a.target(), io) : null;
     // A's second commit, through the handle that holds what its first landed in
+    RuntimeException[] againThrew = {null};
     String raceAgain = again && handle[0] != null && raceA.startsWith("ok")
-        ? Op.again(handle[0], "A") : null;
+        ? Op.again(handle[0], "A", againThrew) : null;
+    // Whether a GC passed the second commit's id: see againLost below
+    boolean againPastHorizon = gc && raceAgain != null && pastTheHorizon(againThrew[0], io);
     int before = Math.min(writes[0], racers.size()); // racers that ran before one of A's writes
     for (int k = before; k < racers.size(); k++) {
       results[k] = racers.get(k).run(writers.get(k), name(k));
@@ -529,10 +556,24 @@ class TestCatalogRaceProperties {
     // or below the committed set's horizon: replay then rejects A's record, and A cannot learn
     // whether an earlier write of it landed (Bug 64). A fails or is unknown, and the race must
     // end as a serial run with A or without it. Only a racer that ran before one of A's writes
-    // can do that: A mints its id above the horizon it read, and its own compaction keeps the
-    // horizon below its record.
+    // can do that: A mints its id above the floor of the replica it stages on, the read its
+    // operation made (a load, or the catalog's read), and its own compaction keeps the horizon
+    // below its record.
     boolean lost = gc && before > 0 && (raceA.equals("CommitFailedException")
         || raceA.equals("CommitStateUnknownException"));
+    // So may D's, for A's second commit: its first attempt stages on the replica A's handle holds
+    // (docs/TAIL_READS.md "A commit's first attempt"; the test JVM's commit.refresh is never),
+    // read before D wrote, and mints its id above that replica's floor, on A's clock. With gc
+    // (retention 0) and D's clock ahead of A's, D's CAS drops ids up to its own, past the second
+    // commit's: on one object its conditional write loses to D's, and the read after it finds its
+    // id at or below the horizon, where a lost condition may follow a transport retry of a write
+    // that landed, so its outcome is unknown, as the commit-protocol fuzzer justifies one (gap
+    // plan B3). It fails or is unknown, and the race must end as a serial run with it or without
+    // it; only where the commit names an id at or below the horizon of the catalog just after it
+    // (againPastHorizon), so an unknown for any other reason is no excuse. At the default
+    // retention (30 min) this needs clocks further apart than that.
+    boolean againLost = againPastHorizon && (raceAgain.equals("CommitFailedException")
+        || raceAgain.equals("CommitStateUnknownException"));
     // The serial runs the race may end as, the first that matches: D after A, or before it if D
     // ran while A's operation did; without A if it failed as it may, or, if it lost its outcome
     // to gc, with it too; and a catalog transaction that committed (or lost its outcome to gc:
@@ -550,6 +591,7 @@ class TestCatalogRaceProperties {
     String serialRun = null;
     String serialState = null;
     boolean tookEffect = false; // A lost its outcome, but the race ends as the serial run with A
+    boolean againTookEffect = false; // as tookEffect, for A's second commit
     boolean dBeforeA = false;
     boolean aFirstSerially = false;
     boolean mayGoFirst =
@@ -559,21 +601,27 @@ class TestCatalogRaceProperties {
       for (boolean dFirst : dDuring[0] ? new boolean[] {false, true} : new boolean[] {false}) {
         for (boolean aFirst : mayGoFirst && serialOp != null && !dFirst
             ? new boolean[] {false, true} : new boolean[] {false}) {
-          String[] serial = new String[racers.size()];
-          String[] run = serialRun(setup, base, setupProps, serialOp, modeA, racers, racerModes,
-              before, writerProps, serial, d, modeD, dFirst, raceAgain != null, aFirst,
-              catalogLog == LocalCatalogMode.Log.AZURE ? blockBytes : 0);
-          String described = outcomes(excluded ? raceA : run[0], serial, d, run[2], run[3]);
-          boolean matches = race.equals(described) && raceState.equals(run[1]);
-          if (serialRun == null || matches) {
-            serialRun = described;
-            serialState = run[1];
-            tookEffect = excluded && serialOp != null;
-            dBeforeA = dFirst;
-            aFirstSerially = aFirst;
-          }
-          if (matches) {
-            break candidates;
+          // A's second commit serially, or, if it lost its outcome to gc, without it first
+          for (boolean againSerially : againLost
+              ? new boolean[] {false, true} : new boolean[] {raceAgain != null}) {
+            String[] serial = new String[racers.size()];
+            String[] run = serialRun(setup, base, setupProps, serialOp, modeA, racers,
+                racerModes, before, writerProps, serial, d, modeD, dFirst, againSerially, aFirst,
+                catalogLog == LocalCatalogMode.Log.AZURE ? blockBytes : 0);
+            String described = outcomes(excluded ? raceA : run[0], serial, d, run[2],
+                againLost ? raceAgain : run[3]);
+            boolean matches = race.equals(described) && raceState.equals(run[1]);
+            if (serialRun == null || matches) {
+              serialRun = described;
+              serialState = run[1];
+              tookEffect = excluded && serialOp != null;
+              againTookEffect = againLost && againSerially;
+              dBeforeA = dFirst;
+              aFirstSerially = aFirst;
+            }
+            if (matches) {
+              break candidates;
+            }
           }
         }
       }
@@ -584,6 +632,7 @@ class TestCatalogRaceProperties {
     }
     Statistics.label("A failed as it may").collect(replaced);
     Statistics.label("A lost its outcome to gc").collect(lost);
+    Statistics.label("A's second commit lost its outcome to gc").collect(againLost);
 
     Statistics.label("racers before A's writes")
         .collect(catalogLog + ": " + before + " of " + racers.size());
@@ -612,6 +661,10 @@ class TestCatalogRaceProperties {
     if (tookEffect && !raceA.equals("CommitStateUnknownException")) {
       throw new AssertionError(String.format("A reported %s, but took effect%s", raceA, context));
     }
+    if (againTookEffect && !raceAgain.equals("CommitStateUnknownException")) {
+      throw new AssertionError(String.format(
+          "A's second commit reported %s, but took effect%s", raceAgain, context));
+    }
     if (!race.equals(serialRun)) {
       throw new AssertionError(String.format(
           "the race reported %s; the serial run %s%s", race, serialRun, context));
@@ -632,6 +685,38 @@ class TestCatalogRaceProperties {
       CheckpointRoundTrip.assertEveryStreamCheckpoint(io, CATALOG, streams);
     }
     Statistics.label("PageOut records").collect(pageOuts(io, log, blobs, streams) > 0);
+  }
+
+  /**
+   * Whether {@code thrown}, what a commit threw, says the commit could not learn its outcome for an
+   * id at or below the committed set's horizon ({@link org.intentlog.DedupHorizonExceededException},
+   * a cause or a suppressed failure of it), and the catalog in {@code io} has its horizon at or
+   * above that id now.
+   */
+  private static boolean pastTheHorizon(Throwable thrown, InMemoryAtomicFileIO io) {
+    java.util.Deque<Throwable> pending = new java.util.ArrayDeque<>();
+    java.util.Set<Throwable> seen =
+        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    if (thrown != null) {
+      pending.add(thrown);
+    }
+    while (!pending.isEmpty()) {
+      Throwable t = pending.poll();
+      if (!seen.add(t)) {
+        continue;
+      }
+      if (t instanceof org.intentlog.DedupHorizonExceededException) {
+        java.util.UUID id = ((org.intentlog.DedupHorizonExceededException) t).queryId();
+        long horizon = LocalCatalogMode.readerFor(io, CATALOG)
+            .catalog(io, WAREHOUSE, "c", Map.of()).log().read().committed().horizon();
+        return id != null && org.intentlog.wire.UuidV7.timestampMs(id) <= horizon;
+      }
+      if (t.getCause() != null) {
+        pending.add(t.getCause());
+      }
+      pending.addAll(java.util.Arrays.asList(t.getSuppressed()));
+    }
+    return false;
   }
 
   /** A clock off the system's by {@code offsetMs}; null (the system's) if it is not off. */
@@ -1412,6 +1497,11 @@ class TestCatalogRaceProperties {
 
     /** A second commit through {@code handle}: a file named for {@code who} appended. */
     static String again(Table handle, String who) {
+      return again(handle, who, new RuntimeException[1]);
+    }
+
+    /** As {@link #again(Table, String)}; {@code thrown} gets what the commit threw, if it did. */
+    static String again(Table handle, String who, RuntimeException[] thrown) {
       try {
         handle.newFastAppend()
             .appendFile(org.apache.iceberg.DataFiles.builder(handle.spec())
@@ -1422,6 +1512,7 @@ class TestCatalogRaceProperties {
             .commit();
         return "ok";
       } catch (RuntimeException e) {
+        thrown[0] = e;
         return outcome(e);
       }
     }
