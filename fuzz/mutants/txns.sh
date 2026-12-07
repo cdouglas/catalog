@@ -126,9 +126,9 @@ mutant() { # name main-dir test-dir
     // The commit landed: a purge" ;;
     # Bug 96's twin of drops.sh's purgeafter: a transaction reads the version it purges only
     # after its commit lands, when the catalog no longer has it
-    txnpurgeafter) mutate $M/LogCatalog.java "          purged.put(tableId, purgedVersion(tableId, ops::current));" "          purged.put(tableId, null);" \
+    txnpurgeafter) mutate $M/LogCatalog.java "          purged.put(tableId, purgedVersion(tableId, () -> ops));" "          purged.put(tableId, null);" \
       && mutate $M/LogCatalog.java "    purged.forEach(this::purge);" "    purged.keySet().forEach(id -> {
-      TableMetadata version = null;
+      Purged version = null;
       try {
         version = purgedVersion(id, log.read());
       } catch (RuntimeException e) {
