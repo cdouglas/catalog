@@ -63,6 +63,10 @@
     <azuresdk.bom.version>1.3.8</azuresdk.bom.version>
     <google.libraries.bom.version>26.88.1</google.libraries.bom.version>
     <jackson.bom.version>2.22.2</jackson.bom.version>
+    <!-- Kafka's clients: Iceberg 1.12.0's (gradle/libs.versions.toml), which its Kafka Connect
+         sink compiles against; intentlog-kafka builds on it, and the runtime jar's link check
+         links against it, as the jar an engine adds for the Kafka log -->
+    <kafka.version>3.9.2</kafka.version>
     <testcontainers.version>1.21.4</testcontainers.version>
   </properties>
 

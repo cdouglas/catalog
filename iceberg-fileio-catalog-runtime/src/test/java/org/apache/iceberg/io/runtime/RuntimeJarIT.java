@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.SortedMap;
@@ -41,13 +42,15 @@ class RuntimeJarIT {
   static final Path RUNTIME = CHECK.resolve("runtime.jar");
   static final Path FLINK_RUNTIME = CHECK.resolve("flink-runtime.jar");
   static final Path AZURE_BUNDLE = CHECK.resolve("azure-bundle.jar");
+  static final Path KAFKA_CLIENTS = CHECK.resolve("kafka-clients.jar");
   static final Path SLF4J = CHECK.resolve("slf4j-api.jar");
   static final List<Path> PLAIN =
       List.of(
           CHECK.resolve("plain/iceberg-fileio-catalog.jar"),
           CHECK.resolve("plain/intentlog-core.jar"),
           CHECK.resolve("plain/intentlog-fileio.jar"),
-          CHECK.resolve("plain/intentlog-azure.jar"));
+          CHECK.resolve("plain/intentlog-azure.jar"),
+          CHECK.resolve("plain/intentlog-kafka.jar"));
 
   private static Set<String> classes(Path jar) throws IOException {
     try (ZipFile zip = new ZipFile(jar.toFile())) {
@@ -84,12 +87,12 @@ class RuntimeJarIT {
 
   /**
    * Every class, field, method and lambda the jar's code refers to resolves in the jar, the
-   * runtime, the Azure bundle (for the log on Append Blobs), SLF4J (which engines provide) or the
-   * JDK.
+   * runtime, the Azure bundle (for the log on Append Blobs), Kafka's clients (for the log on
+   * Kafka), SLF4J (which engines provide) or the JDK.
    */
   @Test
   void everythingTheJarRefersToResolvesOnTheRuntime() throws IOException {
-    try (LinkCheck check = new LinkCheck(List.of(RUNTIME, AZURE_BUNDLE, SLF4J))) {
+    try (LinkCheck check = new LinkCheck(List.of(RUNTIME, AZURE_BUNDLE, KAFKA_CLIENTS, SLF4J))) {
       assertThat(check.unresolved(JAR)).isEmpty();
     }
   }
@@ -97,7 +100,8 @@ class RuntimeJarIT {
   /** The same jar serves Flink: its runtime relocates as Spark's does. */
   @Test
   void everythingTheJarRefersToResolvesOnFlinksRuntime() throws IOException {
-    try (LinkCheck check = new LinkCheck(List.of(FLINK_RUNTIME, AZURE_BUNDLE, SLF4J))) {
+    try (LinkCheck check =
+        new LinkCheck(List.of(FLINK_RUNTIME, AZURE_BUNDLE, KAFKA_CLIENTS, SLF4J))) {
       assertThat(check.unresolved(JAR)).isEmpty();
     }
   }
@@ -109,9 +113,9 @@ class RuntimeJarIT {
    */
   @Test
   void thePlainCatalogJarDoesNotLinkOnTheRuntime() throws IOException {
-    try (LinkCheck check =
-        new LinkCheck(
-            List.of(RUNTIME, AZURE_BUNDLE, SLF4J, PLAIN.get(1), PLAIN.get(2), PLAIN.get(3)))) {
+    List<Path> classpath = new ArrayList<>(List.of(RUNTIME, AZURE_BUNDLE, KAFKA_CLIENTS, SLF4J));
+    classpath.addAll(PLAIN.subList(1, PLAIN.size()));
+    try (LinkCheck check = new LinkCheck(classpath)) {
       SortedMap<String, Set<String>> unresolved = check.unresolved(PLAIN.get(0));
       assertThat(unresolved)
           .containsKey(

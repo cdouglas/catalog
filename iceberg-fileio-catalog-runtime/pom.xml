@@ -33,13 +33,14 @@
   <description>
     The catalog as an engine loads it beside Iceberg's runtime jar (iceberg-spark-runtime,
     iceberg-flink-runtime): the catalog and its intention log in one jar, Jackson relocated as
-    Iceberg's runtime relocates it, and nothing of Iceberg, its relocated Guava or the cloud SDKs,
-    which the runtime and its cloud bundles provide (docs/ENGINE_INTEGRATION.md, stage 1).
+    Iceberg's runtime relocates it, and nothing of Iceberg, its relocated Guava, the cloud SDKs or
+    Kafka's clients, which the runtime, its cloud bundles and, for the log on Kafka, the
+    kafka-clients jar provide (docs/ENGINE_INTEGRATION.md, stage 1).
   </description>
 
   <properties>
     <!-- The runtimes the jar links against (Spark's is the one its catalog runs on in the tests),
-         and a cloud bundle -->
+         a cloud bundle and Kafka's clients (kafka.version, the parent's) -->
     <spark.runtime.artifact>iceberg-spark-runtime-4.2_2.13</spark.runtime.artifact>
     <flink.runtime.artifact>iceberg-flink-runtime-2.3</flink.runtime.artifact>
     <slf4j.version>2.0.18</slf4j.version>
@@ -87,6 +88,21 @@
     <dependency>
       <groupId>org.intentlog</groupId>
       <artifactId>intentlog-azure</artifactId>
+      <version>${project.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <!-- The log on Kafka. kafka-clients is the engine's to add, as the Azure SDK is the Azure
+         bundle's: its settings name plug-ins by class that implement its own interfaces (MSK IAM's
+         callback handler), which a relocated copy would not take (docs/ENGINE_INTEGRATION.md,
+         "How an engine loads the catalog") -->
+    <dependency>
+      <groupId>org.intentlog</groupId>
+      <artifactId>intentlog-kafka</artifactId>
       <version>${project.version}</version>
       <exclusions>
         <exclusion>
@@ -166,6 +182,7 @@
                   <include>org.intentlog:intentlog-core</include>
                   <include>org.intentlog:intentlog-fileio</include>
                   <include>org.intentlog:intentlog-azure</include>
+                  <include>org.intentlog:intentlog-kafka</include>
                 </includes>
               </artifactSet>
               <relocations>
@@ -196,8 +213,9 @@
         </executions>
       </plugin>
 
-      <!-- The jars the integration tests read: the runtime and a cloud bundle the shaded jar must
-           link against, and the plain modules' jars, which must not (the checks' controls) -->
+      <!-- The jars the integration tests read: the runtime, a cloud bundle and Kafka's clients the
+           shaded jar must link against, and the plain modules' jars, which must not (the checks'
+           controls) -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-dependency-plugin</artifactId>
@@ -233,6 +251,12 @@
                   <artifactId>iceberg-azure-bundle</artifactId>
                   <version>${iceberg.version}</version>
                   <destFileName>azure-bundle.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.apache.kafka</groupId>
+                  <artifactId>kafka-clients</artifactId>
+                  <version>${kafka.version}</version>
+                  <destFileName>kafka-clients.jar</destFileName>
                 </artifactItem>
                 <artifactItem>
                   <groupId>org.slf4j</groupId>
@@ -275,6 +299,13 @@
                   <version>${project.version}</version>
                   <outputDirectory>${project.build.directory}/runtime-check/plain</outputDirectory>
                   <destFileName>intentlog-azure.jar</destFileName>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>org.intentlog</groupId>
+                  <artifactId>intentlog-kafka</artifactId>
+                  <version>${project.version}</version>
+                  <outputDirectory>${project.build.directory}/runtime-check/plain</outputDirectory>
+                  <destFileName>intentlog-kafka.jar</destFileName>
                 </artifactItem>
               </artifactItems>
             </configuration>

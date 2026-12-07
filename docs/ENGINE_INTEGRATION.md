@@ -50,6 +50,18 @@ operations (`S3FileIO`, `GCSFileIO`, `ADLSFileIO`), and every `fileio.catalog.*`
 through to the catalog. Stage 3 runs these settings with `spark-submit` on each store, adding only
 the store's credentials.
 
+The runtime jar also holds the catalog's other logs, but not their clients, which the engine adds as
+it adds a store's bundle. The log on Azure Append Blobs (`fileio.catalog.log` `azure-append`) needs
+the Azure bundle. The log on Kafka (`kafka`) needs Kafka's clients, `kafka-clients` 3.9.2 (Iceberg
+1.12.0's, which intentlog-kafka builds on; for Spark, `--jars ...,kafka-clients-3.9.2.jar`), with
+its settings under `fileio.catalog.log.kafka.` ([KAFKA_LOG.md](KAFKA_LOG.md) "Configuration"). A
+catalog on one object loads neither. kafka-clients stays out of the jar: its settings name plug-ins
+by class that implement its own interfaces (MSK IAM's `sasl.client.callback.handler.class`), which a
+relocated copy would not take, and an unrelocated copy would clash with an engine's own (a Connect
+worker's, Spark's Kafka source's). Its compression codecs (zstd-jni, lz4-java, snappy-java) are
+needed only where records are compressed (`compression.type`, a client's or the cluster's setting),
+and then by every reader too.
+
 ## Problems found
 
 Each was found by reading the code, then confirmed by a failing test before its fix (verify, then
@@ -77,8 +89,8 @@ and Flink's alike) relocate `com.fasterxml.jackson` to
 mode, as it initializes: `LogCatalog.initialize` reaches `InlineMetadataCodecs`, whose classes name
 Jackson's types, so it fails with `NoClassDefFoundError` whether or not any table is inline.
 Jackson is the only library the catalog's main code shares with those relocations: its other
-imports are the Azure SDK and Iceberg's relocated Guava, and its codecs are hand-written, so it has
-no protobuf runtime to clash.
+imports are the Azure SDK, Kafka's clients and Iceberg's relocated Guava, and its codecs are
+hand-written, so it has no protobuf runtime to clash.
 
 **E3. The FileIO defaulted to GCS and was cast blind** (fixed, fileio 218c779). With no `io-impl`,
 the catalog loaded `GCSFileIO`, whatever the warehouse. A FileIO without atomic operations, such as
@@ -223,22 +235,22 @@ names commons-codec.
 copy made by Java serialization finds it again by name.
 
 **Stage 1: a runtime jar (E2). Done.** The module `iceberg-fileio-catalog-runtime` (maven-shade)
-holds the catalog and intentlog-core, -fileio and -azure, with Jackson relocated as Iceberg's
-runtime relocates it. It holds nothing of Iceberg, its relocated Guava or the cloud SDKs, and
-declares no dependencies. Its integration tests run in `mvn verify`, with no Docker and no
-credentials:
+holds the catalog and intentlog-core, -fileio, -azure and -kafka, with Jackson relocated as
+Iceberg's runtime relocates it. It holds nothing of Iceberg, its relocated Guava, the cloud SDKs or
+Kafka's clients, and declares no dependencies (what an engine adds: "How an engine loads the
+catalog"). Its integration tests run in `mvn verify`, with no Docker and no credentials:
 - `RuntimeJarIT` checks the jar against the fork's Spark and Flink runtimes in the local Maven
   repository (README "Build"):
-  - it holds exactly the four modules' classes, and none the runtime also has;
+  - it holds exactly the five modules' classes, and none the runtime also has;
   - it refers to Jackson only as the runtime relocates it;
   - a link check (`LinkCheck`, from the class files, nothing loaded) finds that every class,
     field, method and lambda it refers to resolves on the Spark runtime and on the Flink runtime,
-    with the Azure bundle, SLF4J and the JDK;
+    with the Azure bundle, Kafka's clients (`kafka-clients`), SLF4J and the JDK;
   - the check's control: the plain catalog jar does not link there, at the calls that pass Jackson
     types to Iceberg's parsers.
 - `RuntimeCatalogIT` runs the catalog from the jar on the Spark runtime, in a class loader holding
-  only the jar, the runtime, the store and SLF4J: no Azure SDK, since the catalog on one object
-  needs none.
+  only the jar, the runtime, the store and SLF4J: no Azure SDK and no Kafka clients, since the
+  catalog on one object needs neither, though the jar holds the logs that do.
   - The catalog is loaded by name, with the loader as the thread's, as an engine runs a job.
   - In each storage mode (with compactions, and snapshots sealed into pages), `RuntimeScenario`
     drives the API: commits of every kind, refs, an expiry, a second catalog's load, metadata

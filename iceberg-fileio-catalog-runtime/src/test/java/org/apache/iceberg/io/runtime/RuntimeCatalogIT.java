@@ -37,9 +37,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 /**
  * The catalog run from the runtime jar on Iceberg's runtime, in a class loader of their own with a
  * store and SLF4J (which an engine provides) and nothing else: no Jackson, no Iceberg modules
- * beside the runtime's, no Azure SDK. The catalog is loaded by name and configured by properties,
- * as an engine does, and {@link RuntimeScenario} drives it through Iceberg's API in every storage
- * mode (docs/ENGINE_INTEGRATION.md, stage 1).
+ * beside the runtime's, no Azure SDK and no Kafka clients (the jar holds the logs that need them,
+ * and a catalog on one object needs neither). The catalog is loaded by name and configured by
+ * properties, as an engine does, and {@link RuntimeScenario} drives it through Iceberg's API in
+ * every storage mode (docs/ENGINE_INTEGRATION.md, stage 1).
  */
 class RuntimeCatalogIT {
 

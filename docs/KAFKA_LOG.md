@@ -292,6 +292,11 @@ says costs CPU and a few milliseconds on every replication an `acks=all` produce
 The topic a log uses is the one its catalog object records, whatever a client is configured with,
 as the segmented log's prefix is (LOG_SEGMENTS.md D13).
 
+An engine that loads the catalog's runtime jar adds `kafka-clients` 3.9.2 to its class path for
+this log, as it adds the Azure bundle for the log on Append Blobs: the jar holds intentlog-kafka
+but not Kafka's clients, which a catalog on another log never loads
+([ENGINE_INTEGRATION.md](ENGINE_INTEGRATION.md) "How an engine loads the catalog").
+
 ## Code
 
 | Where | What |
@@ -302,8 +307,10 @@ as the segmented log's prefix is (LOG_SEGMENTS.md D13).
 | intentlog-memory | `InMemoryRecordStreams`: the SPI in memory, with fault hooks. |
 | iceberg-fileio-catalog | the opener: `fileio.catalog.log` `kafka` builds a `StreamLog` from the properties, as `azure-append` builds a `SegmentedLog`. |
 
-kafka-clients stays out of every module but intentlog-kafka. The runtime jar does not include it
-until an engine needs the Kafka log.
+kafka-clients stays out of every module but intentlog-kafka, on which the catalog depends
+optionally. The runtime jar holds intentlog-kafka, not kafka-clients, which the engine adds
+("Configuration"); its link check (`RuntimeJarIT`) resolves the jar's references to Kafka against
+kafka-clients 3.9.2.
 
 ## Testing
 

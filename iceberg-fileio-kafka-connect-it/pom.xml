@@ -39,9 +39,6 @@
   <packaging>jar</packaging>
 
   <properties>
-    <!-- Iceberg 1.12.0's (gradle/libs.versions.toml): the sink compiles against it, and a Connect
-         worker puts its own on the class path -->
-    <kafka.version>3.9.2</kafka.version>
     <maven.deploy.skip>true</maven.deploy.skip>
     <maven.install.skip>true</maven.install.skip>
   </properties>
