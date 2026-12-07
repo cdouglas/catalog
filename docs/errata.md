@@ -430,10 +430,10 @@ at w1's rates) should derive it, from the read cost per block under appends agai
 cost a rotation.
 
 The next segment is installed ahead by the writer whose append lands at the first index of a
-margin before K (LOG_SEGMENTS.md "Installing"); the margin, 1% of K, is provisional too. It should
-cover an Install (a blob's create and a conditional append to the catalog object) at the log's
-rate: at K's 5,000 and 1,000 commits a second it is 50 appends, ~50 ms, and writers that pass the
-end before the Install lands install on need.
+margin before K (LOG_SEGMENTS.md "Installing"): a tenth of K, so that an Install lands before
+writers reach the end at any rate the store takes (at 1%, campaign w1sk2's 1,000 commits a second
+outran a 50 ms margin and created 15 blobs a rotation). A tenth is not derived either, but
+installing early costs only an empty segment that exists sooner.
 
 **Trigger to revisit:** the next Azure campaigns (w1-w4 on the segmented log), before the paper's
 runs.

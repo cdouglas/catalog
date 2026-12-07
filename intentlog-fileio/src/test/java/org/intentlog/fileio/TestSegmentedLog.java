@@ -778,7 +778,7 @@ class TestSegmentedLog {
    */
   @Test
   void oneWriterCreatesEachSegment() {
-    long k = 1_600; // the default margin, 1%: 16 appends, one for each writer
+    long k = 1_600; // the default margin, a tenth: 160 appends, ten for each writer
     InMemorySegmentStore large = new InMemorySegmentStore(k, 1 << 16, 1 << 26);
     List<SegmentedLog> writers = new ArrayList<>();
     for (int i = 0; i < 16; i++) {
@@ -811,6 +811,46 @@ class TestSegmentedLog {
         .isEqualTo(Map.of(1L, 1, 2L, 1, 3L, 1, 4L, 1));
     assertThat(large.names()).hasSize(5);
     assertThat(writers.get(0).read().records()).hasSize((int) (4 * k));
+  }
+
+  /**
+   * The default margin is a tenth of the segment: the append at its first index installs the next
+   * segment, early enough that an Install lands before writers reach the end at the rates the store
+   * takes (errata D43: at 1%, 1,000 commits a second outran it on Azure). Copies stay in the last
+   * 1%, so a tenth's margin doesn't send a tenth of the appends twice.
+   */
+  @Test
+  void theNextSegmentIsInstalledATenthBeforeTheEndAndCopiesStayInTheLastHundredth() {
+    long k = 1_000;
+    InMemorySegmentStore large = new InMemorySegmentStore(k, 1 << 16, 1 << 26);
+    SegmentedLog w = new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false), large,
+        "segs", SegmentedLog.Options.defaults().withLimit(k).withRetireTtlMs(0)
+            .withClock(() -> 0L).withCopies(true));
+    LogTail absent = w.probe();
+    w.putCheckpoint(absent, checkpoint(0, absent));
+    LogTail tail = w.read().tail();
+    Map<Long, Integer> appends = new TreeMap<>();
+    large.intercept((op, name) -> {
+      if (op == InMemorySegmentStore.Op.APPEND) {
+        appends.merge(SegmentedLog.ordinalAt("segs", LOG_ID, name), 1, Integer::sum);
+      }
+      return InMemorySegmentStore.Fault.NONE;
+    });
+    for (int i = 0; i < 900; i++) {
+      tail = w.readThrough(w.append(record(), null), tail, Duration.ZERO).tail();
+    }
+    assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).last().ordinal())
+        .as("nothing installed before the margin's first index, 901").isEqualTo(0);
+    tail = w.readThrough(w.append(record(), null), tail, Duration.ZERO).tail();
+    assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).last().ordinal())
+        .as("the append at index 901 installed segment 1").isEqualTo(1);
+    for (int i = 901; i < k; i++) {
+      tail = w.readThrough(w.append(record(), null), tail, Duration.ZERO).tail();
+    }
+    assertThat(appends.get(0L)).isEqualTo((int) k);
+    assertThat(appends.get(1L)).as("copies of the last 1%'s intentions alone").isEqualTo(10);
+    assertThat(w.read().records()).as("the view holds the copies; replay applies each intention "
+        + "once, by its id").hasSize((int) k + 10);
   }
 
   /**

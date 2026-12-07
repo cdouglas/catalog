@@ -105,7 +105,9 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
               s.location(), end == null ? null : end.encode(), now)));" ;;
     # Bug 164: an append near its segment's end copies a GC record too (SG9)
     gccopy) mutate $SL "        if (options.copies() && after != null && !skip.contains(after.name())
-            && LogEnvelope.decodeRecord(record).isIntention()) {" "        if (options.copies() && after != null && !skip.contains(after.name())) {" ;;
+            && a.blocks() + copyWindow(seg) > seg.limit()
+            && LogEnvelope.decodeRecord(record).isIntention()) {" "        if (options.copies() && after != null && !skip.contains(after.name())
+            && a.blocks() + copyWindow(seg) > seg.limit()) {" ;;
     # the read through an append decides by the last copy the log holds
     lastcopy) mutate $SL "    for (Copy cp : r.copies) {" "    List<Copy> order = new ArrayList<>(r.copies);
     java.util.Collections.reverse(order);

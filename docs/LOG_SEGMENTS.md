@@ -222,8 +222,13 @@ also makes an Install retry; that costs one read. Installing several in one writ
 [Later](#later).
 
 The next segment is installed ahead, so that a rotation doesn't wait for an Install,
-by the writer whose append lands at the first index of a margin before K (provisional:
-the last 1% of the segment's K, at least one index, the same for every writer of it).
+by the writer whose append lands at the first index of a margin before K (the last
+tenth of the segment's K, at least one index, the same for every writer of it). The
+Install must land before writers reach the end, or each that finds no next segment
+installs one: at 5,000 records and 1,000 commits a second, a margin of 1% is 50 ms, less
+than an Install takes on Azure (a blob's create and a conditional append to the catalog
+object), and campaign w1sk2 created 15 blobs a rotation; a tenth leaves half a second.
+Installing early costs only an empty segment that exists sooner.
 One append lands at each index, so one writer installs it; the others learn of it when
 they next read the catalog object, at the latest past the end. Should that writer fail
 (it crashed, its Install was throttled, its append's reply was lost), the writer whose
@@ -232,8 +237,8 @@ segment if no Install of it landed: at most two writers try a rotation's Install
 however many write. Installs needn't be scarce for safety: a segment opened in excess
 is ended by a seal frame, below. A store whose replies don't say the index installs
 nothing ahead; its writers install on need, past the end. With copies, an append in
-the margin copies an intention to the next segment if the catalog object it holds
-names one, and reads none for it.
+the segment's last 1% (the margin, where one is set) copies an intention to the next
+segment if the catalog object it holds names one, and reads none for it.
 
 **Ending a segment early.** The limit is an implicit seal at the Kth record. A seal
 frame closes a segment earlier, so that the next segment's records can count. It

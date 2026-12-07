@@ -77,11 +77,12 @@ import org.intentlog.wire.RetiredSegment;
  *   <li>An append goes to the first segment this log knows open, blind. The reply's block count
  *       is the frame's index: past the limit, the append is void with no read, and it goes to the
  *       next segment, reading the catalog object for it and installing one if there is none. The
- *       append at the first index of a margin before the limit installs the next ahead (and the
- *       one at the margin's midpoint, if a read finds none), so one writer installs each segment;
- *       with {@link Options#copies}, an append in the margin sends a copy of an intention to the
- *       next if it knows it: replay applies an intention once, by its id, and a GC record, which
- *       has none, would apply again.
+ *       append at the first index of a margin before the limit (a tenth of the segment) installs
+ *       the next ahead (and the one at the margin's midpoint, if a read finds none), so one writer
+ *       installs each segment, early enough that writers reach the end after its Install lands;
+ *       with {@link Options#copies}, an append in the segment's last 1% sends a copy of an
+ *       intention to the next if it knows it: replay applies an intention once, by its id, and a
+ *       GC record, which has none, would apply again.
  *   <li>A read through an append takes its copies in order: each needs the segments before its own
  *       ended, and seals one that hasn't; the first copy the log holds is the record, and if none
  *       does, the append is void, a {@link LogConflictException} (D4).
@@ -113,9 +114,9 @@ public final class SegmentedLog implements SharedLog {
    * @param clockMs the clock a retirement is stamped with, and the TTL measured on
    * @param copies whether an append of an intention near its segment's limit also sends a copy to
    *     the next
-   * @param aheadMargin the margin: how many of a segment's last indices copy an intention to the
-   *     next segment, the appends at its first index and its midpoint installing the next ahead
-   *     (0: 1% of the segment's K)
+   * @param aheadMargin the margin: how many of a segment's last indices precede its end, the
+   *     appends at its first index and its midpoint installing the next ahead, and every append in
+   *     it copying an intention there (0: a tenth of the segment's K to install, its last 1% to copy)
    */
   public record Options(
       long limit,
@@ -701,12 +702,24 @@ public final class SegmentedLog implements SharedLog {
 
   /**
    * How many of {@code seg}'s last indices are its margin, where an append installs the next
-   * segment ahead (and copies an intention there): of the segment's own limit, not this log's, so
-   * that writers whose K differ agree on where it starts.
+   * segment ahead: of the segment's own limit, not this log's, so that writers whose K differ
+   * agree on where it starts. A tenth by default, so that the Install lands before writers reach
+   * the end at any rate the store takes (5,000 records leave 500 appends, half a second at 1,000 a
+   * second, for an Install of about 0.1 s on Azure): one writer installs, so installing early costs
+   * only an empty segment that exists sooner (LOG_SEGMENTS.md "Installing").
    */
   private long margin(Seg seg) {
-    long m = options.aheadMargin() > 0 ? options.aheadMargin() : seg.limit() / 100;
+    long m = options.aheadMargin() > 0 ? options.aheadMargin() : seg.limit() / 10;
     return Math.max(1, Math.min(m, seg.limit()));
+  }
+
+  /**
+   * How many of {@code seg}'s last indices copy an intention to the next segment, with {@link
+   * Options#copies}: the margin when one is set, else the last 1%, so that copies stay as few as the
+   * commits a rotation would otherwise make wait.
+   */
+  private long copyWindow(Seg seg) {
+    return options.aheadMargin() > 0 ? margin(seg) : Math.max(1, seg.limit() / 100);
   }
 
   /** The first segment from where this log's newest view ends that it doesn't know ended. */
@@ -829,6 +842,7 @@ public final class SegmentedLog implements SharedLog {
         // at or below its watermark that applied between (Bug 164 (GC record copied, applied
         // twice)). A compaction sends a GC record or PageOut that is void again (D4).
         if (options.copies() && after != null && !skip.contains(after.name())
+            && a.blocks() + copyWindow(seg) > seg.limit()
             && LogEnvelope.decodeRecord(record).isIntention()) {
           Copy copy = sendCopy(after, record);
           if (copy != null) {
