@@ -354,10 +354,11 @@ public final class CatalogLog {
 
   /**
    * Counts a catalog transaction's commit staged again on a newer read than the one it staged on
-   * first ({@link LogCatalog#commitTransaction}).
+   * first ({@link LogCatalog#commitTransaction}): after a refusal there ({@code refused}), or after
+   * its record was rejected on its writes that read nothing.
    */
-  void restaged() {
-    counts.restaged.increment();
+  void restaged(boolean refused) {
+    (refused ? counts.restagedOnRefusal : counts.restagedOnRejection).increment();
   }
 
   /** How this catalog's commits ended, since it opened its log. */
@@ -386,7 +387,8 @@ public final class CatalogLog {
     private final LongAdder evicted = new LongAdder();
     private final LongAdder evictedHoldingContent = new LongAdder();
     private final LongAdder renewed = new LongAdder();
-    private final LongAdder restaged = new LongAdder();
+    private final LongAdder restagedOnRefusal = new LongAdder();
+    private final LongAdder restagedOnRejection = new LongAdder();
 
     public long committed() {
       return committed.sum();
@@ -432,11 +434,24 @@ public final class CatalogLog {
 
     /**
      * The catalog transactions' commits staged again on a newer read than the one each staged on
-     * first, the newest its catalog had ({@link LogCatalog#commitTransaction}): after a refusal
-     * there, on a fresh read; whatever then became of them.
+     * first, the newest its catalog had ({@link LogCatalog#commitTransaction}), whatever then
+     * became of them: {@link #restagedOnRefusal} and {@link #restagedOnRejection}.
      */
     public long restaged() {
-      return restaged.sum();
+      return restagedOnRefusal() + restagedOnRejection();
+    }
+
+    /** The commits of {@link #restaged} staged again on a fresh read after a refusal there. */
+    public long restagedOnRefusal() {
+      return restagedOnRefusal.sum();
+    }
+
+    /**
+     * The commits of {@link #restaged} staged again on the read their record was rejected on, on
+     * its writes that read nothing alone.
+     */
+    public long restagedOnRejection() {
+      return restagedOnRejection.sum();
     }
 
     /** Conflicts by their reason, in its order. */

@@ -66,10 +66,13 @@ import org.intentlog.wire.LogEnvelope;
  * it appended to (dropped, or another under its name). Otherwise it may commit or fail: an inline
  * table's append is judged where the record lands, and a serializable transaction's reads by the
  * branches it read (a read witness), so a racer's change that leaves those alone may land first
- * (errata D12); a commit must end as the serial run, or as one with the transaction before the
- * racers that ran before its writes: a table's existence is not a read, so a transaction that
- * found a table absent (its drop of it returns false) commits after a racer created it, ahead of
- * that racer serially.
+ * (errata D12); but a record rejected as a conflict where the racers changed nothing it read or
+ * updates was rejected on its writes that read nothing alone (drops, renames, namespace changes,
+ * the names it binds), and its commit must have staged it again on the read it was rejected on
+ * (LogCatalog.commitTransactionOn). A commit must end as the serial run, or as one with the
+ * transaction before the racers that ran before its writes: a table's existence is not a read, so
+ * a transaction that found a table absent (its drop of it returns false) commits after a racer
+ * created it, ahead of that racer serially.
  *
  * <p>A fourth writer's operation on A's table, D's, if there is one, runs just after A's first
  * write to the catalog lands, at A's next request of its log: a read through a write reads on to
@@ -316,6 +319,9 @@ class TestCatalogRaceProperties {
     boolean[] nested = {false};
     boolean[] changedItsReads = {false}; // whether a racer changed what A, a transaction, read
     boolean[] changedItsTable = {false}; // whether a racer changed the table A appends to at all
+    // whether a racer changed anything of what A, a transaction, read or updates (each table as it
+    // loaded it, a view it changes as it read it), at any isolation
+    boolean[] touchedItsReads = {false};
     List<Map<TableIdentifier, String>> loaded = new java.util.ArrayList<>(); // as A loaded them
     // On one object, whether A's write is a compaction after its commit landed, which is not one
     // of its commit's writes: A's trace says, its last commit or compaction begun
@@ -379,6 +385,9 @@ class TestCatalogRaceProperties {
           }
           if (!loaded.isEmpty() && !a.sameVersion(loaded.get(0), a.reads(io))) {
             changedItsTable[0] = true;
+          }
+          if (!loaded.isEmpty() && !loaded.get(0).equals(a.reads(io))) {
+            touchedItsReads[0] = true;
           }
         } finally {
           nested[0] = false;
@@ -546,6 +555,24 @@ class TestCatalogRaceProperties {
             "the transaction %s committed, but the racers before its writes changed what it "
                 + "read: %s, %s%nsetup %s",
             a, racers.get(0), before > 1 ? racers.get(1) : "", setup));
+      }
+      // A commit rejected as a conflict where the racers changed nothing the transaction read or
+      // updates was rejected on its writes that read nothing alone (a drop's or rename's table
+      // version, a namespace's counters, a name it binds), which are staged again on the read
+      // it was rejected on (LogCatalog.commitTransactionOn), whatever then becomes of them; unless
+      // D ran while A's operation did, which that read may hold (a read through a write reads on
+      // to the log's end)
+      CatalogLog.CommitCounts countsA = writerA.log().counts();
+      String path = countsA.restagedOnRefusal() > 0 ? "after a refusal"
+          : countsA.restagedOnRejection() > 0 ? "after a rejection" : "never";
+      Statistics.label("A's commit staged again").collect(path);
+      if (raceA.equals("CommitFailedException") && !touchedItsReads[0] && !dDuring[0]
+          && countsA.conflicts() > 0 && countsA.restagedOnRejection() == 0) {
+        throw new AssertionError(String.format(
+            "the transaction %s was rejected as a conflict (%s), but the racers before its writes"
+                + " changed nothing it read or updates, and its commit was not staged again: %s,"
+                + " %s%nsetup %s", a, countsA.conflictReasons(), racers.get(0),
+            before > 1 ? racers.get(1) : "", setup));
       }
     }
     // The serial run on another copy: the racers that ran before A's writes, A, the rest; without
@@ -883,8 +910,12 @@ class TestCatalogRaceProperties {
    * and reads, on tables that each hold a snapshot, stored as A's mode stores them: where a
    * transaction's appends to an inline table are judged where its record lands, and commit where
    * a retry of them would (errata D12). Racer B writes A's table, and C, if any, the other table A
-   * loads; or, as a view's racer, B changes the view A changes, and C the name A renames it to.
-   * It must end as a serial run, as above.
+   * loads; or, as a view's racer, B changes the view A changes, and C the name A renames it to. A
+   * third of the time A's change is aimed instead at what B changes ({@link #aimedChange}, {@link
+   * #aimedRacer}): a drop or rename of the other table, which B changes; a property of a
+   * namespace, whose other property B sets; a rename or create into a name of a namespace where B
+   * drops a view: A's record, staged on the read it took, is rejected there for those writes
+   * alone, and staged again. It must end as a serial run, as above.
    */
   @Property(tries = 200)
   void aTransactionRaceEndsAsASerialRun(
@@ -907,19 +938,91 @@ class TestCatalogRaceProperties {
       @ForAll boolean compactAfter,
       @ForAll("blockBytes") int blockBytes,
       @ForAll("knobs") List<WriterKnobs> knobs,
-      @ForAll @IntRange(min = 0, max = 31) int contentWriters) {
+      @ForAll @IntRange(min = 0, max = 31) int contentWriters,
+      @ForAll @IntRange(min = 0, max = 8) int aim) {
     LocalCatalogMode storage = fileModeA.inlineML ? LocalCatalogMode.APPEND_ML
         : fileModeA.inlineTM ? LocalCatalogMode.APPEND_TM : LocalCatalogMode.APPEND;
-    // every namespace and table, each table with a snapshot
-    // every namespace and table, each table with a snapshot, and the views of the names no table
-    // takes
-    Setup setup = new Setup(7, 0, 15, 2, 15, 3);
-    Op a = new Op(Kind.CATALOG_TXN, x, y);
-    Op b = new Op(racerB, x, x + y);
-    Op c = twoRacers ? new Op(racerC, y, x) : new Op(null, 0, 0);
+    // A third of the time, A's change aimed at what B changes just before A's first write (aims
+    // 0 to 2: aimedChange), which A's record is then rejected on alone, and staged again
+    Op a;
+    Op b;
+    int tables = 15;
+    if (aim < 3) {
+      a = aimedChange(aim, x, y);
+      b = aimedRacer(aim, a, racerB);
+      if (a.change() == 2 || a.variant() == 3) {
+        tables &= ~(1 << TABLES.indexOf(a.third())); // the name it takes, free
+      }
+      Statistics.label("A's change aimed at B's").collect(
+          new String[] {"a drop or rename of B's table", "a namespace's property where B sets"
+              + " the other", "a name where B frees one"}[aim]);
+    } else {
+      a = new Op(Kind.CATALOG_TXN, x, y);
+      b = new Op(racerB, x, x + y);
+    }
+    // every namespace and table (but a name an aimed change takes), each table with a snapshot,
+    // and the views of the names no table takes
+    Setup setup = new Setup(7, 0, tables, 2, 15, 3);
+    Op c = twoRacers ? new Op(racerC, a.y, a.x) : new Op(null, 0, 0);
     aRaceEndsAsASerialRun(fileModeA, fileModeB, fileModeC, storage, catalogLog, setup, a, b, c,
         gc, paging, clockOffsets, encoding, reads, recordingReads, tailReads, compactAfter,
         fileModeA, new Op(null, 0, 0), false, 0, blockBytes, knobs, contentWriters);
+  }
+
+  /**
+   * A catalog transaction, near {@code x} and {@code y}, whose change beyond its append is one its
+   * record conditions on alone with no read (a write that reads nothing), as {@code aim} picks: a
+   * drop (purging or not) of the second table it loads, or a rename of that table to a free name
+   * (0); a property of a namespace set (1); a rename of the second table to a free name of
+   * namespace a or b, or a create there (2). The first pair (x, y) from {@code (x, y)} on in order
+   * whose transaction has such a change.
+   */
+  private static Op aimedChange(int aim, int x, int y) {
+    for (int k = 0; k < 48 * 48; k++) {
+      Op a = new Op(Kind.CATALOG_TXN, (x + k / 48) % 48, (y + k) % 48);
+      boolean apart = !a.other().equals(a.table());
+      boolean freeName = !a.third().equals(a.table()) && !a.third().equals(a.other());
+      boolean fits;
+      switch (aim) {
+        case 0:
+          fits = a.change() == 1 && a.variant() != 2 && apart
+              && (a.variant() != 3 || freeName);
+          break;
+        case 1:
+          fits = a.change() == 3 && a.variant() == 2;
+          break;
+        default:
+          fits = (a.change() == 1 && a.variant() == 3 && apart || a.change() == 2
+              && a.variant() < 2) && freeName && TABLES.indexOf(a.third()) < 3;
+          break;
+      }
+      if (fits) {
+        return a;
+      }
+    }
+    throw new IllegalStateException("no transaction for aim " + aim);
+  }
+
+  /**
+   * Racer B for {@link #aimedChange}'s transaction {@code a}: a change to the second table it
+   * loads ({@code drawn} if a table racer that changes it, else an append; aim 0), the other
+   * property of the namespace whose property it sets (1), or a drop of the view of the namespace
+   * of the name it takes, which frees a name there (2: a.v, b.v). Under serializable isolation the
+   * transaction may also read what B changes (a scan of its second table, a declared read): it
+   * then fails, as the race checks.
+   */
+  private static Op aimedRacer(int aim, Op a, Kind drawn) {
+    switch (aim) {
+      case 0:
+        Kind kind = drawn == Kind.FAST_APPEND || drawn == Kind.SET_TABLE_PROPERTY
+            || drawn == Kind.DELETE_ALL ? drawn : Kind.FAST_APPEND;
+        return new Op(kind, TABLES.indexOf(a.other()), a.y + 1);
+      case 1:
+        return new Op(Kind.SET_NAMESPACE_PROPERTY,
+            NAMESPACES.indexOf(a.changedNamespace()), a.y + 1);
+      default:
+        return new Op(Kind.DROP_VIEW, a.third().namespace().equals(Namespace.of("a")) ? 0 : 1, 0);
+    }
   }
 
   /**
@@ -945,7 +1048,7 @@ class TestCatalogRaceProperties {
             new WriterKnobs(0, 0, false, false, true, false, true, true, every, 0, true, false,
                 0, false, 0, ""),
             new WriterKnobs(0, 0, false, false, true, false, true, false, every, 0, true, false,
-                0, false, 0, "")), 9);
+                0, false, 0, "")), 9, 3);
   }
 
   /**
@@ -1225,6 +1328,11 @@ class TestCatalogRaceProperties {
       return y / 12 % 4;
     }
 
+    /** The namespace a transaction's namespace change ({@link #change} 3) is of. */
+    private Namespace changedNamespace() {
+      return NAMESPACES.get((x / 4 + y) % NAMESPACES.size());
+    }
+
     /** Whether a transaction declares a read of the second table instead of scanning it. */
     boolean declares() {
       return variant() == 3;
@@ -1449,7 +1557,7 @@ class TestCatalogRaceProperties {
           }
           return "";
         case 3:
-          Namespace ns = NAMESPACES.get((x / 4 + y) % NAMESPACES.size());
+          Namespace ns = changedNamespace();
           switch (variant()) {
             case 0:
               namespaces.createNamespace(ns, Map.of(key(), who));
@@ -1519,7 +1627,7 @@ class TestCatalogRaceProperties {
 
     /** What {@link #stageChange} stages, for the trace. */
     private String describeChange() {
-      Namespace ns = NAMESPACES.get((x / 4 + y) % NAMESPACES.size());
+      Namespace ns = changedNamespace();
       switch (change()) {
         case 1:
           return new String[] {", drop " + other(), ", drop " + other() + " with purge",

@@ -104,7 +104,9 @@ import org.intentlog.wire.LogEnvelope;
  * steps (loads, appends, scans of a branch or tag, declared reads, table drops with purge or not,
  * renames, creates and property changes, namespace creates, drops and property changes, view
  * creates, replaces, property changes, renames and drops) and commit are separate commands, so
- * other writers' operations run in between. A
+ * other writers' operations run in between; some schedules splice in a transaction whose commit
+ * stages on a read older than the catalog, and stages again (a stale commit: {@link
+ * #staleCommit}). A
  * command may also preempt the one before it: it runs to completion just before one of that
  * operation's reads of the catalog or its first conditional write, so the two race, or at a
  * request of any kind after that write, which reaches what an operation does once its record
@@ -174,9 +176,11 @@ import org.intentlog.wire.LogEnvelope;
  *       changes along main's lineage, nor do a snapshot's first row id and added rows.
  *   <li>A catalog transaction's changes take effect all together at its commit, or none of them
  *       (the 2026-11-17 review's A6). An acknowledged one saw no concurrent change it must not
- *       miss: a table it changed was not replaced since it first loaded it (errata D12); and,
- *       under serializable isolation, every branch or tag it scanned names the snapshot it read,
- *       and a table whose read it declared is at the version it read (a load is not a read). A
+ *       miss: a table it changed was not replaced since it first loaded it (errata D12), and one
+ *       it updated that was a pointer table then is at the version it loaded, where alone its
+ *       update applies, however its commit staged it; and, under serializable isolation, every
+ *       branch or tag it scanned names the snapshot it read, and a table whose read it declared is
+ *       at the version it read (a load is not a read). A
  *       table it, or any drop, removed keeping its files can be registered again: a metadata file
  *       under its location holds its last version. A view it changed was at the version it first
  *       loaded (VIEWS.md V6), and a view it dropped keeping its metadata can be registered again.
@@ -188,10 +192,16 @@ import org.intentlog.wire.LogEnvelope;
  *       (Iceberg's snapshot producers, property updates, expiries and simple transactions; the
  *       catalog's drops, renames and namespace operations), raced or stale: a command preempts
  *       once, so its attempts after the race are unraced. Nor is a catalog
- *       transaction, unpreempted, when no other writer changed a table it loaded since it loaded
- *       it; nor, before it sends its record, one of a writer that inlines that only appends to
- *       tables inline then and now, whose updates the conflict encoding judges where the record
- *       lands (errata D12), not the client.
+ *       transaction, unpreempted, when no other writer changed a table it loaded and updated or
+ *       read since it loaded it: a change since of a table it only drops or renames, or of a
+ *       counter of a namespace its record conditions on, rejects a record its commit stages
+ *       again on the read it was rejected on (LogCatalog.commitTransactionOn); nor, before it
+ *       sends its record, one of a writer that inlines that only appends to tables inline then
+ *       and now, whose updates the conflict encoding judges where the record lands (errata D12),
+ *       not the client.
+ *   <li>Attribution: a catalog transaction's record rejected and staged again on the read it was
+ *       rejected on, with a namespace's counter named as the reason, conditions on that counter
+ *       of a namespace, which moved between the read its commit first staged it on and that one.
  * </ul>
  */
 class TestCatalogFaultProperties {
@@ -547,9 +557,18 @@ class TestCatalogFaultProperties {
         .ofMaxSize(40)
         .withSizeDistribution(RandomDistribution.uniform());
     // A quarter of the schedules with a table's turnover spliced in, each of its commands with
-    // the faults and preemption drawn for it (turnover)
+    // the faults and preemption drawn for it (turnover); of the rest, half with a stale commit
+    // spliced in, each of its commands with the faults drawn for it (staleCommit)
+    Arbitrary<List<Cmd>> stale = Combinators.combine(
+            plain, command.list().ofSize(STALE_COMMIT), Arbitraries.integers().between(0, 40),
+            Arbitraries.integers().between(0, 35))
+        .as((schedule, drawn, at, shape) -> {
+          List<Cmd> spliced = new ArrayList<>(schedule);
+          spliced.addAll(Math.min(at, schedule.size()), staleCommit(drawn, shape));
+          return spliced;
+        });
     return Arbitraries.frequencyOf(
-        Tuple.of(3, plain),
+        Tuple.of(3, Arbitraries.frequencyOf(Tuple.of(1, plain), Tuple.of(1, stale))),
         Tuple.of(1, Combinators.combine(
                 plain, command.list().ofSize(TURNOVER.size()), Arbitraries.integers().between(0, 40),
                 Arbitraries.of(1, 3))
@@ -589,6 +608,100 @@ class TestCatalogFaultProperties {
           x.pageFault));
     }
     return turnover;
+  }
+
+  /** The commands a stale commit's splice draws ({@link #staleCommit}): as many as it has, most. */
+  private static final int STALE_COMMIT = 7;
+
+  /**
+   * A catalog transaction committed on a read older than the catalog: its commit stages on the
+   * newest read its catalog has (docs/CATALOG_TRANSACTIONS.md "One read"), which another writer
+   * moved the catalog past, and stages again on a newer read (LogCatalog.commitTransactionOn).
+   * Writer w (the first command's) opens a transaction and, as {@code shape} (0 to 35) picks:
+   *
+   * <ul>
+   *   <li>below 24, a refusal on that read: the transaction updates a table (a property or an append;
+   *       a pointer table, mostly), and renames a table to a free name or creates one there; w
+   *       creates a view at that name, so its newest read has the name taken, and another writer
+   *       drops the view; two times in three that writer then changes the table the transaction
+   *       updates (a property or an append). The commit refuses the name where w's newest read
+   *       has it taken, and stages again on a fresh read, where the update, which applies only on
+   *       the version the transaction read, fails if its table changed.
+   *   <li>from 24, a rejection on the transaction's writes that read nothing alone: half the time it
+   *       appends to a table; it drops a table, renames one to a free name, or sets a property of
+   *       a namespace; and another writer changes that table (a property or an append), or the
+   *       namespace (its other property, or a view created there, which a property change does
+   *       not read). Its record is rejected where it lands, past the change w's newest read
+   *       lacks, and is staged again on the read it was rejected on.
+   * </ul>
+   *
+   * <p>Few schedules hold either by chance (2026-12-07: the fuzzers staged a commit again in one
+   * try in a hundred, or none). Another writer is the one after w. Each command keeps the faults
+   * drawn for it, but none preempts another.
+   */
+  private static List<Cmd> staleCommit(List<Cmd> drawn, int shape) {
+    int w = drawn.get(0).writer;
+    int other = w + 1; // another writer, of two or three
+    int s = shape % 24;
+    List<Cmd> splice = new ArrayList<>();
+    java.util.function.Function<Integer, Cmd> at = i -> drawn.get(i);
+    splice.add(aimed(at.apply(0), Kind.TXN_BEGIN, w, at.apply(0).a, at.apply(0).b, Aim.NONE));
+    if (shape < 24) {
+      Cmd update = at.apply(1);
+      splice.add(aimed(update, s % 2 == 0 ? Kind.TXN_SET_PROPERTY : Kind.TXN_APPEND, w,
+          update.a % 8, update.b, Aim.MARK_TABLE));
+      Cmd bind = at.apply(2);
+      splice.add(aimed(bind, s / 2 % 2 == 0 ? Kind.TXN_RENAME : Kind.TXN_CREATE, w, bind.a % 8,
+          bind.b % 8, Aim.MARK_NAME));
+      splice.add(aimed(at.apply(3), Kind.CREATE_VIEW, w, at.apply(3).a, at.apply(3).b,
+          Aim.AT_NAME));
+      splice.add(aimed(at.apply(4), Kind.DROP_VIEW, other, at.apply(4).a, at.apply(4).b,
+          Aim.AT_NAME));
+      int change = s / 4 % 3;
+      if (change > 0) {
+        // a property of fz.k1 or fz.k2 (b % 4), or an append, through a fresh handle
+        splice.add(aimed(at.apply(5), change == 1 ? Kind.SET_PROPERTY : Kind.FAST_APPEND, other,
+            at.apply(5).a, at.apply(5).b % 4, Aim.AT_TABLE));
+      }
+    } else {
+      if (s % 2 == 1) {
+        splice.add(aimed(at.apply(1), Kind.TXN_APPEND, w, at.apply(1).a % 8, at.apply(1).b,
+            Aim.NONE));
+      }
+      Cmd blind = at.apply(2);
+      int write = s / 2 % 3;
+      int racer = s / 6 % 2;
+      // fz.k1 or fz.k2 of ns or ns2 (b % 4: the namespace b % 2, the key b / 2 % 2)
+      int namespaceAndKey = blind.b % 4;
+      if (write < 2) {
+        splice.add(aimed(blind, write == 0 ? Kind.TXN_DROP : Kind.TXN_RENAME, w, blind.a % 8,
+            blind.b % 8, Aim.MARK_TABLE));
+        splice.add(aimed(at.apply(3), racer == 0 ? Kind.SET_PROPERTY : Kind.FAST_APPEND, other,
+            at.apply(3).a, at.apply(3).b % 4, Aim.AT_TABLE));
+      } else {
+        splice.add(aimed(blind, Kind.TXN_SET_NAMESPACE_PROPERTY, w, blind.a, namespaceAndKey,
+            Aim.NONE));
+        Cmd raced = at.apply(3);
+        splice.add(racer == 0
+            ? aimed(raced, Kind.SET_NAMESPACE_PROPERTY, other, raced.a, namespaceAndKey ^ 2,
+                Aim.NONE)
+            : new Cmd(Kind.CREATE_VIEW, other, raced.a, raced.b, namespaceAndKey % 2, true, -1,
+                raced.writeFaults, raced.readFault, raced.plainFault, raced.pageFault,
+                Aim.IN_NAMESPACE));
+      }
+    }
+    splice.add(aimed(at.apply(6), Kind.TXN_COMMIT, w, at.apply(6).a, at.apply(6).b, Aim.COMMIT));
+    return splice;
+  }
+
+  /**
+   * {@code drawn} as a command of a stale commit's splice: of {@code kind}, writer, operands {@code
+   * a} and {@code b} and aim given, through a fresh handle, preempting none; {@code c}, the faults
+   * and the rest as drawn.
+   */
+  private static Cmd aimed(Cmd drawn, Kind kind, int writer, int a, int b, Aim aim) {
+    return new Cmd(kind, writer, a, b, drawn.c, true, -1, drawn.writeFaults, drawn.readFault,
+        drawn.plainFault, drawn.pageFault, aim);
   }
 
   /**
@@ -840,6 +953,29 @@ class TestCatalogFaultProperties {
   }
 
   /**
+   * How a command of a stale commit's splice ({@link #staleCommit}) picks its operands: as drawn,
+   * or aimed at what an earlier command of the splice marked, so that the splice's commands meet.
+   */
+  enum Aim {
+    NONE,
+    /**
+     * Marks the table it picks: a pointer table of the model if there is one and {@code c % 4}
+     * is not 0 (a transaction's update of it applies only on the version it read), else as drawn.
+     */
+    MARK_TABLE,
+    /** Marks the name a transaction's rename or create binds. */
+    MARK_NAME,
+    /** Takes the table marked last. */
+    AT_TABLE,
+    /** Takes the name marked last: a view's create or drop there. */
+    AT_NAME,
+    /** A view's create at a name no table or view holds in namespace {@code c % 2}. */
+    IN_NAMESPACE,
+    /** The splice's commit, whose stagings are collected. */
+    COMMIT
+  }
+
+  /**
    * One generated command. {@code a} and {@code b} pick operands by index, interpreted against the
    * model when the command runs: a table picks from the model when {@code a < 8} and from the
    * whole universe otherwise, which reaches tables that do not exist. {@code fresh} reloads the
@@ -862,9 +998,16 @@ class TestCatalogFaultProperties {
     final int readFault;
     final int plainFault;
     final int pageFault;
+    final Aim aim;
 
     Cmd(Kind kind, int writer, int a, int b, int c, boolean fresh, int preempt, int writeFaults,
         int readFault, int plainFault, int pageFault) {
+      this(kind, writer, a, b, c, fresh, preempt, writeFaults, readFault, plainFault, pageFault,
+          Aim.NONE);
+    }
+
+    Cmd(Kind kind, int writer, int a, int b, int c, boolean fresh, int preempt, int writeFaults,
+        int readFault, int plainFault, int pageFault, Aim aim) {
       this.kind = kind;
       this.writer = writer;
       this.a = a;
@@ -876,6 +1019,7 @@ class TestCatalogFaultProperties {
       this.readFault = readFault;
       this.plainFault = plainFault;
       this.pageFault = pageFault;
+      this.aim = aim;
     }
 
     /**
@@ -944,11 +1088,12 @@ class TestCatalogFaultProperties {
     public String toString() {
       // the faults too, when there are any, so that a failing sample can be replayed
       return String.format(
-          "w%d:%s(%d,%d,%d%s)%s%s",
+          "w%d:%s(%d,%d,%d%s)%s%s%s",
           writer, kind, a, b, c, fresh ? ",fresh" : "",
           preempt >= LATE ? "@late" + (preempt - LATE) : preempt >= 0 ? "@" + preempt : "",
           writeFaults != 0 || readFault != 0 || plainFault != 0 || pageFault != 0
-              ? "!" + writeFaults + "/" + readFault + "/" + plainFault + "/" + pageFault : "");
+              ? "!" + writeFaults + "/" + readFault + "/" + plainFault + "/" + pageFault : "",
+          aim == Aim.NONE ? "" : "~" + aim);
     }
   }
 
@@ -1240,12 +1385,12 @@ class TestCatalogFaultProperties {
     List<TableIdentifier> keeping = List.of();
     // For a catalog transaction's commit: whether it changes views
     boolean changesViews = false;
-    // For a catalog transaction's commit: given its rejection's message, the reason it names if
-    // that is a counter of a namespace its record conditions on which moved between the read its
-    // commit staged on and the catalog after the rejection (null if not)
-    java.util.function.Function<String, String> namespaceMoved = null;
-    // For a catalog transaction's commit: the read its record was last staged on (null if none)
-    java.util.function.Supplier<CatalogState> stagedOn = null;
+    // For a catalog transaction's commit: the reads it staged on, and its stagings again and
+    // conflicts as it committed
+    CommitStagings stagings = null;
+    // For a catalog transaction's commit: once it ran, what is wrong with the reason its record's
+    // rejection named, if it was staged again on the read it was rejected on (null if nothing)
+    java.util.function.Supplier<String> misattributed = null;
 
     Op(String description, Action action, Effect effect) {
       this.description = description;
@@ -1362,6 +1507,48 @@ class TestCatalogFaultProperties {
       this.uuid = metadata.uuid();
       this.metadataLocation = metadata.metadataFileLocation();
       this.metadata = metadata;
+    }
+  }
+
+  /**
+   * What a catalog transaction's commit did as it staged (LogCatalog.commitTransactionOn): the
+   * reads it staged on, in order, and how many times its catalog counted it staged again (after a
+   * refusal, after a rejection) and conflicting, by reason.
+   */
+  static final class CommitStagings {
+    final List<CatalogState> on = new ArrayList<>();
+    long refusals = 0;
+    long rejections = 0;
+    long conflicts = 0;
+    final Map<String, Long> reasons = new TreeMap<>();
+    private long refusalsBefore = 0;
+    private long rejectionsBefore = 0;
+    private long conflictsBefore = 0;
+    private Map<String, Long> reasonsBefore = Map.of();
+
+    void begin(CatalogLog.CommitCounts counts) {
+      refusalsBefore = counts.restagedOnRefusal();
+      rejectionsBefore = counts.restagedOnRejection();
+      conflictsBefore = counts.conflicts();
+      reasonsBefore = counts.conflictReasons();
+    }
+
+    void end(CatalogLog.CommitCounts counts, List<Replica<CatalogState>> stagedOn) {
+      stagedOn.forEach(read -> on.add(read.state()));
+      refusals = counts.restagedOnRefusal() - refusalsBefore;
+      rejections = counts.restagedOnRejection() - rejectionsBefore;
+      conflicts = counts.conflicts() - conflictsBefore;
+      counts.conflictReasons().forEach((reason, count) -> {
+        long added = count - reasonsBefore.getOrDefault(reason, 0L);
+        if (added > 0) {
+          reasons.put(reason, added);
+        }
+      });
+    }
+
+    /** How it staged again, for statistics. */
+    String path() {
+      return refusals > 0 ? "after a refusal" : rejections > 0 ? "after a rejection" : "never";
     }
   }
 
@@ -1598,6 +1785,9 @@ class TestCatalogFaultProperties {
     private final StringBuilder trace = new StringBuilder();
     private int nextFile = 0;
     private int nextValue = 0;
+    // What the commands of a stale commit's splice aim at (Aim): the table and the name marked last
+    private TableIdentifier aimedTable = null;
+    private TableIdentifier aimedName = null;
     // Each snapshot's fields and manifest list when first seen, by table UUID and snapshot id: a
     // committed snapshot never changes, whether its list is inline or a file, and whichever writer
     // reads it.
@@ -2013,13 +2203,18 @@ class TestCatalogFaultProperties {
       Statistics.label("records sent again under a new id").collect(
           renewed == 0 ? "none" : renewed < 3 ? "1-2" : "3 or more");
       // Catalog transactions' commits staged again on a newer read than their catalog's newest
-      // (Bug 177)
-      long restaged = 0;
+      // (Bug 177): after a refusal there, on a fresh read; after a rejection on their writes that
+      // read nothing alone, on the read it was rejected on
+      long refusals = 0;
+      long rejections = 0;
       for (Writer w : writers) {
-        restaged += w.catalog.log().counts().restaged();
+        refusals += w.catalog.log().counts().restagedOnRefusal();
+        rejections += w.catalog.log().counts().restagedOnRejection();
       }
-      Statistics.label("transaction commits staged again").collect(
-          restaged == 0 ? "none" : restaged < 3 ? "1-2" : "3 or more");
+      Statistics.label("transaction commits staged again after a refusal").collect(
+          refusals == 0 ? "none" : refusals < 3 ? "1-2" : "3 or more");
+      Statistics.label("transaction commits staged again after a rejection").collect(
+          rejections == 0 ? "none" : rejections < 3 ? "1-2" : "3 or more");
       long pageOuts = pageOuts();
       Statistics.label("PageOut records").collect(
           pageOuts == 0 ? "none" : pageOuts < 4 ? "1-3" : "4 or more");
@@ -2669,8 +2864,8 @@ class TestCatalogFaultProperties {
 
     /** Concrete operands for {@code cmd}, or null if it does not apply. */
     private Op interpret(Cmd cmd, Writer w) {
-      TableIdentifier id = cmd.kind == Kind.ROLLBACK || cmd.kind == Kind.TAG_OLD
-          || cmd.kind == Kind.EXPIRE_OLD ? pickSealedTable(cmd.a) : pickTable(cmd.a);
+      TableIdentifier id = aimedTable(cmd, cmd.kind == Kind.ROLLBACK || cmd.kind == Kind.TAG_OLD
+          || cmd.kind == Kind.EXPIRE_OLD ? pickSealedTable(cmd.a) : pickTable(cmd.a));
       switch (cmd.kind) {
         case CREATE_TABLE:
           // Mostly a table that does not exist; else any, to race or collide.
@@ -3574,8 +3769,8 @@ class TestCatalogFaultProperties {
           // Mostly a name the model does not have; else any, to collide
           List<TableIdentifier> free = new ArrayList<>(TABLES);
           free.removeAll(model.keySet());
-          TableIdentifier txnTo = cmd.b >= 8 || free.isEmpty()
-              ? TABLES.get(cmd.b % TABLES.size()) : free.get(cmd.b % free.size());
+          TableIdentifier txnTo = aimedName(cmd, cmd.b >= 8 || free.isEmpty()
+              ? TABLES.get(cmd.b % TABLES.size()) : free.get(cmd.b % free.size()));
           if (txnTo.equals(id)) {
             return null;
           }
@@ -3611,8 +3806,8 @@ class TestCatalogFaultProperties {
           }
           List<TableIdentifier> absent = new ArrayList<>(TABLES);
           absent.removeAll(model.keySet());
-          TableIdentifier txnCreated = cmd.a >= 8 || absent.isEmpty()
-              ? TABLES.get(cmd.a % TABLES.size()) : absent.get(cmd.a % absent.size());
+          TableIdentifier txnCreated = aimedName(cmd, cmd.a >= 8 || absent.isEmpty()
+              ? TABLES.get(cmd.a % TABLES.size()) : absent.get(cmd.a % absent.size()));
           int txnVersion = 2 + cmd.b % 2;
           String placeholder = CREATED_IN_TXN + nextValue++;
           return staging(w, "txn.createTable(" + txnCreated + ", v" + txnVersion + ")", () -> {
@@ -3727,11 +3922,18 @@ class TestCatalogFaultProperties {
           // What it staged on each table it updated and holds, for deltaFits: as a load in it
           // gives it now (no request; its first load of a table, before any update, stands on the
           // catalog's operations)
+          // Of those, the ones that were pointer tables when it loaded them: an update of such a
+          // table is pinned to the version the transaction read, staged again or not
+          // (LogCatalog.stageTransaction; Bug 70)
+          Set<TableIdentifier> pinned = new TreeSet<>(BY_NAME);
           w.names.forEach((name, origin) -> {
             Loaded at = origin != null ? loaded.get(origin) : null;
             if (at != null && at.updated) {
               at.staged = ((HasTableOperations) txn.asCatalog().loadTable(name))
                   .operations().current();
+              if (LogCatalog.inlineVersion(at.metadataLocation) == null) {
+                pinned.add(origin);
+              }
             }
           });
           // The counters of namespaces its record conditions on (the namespace witness): the
@@ -3753,28 +3955,29 @@ class TestCatalogFaultProperties {
             }
           });
           boolean byVersion = w.bindsByVersion;
-          CatalogState[] stagedOn = {null};
+          CommitStagings stagings = new CommitStagings();
           w.closeTxn();
           boolean[] landed = {false};
           Op commit = new Op(
               "txn.commit(" + txn.isolationLevel() + ", " + changes
                   + (viewChanges.isEmpty() ? "" : ", views " + viewChanges) + ")",
               () -> {
-                // the read its record was last staged on, whose versions it conditions on (the
-                // newest its catalog had, or the newer one it staged again on)
-                w.catalog.transactionStagedOn = null;
+                // the reads its commit staged on, whose versions its record conditions on (the
+                // newest its catalog had, and the newer one it staged again on, if it did)
+                CatalogLog.CommitCounts counts = w.catalog.log().counts();
+                stagings.begin(counts);
                 try {
                   txn.commitTransaction();
                   landed[0] = true;
                 } finally {
-                  Replica<CatalogState> on = w.catalog.transactionStagedOn;
-                  stagedOn[0] = on != null ? on.state() : null;
+                  stagings.end(counts, w.catalog.transactionStagings);
                 }
               },
               (m, actual) -> {
                 // All of it, or nothing: the effects apply to the model's copy in the order the
                 // transaction staged them, and any that does not apply fails the whole
                 checkIsolation(txn.isolationLevel(), loaded, m);
+                checkPinned(txn.isolationLevel(), loaded, pinned, m);
                 for (Staged change : effects) {
                   change.effect.apply(m, actual);
                 }
@@ -3786,9 +3989,9 @@ class TestCatalogFaultProperties {
           commit.loaded = loaded;
           commit.keeping = keepingFiles;
           commit.changesViews = !viewChanges.isEmpty();
-          commit.namespaceMoved = message -> namespaceMoved(message, stagedOn[0],
-              propertyNamespaces, droppedNamespaces, createdNamespaces, bindings, byVersion);
-          commit.stagedOn = () -> stagedOn[0];
+          commit.stagings = stagings;
+          commit.misattributed = () -> misattributed(stagings, propertyNamespaces,
+              droppedNamespaces, createdNamespaces, bindings, byVersion);
           return commit;
         default:
           throw new IllegalStateException("Unknown kind " + cmd.kind);
@@ -3809,6 +4012,61 @@ class TestCatalogFaultProperties {
           : free.get(index % free.size());
     }
 
+    /**
+     * A name of {@link #VIEW_NAMES} in {@code ns} that no table or view holds, if there is one;
+     * else as {@link #pickName} picks.
+     */
+    private TableIdentifier pickNameIn(Namespace ns, int index) {
+      List<TableIdentifier> free = new ArrayList<>(VIEW_NAMES);
+      free.removeIf(name -> !name.namespace().equals(ns));
+      free.removeAll(model.keySet());
+      free.removeAll(model.views.keySet());
+      return free.isEmpty() || !model.namespaces.containsKey(ns) ? pickName(index)
+          : free.get(index % free.size());
+    }
+
+    /**
+     * {@code picked}, the table {@code cmd} picks as drawn, or what its aim makes of it ({@link
+     * Aim}): the table marked last, for one aimed at it; a pointer table, mostly, for one that
+     * marks it, which it marks.
+     */
+    private TableIdentifier aimedTable(Cmd cmd, TableIdentifier picked) {
+      switch (cmd.aim) {
+        case MARK_TABLE:
+          List<TableIdentifier> pointers = new ArrayList<>();
+          model.forEach((id, state) -> {
+            if (state.metadataLocation != null
+                && LogCatalog.inlineVersion(state.metadataLocation) == null) {
+              pointers.add(id);
+            }
+          });
+          aimedTable = cmd.c % 4 == 0 || pointers.isEmpty() ? picked
+              : pointers.get(cmd.a % pointers.size());
+          return aimedTable;
+        case AT_TABLE:
+          return aimedTable != null ? aimedTable : picked;
+        default:
+          return picked;
+      }
+    }
+
+    /**
+     * {@code picked}, the name {@code cmd} picks as drawn, or what its aim makes of it ({@link
+     * Aim}): the name marked last, for one aimed at it; for one that marks it, a table's name no
+     * table or view holds in a namespace that exists if there is one, marked.
+     */
+    private TableIdentifier aimedName(Cmd cmd, TableIdentifier picked) {
+      if (cmd.aim == Aim.MARK_NAME) {
+        List<TableIdentifier> free = new ArrayList<>(TABLES);
+        free.removeAll(model.keySet());
+        free.removeAll(model.views.keySet());
+        free.removeIf(name -> !model.namespaces.containsKey(name.namespace()));
+        aimedName = free.isEmpty() ? picked : free.get((cmd.a + cmd.b) % free.size());
+        return aimedName;
+      }
+      return cmd.aim == Aim.AT_NAME && aimedName != null ? aimedName : picked;
+    }
+
     /** A view of the model, mostly; else any name, which may hold none. */
     private TableIdentifier pickView(int index) {
       List<TableIdentifier> views = new ArrayList<>(model.views.keySet());
@@ -3822,7 +4080,8 @@ class TestCatalogFaultProperties {
       String value = "v" + nextValue++;
       switch (cmd.kind) {
         case CREATE_VIEW: {
-          TableIdentifier created = pickName(cmd.a);
+          TableIdentifier created = aimedName(cmd, cmd.aim == Aim.IN_NAMESPACE
+              ? pickNameIn(NAMESPACES.get(cmd.c % NAMESPACES.size()), cmd.a) : pickName(cmd.a));
           boolean kept = cmd.b % 2 == 1;
           String sql = "select '" + value + "'";
           return new Op(
@@ -3882,7 +4141,7 @@ class TestCatalogFaultProperties {
               });
         }
         case DROP_VIEW: {
-          TableIdentifier view = pickView(cmd.a);
+          TableIdentifier view = aimedName(cmd, pickView(cmd.a));
           return new Op(
               "dropView(" + view + ")",
               () -> {
@@ -4557,6 +4816,19 @@ class TestCatalogFaultProperties {
         Statistics.label("a catalog transaction's commit with view changes").collect(outcome
             + (outcome == Outcome.REJECTED ? " " + reason.replaceAll(":.*", "") : ""));
       }
+      if (op.stagings != null) {
+        // A catalog transaction's commit: how it staged again, and why it was rejected if it
+        // was staged again on the read it was rejected on
+        Statistics.label("a transaction's commit staged again").collect(op.stagings.path());
+        if (cmd.aim == Aim.COMMIT) {
+          Statistics.label("a stale commit spliced in").collect(op.stagings.path() + ", "
+              + outcome + (outcome == Outcome.REJECTED ? " " + reason.replaceAll(":.*", "") : ""));
+        }
+        if (!topLevel || fired.isEmpty()) {
+          String wrong = op.misattributed.get();
+          check(wrong == null, "%s was rejected and staged again, but %s", op, wrong);
+        }
+      }
       if (cmd.kind == Kind.TXN_BEGIN || cmd.kind.stagesInATransaction()) {
         return; // no change to the catalog
       }
@@ -4593,27 +4865,20 @@ class TestCatalogFaultProperties {
     }
 
     /**
-     * The reason {@code message}, a catalog transaction's rejection, names (as {@code (reason)}),
-     * if it is that of a counter of a namespace its record conditions on which moved between
-     * {@code stagedOn}, the read its commit staged on, and the catalog now; null if not (or the
-     * read is unknown, the commit having failed before it staged). The counters: the version of
-     * the properties of each of {@code propertyNamespaces} ({@code namespace: properties}); the
-     * version (its children's) of each of {@code droppedNamespaces} ({@code namespace: version});
-     * and for each name it binds (each of {@code bound}, and each namespace it creates, which it
-     * binds under its parent), in a namespace it does not create, the namespace's version if
-     * {@code byVersion} or the read holds the name (the transaction frees it; {@code namespace:
-     * version}), else its removals ({@code name: a name freed since}); each also by the namespace
-     * gone. A move of another counter of a namespace (a property where it binds a name, a table
-     * created where it changes properties), or of one its rejection does not name, justifies
-     * nothing.
+     * The reasons of the counters of namespaces a catalog transaction's record conditions on that
+     * moved between {@code stagedOn}, the read its commit staged it on, and {@code now}, the read
+     * it was rejected on. The counters: the version of the properties of each of {@code
+     * propertyNamespaces} ({@code namespace: properties}); the version (its children's) of each of
+     * {@code droppedNamespaces} ({@code namespace: version}); and for each name it binds (each of
+     * {@code bound}, and each namespace it creates, which it binds under its parent), in a
+     * namespace it does not create, the namespace's version if {@code byVersion} or the read holds
+     * the name (the transaction frees it; {@code namespace: version}), else its removals ({@code
+     * name: a name freed since}); each also by the namespace gone. Another counter of a namespace
+     * (a property where it binds a name, a table created where it changes properties) is none.
      */
-    private String namespaceMoved(String message, CatalogState stagedOn,
+    private Set<String> namespaceMoved(CatalogState stagedOn, CatalogState now,
         List<Namespace> propertyNamespaces, List<Namespace> droppedNamespaces,
         Set<Namespace> createdNamespaces, List<TableIdentifier> bound, boolean byVersion) {
-      if (stagedOn == null || message == null) {
-        return null;
-      }
-      CatalogState now = checker.log().read().state();
       Set<String> moved = new java.util.LinkedHashSet<>();
       for (Namespace ns : propertyNamespaces) {
         Integer id = stagedOn.namespaceId(ns);
@@ -4670,12 +4935,58 @@ class TestCatalogFaultProperties {
           moved.add("name: a name freed since");
         }
       }
-      for (String reason : moved) {
-        if (message.contains("(" + reason + ")")) {
-          return reason;
+      return moved;
+    }
+
+    /**
+     * What is wrong with the reason a catalog transaction's record named when it was rejected and
+     * staged again on the read it was rejected on (LogCatalog.commitTransactionOn), or null: a
+     * reason of a namespace's counter must be one {@link #namespaceMoved} finds moved between the
+     * read the commit first staged on and that one. Judged where the commit conflicted once, that
+     * rejection; not a name taken, which the commit refuses as the read explains it.
+     */
+    private String misattributed(CommitStagings stagings, List<Namespace> propertyNamespaces,
+        List<Namespace> droppedNamespaces, Set<Namespace> createdNamespaces,
+        List<TableIdentifier> bound, boolean byVersion) {
+      if (stagings.rejections != 1 || stagings.conflicts != 1 || stagings.reasons.size() != 1
+          || stagings.on.size() != 2) {
+        return null;
+      }
+      String reason = stagings.reasons.keySet().iterator().next();
+      if (!reason.startsWith("namespace: ") && !reason.startsWith("name: ")
+          || reason.equals("name: taken")) {
+        return null;
+      }
+      Set<String> moved = namespaceMoved(stagings.on.get(0), stagings.on.get(1),
+          propertyNamespaces, droppedNamespaces, createdNamespaces, bound, byVersion);
+      Statistics.label("a transaction staged again after a namespace's counter moved")
+          .collect(reason);
+      return moved.contains(reason) ? null : String.format(
+          "its rejection named %s, and between the read it was first staged on and the one it was"
+              + " rejected on %s", reason, moved.isEmpty()
+              ? "no counter of a namespace its record conditions on moved" : "only " + moved
+                  + " moved");
+    }
+
+    /**
+     * Throws if an update a catalog transaction staged on a table of {@code pinned}, each a pointer
+     * table when it loaded it ({@code loaded}), could not apply on {@code current}, the state its
+     * effects apply to: such an update applies only on the version the transaction read
+     * (LogCatalog.stageTransaction), however its commit stages it, on a newer read too.
+     */
+    private void checkPinned(IsolationLevel level, Map<TableIdentifier, Loaded> loaded,
+        Set<TableIdentifier> pinned, Map<TableIdentifier, TableState> current) {
+      for (TableIdentifier id : pinned) {
+        Loaded at = loaded.get(id);
+        TableState now = current.get(id);
+        if (now != null && now.uuid.equals(at.uuid)
+            && !Objects.equals(now.metadataLocation, at.metadataLocation)) {
+          throw new IsolationViolation(String.format(
+              "%s: %s, a pointer table when the transaction loaded it, changed since (metadata %s"
+                  + " -> %s), and its update applies only on the version it read", level, id,
+              at.metadataLocation, now.metadataLocation));
         }
       }
-      return null;
     }
 
     /**
@@ -4694,8 +5005,6 @@ class TestCatalogFaultProperties {
         // over the inline limit, writes a metadata file, which applies only on the version it
         // was built on)
         boolean judged = unsent && w.inline;
-        CatalogState stagedOn = op.stagedOn != null ? op.stagedOn.get() : null;
-        CatalogState catalogNow = stagedOn != null ? checker.log().read().state() : null;
         for (Map.Entry<TableIdentifier, Loaded> e : op.loaded.entrySet()) {
           TableState now = model.get(e.getKey());
           Loaded at = e.getValue();
@@ -4703,14 +5012,11 @@ class TestCatalogFaultProperties {
             return null; // the effect does not apply
           }
           // A table it only drops or renames (a write that reads nothing) binds to its version on
-          // the read its record was last staged on, which a record rejected for it alone was
-          // staged again on (LogCatalog.commitTransactionOn): only a change since that read
-          // rejects it
-          Integer stagedId = stagedOn != null && at.changed && !at.updated && at.scans.isEmpty()
-              && !at.declared ? stagedOn.tableId(e.getKey()) : null;
-          unchanged &= stagedId != null
-              ? catalogNow.tableVersion(stagedId) == stagedOn.tableVersion(stagedId)
-              : Objects.equals(now.metadataLocation, at.metadataLocation);
+          // the read its record is staged on, and a record rejected for such writes alone is
+          // staged again on the read it was rejected on (LogCatalog.commitTransactionOn): unraced,
+          // no change of the table since the transaction loaded it rejects the commit
+          boolean blindOnly = at.changed && !at.updated && at.scans.isEmpty() && !at.declared;
+          unchanged &= blindOnly || Objects.equals(now.metadataLocation, at.metadataLocation);
           // An append is judged where the record lands if the table was inline when the
           // transaction loaded it and is the same inline table now (LogCatalog.stageJudged);
           // unless it is the first snapshot of a table upgraded to v3, which gives row ids to the
@@ -4740,16 +5046,12 @@ class TestCatalogFaultProperties {
             judged = false;
           }
         }
-        // A counter of a namespace its record conditions on, moved since the read it was staged
-        // on, rejects it as the spec's witness reads (SPEC.md "Action Verification Rules")
-        String moved = failure instanceof CommitFailedException && op.namespaceMoved != null
-            ? op.namespaceMoved.apply(failure.getMessage()) : null;
-        if (moved != null) {
-          Statistics.label("a transaction rejected for a namespace's counter").collect(moved);
-          return null;
-        }
+        // Nor does a move of a counter of a namespace its record conditions on (writes that read
+        // nothing too: a property change, a namespace's drop, a name it binds), however its
+        // rejection names it (misattributed)
         if (unchanged || !(failure instanceof CommitFailedException)) {
-          return unchanged ? "no other writer changed the tables it loaded since it loaded them"
+          return unchanged ? "no other writer changed the tables it loaded since it loaded them,"
+                  + " but for writes that read nothing, which it stages again"
               : "nothing raced it";
         }
         return judged ? "it appended only to inline tables, whose appends the conflict encoding"

@@ -200,9 +200,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   private volatile java.util.Optional<CatalogReach> reach = null;
   // What the catalog's own parallel work runs on (executeWith): null for Iceberg's worker pool
   private volatile java.util.concurrent.ExecutorService workers = null;
-  // The read the last catalog transaction's commit last staged on, whose versions its record
-  // conditions on (commitTransactionOn): for tests, which judge its rejection by what moved since
-  volatile Replica<CatalogState> transactionStagedOn = null;
+  // The reads the last catalog transaction's commit staged on, in order (commitTransactionOn): the
+  // first, and the one it staged again on, if it did; for tests, which judge a rejection by what
+  // moved between them
+  final List<Replica<CatalogState>> transactionStagings =
+      new java.util.concurrent.CopyOnWriteArrayList<>();
 
   /**
    * A catalog whose subclass opens its log and FileIO when it is initialized ({@link #openLog}).
@@ -4323,6 +4325,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    */
   private void commitTransactionOn(
       CatalogCommit commit, Replica<CatalogState> current, boolean restages) {
+    transactionStagings.clear();
     StagedTransaction staged;
     try {
       staged = stageTransaction(commit, current);
@@ -4330,7 +4333,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (!restages || !refusal(e)) {
         throw e;
       }
-      log.restaged();
+      log.restaged(true);
       restages = false; // staged on a fresh read: a conflict there is a real one
       staged = stageTransaction(commit, log.read());
     }
@@ -4349,7 +4352,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             || !staged.mutation.failsOnBlindWritesAlone(lostTo.state())) {
           throw e;
         }
-        log.restaged();
+        log.restaged(false);
         StagedTransaction again = stageTransaction(commit, lostTo);
         superseded = staged.mutation.abandonedFiles();
         staged = again;
@@ -4474,7 +4477,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * sent.
    */
   private StagedTransaction stageTransaction(CatalogCommit commit, Replica<CatalogState> current) {
-    transactionStagedOn = current;
+    transactionStagings.add(current);
     StagedTransaction staged = new StagedTransaction(current, mutation(current));
     try {
       return stageTransaction(commit, current, staged.mutation, staged.purged,

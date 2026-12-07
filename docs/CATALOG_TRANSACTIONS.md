@@ -217,7 +217,8 @@ once: a rejected record never applies, since an action's verify, once false, sta
 later record (S2, checked as N1), copies of it landing late included. Each happens once: a commit
 staged on a fresh read already (after a refusal), or rejected again, fails as a conflict, as does
 one that fails a table update's or a read's condition, which no newer read changes
-(`CommitCounts.restaged` counts each staging again). A non-purge drop of an inline table staged
+(`CommitCounts.restaged` counts each staging again: `restagedOnRefusal` after a refusal,
+`restagedOnRejection` after a rejection). A non-purge drop of an inline table staged
 again writes the version it was staged on to its metadata directory, and the version the rejected
 record wrote is deleted once the record staged again landed or definitely failed (not while it may
 have landed); a purge staged again purges the version it was staged on, with its history. A commit
@@ -327,7 +328,19 @@ that does not fit with none left.
   schema, or to everything, a commit's read blind to the schema, and a filter judged by the data
   files added alone.
 - The race fuzzer's catalog transactions draw scans and catalog changes, under its serial-run oracle;
-  `TableScript`'s catalog transactions likewise.
+  `TableScript`'s catalog transactions likewise. A third of the race fuzzer's transaction races aim
+  the transaction's change at what the racer before its first write changes (a drop or rename of
+  the table it changes, a namespace's other property, a name freed beside the one it takes): a
+  commit rejected as a conflict where the racers changed nothing it read or updates must have been
+  staged again on the read it was rejected on. The fault fuzzer splices stale commits into three
+  schedules in eight (`staleCommit`): a refusal on the catalog's newest read (a name this catalog
+  took there, which another writer freed since), with the table the transaction updates changed
+  since or not, and a rejection on writes that read nothing alone. Its model holds an update of a
+  table that was a pointer table when the transaction loaded it to the version it loaded, however
+  the commit staged it; its progress rule takes no change of a table the transaction only drops
+  or renames, nor of a namespace's counter, for a reason to reject an unraced commit; and a record
+  staged again after a rejection must name, if a namespace's counter, one that moved between the
+  read it was first staged on and the one it was rejected on.
 - Reads while staging (`TestCommitReads.aTreeCopiedInOneTransactionStagesOnOneRead`): a copy of
   Polaris' default tree (15 namespaces, 40 tables, 24 views: catalog-bench's `create_tree`) in one
   transaction, counting the requests that reach the catalog's log; `TestCatalogStateNames`: the
