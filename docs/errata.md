@@ -480,6 +480,27 @@ read microseconds before: a bound of 0 past the commit loop's own read.
 **Trigger to revisit:** measurements where a load's read dominates an operation's latency (w1 on
 the segmented log at its knee), or a workload whose clients load far more often than they commit.
 
+### D45. The stream log fetches its own record through an append nothing preceded
+
+A commit learns its outcome by reading through its append (P3). On the segmented log a read
+through an append that landed right at the tail its writer read sends no request: the reply's block
+count says nothing landed before it, and the view is that tail and the bytes the writer appended
+(LOG_SEGMENTS.md "Reading"). The stream log's read through an append (`StreamLog.readThrough`)
+fetches from that tail through the record's offset whatever the offset says, so where the produce
+landed at the tail's own offset it fetches only the record it sent: one fetch a commit that the
+segmented log does not send (`TestSegmentedCommitRequests`'s stream-log cases count it,
+`readsThroughOwnAppend`). Its receipt holds only the offset. A receipt that also held the record's
+bytes and the timestamp the broker stamped it with (`LogAppendTime`, in the produce response) would
+let the read build the view unread where the offset is the tail's, as the segmented log does,
+and fetch as now otherwise.
+
+The Kafka arms (catalog-bench's `cloud-w2-fileio-kafka.json`, campaign `awsk`, 2026-12-07) ran with
+the fetch: about one round trip to the partition's leader a commit (KAFKA_LOG.md "Reading": a read
+through the store's own append, 1.58 ms at the median on one broker in Docker).
+
+**Trigger to revisit:** a rerun of the Kafka arms, or a comparison of the Kafka log's commit
+latency with the segmented log's.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention

@@ -130,7 +130,9 @@ tail read waits its poll timeout)). So a fetch asks (K15):
 - **from before the store's own append:** where an append this store sent (from any thread) was
   acknowledged past the offset, the fetch brings records, and the high watermark with them: it
   polls until it has read past that append and reached the high watermark a fetch reported, with
-  no other request. A commit's read through its write is one.
+  no other request. A commit's read through its write is one, even where its record landed at
+  the tail it read and the fetch brings only that record (errata D45 (stream log fetches own
+  record): the segmented log sends no request there).
 - **elsewhere:** it asks the partition's end offset first (`endOffsets`, a ListOffsets request to
   the leader, through the consumer that reads, which knows the leader), and returns at once if the
   offset is the end (or past it: a stream created again, K10); else it polls until its position
