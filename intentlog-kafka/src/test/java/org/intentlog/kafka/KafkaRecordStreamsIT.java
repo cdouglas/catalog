@@ -22,7 +22,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.intentlog.streams.RecordStreams;
 import org.intentlog.testkit.RecordStreamsContract;
 import org.junit.jupiter.api.AfterAll;
@@ -77,8 +83,8 @@ class KafkaRecordStreamsIT extends RecordStreamsContract {
     }
     assertThatThrownBy(() -> kafka.append(name, new byte[(int) (2 * kafka.maxRecordBytes())]))
         .isInstanceOf(RecordStreams.Refused.class);
-    assertThat(fetchAll(0L).records()).hasSize(3);
-    kafka.fetch(name, 3L, PATIENCE); // at the end: a fetch that brings nothing
+    assertThat(fetchAll(0L).records()).hasSize(3); // through its own appends: one fetch
+    kafka.fetch(name, 3L, PATIENCE); // at the end: the end offset alone
     kafka.endOffset(name);
     Thread other = new Thread(() -> kafka.append(name, new byte[7]));
     other.start();
@@ -93,9 +99,9 @@ class KafkaRecordStreamsIT extends RecordStreamsContract {
     assertThat(produce.nanos()).isPositive();
     KafkaRecordStreams.Count fetch = requests.get(KafkaRecordStreams.FETCH);
     assertThat(fetch.bytesIn()).isEqualTo(30L);
-    assertThat(fetch.empty()).isPositive();
-    assertThat(fetch.n()).isGreaterThan(fetch.empty());
-    assertThat(requests.get(KafkaRecordStreams.LIST_OFFSETS).n()).isEqualTo(1L);
+    assertThat(fetch.n()).isEqualTo(1L);
+    assertThat(fetch.empty()).isZero();
+    assertThat(requests.get(KafkaRecordStreams.LIST_OFFSETS).n()).isEqualTo(2L);
     assertThat(requests).doesNotContainKey(KafkaRecordStreams.CREATE_TOPIC);
 
     kafka.resetRequests();
@@ -103,6 +109,67 @@ class KafkaRecordStreamsIT extends RecordStreamsContract {
     kafka.delete(name);
     assertThat(kafka.requests().get(KafkaRecordStreams.DELETE_TOPIC).n()).isEqualTo(1L);
     kafka.create(name); // for the contract's tear-down
+  }
+
+  /**
+   * Bug 173 (Kafka tail read waits its poll timeout): a read at the end of an idle stream asks the
+   * end offset, one request, and returns at once, where it waited out two polls of 100 ms; a read
+   * through the store's own append fetches once, and has the append; a read of another client's
+   * append asks the end, then fetches once. Each read's requests are exact; the tail reads' median
+   * is well under one poll's timeout.
+   */
+  @Test
+  void aReadAtTheEndAsksTheEndOffsetAloneAndReturnsAtOnce() {
+    KafkaRecordStreams streams = (KafkaRecordStreams) store;
+    streams.create(name);
+    try (KafkaRecordStreams other = store(kafka.getBootstrapServers())) {
+      long next = 0L;
+      long[] tail = new long[20];
+      List<Map<String, Long>> atTheEnd = new ArrayList<>();
+      List<Map<String, Long>> throughOurs = new ArrayList<>();
+      List<Map<String, Long>> ofTheirs = new ArrayList<>();
+      for (int i = 0; i < tail.length; i++) {
+        streams.resetRequests();
+        long start = System.nanoTime();
+        RecordStreams.Fetched f = streams.fetch(name, next, PATIENCE);
+        tail[i] = System.nanoTime() - start;
+        assertThat(f.records()).isEmpty();
+        assertThat(f.next()).isEqualTo(next).isEqualTo(f.highWatermark());
+        atTheEnd.add(kinds(streams));
+
+        long ours = streams.append(name, ("ours" + i).getBytes(StandardCharsets.UTF_8));
+        streams.resetRequests();
+        f = streams.fetch(name, next, PATIENCE);
+        assertThat(f.records()).extracting(RecordStreams.Record::offset).containsExactly(ours);
+        assertThat(f.next()).isEqualTo(ours + 1).isEqualTo(f.highWatermark());
+        throughOurs.add(kinds(streams));
+        next = f.next();
+
+        long theirs = other.append(name, ("theirs" + i).getBytes(StandardCharsets.UTF_8));
+        streams.resetRequests();
+        f = streams.fetch(name, next, PATIENCE);
+        assertThat(f.records()).extracting(RecordStreams.Record::offset).containsExactly(theirs);
+        assertThat(f.next()).isEqualTo(theirs + 1).isEqualTo(f.highWatermark());
+        ofTheirs.add(kinds(streams));
+        next = f.next();
+      }
+      Arrays.sort(tail);
+      assertThat(tail[tail.length / 2]).as("a tail read's median, ns")
+          .isLessThan(Duration.ofMillis(50).toNanos());
+      assertThat(atTheEnd).as("a tail read's requests")
+          .containsOnly(Map.of(KafkaRecordStreams.LIST_OFFSETS, 1L));
+      assertThat(throughOurs).as("a read through the store's own append's requests")
+          .containsOnly(Map.of(KafkaRecordStreams.FETCH, 1L));
+      assertThat(ofTheirs).as("a read of another client's append's requests")
+          .containsOnly(Map.of(KafkaRecordStreams.LIST_OFFSETS, 1L, KafkaRecordStreams.FETCH, 1L));
+    }
+  }
+
+  /** The calling thread's requests by kind, each kind's count. */
+  private static Map<String, Long> kinds(KafkaRecordStreams streams) {
+    Map<String, Long> n = new TreeMap<>();
+    streams.requests().forEach((kind, c) -> n.put(kind, c.n()));
+    return n;
   }
 
   @Override

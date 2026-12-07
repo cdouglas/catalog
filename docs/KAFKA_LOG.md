@@ -1,7 +1,8 @@
 # The Kafka log (design)
 
 **Status:** reviewed (2026-12-04): the user's answers are decisions K7, K13 and K14 (K14's
-placement, MSK beside S3 Standard, 2026-12-07). On main
+placement, MSK beside S3 Standard, 2026-12-07); K15 (a read asks the end first), Bug 173 (Kafka
+tail read waits its poll timeout)'s fix, is for review. On main
 (2026-12-05): the log in memory, with its contract, its own tests and the commit-protocol fuzzer,
 calibrated (`fuzz/mutants/stream.sh`) (stage 2); the stream store on Kafka (intentlog-kafka), the
 stream and log contracts green on a real broker (`KafkaRecordStreamsIT`, `StreamLogOnKafkaIT`)
@@ -116,8 +117,60 @@ rebalances. Consumers are pooled, since one is not thread-safe.
 | `readThrough(receipt, wait)` | as `read()`, until the receipt's offset is read | `TrimmedException` if the object's checkpoint is past the receipt's record |
 | `probe()` | a lookup of the catalog object and the partition's end offset | the tail |
 
-A fetch returns the high watermark with its records, so a read stops once it reached it
-(`currentLag` 0). With `fetch.max.wait.ms` 0, a reader that is up to date pays one fetch.
+**A fetch** (`KafkaRecordStreams.fetch`, under each read above) takes the records from an offset
+to the partition's high watermark, and must know when it has reached it. A fetch response carries
+the high watermark, but a consumer cannot be asked for it alone: its poll returns as soon as a
+fetch brings records, and otherwise only when the poll's timeout passes, fetching again meanwhile
+(the broker answers each fetch at once: `fetch.max.wait.ms` 0); and a consumer's fetch session
+(KIP-227's incremental fetches) leaves a partition out of a response when its high watermark is
+the one the session last reported, so a reader at the end does not learn from a fetch that it is
+there. Waiting for a fetch's high watermark, a read at the end waits out two polls (Bug 173 (Kafka
+tail read waits its poll timeout)). So a fetch asks (K15):
+
+- **from before the store's own append:** where an append this store sent (from any thread) was
+  acknowledged past the offset, the fetch brings records, and the high watermark with them: it
+  polls until it has read past that append and reached the high watermark a fetch reported, with
+  no other request. A commit's read through its write is one.
+- **elsewhere:** it asks the partition's end offset first (`endOffsets`, a ListOffsets request to
+  the leader, through the consumer that reads, which knows the leader), and returns at once if the
+  offset is the end (or past it: a stream created again, K10); else it polls until its position
+  reaches that end, taking the records before it.
+
+A read never returns a record past the high watermark the store reported (the end it asked, or a
+fetch's), never fewer than the store's own acknowledged appends past its offset (a response from
+before one, or a new leader's lagging high watermark, is read past), and its records as served,
+so a gap fails the log's read (K4). Consumers stay assigned to their partition between reads: a
+consumer assigned again sends a Metadata request with its next read.
+
+On one broker in Docker (Testcontainers, `KafkaReadProbe`, 300 of each, 512-byte records; fileio's
+lab, run `kafka-tail-after`, 2026-12-07):
+
+| Request or read | p50 / p99 (ms) | Requests it waits for | Sent on the wire |
+|---|---|---|---|
+| an append | 1.84 / 3.64 | 1 Produce | 1 |
+| a read at the end (a reader up to date) | 0.95 / 3.39 | 1 ListOffsets | 1 |
+| a read through the store's own append | 1.58 / 4.15 | 1 Fetch | 2 |
+| a read of others' records | 2.36 / 5.61 | 1 ListOffsets, 1 Fetch | 3 |
+
+As a poll returns records, the consumer sends the next fetch from where they end (Kafka's
+pipelining), which the read does not wait for: the last column's extra fetch. A read larger than
+one fetch returns (`max.partition.fetch.bytes`, at least `max.message.bytes`) fetches again.
+
+A read of others' records waits for the end offset, then the fetch: one round trip more than a
+fetch alone. The alternatives cost more:
+
+- **The fetch's high watermark (`currentLag`)**, a poll of 100 ms at a time: a read at the end
+  waits 199.80 / 200.75 ms (p50 / p99) and sends about 470 requests, a fetch every 0.4 ms, a read
+  of others' records 1.56 / 3.82 ms (run `kafka-tail-before`, same broker, consumers assigned again
+  for each read). Polls of about a round trip would fetch again within each, and a reader at the
+  end still learns nothing from a fetch whose session reported its high watermark already
+  (`currentLag` then asks a ListOffsets itself): two round trips or more at the end, and a number
+  of fetches that depends on timing.
+- **`fetch.max.wait.ms`**, already 0: the broker never holds a fetch; the wait is the client's.
+  Raised, the broker would hold a fetch at the end, but the poll still waits for records or its
+  timeout, and the held fetch delays the consumer's next fetch from that broker.
+- **The admin client's ListOffsets** (the SPI's `endOffset`): it looks the leader up for each
+  request, a Metadata request then the ListOffsets (2.34 / 5.42 ms, two sent).
 
 A read fetches again from where it stopped when a fetch fails transiently: a leader change, a
 broker restart, a dropped connection (K9). It fails only past the runtime's visibility wait. This
@@ -138,8 +191,8 @@ than in success.
 | Kind | One is | Ends other than in success |
 |---|---|---|
 | `produce` | an append | `errors`: refused or the topic missing, nothing landed; `timeouts`: of unknown outcome (a delivery timeout); acked = n - errors - timeouts |
-| `fetch` | a consumer's poll (a read polls until it reaches the high watermark) | `empty`: a poll that brought no record (a read through a write waiting for its record polls again); `errors`: a poll that failed |
-| `list_offsets` | a lookup of the start, the end, or the offset at a time | `errors` |
+| `fetch` | a consumer's poll, which returns every record of the fetch it waited for (`max.poll.records` unbounded): a read polls once, unless its records take more than one fetch. The fetch a poll pipelines as it returns records ("Reading") is not counted | `empty`: a poll that brought no record, waiting out its timeout (a stream created again); `errors`: a poll that failed |
+| `list_offsets` | a lookup of the start, the end, or the offset at a time; and the end a read asks first, unless the store's own append lies past its offset ("Reading") | `errors` |
 | `delete_records` | a trim's deletion | `errors` |
 | `create_topic`, `delete_topic` | a topic's creation (an attempt) or deletion | `errors` |
 | `describe` | a topic's id or configuration, or the cluster's brokers | `errors` |
@@ -188,7 +241,8 @@ shared by its commits.
 
 **Consumer:** no `group.id`, `enable.auto.commit` false, `auto.offset.reset` `none`,
 `isolation.level` `read_uncommitted`, `fetch.min.bytes` 1, `fetch.max.wait.ms` 0,
-`max.partition.fetch.bytes` at least `max.message.bytes`.
+`max.partition.fetch.bytes` at least `max.message.bytes`, `max.poll.records` unbounded. Pooled by
+the partition each is assigned to, and kept assigned between reads (K15).
 
 Every client setting may be overridden by a property, so that MSK's authentication (IAM, TLS)
 passes through.
@@ -256,7 +310,11 @@ until an engine needs the Kafka log.
 1. **The stream contract** (`RecordStreamsContract`, intentlog-testkit): offsets, the high
    watermark, a fetch from a trimmed offset, the offset at a time, a topic recreated. It runs on
    `InMemoryRecordStreams` in `mvn test` and on a real broker in `mvn verify` (Testcontainers'
-   Kafka module, KRaft, one broker), so the in-memory stream is held to Kafka's behavior.
+   Kafka module, KRaft, one broker), so the in-memory stream is held to Kafka's behavior. On the
+   broker, `KafkaRecordStreamsIT` also holds each kind of read to its requests ("Reading") and a
+   read at the end to well under a poll's timeout (Bug 173 (Kafka tail read waits its poll
+   timeout)); `KafkaReadProbe` (run by name, `-Dtest=KafkaReadProbe`) measures an append and each
+   kind of read on that broker or another cluster (`-Dprobe.bootstrap`).
 2. **The log contract** (`SharedLogContract`) on `StreamLog`, over the in-memory stream and over a
    real broker.
 3. **The log's own rules** (`TestStreamLog`): the stream named after the log, a creator that
@@ -292,7 +350,7 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | K3  | Appends are blind: the idempotent producer, `acks=all`; the receipt is the offset.                                                                         | Kafka has no conditional produce. Blind appends are the runtime's already. `acks=all` with `min.insync.replicas` 2 is P2.                                                                                                   |
 | K4  | Positions are offsets after the last record taken, 8 bytes big-endian. A stream's offsets start at 0 and are contiguous; a read that skips one fails.      | The consumer's position is what a fetch resumes from. Contiguity holds for a topic without transactions or compaction, and checking it turns a store that lost records into a failed read, not a replica short of them.     |
 | K5  | Reads end at the high watermark, with no transactions.                                                                                                     | Only records every in-sync replica holds can be read, and none is read before it is durable (P2).                                                                                                                           |
-| K6  | `positionalReads`: a read after a tail and a read through a write after one fetch from the tail's offset.                                                  | A reader up to date pays one fetch, and a commit one fetch through its record.                                                                                                                                              |
+| K6  | `positionalReads`: a read after a tail and a read through a write from the tail's offset.                                                                  | A reader up to date pays one lookup of the end, and a commit one fetch through its record (K15).                                                                                                                            |
 | K7  | The trim deletes nothing by default; given T, it deletes before the smaller of the newest checkpoint's offset and the offset at T ago. Kafka's retention is off. | A checkpoint bounds read time, not storage, and nothing in the evaluation depends on reclaiming the stream (the user's review). Given T, it keeps what readers in flight read by position from offsets older than the newest checkpoint. |
 | K8  | `maxRecordBytes` is the topic's limit; larger records go to metadata files as on Azure.                                                                    | Records are never fragmented (SPEC_TM.md "Size Budget").                                                                                                                                                                    |
 | K9  | A read resumes after a transient fetch failure, within the visibility wait.                                                                                | Bug 168 (segment read reset fails load).                                                                                                                                                                                    |
@@ -301,6 +359,7 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | K12 | A creator that names its zone (`client.rack`) assigns the partition's replicas itself, a broker of its zone first, so the preferred leader is in its zone. | Every produce and fetch goes to the leader. Left to Kafka, the leader's zone is chance, and a run's latency with it. Kafka moves leadership back to the preferred replica after a failure (`auto.leader.rebalance.enable`). |
 | K13 | The catalog object holds only the newest checkpoint. A read through a write that finds it past its record (a compaction landed in between, and the read could not be by position) leaves the commit's outcome unknown. | Unlike one object or segments, a decoupled log needs a checkpoint only to bound how much a whole read replays (the user's review). Positional reads make the unknown case rare; the fuzzer reaches it. |
 | K14 | The paper's Kafka arms pair the log with S3 Standard, on MSK, provisioned: three brokers in three zones, the creator's among them, replication 3, `min.insync.replicas` 2. The topic's leader is in the creator's zone (K12); no follower reads. | S3 Standard spans zones, so the log does too, and survives a zone (the user's decision, 2026-12-07); managed, as the database is. A commit's produce and fetches stay in its zone; its replication crosses to the followers' zones, in parallel. Follower reads would save nothing with the leader in the reader's zone. |
+| K15 | A fetch asks the partition's end offset first (ListOffsets, through the consumer that reads), returns at once at the end, and otherwise polls until it reaches that offset; from before the store's own acknowledged append, it fetches without asking, until it is past that append and at a fetch's high watermark. Consumers stay assigned to their partition between reads. | A poll waits out its timeout when its fetches bring no record, and a fetch session leaves out a partition whose high watermark it reported already, so a read at the end waited out two polls of 100 ms (Bug 173 (Kafka tail read waits its poll timeout)). The end costs a reader up to date one round trip and a read of others' records one more; a commit's read through its write none. Assigning a consumer again asks for metadata. |
 
 ## Plan
 

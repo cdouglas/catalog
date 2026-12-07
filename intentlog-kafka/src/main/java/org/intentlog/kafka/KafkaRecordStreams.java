@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import org.apache.kafka.clients.admin.Admin;
@@ -68,9 +69,11 @@ import org.intentlog.streams.RecordStreams;
 /**
  * {@link RecordStreams} on Kafka (docs/KAFKA_LOG.md): a stream is partition 0 of a topic of its own
  * name. Appends go through one idempotent producer ({@code acks=all}); fetches through consumers
- * assigned to the partition, with no group, pooled since one is not thread-safe, reading up to the
- * high watermark ({@code read_uncommitted}, {@code auto.offset.reset} {@code none}); the start, end
- * and time offsets, deletes and topics through the admin client.
+ * assigned to the partition, with no group, pooled since one is not thread-safe and kept assigned
+ * between reads, reading up to the high watermark ({@code read_uncommitted}, {@code
+ * auto.offset.reset} {@code none}), which a fetch asks first unless the store's own append lies
+ * past where it reads ({@link #fetch}); the start, end and time offsets, deletes and topics through
+ * the admin client.
  *
  * <p>The brokers must not create topics on their own ({@code auto.create.topics.enable} false, MSK's
  * default): the 3.9 producer cannot refuse it, and an append to a topic deleted under a log would
@@ -90,6 +93,9 @@ public final class KafkaRecordStreams implements RecordStreams {
 
   /** A record batch's overhead beyond its one record's value, with room to spare. */
   static final long BATCH_OVERHEAD = 512L;
+
+  /** An offset not known yet. */
+  private static final long UNKNOWN = -1L;
 
   /** How long one poll of a fetch waits for a response before the fetch checks its deadline. */
   private static final Duration POLL = Duration.ofMillis(100);
@@ -126,16 +132,26 @@ public final class KafkaRecordStreams implements RecordStreams {
   private final Topics topics;
   private final Admin admin;
   private final KafkaProducer<byte[], byte[]> producer;
-  private final ConcurrentLinkedQueue<KafkaConsumer<byte[], byte[]>> consumers =
-      new ConcurrentLinkedQueue<>();
+  // the offset after this store's newest acknowledged append to each stream
+  private final ConcurrentHashMap<String, Long> acked = new ConcurrentHashMap<>();
+  // idle consumers by the topic each is assigned to
+  private final ConcurrentHashMap<String, ConcurrentLinkedQueue<KafkaConsumer<byte[], byte[]>>>
+      idle = new ConcurrentHashMap<>();
   private final ListOffsetsOptions uncommitted =
       new ListOffsetsOptions(IsolationLevel.READ_UNCOMMITTED);
 
   /** A produce: one append ({@link #append}). */
   public static final String PRODUCE = "produce";
-  /** A fetch: one poll of a consumer ({@link #fetch} polls until it reaches the high watermark). */
+  /**
+   * A fetch: one poll of a consumer, which returns every record of the fetch it waited for ({@link
+   * #fetch} polls until it reaches the high watermark). As it returns records the consumer also
+   * sends the next fetch, which no read waits for, uncounted (docs/KAFKA_LOG.md "Request counts").
+   */
   public static final String FETCH = "fetch";
-  /** A lookup of an offset: the start, the end, or the offset at a time. */
+  /**
+   * A lookup of an offset: the start, the end, or the offset at a time; and the end a {@link
+   * #fetch} asks first.
+   */
   public static final String LIST_OFFSETS = "list_offsets";
   /** A deletion of the records before an offset (the trim). */
   public static final String DELETE_RECORDS = "delete_records";
@@ -240,6 +256,8 @@ public final class KafkaRecordStreams implements RecordStreams {
     consumer.put(ConsumerConfig.FETCH_MIN_BYTES_CONFIG, 1);
     consumer.put(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, 0);
     consumer.put(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, (int) requestBytes);
+    // a poll returns every record its fetch brought, so that a poll is a fetch
+    consumer.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, Integer.MAX_VALUE);
     consumer.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, false);
     if (topics.clientRack() != null) {
       consumer.put(ConsumerConfig.CLIENT_RACK_CONFIG, topics.clientRack());
@@ -353,6 +371,7 @@ public final class KafkaRecordStreams implements RecordStreams {
   @Override
   public void delete(String name) {
     try {
+      acked.remove(name);
       counted(DELETE_TOPIC, () -> get(admin.deleteTopics(List.of(name)).all()));
     } catch (UnknownTopicOrPartitionException e) {
       // already gone
@@ -369,6 +388,7 @@ public final class KafkaRecordStreams implements RecordStreams {
     RuntimeException failure;
     try {
       long offset = producer.send(new ProducerRecord<>(name, 0, null, record)).get().offset();
+      acked.merge(name, offset + 1, Math::max);
       count(PRODUCE, start, record.length, 0L, -1);
       return offset;
     } catch (ExecutionException e) {
@@ -413,16 +433,35 @@ public final class KafkaRecordStreams implements RecordStreams {
   // Reads
   // ============================================================
 
+  /**
+   * The records of {@code name} from {@code from} up to the high watermark (docs/KAFKA_LOG.md
+   * "Reading"; Bug 173 (Kafka tail read waits its poll timeout): a consumer's poll returns early
+   * only with records, so a fetch that waited for its partition's high watermark at the end waited
+   * out its poll timeout, twice). Where this store's own acknowledged append lies past {@code
+   * from}, a fetch brings records, and the high watermark with them: it polls until it has read
+   * past that append and up to the high watermark the fetch reported. Elsewhere it asks the end
+   * offset first (a ListOffsets request): at the end, it returns with no fetch; else it polls until
+   * its position reaches that offset, taking the records before it.
+   */
   @Override
   public Fetched fetch(String name, long from, Duration patience) {
     TopicPartition tp = partition(name);
-    KafkaConsumer<byte[], byte[]> consumer = borrow();
+    long deadline = System.nanoTime() + patience.toNanos();
+    long ours = acked.getOrDefault(name, -1L);
+    KafkaConsumer<byte[], byte[]> consumer = borrow(tp);
     boolean reusable = false;
     try {
-      consumer.assign(List.of(tp));
+      long end = UNKNOWN;
+      if (from >= ours) {
+        end = endOffset(consumer, name, tp, deadline, patience);
+        if (end <= from) {
+          // at the end; or past the end of a stream created again, whose offsets restarted
+          reusable = true;
+          return new Fetched(List.of(), from, end);
+        }
+      }
       consumer.seek(tp, from);
       List<Record> records = new ArrayList<>();
-      long deadline = System.nanoTime() + patience.toNanos();
       while (true) {
         ConsumerRecords<byte[], byte[]> polled;
         long polling = System.nanoTime();
@@ -445,15 +484,33 @@ public final class KafkaRecordStreams implements RecordStreams {
         long bytes = 0L;
         List<ConsumerRecord<byte[], byte[]>> took = polled.records(tp);
         for (ConsumerRecord<byte[], byte[]> r : took) {
-          records.add(new Record(r.offset(), r.timestamp(), r.value()));
-          bytes += r.value().length;
+          if (end == UNKNOWN || r.offset() < end) {
+            records.add(new Record(r.offset(), r.timestamp(), r.value()));
+            bytes += r.value().length;
+          }
         }
         count(FETCH, polling, 0L, bytes, took.isEmpty() ? EMPTY : -1);
-        OptionalLong lag = consumer.currentLag(tp);
-        if (lag.isPresent() && lag.getAsLong() <= 0L) {
-          long next = consumer.position(tp);
-          reusable = true;
-          return new Fetched(List.copyOf(records), next, next + Math.max(0L, lag.getAsLong()));
+        long position = consumer.position(tp);
+        if (end != UNKNOWN) {
+          if (position >= end) {
+            // the records up to the end asked, as served: a gap in them fails the caller's read
+            reusable = true;
+            return new Fetched(List.copyOf(records), end, end);
+          }
+        } else if (!took.isEmpty()) {
+          // a fetch that brought records reported the partition's high watermark with them
+          OptionalLong lag = consumer.currentLag(tp);
+          if (position >= ours && lag.isPresent() && lag.getAsLong() <= 0L) {
+            reusable = true;
+            return new Fetched(List.copyOf(records), position, position);
+          }
+        } else {
+          // no record where this store's own append lies ahead (a stream created again): its end
+          end = endOffset(consumer, name, tp, deadline, patience);
+          if (position >= end) {
+            reusable = true;
+            return new Fetched(List.copyOf(records), position, end);
+          }
         }
         if (System.nanoTime() > deadline) {
           if (describe(name) == null) {
@@ -465,17 +522,68 @@ public final class KafkaRecordStreams implements RecordStreams {
       }
     } finally {
       if (reusable) {
-        consumer.unsubscribe();
-        consumers.offer(consumer);
+        giveBack(tp, consumer);
       } else {
         consumer.close(Duration.ZERO);
       }
     }
   }
 
-  private KafkaConsumer<byte[], byte[]> borrow() {
-    KafkaConsumer<byte[], byte[]> c = consumers.poll();
-    return c != null ? c : new KafkaConsumer<>(consumerConfig);
+  /**
+   * The partition's end offset, the high watermark ({@code read_uncommitted}), as {@code consumer}
+   * asks its leader: one ListOffsets request, counted, retried by the client within the deadline.
+   */
+  private long endOffset(KafkaConsumer<byte[], byte[]> consumer, String name, TopicPartition tp,
+      long deadline, Duration patience) {
+    long start = System.nanoTime();
+    Long end;
+    try {
+      end = consumer.endOffsets(List.of(tp), Duration.ofNanos(Math.max(0L, deadline - start)))
+          .get(tp);
+    } catch (org.apache.kafka.common.errors.TimeoutException e) {
+      count(LIST_OFFSETS, start, 0L, 0L, ERRORS);
+      if (describe(name) == null) {
+        throw new NotFound("No topic " + name);
+      }
+      throw new UncheckedIOException(new IOException("The end offset of " + name
+          + " was not found in " + patience, e));
+    } catch (RuntimeException e) {
+      count(LIST_OFFSETS, start, 0L, 0L, ERRORS);
+      throw e;
+    }
+    count(LIST_OFFSETS, start, 0L, 0L, -1);
+    if (end == null) {
+      throw new UncheckedIOException(new IOException("No end offset of " + name));
+    }
+    return end;
+  }
+
+  /**
+   * A consumer assigned to {@code tp}: an idle one already assigned to it, so that the read asks
+   * no metadata, else another idle one or a new one, assigned to it.
+   */
+  private KafkaConsumer<byte[], byte[]> borrow(TopicPartition tp) {
+    ConcurrentLinkedQueue<KafkaConsumer<byte[], byte[]>> own = idle.get(tp.topic());
+    KafkaConsumer<byte[], byte[]> c = own == null ? null : own.poll();
+    if (c != null) {
+      return c;
+    }
+    for (ConcurrentLinkedQueue<KafkaConsumer<byte[], byte[]>> other : idle.values()) {
+      c = other.poll();
+      if (c != null) {
+        break;
+      }
+    }
+    if (c == null) {
+      c = new KafkaConsumer<>(consumerConfig);
+    }
+    c.assign(List.of(tp));
+    return c;
+  }
+
+  /** Pools {@code consumer}, still assigned to {@code tp}, for the stream's next read. */
+  private void giveBack(TopicPartition tp, KafkaConsumer<byte[], byte[]> consumer) {
+    idle.computeIfAbsent(tp.topic(), k -> new ConcurrentLinkedQueue<>()).offer(consumer);
   }
 
   @Override
@@ -518,9 +626,11 @@ public final class KafkaRecordStreams implements RecordStreams {
   @Override
   public void close() {
     producer.close(Duration.ofSeconds(5));
-    KafkaConsumer<byte[], byte[]> c;
-    while ((c = consumers.poll()) != null) {
-      c.close(Duration.ZERO);
+    for (ConcurrentLinkedQueue<KafkaConsumer<byte[], byte[]>> pooled : idle.values()) {
+      KafkaConsumer<byte[], byte[]> c;
+      while ((c = pooled.poll()) != null) {
+        c.close(Duration.ZERO);
+      }
     }
     admin.close(Duration.ofSeconds(5));
   }
