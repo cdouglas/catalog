@@ -34,9 +34,9 @@ EQUIVALENT=""
 ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestConcernVectorEncoding,TestConflictMatrix,TestCatalogRegressions
 
 prepare() {
-  # anAdmittedTransactionIsWhatItsRetryWouldCommit (#10) is the one property that reaches
+  # anAdmittedTransactionIsWhatItsRetryWouldCommit (#11) is the one property that reaches
   # moresnapshots (first failing try 194 locally): ten times that
-  tries $1/$T/TestRebaseProperties.java 300 300 300 300 300 300 300 300 300 2000 300 300
+  tries $1/$T/TestRebaseProperties.java 300 300 300 300 300 300 300 300 300 300 2000 300 300
   tries $1/$T/ConflictEncodingContract.java each 400
 }
 
