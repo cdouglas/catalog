@@ -2010,6 +2010,14 @@ class TestCatalogFaultProperties {
       }
       Statistics.label("records sent again under a new id").collect(
           renewed == 0 ? "none" : renewed < 3 ? "1-2" : "3 or more");
+      // Catalog transactions' commits staged again on a newer read than their catalog's newest
+      // (Bug 177)
+      long restaged = 0;
+      for (Writer w : writers) {
+        restaged += w.catalog.log().counts().restaged();
+      }
+      Statistics.label("transaction commits staged again").collect(
+          restaged == 0 ? "none" : restaged < 3 ? "1-2" : "3 or more");
       long pageOuts = pageOuts();
       Statistics.label("PageOut records").collect(
           pageOuts == 0 ? "none" : pageOuts < 4 ? "1-3" : "4 or more");

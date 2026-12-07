@@ -196,7 +196,17 @@ catalog is now (a read each). The commit stages on the newest read the catalog h
 (`CatalogLog.newest`): the transaction's own, unless a question above, or another operation of the
 same catalog, read since. That is at least as new as every read the transaction took, so what they
 let it stage, the commit stages too (a create of a name another writer freed since the transaction's
-read, which the catalog confirmed free), and the record is judged where it lands, as any. A commit
+read, which the catalog confirmed free), and the record is judged where it lands, as any. It may
+also be older than the catalog, which may have freed a name it holds (a view this catalog renamed
+there, which another writer dropped since): a change the commit refuses as it stages there (a name
+taken, a table, view or namespace absent, a namespace not empty) is not the commit's answer. It
+stages again on a fresh read, and refuses only if that refuses too, as the transaction asks the
+catalog again before any refusal of its own (Bug 177 (txn rename refused on stale newest);
+`CommitCounts.restaged` counts it). A staging is the commit's whole record: the transaction's
+writes that read nothing (drops, renames, namespace drops and property changes, the names it binds)
+take effect at the commit and bind to the versions of the read it stages on, the fresh one then;
+its table updates, view changes and reads stay bound to the transaction's read, which that read
+must still hold as it does. A commit
 with no changes, only reads (a read-only serializable transaction), still checks them on a fresh
 read, with nothing written: they must hold where it commits, not only where it read. The trade: a
 transaction whose tables or names another writer changed since its read, where no read of this

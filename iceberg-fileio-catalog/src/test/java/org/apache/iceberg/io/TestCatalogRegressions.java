@@ -11301,4 +11301,83 @@ public class TestCatalogRegressions {
       assertThat(writer(mode).namespaceExists(ns)).isFalse();
     }
   }
+
+  /**
+   * Bug 177 (txn rename refused on stale newest), from havoc round p59-r0's faultB2.1: a catalog
+   * transaction's commit stages on the newest read its catalog has (docs/CATALOG_TRANSACTIONS.md
+   * "One read"), which another operation of the same catalog may have taken after the
+   * transaction's read, and which may be older than the catalog: there, a view the catalog's own
+   * later rename put at the name the transaction renames a table to, which another writer dropped
+   * since. The commit refused the rename there (AlreadyExistsException), though the transaction
+   * asks the catalog again before any refusal of its own. It now stages again on a fresh read, and
+   * refuses only if that refuses too.
+   */
+  @Nested
+  class ATransactionRenameIntoANameItsCatalogLastSawTaken {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier t0 = TableIdentifier.of(ns, "t0");
+    private final TableIdentifier t1 = TableIdentifier.of(ns, "t1");
+    private final TableIdentifier t2 = TableIdentifier.of(ns, "t2");
+    private final TableIdentifier v0 = TableIdentifier.of(ns, "v0");
+
+    private LogCatalog writer(LocalCatalogMode mode) {
+      return mode.catalog(io, "mem:///warehouse", "c", Map.of());
+    }
+
+    /**
+     * faultB2.1's trace: w0 begins and stages ns.t1's rename to ns.t2 and a property of ns.t0; w0
+     * renames view ns.v0 to ns.t2; w1 drops view ns.t2; w0's commit finds ns.t2 free.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG_TM", "KAFLOG"})
+    void commitsWhereTheNameIsFree(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns);
+      w0.createTable(t0, SCHEMA);
+      w0.createTable(t1, SCHEMA).newFastAppend().appendFile(dataFile("f0")).commit();
+      w0.buildView(v0).withSchema(SCHEMA).withDefaultNamespace(ns)
+          .withQuery("spark", "select 'seed'").create();
+
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().renameTable(t1, t2);
+      txn.asCatalog().loadTable(t0).updateProperties().set("fz.k2", "v2").commit();
+      w0.renameView(v0, t2);
+      w1.dropView(t2);
+
+      txn.commitTransaction();
+
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      LogCatalog reader = writer(mode);
+      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t0, t2);
+      assertThat(reader.listViews(ns)).isEmpty();
+      assertThat(dataFiles(reader.loadTable(t2))).containsExactly("mem:///data/f0.parquet");
+      assertThat(reader.loadTable(t0).properties()).containsEntry("fz.k2", "v2");
+    }
+
+    /** A name the catalog holds as it commits is refused on the fresh read too. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "MEMLOG"})
+    void isRefusedWhereTheNameIsTakenStill(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns);
+      w0.createTable(t1, SCHEMA);
+      w0.buildView(v0).withSchema(SCHEMA).withDefaultNamespace(ns)
+          .withQuery("spark", "select 'seed'").create();
+
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().renameTable(t1, t2);
+      w0.renameView(v0, t2);
+      w1.dropView(t2);
+      w1.createTable(t2, SCHEMA);
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(AlreadyExistsException.class)
+          .hasMessageContaining("Table already exists: ns.t2");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      assertThat(writer(mode).tableExists(t1)).isTrue();
+    }
+  }
 }

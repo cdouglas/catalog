@@ -4267,7 +4267,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * (snapshots and the moves of their branches) go as a delta from that version, which the
    * conflict encoding judges where the record lands; any other is checked by its requirements and
    * must find the table at that version, which the record pins (errata D12). A rename or drop
-   * applies to the table as this read has it. Each read must be unchanged from the version the
+   * applies to the table as this read has it: the transaction's writes that read nothing (drops,
+   * renames, namespace drops and property changes, the names it binds) take effect at the commit,
+   * bound to this read's versions. Each read must be unchanged from the version the
    * transaction first read to this read ({@link TableRead#unchangedIn}: a scan read's ref and the
    * schema it read with), and the record holds it until it lands: a
    * scan read by the refs it read (a read witness, which the encoding judges by what changed of
@@ -4277,40 +4279,53 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * unless it may have landed, has what it wrote ahead of its record deleted ({@link
    * CommitCleanup}): the metadata files of the updates and creates that do not go inline, and the
    * versions of the inline tables it drops keeping their files. A transaction of this catalog
-   * ({@link #createTransaction}) stages its commit on the read it took instead, unless it has no
-   * changes.
+   * ({@link #createTransaction}) stages its commit on the newest read the catalog has instead,
+   * unless it has no changes, and on a fresh read if a change is refused there.
    */
   @Override
   public void commitTransaction(CatalogCommit commit) {
-    commitTransactionOn(commit, log.read());
+    commitTransactionOn(commit, log.read(), false);
   }
 
   /**
    * Commits {@code commit} as {@link #commitTransaction(CatalogCommit)} does, staged on {@code
    * current}: a read at least as new as every read the transaction took, its loads' and its names'
    * and those it asked the catalog again before a refusal, so that what they let it stage, the
-   * commit stages too.
+   * commit stages too. If {@code restages} ({@code current} is the newest read this catalog has,
+   * which may be older than the catalog), a refusal of a change as it stages there ({@link
+   * #refusal}) is not the commit's answer: it stages again on a fresh read, and refuses only if
+   * that refuses too, as the transaction asked the catalog again before any refusal of its own.
+   * Its writes that read nothing then bind to the versions of the fresh read, as on any read the
+   * commit stages on; its table updates, view changes and reads stay bound to the transaction's
+   * read, which the fresh read must still hold as it does.
    */
-  private void commitTransactionOn(CatalogCommit commit, Replica<CatalogState> current) {
-    transactionStagedOn = current;
-    final CatalogMutation newCatalog = mutation(current);
-    // The tables dropped with purge, each with the version it drops and its history (Bug 96)
-    Map<TableIdentifier, Purged> purged = new HashMap<>();
-    // The pointer views dropped, whose metadata files go once the drop lands (VIEWS.md V9)
-    Map<TableIdentifier, ViewMetadata> droppedViews = new HashMap<>();
-    // The content of the sealed manifests its expiries remove, by table id, which their cleanups
-    // read once it lands (INLINE_MANIFESTS.md MD1)
-    Map<Integer, Retiring> retiring = new HashMap<>();
+  private void commitTransactionOn(
+      CatalogCommit commit, Replica<CatalogState> current, boolean restages) {
+    StagedTransaction staged;
+    try {
+      staged = stageTransaction(commit, current);
+    } catch (RuntimeException e) {
+      if (!restages || !refusal(e)) {
+        throw e;
+      }
+      log.restaged();
+      staged = stageTransaction(commit, log.read());
+    }
+    if (staged == null) {
+      return;
+    }
+    CatalogMutation newCatalog = staged.mutation;
     Replica<CatalogState> landed;
     try {
-      if (!stageTransaction(commit, current, newCatalog, purged, droppedViews, retiring)) {
-        return;
-      }
       landed = newCatalog.commit(log);
     } catch (RuntimeException e) {
       cleanup.delete(newCatalog.abandonedFiles());
       throw e;
     }
+    current = staged.on;
+    Map<TableIdentifier, Purged> purged = staged.purged;
+    Map<TableIdentifier, ViewMetadata> droppedViews = staged.droppedViews;
+    Map<Integer, Retiring> retiring = staged.retiring;
 
     // The commit landed: the manifests it pooled are no longer its producers', its expiries'
     // cleanups read what they removed, and a purge that cannot read or delete a file logs it
@@ -4388,6 +4403,59 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       inlineSnapshots.ownDrops(tblId, dropped);
     }
+  }
+
+  /**
+   * A catalog transaction's commit staged on {@code on}: its mutation, and what it does once its
+   * record lands.
+   */
+  private static final class StagedTransaction {
+    private final Replica<CatalogState> on;
+    private final CatalogMutation mutation;
+    // The tables dropped with purge, each with the version it drops and its history (Bug 96)
+    private final Map<TableIdentifier, Purged> purged = new HashMap<>();
+    // The pointer views dropped, whose metadata files go once the drop lands (VIEWS.md V9)
+    private final Map<TableIdentifier, ViewMetadata> droppedViews = new HashMap<>();
+    // The content of the sealed manifests its expiries remove, by table id, which their cleanups
+    // read once it lands (INLINE_MANIFESTS.md MD1)
+    private final Map<Integer, Retiring> retiring = new HashMap<>();
+
+    private StagedTransaction(Replica<CatalogState> on, CatalogMutation mutation) {
+      this.on = on;
+      this.mutation = mutation;
+    }
+  }
+
+  /**
+   * Stages {@code commit} on {@code current} ({@link #stageTransaction(CatalogCommit,
+   * Replica, CatalogMutation, Map, Map, Map)}); null if it has no changes, once its reads are
+   * checked. What it wrote ahead before a failure is deleted ({@link CommitCleanup}): nothing was
+   * sent.
+   */
+  private StagedTransaction stageTransaction(CatalogCommit commit, Replica<CatalogState> current) {
+    transactionStagedOn = current;
+    StagedTransaction staged = new StagedTransaction(current, mutation(current));
+    try {
+      return stageTransaction(commit, current, staged.mutation, staged.purged,
+          staged.droppedViews, staged.retiring) ? staged : null;
+    } catch (RuntimeException e) {
+      cleanup.delete(staged.mutation.abandonedFiles());
+      throw e;
+    }
+  }
+
+  /**
+   * Whether {@code e}, which staging a catalog transaction's commit threw, refuses a change by what
+   * the read it staged on holds of the catalog's names (a table, a view or a namespace there or
+   * not, a namespace empty or not), which a newer read may hold otherwise: unlike a change of what
+   * the transaction read, which a newer read holds too.
+   */
+  private static boolean refusal(RuntimeException e) {
+    return e instanceof org.apache.iceberg.exceptions.AlreadyExistsException
+        || e instanceof NoSuchTableException
+        || e instanceof NoSuchViewException
+        || e instanceof NoSuchNamespaceException
+        || e instanceof NamespaceNotEmptyException;
   }
 
   /**
@@ -4779,7 +4847,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * for a table that read lacks: one another writer created since loads in the transaction, as any
    * other. Its commit stages on the newest read the catalog has, which is that read unless the
    * transaction or another operation of this catalog read since, and checks every name where it
-   * lands; a commit with no changes checks its reads on a fresh read.
+   * lands; a change refused there is staged again on a fresh read, and refused only if it is there
+   * too. A commit with no changes checks its reads on a fresh read.
    */
   @Override
   public CatalogTransaction createTransaction(CatalogTransaction.IsolationLevel isolationLevel) {
@@ -4796,11 +4865,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       protected void commitToOrigin(CatalogCommit commit) {
         if (!commit.hasChanges()) {
           // its reads alone, which hold where it commits only if they hold on a fresh read
-          commitTransactionOn(commit, log.read());
+          commitTransactionOn(commit, log.read(), false);
           return;
         }
         read.get();
-        commitTransactionOn(commit, log.newest());
+        commitTransactionOn(commit, log.newest(), true);
       }
     };
   }

@@ -351,6 +351,14 @@ public final class CatalogLog {
     counts.conflicted(reason);
   }
 
+  /**
+   * Counts a catalog transaction's commit staged again on a newer read than the one it staged on
+   * first ({@link LogCatalog#commitTransaction}).
+   */
+  void restaged() {
+    counts.restaged.increment();
+  }
+
   /** How this catalog's commits ended, since it opened its log. */
   public CommitCounts counts() {
     return counts;
@@ -377,6 +385,7 @@ public final class CatalogLog {
     private final LongAdder evicted = new LongAdder();
     private final LongAdder evictedHoldingContent = new LongAdder();
     private final LongAdder renewed = new LongAdder();
+    private final LongAdder restaged = new LongAdder();
 
     public long committed() {
       return committed.sum();
@@ -418,6 +427,15 @@ public final class CatalogLog {
      */
     public long renewed() {
       return renewed.sum();
+    }
+
+    /**
+     * The catalog transactions' commits staged again on a newer read than the one each staged on
+     * first, the newest its catalog had ({@link LogCatalog#commitTransaction}): after a refusal
+     * there, on a fresh read; whatever then became of them.
+     */
+    public long restaged() {
+      return restaged.sum();
     }
 
     /** Conflicts by their reason, in its order. */
