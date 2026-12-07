@@ -506,10 +506,12 @@ As LOG.md "Testing a provider", per stage:
   - another log at the same prefix of the same store, which must read its records at the
     drain.
 
-  A copy of a landed record must change nothing a read finds. Before the oracle reads the
-  log ahead of a copy, the harness ends each segment that hasn't ended before the last that
-  holds a frame (a seal frame, as a reader of a record there would): a record in a later
-  segment counts once those end, so the copy filling one would let it count.
+  A copy of a landed record must change nothing a read finds, and a split compaction's
+  PageOut landing late only what its block's page out does. Before the oracle reads the log
+  ahead of either, the harness ends each segment that hasn't ended before the last that holds
+  a frame (a seal frame, as a reader of a record there would): a record in a later segment
+  counts once those end, so the copy or PageOut filling one, or its read through sealing one,
+  would let it count.
 
   At the drain, every replica a read returned must read on to the end (as
   `staleReaders` did for the log v1), and every segment ever installed that the store still

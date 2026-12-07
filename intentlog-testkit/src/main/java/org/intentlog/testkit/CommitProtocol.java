@@ -1677,6 +1677,7 @@ public final class CommitProtocol {
      * nothing at all (oracle 1).
      */
     private void landPageOut(PageOut pageOut, String what) {
+      harness.settle(); // what changes, the PageOut changes
       Replica<State> before = oracle.read();
       CommittedSet.Seal oldest = before.committed().sealable(Long.MAX_VALUE);
       boolean seals = oldest != null && oldest.record().equals(pageOut);

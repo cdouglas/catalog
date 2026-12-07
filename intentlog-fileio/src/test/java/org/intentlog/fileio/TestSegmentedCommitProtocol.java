@@ -155,6 +155,24 @@ class TestSegmentedCommitProtocol {
   }
 
   /**
+   * As {@link #aCopyIsJudgedApartFromTheRecordsItLetsCount}, for a split compaction's PageOut that
+   * lands late: its oracle took a GC record held back in a segment after one that hasn't ended,
+   * which the PageOut's read through let count, for the PageOut's doing ("a PageOut of the oldest
+   * block left floor ... horizon ... (was 0)"). The harness settles the log before the oracle reads
+   * it here too (found by round p55-r0's azure job, 9 of 12 shards, at tries 4,990 to 16,707 of
+   * 83,334; shrunk from shard 8's seed).
+   */
+  @Example
+  void aPageOutIsJudgedApartFromTheRecordsItLetsCount() {
+    run(2, 0, false, List.of(0L, 0L, 0L), 0, List.of(0L, 0L, 2L), "segments", 3, "mixed", 0, true,
+        1344672, new CommitProtocol.Settings(2, true, 0, 0, -1, 0, 48, 0),
+        List.of(new CommitProtocol.Cmd(CommitProtocol.Step.DUPLICATE, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.SPLIT, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.SWEEP, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.COMPACT, 0, 0, 0, 0, 0, 0, 0)));
+  }
+
+  /**
    * The retirement TTL: 0, or a few or many of the schedule's steps (each advances its clock by
    * 1 ms or more), so that a retired segment may outlive a read of it or not.
    */
