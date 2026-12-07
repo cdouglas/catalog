@@ -265,10 +265,10 @@ message SealedBlock {
 }
 
 // A sealed snapshot an inline update brings back inline before it applies
-// (a ref moved onto it): replay checks it against the root, never reading the
-// page, and the update does not apply ("sealed: ...") unless it proves the
-// snapshot is in its block, live (docs/SNAPSHOT_PAGING.md, "Bringing a sealed
-// snapshot back").
+// (a ref moved onto it, a snapshot added on it): replay checks it against the
+// root, never reading the page, and the update does not apply ("sealed: ...")
+// unless it proves the snapshot is in its block, live (docs/SNAPSHOT_PAGING.md,
+// "Bringing a sealed snapshot back").
 message BroughtBack {
   fixed64 snapshot_id         = 1;
   uint64  block               = 2;

@@ -227,7 +227,13 @@ manifest list file would.
 A ref moved onto a sealed snapshot needs that snapshot inline: its target
 must be (above), and the next commit on that branch builds on its list.
 Rollbacks, `setCurrentSnapshot`, tags and branches created on old snapshots,
-and fast-forward cherry-picks of old staged snapshots all do this.
+and fast-forward cherry-picks of old staged snapshots all do this. So does a
+new snapshot built on a sealed one, which replay builds on its parent's list
+and summary: a transaction that moves a ref onto a sealed snapshot and commits
+there moves the ref on past it, so that no ref of the record targets the
+snapshot it built on, and the record brings back the parent of each snapshot
+it adds that its writer's read holds sealed (Bug 172 (sealed parent not
+brought back)).
 
 The record carries the snapshot, and replay checks it against the root
 without reading the page:
@@ -264,24 +270,26 @@ without reading the page:
   delta's references resolve reads the brought-back leaf for them, as the
   check of what needs a sealed snapshot does (Bug 133 (bring-back parent
   read as gone)). Its writer builds that snapshot's list on the
-  brought-back list too, as replay does, not as a whole list on a parent
-  it holds no inline list for (Bug 135 (brought-back parent's list added
-  twice)), whether the record is a delta or a full update. A sealed
-  snapshot whose list is a file (the table's history while a pointer
-  writer had evicted it) comes back with its leaf naming the file, so
-  replay holds no inline list for it, and a snapshot on it carries its
-  whole list, as on any parent whose list is a file (Bug 138 (staged on
-  brought-back file list)).
+  brought-back list too, the list the leaf carries, as replay does, not
+  as a whole list on a parent it holds no inline list for (Bug 135
+  (brought-back parent's list added twice)), whether the record is a
+  delta or a full update, and also where the record removes the parent
+  (an expiry in the same transaction), which its metadata then lacks. A
+  sealed snapshot whose list is a file (the table's history while a
+  pointer writer had evicted it) comes back with its leaf naming the
+  file, so replay holds no inline list for it, and a snapshot on it
+  carries its whole list, as on any parent whose list is a file (Bug 138
+  (staged on brought-back file list)).
 
 Any other record that needs a sealed snapshot's content conflicts with the
-same reason: a commit whose parent is sealed (a stale writer, a stale
-branch), or, landing on a later version than the one it read, a window that
-reaches one. On the version it read nothing landed after it, so there is no
-window, nor for a branch the record moves onto a snapshot built on another
-branch's head (a fast-forward in the transaction that appended it) to walk
-(Bug 139 (ref move read as sealed window)). This is stable (S2): blocks only
-become sealed, so a record that conflicts where it lands would conflict
-anywhere later. The sealed reason comes before the conflict encoding's, which
+same reason: a commit whose parent its writer's read held inline (a stale
+writer, a stale branch), or, landing on a later version than the one it
+read, a window that reaches one. On the version it read nothing landed
+after it, so there is no window, nor for a branch the record moves onto a
+snapshot built on another branch's head (a fast-forward in the transaction
+that appended it) to walk (Bug 139 (ref move read as sealed window)). This is
+stable (S2): blocks only become sealed, so a record that conflicts where it
+lands would conflict anywhere later. The sealed reason comes before the conflict encoding's, which
 judged a table that lacked the snapshot (a merge whose parent's summary is
 gone, a window whose parent "is not an ancestor"): conflict counts would
 otherwise take a record paging rejected for a conflict (Bug 129 (sealed

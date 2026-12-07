@@ -10,14 +10,15 @@ its snapshots, their lists and the manifest entries they name going to a page, w
 compactor puts before the checkpoint that names it. The checkpoint keeps an entry for the block
 (`SealedBlock`): the page's digest, a Merkle root of its snapshots, and which of them have not
 expired. A load reads the pages; replay never does. A record that moves a ref onto a sealed
-snapshot brings the snapshot back with a proof against the root (`BroughtBack`).
+snapshot, or adds a snapshot on one, brings the snapshot back with a proof against the root
+(`BroughtBack`).
 
 ## At a glance
 
 | | |
 |---|---|
 | In | `InlineTable.sealed_blocks`, by block; each block's page in the log's page store, named `snap.<table id>.<table version>.<block>.<digest>`; `UpdateTableInline.brought_back` |
-| Written by | replay, at the record whose sequence number passes the line ([`SnapshotSealing#seal`][SnapshotSealing], [`SnapshotPages#seal`][SnapshotPages]); the page, by the compactor whose checkpoint first names it; a bring-back, by a writer that moves a ref onto a sealed snapshot ([`SnapshotPages#bringBack`][SnapshotPages]) |
+| Written by | replay, at the record whose sequence number passes the line ([`SnapshotSealing#seal`][SnapshotSealing], [`SnapshotPages#seal`][SnapshotPages]); the page, by the compactor whose checkpoint first names it; a bring-back, by a writer that moves a ref onto a sealed snapshot or adds a snapshot on one ([`SnapshotPages#bringBack`][SnapshotPages]) |
 | Changed by | an expiry of a sealed snapshot, or its bring-back, takes its id out of `live_ids`, and a block left with none drops from the checkpoint; a full update of a pointer table installs blocks whose pages its writer put ([UpdateTableInline](../records/UpdateTableInline.md), `imported_blocks`) |
 | Its record's rejections | `sealed: no proof of snapshot <id>`, `sealed: brings back a snapshot of no sealed block`, `sealed: snapshot <id> restates pooled manifest <path>`; and, for a record that needs a sealed snapshot it does not bring back, `sealed: parent <id>`, `sealed: ref <name> to <id>`, `sealed: window reaches <id>`, `sealed: a full update holds sealed snapshot <id>`; for imported blocks, `import: …` |
 | Fails the read | in a checkpoint: blocks out of order, a block without live ids, live ids unsorted or more than its leaves, a digest or Merkle root not 16 bytes. A page whose name is not its bytes' digest, another table's or block's, or of a reader version above 1, fails the load that reads it |
@@ -212,7 +213,9 @@ are.
 ### Bringing a snapshot back
 
 A ref moved onto a sealed snapshot needs it inline: a ref's target always is, and the next commit
-on the branch builds on its list. The writer, whose load read the page, sends the snapshot's leaf
+on the branch builds on its list. So does a snapshot a record adds on a sealed one, which replay
+builds on its parent's list and summary (a transaction that moves a ref onto a sealed snapshot and
+commits there). The writer, whose load read the page, sends the snapshot's leaf
 and the sibling hashes up to the block's root, bottom first. Replay checks that the block is the
 table's, the snapshot among its live ids, and the leaf at `index` hashes up to the root, then
 moves the snapshot inline, takes its id out of the live ids, and applies the record. A record

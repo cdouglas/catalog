@@ -2566,7 +2566,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
               deltaBytes = InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
             }
             if (deltaBytes.length <= inline.maxUpdateSize) {
-              List<SnapshotPages.BroughtBack> back = broughtBack(proto, tblId, metadata);
+              List<SnapshotPages.BroughtBack> back =
+                  broughtBack(proto, tblId, metadata, change);
               if (restatesThePool(proto, tblId, back)) {
                 return toFile(mut, metadata, orFile);
               }
@@ -2631,7 +2632,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         if (fullBytes.length + (manifestBytes != null ? manifestBytes.length : 0)
             <= inline.maxUpdateSize) {
           List<SnapshotPages.BroughtBack> back =
-              held != null ? broughtBack(proto, tblId, metadata) : List.of();
+              held != null ? broughtBack(proto, tblId, metadata, change) : List.of();
           if (restatesThePool(proto, tblId, back)) {
             return toFile(mut, metadata, orFile);
           }
@@ -2785,35 +2786,66 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     }
 
     /**
-     * The sealed snapshots of the table, as {@code proto} holds it, that {@code metadata}'s refs
-     * target, each with the proof replay checks it by (SNAPSHOT_PAGING.md, "Bringing a sealed
-     * snapshot back"): a ref moved onto one (a rollback, a tag or branch on an old snapshot, a
-     * fast-forward) needs it inline. Read from its block's page.
+     * The sealed snapshots of the table, as {@code proto} holds it, that a commit of {@code
+     * metadata} brings back ({@link #bringsBack}), each with the proof replay checks it by
+     * (SNAPSHOT_PAGING.md, "Bringing a sealed snapshot back"). Read from its block's page.
      */
     private List<SnapshotPages.BroughtBack> broughtBack(
-        CatalogState proto, Integer tblId, TableMetadata metadata) {
-      if (tblId == null || proto.sealedBlocks(tblId).isEmpty()) {
+        CatalogState proto, Integer tblId, TableMetadata metadata, SnapshotChange change) {
+      Set<Long> ids = bringsBack(proto, tblId, metadata, change);
+      if (ids.isEmpty()) {
         return List.of();
       }
       String prefix = proto.allManifestPrefixes().getOrDefault(tblId, "");
       List<SnapshotPages.BroughtBack> back = new ArrayList<>();
-      Set<Long> seen = new HashSet<>();
-      for (SnapshotRef ref : metadata.refs().values()) {
-        long id = ref.snapshotId();
-        SnapshotPages.SealedBlock block = proto.sealedBlockOf(tblId, id);
-        if (block != null && seen.add(id)) {
-          SnapshotPages.Page page;
-          try {
-            page = inlineSnapshots
-                .pages(log.pages(), tblId, Map.of(block.block, block), prefix)
-                .get(0);
-          } catch (SnapshotPages.MissingPage e) {
-            throw missing(e, proto);
-          }
-          back.add(SnapshotPages.bringBack(page, id, prefix));
-        }
+      for (long id : ids) {
+        back.add(bringBack(proto, tblId, id, prefix));
       }
       return back;
+    }
+
+    /** Sealed snapshot {@code id} with its proof, read from its block's page. */
+    private SnapshotPages.BroughtBack bringBack(
+        CatalogState proto, int tblId, long id, String prefix) {
+      SnapshotPages.SealedBlock block = proto.sealedBlockOf(tblId, id);
+      SnapshotPages.Page page;
+      try {
+        page = inlineSnapshots
+            .pages(log.pages(), tblId, Map.of(block.block, block), prefix)
+            .get(0);
+      } catch (SnapshotPages.MissingPage e) {
+        throw missing(e, proto);
+      }
+      return SnapshotPages.bringBack(page, id, prefix);
+    }
+
+    /**
+     * The ids of the sealed snapshots of the table, as {@code proto} holds it, that a commit of
+     * {@code metadata} brings back inline, in order: those its refs target, as a ref moved onto one
+     * (a rollback, a tag or branch on an old snapshot, a fast-forward) needs; and the parents of
+     * the snapshots it adds ({@code change}), on whose lists and summaries replay builds them: a
+     * transaction that moves a ref onto a sealed snapshot and commits on it moves the ref on past
+     * it (Bug 172 (sealed parent not brought back): replay refused the record, {@code sealed:
+     * parent}, on its base). Empty for a table with no sealed block.
+     */
+    private static Set<Long> bringsBack(
+        CatalogState proto, Integer tblId, TableMetadata metadata, SnapshotChange change) {
+      if (proto == null || tblId == null || proto.sealedBlocks(tblId).isEmpty()) {
+        return Set.of();
+      }
+      Set<Long> ids = new java.util.LinkedHashSet<>();
+      for (SnapshotRef ref : metadata.refs().values()) {
+        if (proto.sealedBlockOf(tblId, ref.snapshotId()) != null) {
+          ids.add(ref.snapshotId());
+        }
+      }
+      for (Snapshot added : change.added) {
+        Long parent = added.parentId();
+        if (parent != null && !change.adds(parent) && proto.sealedBlockOf(tblId, parent) != null) {
+          ids.add(parent);
+        }
+      }
+      return ids;
     }
 
     /**
@@ -3110,9 +3142,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * The inline list a new snapshot's list is built on: none for a snapshot without a parent, a
      * parent's this commit sends (a new one, or with {@code full}, one whose list the table has
      * lost: Bug 68), a parent's inline in {@code proto}, or a sealed parent's the commit brings
-     * back ({@link #broughtBack}: a ref moves onto it), which replay holds inline before the delta
-     * applies (Bug 135 (brought-back parent's list added twice)), if its list was inline when it
-     * was sealed: a sealed snapshot whose list is a file (its table's history while a pointer
+     * back ({@link #bringsBack}: a ref moves onto it, or a snapshot it adds builds on it), which
+     * replay holds inline before the delta applies (Bug 135 (brought-back parent's list added
+     * twice)): the list its leaf carries, as replay takes it, also where the commit removes the
+     * parent, which its metadata then lacks (Bug 172 (sealed parent not brought back)). A sealed
+     * snapshot whose list was a file when it was sealed (its table's history while a pointer
      * writer had evicted it) comes back with its leaf naming the file, and replay holds no inline
      * list for it (Bug 138 (staged on brought-back file list)). Null if the parent's list is not
      * inline.
@@ -3135,21 +3169,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (tblId != null && proto.hasInlineManifests(tblId, parentId)) {
         return proto.inlineManifests(tblId, parentId);
       }
-      if (tblId != null && parent != null && proto.sealedBlockOf(tblId, parentId) != null
-          && namesNoListFile(parent)
-          && metadata.refs().values().stream().anyMatch(ref -> ref.snapshotId() == parentId)) {
-        return parent.allManifests(io());
+      if (bringsBack(proto, tblId, metadata, change).contains(parentId)) {
+        String prefix = proto.allManifestPrefixes().getOrDefault(tblId, "");
+        return SnapshotPages.decodeLeaf(bringBack(proto, tblId, parentId, prefix).leaf, prefix)
+            .manifests;
       }
       return null;
-    }
-
-    /**
-     * Whether {@code snapshot} names no manifest list file: its list is inline (an {@code
-     * InlineSnapshot}, whose location is null, or the {@code inline://} sentinel).
-     */
-    private static boolean namesNoListFile(Snapshot snapshot) {
-      String location = snapshot.manifestListLocation();
-      return location == null || location.startsWith("inline://");
     }
 
     /**

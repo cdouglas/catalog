@@ -828,7 +828,8 @@ sealed snapshot's content without carrying it does not apply, with reason
 snapshot, a branch's history back to a delta's parent that reaches one (on a
 later version than the delta read: Bug 139 (ref move read as sealed window)), a
 head-only full update that holds one. A record may bring a sealed snapshot
-back inline first (a rollback, a tag on an old snapshot):
+back inline first (a rollback, a tag on an old snapshot, the parent of a
+snapshot it adds: Bug 172 (sealed parent not brought back)):
 
 ```protobuf
 message BroughtBack {

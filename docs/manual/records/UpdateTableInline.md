@@ -170,7 +170,8 @@ cell is a real replay):
 ### Snapshot paging
 
 `brought_back` and `imported_blocks` carry snapshots the catalog keeps in pages rather than
-inline: a ref moved onto a sealed snapshot brings it back with a proof, and a pointer table
+inline: a ref moved onto a sealed snapshot, or a snapshot added on one, brings it back with a
+proof, and a pointer table
 returning inline puts its history in import pages first ([SNAPSHOT_PAGING.md][SNAPSHOT_PAGING]).
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto

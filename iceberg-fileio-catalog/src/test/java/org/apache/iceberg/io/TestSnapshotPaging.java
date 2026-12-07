@@ -563,6 +563,121 @@ class TestSnapshotPaging {
   }
 
   /**
+   * Bug 172 (sealed parent not brought back): a transaction that creates a branch at a sealed
+   * snapshot, or rolls main back onto one, and commits a snapshot on it moves the ref on past the
+   * sealed snapshot, which is then no ref's target but the parent of a snapshot the commit adds.
+   * Its writer brought back only its refs' targets, so replay refused the record ({@code sealed:
+   * parent ...}) on its base, with nothing racing it, on every retry; an unpaged catalog commits
+   * it. Found by the paged twin of the rebase oracle (round p54-r0p), in a catalog transaction.
+   * Here in table and catalog transactions, by fast and merging appends, as a delta and as a full
+   * update (the transaction also removes a branch, which no delta does), and with the sealed
+   * snapshot expired in the same transaction, which its metadata then lacks: its writer must build
+   * the new list on the list the record brings back, as replay does, not send it whole. Each new
+   * snapshot's list is its parent's and its own manifest, or one manifest of every file where it
+   * merged.
+   */
+  @ParameterizedTest
+  @EnumSource(names = {"APPEND_ML", "COMPACT_ML", "CAS_TM", "MEMLOG_ML"})
+  void aTransactionCommitsOnTheSealedSnapshotItMovesARefOnto(LocalCatalogMode mode)
+      throws Exception {
+    LogCatalog writer = mode.catalog(io, WAREHOUSE, "onto", paging(4, 8));
+    writer.createNamespace(Namespace.of("ns"));
+    // Nothing races the commits: each first attempt must land. A merging append merges the
+    // parent's manifests and its own into one
+    Table table = writer.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC)
+        .withProperty(org.apache.iceberg.TableProperties.COMMIT_NUM_RETRIES, "0")
+        .withProperty(org.apache.iceberg.TableProperties.MANIFEST_MIN_MERGE_COUNT, "2")
+        .create();
+    List<Long> ids = new ArrayList<>();
+    for (int i = 0; i < 30; i++) {
+      append(table, i);
+      ids.add(table.currentSnapshot().snapshotId());
+    }
+    table.manageSnapshots().createBranch("x", ids.get(29)).commit();
+    int tblId = writer.log().read().state().tableId(TABLE);
+
+    // a branch created at a sealed snapshot and appended to, in a table transaction
+    long branched = sealed(writer, tblId, ids.get(3));
+    org.apache.iceberg.Transaction txn = table.newTransaction();
+    txn.manageSnapshots().createBranch("b", branched).commit();
+    txn.newFastAppend().appendFile(file(100)).toBranch("b").commit();
+    txn.commitTransaction();
+    // main rolled back onto a sealed snapshot and a merging append on it
+    long rolledBack = sealed(writer, tblId, ids.get(7));
+    table.refresh();
+    txn = table.newTransaction();
+    txn.manageSnapshots().rollbackTo(rolledBack).commit();
+    txn.newAppend().appendFile(file(101)).commit();
+    txn.commitTransaction();
+    // a branch created at a sealed snapshot and appended to, in a catalog transaction
+    long caught = sealed(writer, tblId, ids.get(11));
+    org.apache.iceberg.catalog.CatalogTransaction catalogTxn = writer.createTransaction(
+        org.apache.iceberg.catalog.CatalogTransaction.IsolationLevel.SERIALIZABLE);
+    Table inTxn = catalogTxn.asCatalog().loadTable(TABLE);
+    inTxn.manageSnapshots().createBranch("c", caught).commit();
+    inTxn.newFastAppend().appendFile(file(102)).toBranch("c").commit();
+    catalogTxn.commitTransaction();
+    // as a full update: the transaction also removes a branch
+    long full = sealed(writer, tblId, ids.get(15));
+    table.refresh();
+    txn = table.newTransaction();
+    txn.manageSnapshots().createBranch("d", full).commit();
+    txn.newFastAppend().appendFile(file(103)).toBranch("d").commit();
+    txn.manageSnapshots().removeBranch("x").commit();
+    txn.commitTransaction();
+    // the sealed snapshot expired in the transaction that branches at it and appends there
+    long expired = sealed(writer, tblId, ids.get(19));
+    table.refresh();
+    txn = table.newTransaction();
+    txn.manageSnapshots().createBranch("e", expired).commit();
+    txn.newFastAppend().appendFile(file(104)).toBranch("e").commit();
+    txn.expireSnapshots().expireSnapshotId(expired).cleanExpiredFiles(false).commit();
+    txn.commitTransaction();
+
+    Table fresh = mode.catalog(io, WAREHOUSE, "onto", paging(4, 8)).loadTable(TABLE);
+    assertThat(fresh.refs()).doesNotContainKey("x");
+    assertThat(fresh.snapshot(expired)).isNull();
+    Map<String, Long> parents =
+        Map.of("b", branched, "main", rolledBack, "c", caught, "d", full, "e", expired);
+    for (Map.Entry<String, Long> ref : parents.entrySet()) {
+      Snapshot head = fresh.snapshot(fresh.refs().get(ref.getKey()).snapshotId());
+      assertThat(head.parentId()).as(ref.getKey()).isEqualTo(ref.getValue());
+      // each of the first 30 snapshots added one manifest of one file
+      int parentFiles = ids.indexOf(ref.getValue()) + 1;
+      List<String> list = head.allManifests(fresh.io()).stream()
+          .map(ManifestFile::path).toList();
+      if (ref.getKey().equals("main")) {
+        assertThat(list).as(ref.getKey()).hasSize(1);
+      } else {
+        assertThat(list).as(ref.getKey()).doesNotHaveDuplicates().hasSize(parentFiles + 1);
+      }
+      if (!ref.getKey().equals("e")) {
+        List<String> parent = fresh.snapshot(ref.getValue()).allManifests(fresh.io()).stream()
+            .map(ManifestFile::path).toList();
+        assertThat(parent).as(ref.getKey()).hasSize(parentFiles);
+        if (ref.getKey().equals("main")) {
+          assertThat(list).as(ref.getKey()).doesNotContainAnyElementsOf(parent);
+        } else {
+          assertThat(list).as(ref.getKey()).containsAll(parent);
+        }
+      }
+      List<String> files = new ArrayList<>();
+      try (CloseableIterable<FileScanTask> tasks =
+          fresh.newScan().useRef(ref.getKey()).planFiles()) {
+        tasks.forEach(task -> files.add(task.file().location()));
+      }
+      assertThat(files).as(ref.getKey()).doesNotHaveDuplicates().hasSize(parentFiles + 1);
+    }
+    CheckpointRoundTrip.assertEveryWrite(io);
+  }
+
+  /** {@code id}, checked to be sealed in the table {@code tblId} as {@code writer} reads it. */
+  private static long sealed(LogCatalog writer, int tblId, long id) {
+    assertThat(writer.log().read().state().sealedBlockOf(tblId, id)).as("sealed").isNotNull();
+    return id;
+  }
+
+  /**
    * A rollback to a sealed snapshot, and a tag on one, bring it back inline with its proof: the
    * table then reads as its writer committed it, through a fresh catalog, and the snapshot leaves
    * its block's live ids. A proof for another place, or a forged leaf, proves nothing.
