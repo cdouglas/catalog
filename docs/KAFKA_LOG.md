@@ -1,16 +1,18 @@
 # The Kafka log (design)
 
-**Status:** reviewed (2026-12-04): the user's answers are decisions K7, K13 and K14. On main
+**Status:** reviewed (2026-12-04): the user's answers are decisions K7, K13 and K14 (K14's
+placement, MSK beside S3 Standard, 2026-12-07). On main
 (2026-12-05): the log in memory, with its contract, its own tests and the commit-protocol fuzzer,
 calibrated (`fuzz/mutants/stream.sh`) (stage 2); the stream store on Kafka (intentlog-kafka), the
 stream and log contracts green on a real broker (`KafkaRecordStreamsIT`, `StreamLogOnKafkaIT`)
 (stage 3); `FileIOCatalog` opening it from its properties (`KafkaLogs`), end to end on a broker
 (`KafkaLogCatalogIT`), the catalog suites on it in memory (`KAFLOG*`), the fault and race fuzzers
 drawing it, and a round's `stream` job (stage 4): round p51k-r0 clean, 62 of 62 jobs. Stage 5,
-the deployment in S3 Express's zone and catalog-bench's arms, is catalog-bench's.
+the deployment on MSK (K14) and catalog-bench's arms, is catalog-bench's.
 
 Plan v3 of the evaluation needs the log for its AWS arms: u2's Kafka line, and w2 and w3 with
-Batavia's records in Kafka and its checkpoints in S3 Express or S3 Standard. The arms and Kafka's
+Batavia's records in Kafka and its checkpoints in S3 Standard (S3 Express' arms keep the one-object
+log: K14). The arms and Kafka's
 deployment are built beside it (catalog-bench, `deploy/aws`).
 
 ## Summary
@@ -196,18 +198,31 @@ default). The 3.9 producer cannot refuse it, so an append to a topic deleted und
 land at offset 0 of a new one; the log's next read refuses that, as a stream that went back (K10).
 The consumers refuse auto-creation themselves (`allow.auto.create.topics` false).
 
-**Placement (K14).** The paper's runs put Kafka in S3 Express's zone: three brokers (KRaft) on
-EC2 in that zone, run by catalog-bench's deployment, replication 3 and `min.insync.replicas` 2.
-So Kafka's durability is one zone's, as S3 Express's is, and no commit crosses a zone. Provisioned
-MSK cannot do this: it places brokers in two or three distinct zones (three for Express brokers),
-so every `acks=all` produce crosses one, about a millisecond. MSK is the deployment the paper
-describes for production, where a log should survive a zone.
+**Placement (K14).** The paper's Kafka arms pair the log with S3 Standard, and Kafka runs on MSK,
+provisioned, three brokers in three zones, run by catalog-bench's deployment (`deploy/aws`
+`KAFKA=msk`), replication 3 and `min.insync.replicas` 2. S3 Standard spans a region's zones, so a
+log in one zone beside it would be the pair's weak link; on three zones the log survives a zone's
+loss, as the catalog object does, and two replicas stay in sync, so writes go on. S3 Express' arms
+keep the one-object log, whose store is one zone's. MSK is managed (its KRaft controllers among
+it), as the deployment's database is. The creator names its zone (K12), the driver's, and MSK sets
+each broker's `broker.rack` to its zone's ID, so the topic's leader is in the driver's zone: a
+commit's produce and its fetches stay in the zone, and the produce, `acks=all`, also waits for
+each follower in sync, each in another zone, to fetch it, the slower of two zone crossings (about
+a millisecond each, unmeasured), in parallel. A checkpoint's CAS goes to S3 Standard, which is
+regional. No follower reads (`replica.selector.class` is unset): with the leader in the reader's
+zone they would save nothing, and a follower's high watermark lags the leader's. catalog-bench also
+keeps three EC2 brokers in the driver's zone (`KAFKA=ec2`), for debugging: one zone's durability,
+no zone crossed.
 
 **On MSK:** provisioned brokers, not MSK Serverless, which reportedly refuses `DeleteRecords` (the
 trim) and allows two topic-admin requests a second. The brokers' `message.max.bytes`,
 `replica.fetch.max.bytes` and `socket.request.max.bytes` must be at least the topic's
 `max.message.bytes`, on any cluster. The client needs the rights to create topics, and to delete
-records where it trims.
+records where it trims. MSK's default configuration turns unclean leader election on, which a
+cluster's own must turn off (each topic the log creates does too). PLAINTEXT client connections
+need MSK's unauthenticated access, which it allows beside or instead of IAM, SCRAM and TLS;
+catalog-bench's deployment uses them, inside the VPC, and no TLS between brokers either, which MSK
+says costs CPU and a few milliseconds on every replication an `acks=all` produce waits for.
 
 ## Configuration
 
@@ -285,7 +300,7 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | K11 | The code is `StreamLog` over a `RecordStreams` SPI, with Kafka in intentlog-kafka.                                                                         | As the segmented log over `SegmentStore`: the protocol is fuzzed on the in-memory stream, and the client library stays in one module.                                                                                       |
 | K12 | A creator that names its zone (`client.rack`) assigns the partition's replicas itself, a broker of its zone first, so the preferred leader is in its zone. | Every produce and fetch goes to the leader. Left to Kafka, the leader's zone is chance, and a run's latency with it. Kafka moves leadership back to the preferred replica after a failure (`auto.leader.rebalance.enable`). |
 | K13 | The catalog object holds only the newest checkpoint. A read through a write that finds it past its record (a compaction landed in between, and the read could not be by position) leaves the commit's outcome unknown. | Unlike one object or segments, a decoupled log needs a checkpoint only to bound how much a whole read replays (the user's review). Positional reads make the unknown case rare; the fuzzer reaches it. |
-| K14 | The paper's runs put Kafka in S3 Express's zone, on EC2: three brokers, replication 3, `min.insync.replicas` 2. | One zone's durability, as S3 Express's, and no zone crossing a commit (the user's review). MSK spans two or three zones. Follower reads (`client.rack`, the brokers' `replica.selector.class`) would matter only across zones, so none are built. |
+| K14 | The paper's Kafka arms pair the log with S3 Standard, on MSK, provisioned: three brokers in three zones, the creator's among them, replication 3, `min.insync.replicas` 2. The topic's leader is in the creator's zone (K12); no follower reads. | S3 Standard spans zones, so the log does too, and survives a zone (the user's decision, 2026-12-07); managed, as the database is. A commit's produce and fetches stay in its zone; its replication crosses to the followers' zones, in parallel. Follower reads would save nothing with the leader in the reader's zone. |
 
 ## Plan
 
@@ -295,4 +310,4 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | 2 | `RecordStreams`, `InMemoryRecordStreams`, `StreamLog`, format 5 | both contracts and the commit-protocol fuzzer green in memory; `stream.sh` calibrated |
 | 3 | intentlog-kafka | both contracts green on a real broker |
 | 4 | The opener, `KAFLOG*` modes, the fuzzers' draw | the catalog suites green on the Kafka log; a fuzz round on havoc |
-| 5 | On AWS, in S3 Express's zone (with catalog-bench's arms) | the contract on the deployment's brokers; u2's Kafka line |
+| 5 | On AWS, MSK across three zones beside S3 Standard (with catalog-bench's arms) | the contract on the deployment's brokers; u2's Kafka line |
