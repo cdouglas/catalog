@@ -10,30 +10,25 @@
 # read; propsmisnamed names a property change's rejection by the children's version ("namespace:
 # version"). The oracles: the regressions (TestCatalogRegressions'
 # APropertyChangeOfANamespaceAnotherWriterCreatesIn and CreatesThatKeepLosingToSiblings,
-# TestProtoActions' conflict matrix and explanations), and the fault fuzzer's progress rule, which
-# lets a catalog transaction's rejection stand only if the reason it names is a counter of a
-# namespace its record conditions on that moved since the read its commit staged on: it should
-# fail propsreadchildren (a property change rejected "namespace: properties", its properties
-# unchanged), as round p59-r0's faultyStorageNeverMisreportsACommit failed the single version at
-# tries 1,088 and 1,444 (faultB1.1, faultB1.2), and propsmisnamed (a property change's rejection
-# naming a counter that did not move). Locally (2026-12-07) the regressions catch each mutant and
-# fail nothing unmutated: propsnobump, propsunencoded, propsstagedstale and propsmisnamed in
-# APropertyChangeOfANamespaceAnotherWriterCreatesIn (and others), propsreadchildren there and in
-# many others, propsbumpchildren in TestProtoActions' removeNsPropertyVsNamespaceChildren_compose
-# and removeNsPropertyVsDropNs_compose alone, propsmisnamed also in TestProtoActions'
-# propertyChangesSayWhetherTheNamespacesPropertiesMoved. The fault fuzzer caught neither
-# propsreadchildren nor propsmisnamed in 3,000 tries of faultyStorageNeverMisreportsACommit (its
-# progress rule took one rejection, "namespace: version", for its counter's move), and failed
-# nothing unmutated in 3,000: hence 5,000 here, which a round on havoc should confirm. It cannot
-# see propsnobump, propsbumpchildren or propsunencoded: their records fail, or land, only as the
-# counters they move say.
+# TestProtoActions' conflict matrix and explanations). Locally (2026-12-07, again after Bug 177's
+# stagings again) they catch each mutant and fail nothing unmutated: propsnobump, propsunencoded,
+# propsstagedstale and propsmisnamed in APropertyChangeOfANamespaceAnotherWriterCreatesIn (and
+# others), propsreadchildren there and in many others, propsbumpchildren in TestProtoActions'
+# removeNsPropertyVsNamespaceChildren_compose and removeNsPropertyVsDropNs_compose alone,
+# propsmisnamed also in TestProtoActions' propertyChangesSayWhetherTheNamespacesPropertiesMoved.
+# Not the fault fuzzer: a catalog transaction's property changes and drops read nothing, and a
+# record rejected on their counters alone is staged again on the read it was rejected on
+# (LogCatalog.commitTransactionOn), whatever its rejection names, so its progress rule, which round
+# p59-r0's faultyStorageNeverMisreportsACommit failed the single version by (tries 1,088 and
+# 1,444: faultB1.1, faultB1.2), no longer sees propsreadchildren or propsmisnamed (neither in
+# 3,000 tries before the stagings again); nor propsnobump, propsbumpchildren or propsunencoded,
+# whose records fail, or land, only as the counters they move say.
 MUTANTS="propsnobump propsreadchildren propsbumpchildren propsunencoded propsstagedstale propsmisnamed"
 EQUIVALENT=""
-ORACLES=TestProtoActions,TestCatalogRegressions,TestCatalogFaultProperties
+ORACLES=TestProtoActions,TestCatalogRegressions
 
 prepare() {
-  # 5,000 of the property whose namespace failures came first in round p59-r0 (1,088 and 1,444)
-  tries $1/$T/TestCatalogFaultProperties.java 1 5000
+  :
 }
 
 mutant() { # name main-dir test-dir

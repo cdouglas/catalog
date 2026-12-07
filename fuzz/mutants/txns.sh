@@ -13,18 +13,31 @@
 # read only after its commit lands, when the catalog no longer has it), fails at 43 and 993: the
 # purge left the table's manifests and lists.
 #
+# The commit's stagings again (Bug 177 (txn rename refused on stale newest); anchors as of its
+# second commit): norestage leaves a record rejected only on its writes that read nothing
+# rejected, unstaged again; norestagerefusal leaves a change refused on the catalog's newest read
+# refused, unasked of a fresh read; restageupdates applies a pinned table update, staged again on
+# a fresh read after a refusal, to the table as that read has it, not only to the version the
+# transaction read (a wrong commit). Locally (2026-12-07) the regressions catch each, and fail
+# nothing unmutated: norestage in ATransactionRejectedOnItsBlindWrites (each case but the two
+# that must not stage again) and the earlier regressions whose outcome the restage changed;
+# norestagerefusal in ATransactionRenameIntoANameItsCatalogLastSawTaken (faultB2.1's trace);
+# restageupdates in its aTableUpdateStaysBoundToTheTransactionsRead alone. The fault fuzzer (100
+# tries of each) and the race fuzzer (its tries) caught none: they stage again in one try of a
+# hundred, or none.
+#
 # Not reached at 1,000 tries of each (and the race fuzzer's 1,000/200), so not in the set:
 # keptunknown (a transaction's kept versions deleted when its outcome is unknown too: it needs a
 # non-purge drop in a transaction whose commit is unknown yet landed, which the registerable check
 # would catch), and renamereplaced (a transaction's rename applied to a table replaced since it was
 # loaded: it needs a drop and a create of the name between the load and the commit).
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
-MUTANTS="nsdropfirst txnpurgeafter"
+MUTANTS="nsdropfirst txnpurgeafter norestage norestagerefusal restageupdates"
 # The plan's "a staged rename applied before the uuid check": a failed check throws before the
 # mutation commits, and the mutation keys a table's updates by the name the transaction read, so
 # the order of staging changes nothing (it passed 1,000 tries of each, after)
 EQUIVALENT="renamebeforeuuid"
-ORACLES=TestCatalogFaultProperties
+ORACLES=TestCatalogFaultProperties,TestCatalogRegressions
 
 prepare() {
   # 10,000: txnpurgeafter fails catalogMatchesModel at try 993 (C8: ten times the margin)
@@ -34,6 +47,40 @@ prepare() {
 mutant() { # name main-dir test-dir
   local M=$2
   case $1 in
+    # a commit rejected only on its writes that read nothing is not staged again on the read it
+    # was rejected on
+    norestage) mutate $M/LogCatalog.java "        if (!restages || !(e instanceof CommitFailedException) || lostTo == null
+            || !staged.mutation.failsOnBlindWritesAlone(lostTo.state())) {
+          throw e;
+        }" "        if (true) {
+          throw e;
+        }" ;;
+    # a change the commit refuses on its catalog's newest read is not staged again on a fresh read
+    norestagerefusal) mutate $M/LogCatalog.java "      if (!restages || !refusal(e)) {
+        throw e;
+      }" "      if (true) {
+        throw e;
+      }" ;;
+    # staged again on a fresh read after a refusal, a pinned table update applies to the table as
+    # that read has it, not only to the version the transaction read
+    restageupdates) mutate $M/LogCatalog.java "  volatile Replica<CatalogState> transactionStagedOn = null;
+" "  volatile Replica<CatalogState> transactionStagedOn = null;
+  private boolean restagedForMutant = false;
+" \
+      && mutate $M/LogCatalog.java "    StagedTransaction staged;
+    try {
+      staged = stageTransaction(commit, current);" "    restagedForMutant = false;
+    StagedTransaction staged;
+    try {
+      staged = stageTransaction(commit, current);" \
+      && mutate $M/LogCatalog.java "      restages = false; // staged on a fresh read: a conflict there is a real one
+" "      restages = false; // staged on a fresh read: a conflict there is a real one
+      restagedForMutant = true;
+" \
+      && mutate $M/LogCatalog.java "        if (!java.util.Objects.equals(
+            currentMetadata.metadataFileLocation(), change.base().metadataFileLocation())) {" \
+        "        if (!restagedForMutant && !java.util.Objects.equals(
+            currentMetadata.metadataFileLocation(), change.base().metadataFileLocation())) {" ;;
     # a transaction's namespace drops are staged before its table drops
     nsdropfirst) mutate $M/LogCatalog.java "        case DROP:
           break;
