@@ -860,8 +860,8 @@ public class FormatExplorerFixtures {
         "Two writers append to one version of an inline-ML table in a catalog whose first "
             + "record fixes its conflict encoding (SetConflictEncoding, manifest-window). Both "
             + "commit, with no retry: the second record is merged where it lands. Under "
-            + "lamport, the default before manifest-window, it would be rejected for the "
-            + "version it read, and its writer would read again and resend.",
+            + "lamport it would be rejected for the version it read, and its writer would read "
+            + "again and resend.",
         List.of(),
         List.of(),
         read -> {

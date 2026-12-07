@@ -671,7 +671,7 @@ class ManualFixtures {
   private static List<ProtoCodec.Action> firstRecord() {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     CatalogTestSupport.log(io, CATALOG).bootstrap(
-        ConflictEncodings.defaults(ManifestWindowEncoding.NAME),
+        ConflictEncodings.defaults(LogCatalogProperties.DEFAULT_CONFLICT_ENCODING),
         LogCatalogProperties.DEFAULT_SNAPSHOT_BLOCK, LogCatalogProperties.DEFAULT_SNAPSHOT_WINDOW);
     List<ProtoCodec.Transaction> records = CatalogTestSupport.decodeRecords(io.bytes(CATALOG));
     if (records.size() != 1 || records.get(0).actions().size() != 2) {

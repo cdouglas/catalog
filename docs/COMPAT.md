@@ -1,5 +1,5 @@
 ---
-last-verified: 2026-10-31 — fileio-catalog 87ff156 on fork atomicio 0f44056ccf (contract tests at 8bbeeeed83, docs on top of it). Every suite below on real cloud, five stores: 3,072 tests, 0 failures, 280 skipped. All runs wrote the default structural codec and the default conflict encoding, manifest-window (see "How to update this doc").
+last-verified: 2026-10-31 — fileio-catalog 87ff156 on fork atomicio 0f44056ccf (contract tests at 8bbeeeed83, docs on top of it). Every suite below on real cloud, five stores: 3,072 tests, 0 failures, 280 skipped. All runs wrote the default structural codec and the conflict encoding manifest-window (see "How to update this doc").
 ---
 
 # Cloud-store compatibility matrix
@@ -41,7 +41,7 @@ Status of `FileIOCatalog` cloud test suites across the
   write both codecs.
 - **Conflict encoding** — how replay decides whether a table update
   conflicts with what landed since its writer read the table
-  (`fileio.catalog.conflict.encoding`, default `manifest-window`; SPEC.md
+  (`fileio.catalog.conflict.encoding`, default `partition-vector`; SPEC.md
   "Conflict Encodings"). An encoding changes replay's judgment, not the
   requests a commit makes of the store, so the matrix is run under the
   default only; the other encodings run locally (their contracts,

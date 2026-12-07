@@ -462,7 +462,7 @@ record-3   = framed<LogRecord{ id=…, intention=Intention{
 object ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) §"Commits on one object"): a
 checkpoint holding only the root row, a GC record, then the bootstrap
 record, which sets the catalog's conflict encoding
-(`fileio.catalog.conflict.encoding`, default `manifest-window`) with its
+(`fileio.catalog.conflict.encoding`, default `partition-vector`) with its
 buckets (`fileio.catalog.conflict.ref.buckets`, default 16;
 `fileio.catalog.conflict.partition.buckets`, default 64;
 `fileio.catalog.conflict.bucket.hash`, default and only `murmur3_x86_32`; 0

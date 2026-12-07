@@ -412,8 +412,12 @@ public final class LogCatalogProperties {
    * table update conflicts with what landed since its writer read the table ({@link
    * ConflictEncoding}). The catalog's first record sets it, and every reader judges by it; a
    * catalog that opens an existing log uses that log's, whatever this says. Default: {@code
-   * manifest-window}, which merges the most (docs/design.md, "The same table, per conflict
-   * encoding"). {@code lamport} applies an update only on the version of the table it read; {@code
+   * partition-vector}, which judges a record by a fixed set of version stamps (docs/design.md, "The
+   * same table, per conflict encoding"); {@code manifest-window} merges more (a range filter's
+   * commit, commits racing others on other branches) by walking each record's window, from its
+   * branch's head back to its parent, and reading the manifests those snapshots wrote: work in
+   * every reader's replay that grows with the window, and a conflict past 1,000 snapshots or a
+   * sealed one. {@code lamport} applies an update only on the version of the table it read; {@code
    * lamport-minus-properties} lets an update that does not touch properties apply on a table whose
    * properties alone changed; {@code concern-vector} versions a table by its concerns and refs;
    * {@code blind-append} also lets appends that validate nothing land on one branch concurrently;
@@ -423,7 +427,7 @@ public final class LogCatalogProperties {
    * (docs/SPEC.md, "Conflict Encodings"). Every one commits only what Iceberg's retry would.
    */
   public static final String CONFLICT_ENCODING = "fileio.catalog.conflict.encoding";
-  public static final String DEFAULT_CONFLICT_ENCODING = ManifestWindowEncoding.NAME;
+  public static final String DEFAULT_CONFLICT_ENCODING = PartitionVectorEncoding.NAME;
 
   /**
    * The ref buckets of a catalog this one creates, under an encoding that buckets refs (all but

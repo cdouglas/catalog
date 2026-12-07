@@ -14,7 +14,7 @@ judged under another later.
 
 | | |
 |---|---|
-| Written by | the writer that creates the catalog ([`CatalogLog#bootstrap`][CatalogLog], from [`LogCatalog#initialize`][LogCatalog]): `fileio.catalog.conflict.encoding` (default `manifest-window`), `.conflict.ref.buckets` (16), `.conflict.partition.buckets` (64), `.conflict.bucket.hash` (`murmur3_x86_32`), in one record with a [SetSnapshotPaging](SetSnapshotPaging.md) |
+| Written by | the writer that creates the catalog ([`CatalogLog#bootstrap`][CatalogLog], from [`LogCatalog#initialize`][LogCatalog]): `fileio.catalog.conflict.encoding` (default `partition-vector`), `.conflict.ref.buckets` (16), `.conflict.partition.buckets` (64), `.conflict.bucket.hash` (`murmur3_x86_32`), in one record with a [SetSnapshotPaging](SetSnapshotPaging.md) |
 | Applies where | the catalog has no encoding and has never had a table, and `encoding` is a configuration of the encoding it names |
 | Changes | sets the catalog's encoding, which its checkpoints keep (`Checkpoint.conflict_encoding`) |
 | Rejections | `encoding: already set`, `encoding: the catalog has had tables`; an encoding this build does not know, or a configuration not of its encoding, fails the read |
@@ -74,22 +74,22 @@ apply(s, S)
 
 ### Example
 
-The first record's encoding at the defaults: `manifest-window`, which buckets refs, in 16
-buckets by Murmur3:
+The first record's encoding at the defaults: `partition-vector`, which buckets refs, in 16
+buckets, and partitions, in 64, by Murmur3:
 
 <!-- generated: dump set-encoding -->
 
 ```
 offset  bytes                      field                              value
-     0  62 19                      Action.set_conflict_encoding = 12  SetConflictEncoding, 25 bytes
-     2  0a 17                        encoding = 1                     ConflictEncoding, 23 bytes
-     4  0a 0f 6d 61 6e 69 66 65 …      name = 1                       "manifest-window"
-    21  10 01                          bucket_hash = 2                MURMUR3_X86_32
-    23  18 10                          ref_buckets = 3                16
-    25  20 00                          partition_buckets = 4          0
+     0  62 1a                      Action.set_conflict_encoding = 12  SetConflictEncoding, 26 bytes
+     2  0a 18                        encoding = 1                     ConflictEncoding, 24 bytes
+     4  0a 10 70 61 72 74 69 74 …      name = 1                       "partition-vector"
+    22  10 01                          bucket_hash = 2                MURMUR3_X86_32
+    24  18 10                          ref_buckets = 3                16
+    26  20 40                          partition_buckets = 4          64
 ```
 
-27 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:62190a170a0f6d616e69666573742d77696e646f77100118102000)
+28 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:621a0a180a10706172746974696f6e2d766563746f72100118102040)
 
 <!-- end generated -->
 

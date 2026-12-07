@@ -2,7 +2,7 @@
 
 **Catalog-wide** · chosen, with its bucket counts and hash, by `SetConflictEncoding` (Action 12)
 in the catalog's first record and kept as `Checkpoint.conflict_encoding` in [catalog.proto][proto]
-· default `manifest-window` (`fileio.catalog.conflict.encoding`)
+· default `partition-vector` (`fileio.catalog.conflict.encoding`)
 
 How replay decides whether a table's record still applies when another writer's record landed
 first. This page explains the idea, where a record's witness comes from, and how to read the
