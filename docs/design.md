@@ -66,8 +66,11 @@ on it and commits them atomically:
    record whose preconditions fail goes back to the caller: the catalog
    (`LogCatalog`) stages a catalog operation again on a fresh read
    (`commitOnAFreshRead`), after the same wait, up to five times, and
-   Iceberg re-applies a table commit; a
-   catalog transaction fails ([errata.md](errata.md) §D12). See
+   Iceberg re-applies a table commit; a catalog transaction is staged
+   again once, on the read its record was rejected on, if only its writes
+   that read nothing failed there, and fails otherwise
+   ([errata.md](errata.md) §D12; [CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md)
+   "One read"). See
    [LOG.md](LOG.md) §"The commit loop".
 
 ### Two Mutation Strategies
@@ -722,8 +725,9 @@ What the matrix says:
    and conflict only with a name freed there since their read. Its
    property changes serialize on `ns p` alone, and compose with every
    change of its children, so a catalog transaction's property change,
-   staged on a read that may be long past, fails only on another property
-   change since.
+   staged on a read that may be long past, is rejected only by another
+   property change since (and then staged again where it was rejected:
+   [CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) "One read").
 2. `DT` and `UT` on the *same* table serialize on `tbl v`. Neither
    conflicts with unrelated ns-level ops except through the parent's
    children-set rule.
@@ -749,9 +753,13 @@ What the matrix says:
    waits after a lost race; once they run out it throws
    `ServiceUnavailableException`, nothing committed, and a create whose
    table exists by then reports it existing (Bug 107 (create conflict
-   reported as exists)). A catalog transaction is the exception: it is
-   not restaged, so one that conflicts fails, for its caller to run
-   again. Its deltas of inline
+   reported as exists)). A catalog transaction's writes that read nothing
+   (drops, renames, namespace drops and property changes, the names it
+   binds) take effect at its commit, bound to the read the commit stages
+   on: a record rejected only on their conditions is staged again once,
+   on the read it was rejected on, and sent under a new id; one that
+   fails a table update's or a read's condition is not, and fails, for
+   its caller to run again. Its deltas of inline
    tables are judged where they land, as a table commit's; any other update
    of a table it writes conflicts on the table's whole version as it first
    read it ([errata.md](errata.md) §D12). A table it reads under

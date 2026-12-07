@@ -1244,6 +1244,8 @@ class TestCatalogFaultProperties {
     // that is a counter of a namespace its record conditions on which moved between the read its
     // commit staged on and the catalog after the rejection (null if not)
     java.util.function.Function<String, String> namespaceMoved = null;
+    // For a catalog transaction's commit: the read its record was last staged on (null if none)
+    java.util.function.Supplier<CatalogState> stagedOn = null;
 
     Op(String description, Action action, Effect effect) {
       this.description = description;
@@ -3758,7 +3760,8 @@ class TestCatalogFaultProperties {
               "txn.commit(" + txn.isolationLevel() + ", " + changes
                   + (viewChanges.isEmpty() ? "" : ", views " + viewChanges) + ")",
               () -> {
-                // the read its commit staged on, whose versions its record conditions on
+                // the read its record was last staged on, whose versions it conditions on (the
+                // newest its catalog had, or the newer one it staged again on)
                 w.catalog.transactionStagedOn = null;
                 try {
                   txn.commitTransaction();
@@ -3785,6 +3788,7 @@ class TestCatalogFaultProperties {
           commit.changesViews = !viewChanges.isEmpty();
           commit.namespaceMoved = message -> namespaceMoved(message, stagedOn[0],
               propertyNamespaces, droppedNamespaces, createdNamespaces, bindings, byVersion);
+          commit.stagedOn = () -> stagedOn[0];
           return commit;
         default:
           throw new IllegalStateException("Unknown kind " + cmd.kind);
@@ -4690,13 +4694,23 @@ class TestCatalogFaultProperties {
         // over the inline limit, writes a metadata file, which applies only on the version it
         // was built on)
         boolean judged = unsent && w.inline;
+        CatalogState stagedOn = op.stagedOn != null ? op.stagedOn.get() : null;
+        CatalogState catalogNow = stagedOn != null ? checker.log().read().state() : null;
         for (Map.Entry<TableIdentifier, Loaded> e : op.loaded.entrySet()) {
           TableState now = model.get(e.getKey());
           Loaded at = e.getValue();
           if (now == null || !now.uuid.equals(at.uuid)) {
             return null; // the effect does not apply
           }
-          unchanged &= Objects.equals(now.metadataLocation, at.metadataLocation);
+          // A table it only drops or renames (a write that reads nothing) binds to its version on
+          // the read its record was last staged on, which a record rejected for it alone was
+          // staged again on (LogCatalog.commitTransactionOn): only a change since that read
+          // rejects it
+          Integer stagedId = stagedOn != null && at.changed && !at.updated && at.scans.isEmpty()
+              && !at.declared ? stagedOn.tableId(e.getKey()) : null;
+          unchanged &= stagedId != null
+              ? catalogNow.tableVersion(stagedId) == stagedOn.tableVersion(stagedId)
+              : Objects.equals(now.metadataLocation, at.metadataLocation);
           // An append is judged where the record lands if the table was inline when the
           // transaction loaded it and is the same inline table now (LogCatalog.stageJudged);
           // unless it is the first snapshot of a table upgraded to v3, which gives row ids to the

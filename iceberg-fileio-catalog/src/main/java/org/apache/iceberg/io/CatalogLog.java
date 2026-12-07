@@ -307,6 +307,7 @@ public final class CatalogLog {
         counts.conflicts.increment();
         counts.conflicted(e.rejection());
         Replica<CatalogState> lostTo = e.state();
+        mutation.rejectedOn(lostTo);
         return mutation.explain(lostTo.state(), e.getMessage() + " at " + log);
       case CREATE_LOST:
         counts.rejected.increment();

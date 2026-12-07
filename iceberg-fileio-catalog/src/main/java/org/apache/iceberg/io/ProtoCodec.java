@@ -3043,6 +3043,50 @@ public class ProtoCodec {
     }
 
     /**
+     * Whether {@link #verify} fails on {@code builder}'s state, and only on conditions of the
+     * intention's writes that read nothing ({@link #blindCondition}): a newer read than its
+     * writer's binds those to versions it holds, where its table updates, view changes and reads
+     * stay as they were read.
+     */
+    public boolean failsOnBlindWritesAlone(CatalogState.Builder builder) {
+      checkWellFormed(builder);
+      boolean fails = false;
+      for (Action action : actions) {
+        if (!action.verify(builder)) {
+          if (!blindCondition(action, builder)) {
+            return false;
+          }
+          fails = true;
+        }
+      }
+      return fails;
+    }
+
+    /**
+     * Whether {@code action}, which fails on {@code builder}, fails on a condition of a write that
+     * reads nothing: a table's drop or rename (the table's version, a rename's new name), a
+     * namespace's create, drop or property change, a create's binding of its name, or a view's
+     * rename on its new name. Not a table update's, a read's, or a view's version (an update's,
+     * a drop's, a rename's): those are what a catalog transaction read, which no newer read
+     * changes.
+     */
+    private static boolean blindCondition(Action action, CatalogState.Builder builder) {
+      if (action instanceof RenameViewAction) {
+        RenameViewAction rename = (RenameViewAction) action;
+        return versionProblem("view", builder.viewVersion(rename.id), rename.version) == null;
+      }
+      return action instanceof DropTableAction
+          || action instanceof RenameTableAction
+          || action instanceof CreateNamespaceAction
+          || action instanceof DropNamespaceAction
+          || action instanceof SetNamespacePropertyAction
+          || action instanceof RemoveNamespacePropertyAction
+          || action instanceof CreateTableAction
+          || action instanceof CreateTableInlineAction
+          || action instanceof CreateViewAction;
+    }
+
+    /**
      * Checks the record against itself, as no state could change: each create names a late-bound
      * id, once, and each late-bound reference follows the create that defines it, so apply can bind
      * it ({@link IdBinding}); and no action depends on what another drops ({@link

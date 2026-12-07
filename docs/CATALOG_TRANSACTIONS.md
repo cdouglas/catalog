@@ -146,11 +146,12 @@ which still finds the table.)
 
 FileIOCatalog stages a namespace's property change on the version of the namespace's properties
 that read held (`Namespace.properties_version`), which only property changes move: another
-writer's property change since fails the transaction (`namespace: properties`), and a change of
-the namespace's children (a table created there) does not. A namespace's drop reads the version
-of its children alone. The two are apart as a table's concerns are stamped apart, so a record
-staged on an old read, judged by the versions it read where it lands, fails only on what changed
-of what it read.
+writer's property change since rejects the record (`namespace: properties`), and a change of the
+namespace's children (a table created there) does not. A namespace's drop reads the version of
+its children alone. The two are apart as a table's concerns are stamped apart, so a record staged
+on an old read, judged by the versions it read where it lands, is rejected only on what changed of
+what it read; and a property change or a drop, a write that reads nothing, rejected so is staged
+again on the read the rejection was judged on ("One read" below).
 
 **Staging checks.** `BaseCatalogTransaction` checks what it stages as it stages it, as early
 failures: a create's name free and its namespace present, a rename's target free, a namespace
@@ -201,21 +202,35 @@ also be older than the catalog, which may have freed a name it holds (a view thi
 there, which another writer dropped since): a change the commit refuses as it stages there (a name
 taken, a table, view or namespace absent, a namespace not empty) is not the commit's answer. It
 stages again on a fresh read, and refuses only if that refuses too, as the transaction asks the
-catalog again before any refusal of its own (Bug 177 (txn rename refused on stale newest);
-`CommitCounts.restaged` counts it). A staging is the commit's whole record: the transaction's
-writes that read nothing (drops, renames, namespace drops and property changes, the names it binds)
-take effect at the commit and bind to the versions of the read it stages on, the fresh one then;
-its table updates, view changes and reads stay bound to the transaction's read, which that read
-must still hold as it does. A commit
+catalog again before any refusal of its own (Bug 177 (txn rename refused on stale newest)). A
+staging is the commit's whole record: the transaction's writes that read nothing (drops, renames,
+namespace drops and property changes, the names it binds) take effect at the commit and bind to
+the versions of the read it stages on; its table updates, view changes and reads stay bound to the
+transaction's read, which that read must still hold as it does (`TableRead.unchangedIn`). So a
+record the log rejects as a conflict only on the conditions of those writes (a drop's or rename's
+table version, a namespace's version, properties version or removals, a name's binding:
+`CatalogIntention.failsOnBlindWritesAlone`, which asks each failing action), where a newer read
+binds them to versions that hold, is staged again on the read it was rejected on, with no read of
+its own, and sent under a new id: the same drop lands past an append its own catalog made, which
+the newest read holds, and past another writer's, which it lacks. The transaction applies at most
+once: a rejected record never applies, since an action's verify, once false, stays false over every
+later record (S2, checked as N1), copies of it landing late included. Each happens once: a commit
+staged on a fresh read already (after a refusal), or rejected again, fails as a conflict, as does
+one that fails a table update's or a read's condition, which no newer read changes
+(`CommitCounts.restaged` counts each staging again). A non-purge drop of an inline table staged
+again writes the version it was staged on to its metadata directory, and the version the rejected
+record wrote is deleted once the record staged again landed or definitely failed (not while it may
+have landed); a purge staged again purges the version it was staged on, with its history. A commit
 with no changes, only reads (a read-only serializable transaction), still checks them on a fresh
 read, with nothing written: they must hold where it commits, not only where it read. The trade: a
-transaction whose tables or names another writer changed since its read, where no read of this
-catalog has seen it, sends its record and is rejected where it lands (its write, and the metadata
-files of its updates that do not go inline, which the cleanup deletes), where a read of the
-commit's own found the change and wrote nothing. The outcome is the same `CommitFailedException`;
-its reason is the encoding's or the condition's (`whole: ...`, `concern: ...`, `namespace:
-version`) rather than the read check's (`read: ...`), and a namespace drop that another writer's
-create made impossible fails as that rather than as `NamespaceNotEmptyException`. On a log that
+transaction whose tables another writer changed since its read, where no read of this catalog has
+seen it, sends its record and is rejected where it lands (its write, and the metadata files of its
+updates that do not go inline, which the cleanup deletes), where a read of the commit's own found
+the change and wrote nothing. The outcome is the same `CommitFailedException`; its reason is the
+encoding's or the condition's (`whole: ...`, `concern: ...`) rather than the read check's (`read:
+...`). One rejected only on its writes that read nothing costs a second append, staged on the read
+it was rejected on; a namespace drop that another writer's create made impossible then fails as
+`NamespaceNotEmptyException`, as it stages there. On a log that
 bounds its records, a delta whose table changed unseen is not moved last among the evictions
 (SPEC_TM.md "Size Budget"). The requests
 (`TestSegmentedCommitRequests`, on the segmented log and on one object): a transaction of two

@@ -8305,8 +8305,9 @@ public class TestCatalogRegressions {
 
     /**
      * Another writer creates a table in the namespace just before the transaction's record is
-     * written: the record does not apply, and the table stays. The transaction run again, on a
-     * read that holds the table, finds the namespace not empty.
+     * written: the record does not apply, and the table stays. Staged again on the read it was
+     * rejected on (its drops are writes that read nothing), the commit finds the namespace not
+     * empty there, as the transaction run again does.
      */
     @ParameterizedTest
     @EnumSource(names = {"APPEND", "CAS", "APPEND_TM", "COMPACT_ML", "MEMLOG", "AZLOG_TM"})
@@ -8325,12 +8326,13 @@ public class TestCatalogRegressions {
         sibling.createTable(u, SCHEMA);
       });
       try {
-        assertThatThrownBy(txn::commitTransaction).isInstanceOf(CommitFailedException.class);
+        assertThatThrownBy(txn::commitTransaction).isInstanceOf(NamespaceNotEmptyException.class);
       } finally {
         noHooks(io, mode);
       }
 
       assertThat(raced[0]).as("the create landed just before the record").isTrue();
+      assertThat(catalog.log().counts().restaged()).isEqualTo(1);
       LogCatalog reader = catalog(io, mode);
       assertThat(reader.namespaceExists(ns)).isTrue();
       assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t, u);
@@ -8348,8 +8350,9 @@ public class TestCatalogRegressions {
      * Another writer creates a table in the namespace after the transaction's last load and
      * before its commit, which stages on the transaction's read (docs/CATALOG_TRANSACTIONS.md "One
      * read"): its record's drop of the namespace, conditioned on the namespace's version, is
-     * rejected where it lands, where the namespace is not empty; and where the catalog has read
-     * the create since, the commit stages on that read, and finds the namespace not empty there.
+     * rejected where it lands, and staged again on the read it was rejected on, where the
+     * namespace is not empty; and where the catalog has read the create since, the commit stages
+     * on that read, and finds the namespace not empty there.
      */
     @ParameterizedTest
     @EnumSource(names = {"APPEND", "MEMLOG"})
@@ -8363,9 +8366,8 @@ public class TestCatalogRegressions {
       assertThat(namespaces(txn).dropNamespace(ns)).isTrue();
       catalog(io, mode).createTable(u, SCHEMA);
 
-      assertThatThrownBy(txn::commitTransaction)
-          .isInstanceOf(CommitFailedException.class)
-          .hasMessageContaining("namespace: version");
+      assertThatThrownBy(txn::commitTransaction).isInstanceOf(NamespaceNotEmptyException.class);
+      assertThat(catalog.log().counts().conflictReasons()).containsOnlyKeys("namespace: version");
       assertThat(catalog(io, mode).listTables(ns)).containsExactlyInAnyOrder(t, u);
 
       TableIdentifier v = TableIdentifier.of(ns, "v");
@@ -9307,23 +9309,29 @@ public class TestCatalogRegressions {
       mode.assertCommitPolicy(io);
     }
 
-    /** A create elsewhere in the namespace as it commits moves the version it binds by. */
+    /**
+     * A create elsewhere in the namespace as it commits moves the version it binds by, which
+     * rejects its record; a rename and a drop, writes that read nothing, take the namespace as it
+     * commits: staged again on the read it was rejected on, it lands there (Bug 177's second
+     * case).
+     */
     @ParameterizedTest
     @EnumSource(names = {"APPEND", "CAS", "COMPACT_ML", "MEMLOG", "AZLOG_TM"})
-    void failsAsAConflictWhenTheNamespaceChangesAsItCommits(LocalCatalogMode mode) {
-      CatalogTransaction txn =
-          setUp(mode).createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+    void landsStagedAgainWhenTheNamespaceChangesAsItCommits(LocalCatalogMode mode) {
+      LogCatalog catalog = setUp(mode);
+      CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
       assertThat(txn.asCatalog().dropTable(u, false)).isTrue();
       txn.asCatalog().renameTable(t, u);
       beforeTheNextWrite(io, mode, () -> catalog(io, mode).createTable(v, SCHEMA));
 
-      assertThatThrownBy(txn::commitTransaction)
-          .isInstanceOf(CommitFailedException.class)
-          .isNotInstanceOf(AlreadyExistsException.class);
+      txn.commitTransaction();
       noHooks(io, mode);
+
+      assertThat(catalog.log().counts().conflictReasons()).containsOnlyKeys("namespace: version");
+      assertThat(catalog.log().counts().restaged()).isEqualTo(1);
       LogCatalog reader = catalog(io, mode);
-      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t, u, v);
-      assertThat(dataFiles(reader.loadTable(u))).containsExactly("mem:///data/u1.parquet");
+      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(u, v);
+      assertThat(dataFiles(reader.loadTable(u))).containsExactly("mem:///data/t1.parquet");
     }
 
     /** Another table that took the name as it commits is a name that exists. */
@@ -11258,10 +11266,15 @@ public class TestCatalogRegressions {
       assertThat(reader.loadTable(t1).currentSnapshot()).isNotNull();
     }
 
-    /** A property change another writer made since the read still fails the transaction. */
+    /**
+     * A property change another writer made since the read rejects the transaction's record (the
+     * namespace's properties version), which a property change, a write that reads nothing, takes
+     * at its commit: it is staged again on the read it was rejected on, and lands there (Bug 177's
+     * second case).
+     */
     @ParameterizedTest
     @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
-    void aTransactionsPropertyChangeFailsPastAnotherPropertyChange(LocalCatalogMode mode) {
+    void aTransactionsPropertyChangeConflictsWithAnotherPropertyChange(LocalCatalogMode mode) {
       LogCatalog w0 = writer(mode);
       LogCatalog w1 = writer(mode);
       w0.createNamespace(ns, Map.of("fz.k1", "v0"));
@@ -11269,16 +11282,18 @@ public class TestCatalogRegressions {
       namespaces(txn).removeProperties(ns, Set.of("fz.k1"));
       w1.setProperties(ns, Map.of("fz.k2", "v1"));
 
-      assertThatThrownBy(txn::commitTransaction)
-          .isInstanceOf(CommitFailedException.class)
-          .hasMessageContaining("namespace: properties");
+      txn.commitTransaction();
+
+      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("namespace: properties");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
       assertThat(writer(mode).loadNamespaceMetadata(ns))
-          .containsEntry("fz.k1", "v0").containsEntry("fz.k2", "v1");
+          .doesNotContainKey("fz.k1").containsEntry("fz.k2", "v1");
     }
 
     /**
-     * A transaction's drop of the namespace, which reads its children's version, fails past a
-     * table created and dropped since the read, and lands past a property change.
+     * A transaction's drop of the namespace, which reads its children's version, is rejected past
+     * a table created and dropped since the read (and lands staged again on the read it was
+     * rejected on, the namespace empty there), and lands past a property change.
      */
     @ParameterizedTest
     @EnumSource(names = {"CAS", "MEMLOG", "AZLOG"})
@@ -11290,14 +11305,18 @@ public class TestCatalogRegressions {
       namespaces(raced).dropNamespace(ns);
       w1.createTable(t2, SCHEMA);
       w1.dropTable(t2);
-      assertThatThrownBy(raced::commitTransaction)
-          .isInstanceOf(CommitFailedException.class)
-          .hasMessageContaining("namespace: version");
+      raced.commitTransaction();
+      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("namespace: version");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      assertThat(writer(mode).namespaceExists(ns)).isFalse();
 
+      w0.createNamespace(ns);
       CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
       namespaces(txn).dropNamespace(ns);
       w1.setProperties(ns, Map.of("fz.k1", "v0"));
       txn.commitTransaction();
+      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("namespace: version");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
       assertThat(writer(mode).namespaceExists(ns)).isFalse();
     }
   }
@@ -11356,6 +11375,40 @@ public class TestCatalogRegressions {
       assertThat(reader.loadTable(t0).properties()).containsEntry("fz.k2", "v2");
     }
 
+    /**
+     * Staged again on the fresh read, a table update stays bound to the transaction's read: one
+     * whose table another writer changed since fails, as it would have staged on the newest read.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "APPEND_TM", "MEMLOG", "AZLOG_TM"})
+    void aTableUpdateStaysBoundToTheTransactionsRead(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns);
+      w0.createTable(t0, SCHEMA);
+      w0.createTable(t1, SCHEMA);
+      w0.buildView(v0).withSchema(SCHEMA).withDefaultNamespace(ns)
+          .withQuery("spark", "select 'seed'").create();
+
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().renameTable(t1, t2);
+      txn.asCatalog().loadTable(t0).updateProperties().set("fz.k2", "txn").commit();
+      w0.renameView(v0, t2);
+      w1.dropView(t2);
+      w1.loadTable(t0).updateProperties().set("fz.k3", "w1").commit();
+
+      // A pinned update fails as the commit stages it there; an inline table's delta is sent, and
+      // judged where it lands (a property another writer set since)
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageMatching("(?s).*(table ns.t0 changed since the transaction read it"
+              + "|\\(concern: properties\\)).*");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      LogCatalog reader = writer(mode);
+      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t0, t1);
+      assertThat(reader.loadTable(t0).properties()).doesNotContainKey("fz.k2");
+    }
+
     /** A name the catalog holds as it commits is refused on the fresh read too. */
     @ParameterizedTest
     @EnumSource(names = {"CAS", "MEMLOG"})
@@ -11378,6 +11431,299 @@ public class TestCatalogRegressions {
           .hasMessageContaining("Table already exists: ns.t2");
       assertThat(w0.log().counts().restaged()).isEqualTo(1);
       assertThat(writer(mode).tableExists(t1)).isTrue();
+    }
+  }
+
+  /**
+   * A catalog transaction's writes that read nothing (drops, renames, namespace drops and property
+   * changes, the names it binds) take effect at the commit, bound to the versions of the read it
+   * stages on, its catalog's newest, which may be older than the catalog. A record rejected only
+   * on their conditions is staged once more, on the read it was rejected on, and sent under a new
+   * id (LogCatalog.commitTransactionOn): without, the same drop landed past an append its own
+   * catalog made, which the newest read held, and failed past another writer's. A record that
+   * fails a table update's or a read's condition is a conflict, as is one that loses again.
+   */
+  @Nested
+  class ATransactionRejectedOnItsBlindWrites {
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier t = TableIdentifier.of(ns, "t");
+    private final TableIdentifier u = TableIdentifier.of(ns, "u");
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+
+    private LogCatalog setUp(LocalCatalogMode mode) {
+      LogCatalog w0 = catalog(io, mode);
+      w0.createNamespace(ns);
+      w0.createTable(t, SCHEMA);
+      w0.createTable(u, SCHEMA);
+      return w0;
+    }
+
+    private void append(LogCatalog writer, TableIdentifier table, String file) {
+      writer.loadTable(table).newFastAppend().appendFile(dataFile(file)).commit();
+    }
+
+    /**
+     * Runs {@code race} just before each write of catalog "c"'s log that no run of it makes: its
+     * object, its shared log, or its segments on Append Blobs.
+     */
+    private void beforeEachWrite(LocalCatalogMode mode, Runnable race) {
+      boolean[] racing = {false};
+      Runnable next = () -> {
+        if (!racing[0]) {
+          racing[0] = true;
+          try {
+            race.run();
+          } finally {
+            racing[0] = false;
+          }
+        }
+      };
+      if (mode.sharedLog) {
+        LocalCatalogMode.sharedLog(io, CATALOG).intercept(new InMemorySharedLog.Interceptor() {
+          @Override
+          public InMemorySharedLog.WriteFault beforeWrite(
+              InMemorySharedLog.Request request, byte[] payload) {
+            if (request == InMemorySharedLog.Request.APPEND) {
+              next.run();
+            }
+            return InMemorySharedLog.WriteFault.NONE;
+          }
+        });
+      } else if (mode.azureLog) {
+        LocalCatalogMode.azureStore(io, CATALOG).intercept((op, name) -> {
+          if (op == org.intentlog.azure.InMemoryAppendBlobStore.Op.APPEND) {
+            next.run();
+          }
+          return org.intentlog.azure.InMemoryAppendBlobStore.Fault.NONE;
+        });
+      } else {
+        io.injectFaults((location, strategy) -> {
+          if (location.equals(CATALOG)) {
+            next.run();
+          }
+          return Fault.NONE;
+        });
+      }
+    }
+
+    private String dropAfterAnAppendBy(LocalCatalogMode mode, boolean ownCatalog) {
+      InMemoryAtomicFileIO store = new InMemoryAtomicFileIO();
+      LogCatalog w0 = mode.catalog(store, WAREHOUSE, "c", Map.of());
+      LogCatalog w1 = mode.catalog(store, WAREHOUSE, "c", Map.of());
+      w0.createNamespace(ns);
+      w0.createTable(t, SCHEMA);
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SERIALIZABLE);
+      assertThat(txn.asCatalog().dropTable(t, false)).isTrue();
+      append(ownCatalog ? w0 : w1, t, "f1");
+      txn.commitTransaction();
+      assertThat(mode.catalog(store, WAREHOUSE, "c", Map.of()).tableExists(t)).isFalse();
+      return "restaged " + w0.log().counts().restaged();
+    }
+
+    /**
+     * The same drop, of a table appended to since the transaction's read, lands whichever catalog
+     * made the append: its own, which the newest read holds (staged once), or another writer's,
+     * which it lacks (staged again on the read it was rejected on).
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG_TM", "KAFLOG"})
+    void aDropLandsWhicheverCatalogMadeTheAppend(LocalCatalogMode mode) {
+      assertThat(dropAfterAnAppendBy(mode, true)).as("its own catalog").isEqualTo("restaged 0");
+      assertThat(dropAfterAnAppendBy(mode, false)).as("another writer").isEqualTo("restaged 1");
+    }
+
+    /** A rename, and a namespace's property change, past another writer's change of each. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG_TM", "KAFLOG"})
+    void aRenameAndAPropertyChangeLandPastAnotherWritersChanges(LocalCatalogMode mode) {
+      LogCatalog w0 = setUp(mode);
+      LogCatalog w1 = catalog(io, mode);
+      TableIdentifier v = TableIdentifier.of(ns, "v");
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().renameTable(t, v);
+      ((org.apache.iceberg.catalog.SupportsNamespaces) txn.asCatalog())
+          .setProperties(ns, Map.of("k", "txn"));
+      append(w1, t, "f1");
+      w1.setProperties(ns, Map.of("k", "w1", "k2", "w1"));
+
+      txn.commitTransaction();
+
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      LogCatalog reader = catalog(io, mode);
+      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(u, v);
+      assertThat(dataFiles(reader.loadTable(v))).containsExactly("mem:///data/f1.parquet");
+      assertThat(reader.loadNamespaceMetadata(ns)).containsEntry("k", "txn").containsEntry("k2", "w1");
+    }
+
+    /**
+     * A purge staged again purges the version it was staged on with its history, and a drop that
+     * keeps an inline table's files writes that version to its metadata directory: the version the
+     * rejected record wrote is deleted once the record staged again landed.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "APPEND_ML", "CAS_TM", "MEMLOG_ML", "AZLOG_TM"})
+    void aDropStagedAgainDropsTheVersionItWasStagedOn(LocalCatalogMode mode) {
+      LogCatalog w0 = setUp(mode);
+      LogCatalog w1 = catalog(io, mode);
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      assertThat(txn.asCatalog().dropTable(t, true)).isTrue();
+      assertThat(txn.asCatalog().dropTable(u, false)).isTrue();
+      append(w1, t, "f1");
+      append(w1, u, "f2");
+      String appendedList = w1.loadTable(t).currentSnapshot().manifestListLocation();
+      List<String> appendedManifests = new ArrayList<>();
+      w1.loadTable(t).currentSnapshot().allManifests(w1.loadTable(t).io())
+          .forEach(m -> appendedManifests.add(m.path()));
+
+      txn.commitTransaction();
+
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      LogCatalog reader = catalog(io, mode);
+      assertThat(reader.listTables(ns)).isEmpty();
+      // the purge deleted the appended snapshot's files, which only the version it restaged on has
+      for (String manifest : appendedManifests) {
+        assertThat(io.newInputFile(manifest).exists()).as(manifest).isFalse();
+      }
+      if (appendedList != null && !appendedList.startsWith("inline://")) {
+        assertThat(io.newInputFile(appendedList).exists()).as(appendedList).isFalse();
+      }
+      // u's drop wrote the version with f2, and the one it wrote first is gone
+      List<String> written = new ArrayList<>();
+      io.listPrefix(WAREHOUSE).forEach(f -> {
+        if (f.location().contains("/" + u.name() + "/metadata/")
+            && f.location().endsWith(".metadata.json")) {
+          written.add(f.location());
+        }
+      });
+      assertThat(written).hasSize(1);
+      LogCatalog registrar = catalog(io, mode);
+      TableIdentifier back = TableIdentifier.of(ns, "back");
+      assertThat(dataFiles(registrar.registerTable(back, written.get(0))))
+          .containsExactly("mem:///data/f2.parquet");
+    }
+
+    /** A record that fails a table update's condition is a conflict, with nothing staged again. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "APPEND_TM", "MEMLOG", "AZLOG_TM"})
+    void aTableUpdateThatConflictsIsNotStagedAgain(LocalCatalogMode mode) {
+      LogCatalog w0 = setUp(mode);
+      LogCatalog w1 = catalog(io, mode);
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().loadTable(t).updateSchema()
+          .addColumn("c", org.apache.iceberg.types.Types.IntegerType.get()).commit();
+      assertThat(txn.asCatalog().dropTable(u, false)).isTrue();
+      w1.loadTable(t).updateSchema()
+          .addColumn("d", org.apache.iceberg.types.Types.IntegerType.get()).commit();
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("(whole: ");
+      // the update's, pinned to the version it read (a metadata file's location; an inline
+      // table's schema change, which Iceberg commits once)
+      assertThat(w0.log().counts().conflictReasons().keySet()).singleElement()
+          .satisfies(reason -> assertThat(reason).startsWith("whole: "));
+      assertThat(w0.log().counts().restaged()).isZero();
+      LogCatalog reader = catalog(io, mode);
+      assertThat(reader.tableExists(u)).isTrue();
+      assertThat(reader.loadTable(t).schema().findField("c")).isNull();
+    }
+
+    /**
+     * A drop of a table the transaction scanned, which another writer appended to since: rejected
+     * on the drop's version, it is staged again only as far as its read's check on the read it
+     * was rejected on, which fails it.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG_TM"})
+    void aDropOfATableItScannedFailsWhereTheScanChanged(LocalCatalogMode mode) {
+      LogCatalog w0 = setUp(mode);
+      LogCatalog w1 = catalog(io, mode);
+      append(w0, t, "f0");
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SERIALIZABLE);
+      try (CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+          txn.asCatalog().loadTable(t).newScan().planFiles()) {
+        assertThat(tasks).hasSize(1);
+      } catch (java.io.IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      assertThat(txn.asCatalog().dropTable(t, false)).isTrue();
+      append(w1, t, "f1");
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("changed since the transaction read it")
+          .hasMessageContaining("read: advanced by append");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      assertThat(catalog(io, mode).tableExists(t)).isTrue();
+    }
+
+    /** As a scanned read: a declared read of a table it drops, changed since. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "MEMLOG"})
+    void aDropOfATableItDeclaredReadFailsWhereTheTableChanged(LocalCatalogMode mode) {
+      LogCatalog w0 = setUp(mode);
+      LogCatalog w1 = catalog(io, mode);
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SERIALIZABLE);
+      txn.declareRead(t);
+      assertThat(txn.asCatalog().dropTable(t, false)).isTrue();
+      w1.loadTable(t).updateProperties().set("k", "w1").commit();
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("read: version");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      assertThat(catalog(io, mode).tableExists(t)).isTrue();
+    }
+
+    /** A record that fails a read's condition too is a conflict, with nothing staged again. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG"})
+    void aDropWithAScannedReadThatChangedIsNotStagedAgain(LocalCatalogMode mode) {
+      LogCatalog w0 = setUp(mode);
+      LogCatalog w1 = catalog(io, mode);
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SERIALIZABLE);
+      try (CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+          txn.asCatalog().loadTable(t).newScan().planFiles()) {
+        assertThat(tasks).isEmpty();
+      } catch (java.io.IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      assertThat(txn.asCatalog().dropTable(u, false)).isTrue();
+      append(w1, t, "f1");
+      append(w1, u, "f2");
+
+      assertThatThrownBy(txn::commitTransaction).isInstanceOf(CommitFailedException.class);
+      assertThat(w0.log().counts().restaged()).isZero();
+      assertThat(catalog(io, mode).tableExists(u)).isTrue();
+    }
+
+    /**
+     * A blind write that loses again after it was staged again is a conflict: another writer
+     * appends to the table it drops before its record's first write, and again before the first
+     * write of the record staged again.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG_TM"})
+    void aDropThatLosesAgainFails(LocalCatalogMode mode) {
+      LogCatalog w0 = setUp(mode);
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      assertThat(txn.asCatalog().dropTable(t, false)).isTrue();
+      boolean[] raced = {false, false};
+      beforeEachWrite(mode, () -> {
+        int staging = (int) w0.log().counts().restaged();
+        if (staging < 2 && !raced[staging]) {
+          raced[staging] = true;
+          append(catalog(io, mode), t, "f" + (staging + 1));
+        }
+      });
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("(table: version)");
+      noHooks(io, mode);
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      assertThat(dataFiles(catalog(io, mode).loadTable(t)))
+          .containsExactlyInAnyOrder("mem:///data/f1.parquet", "mem:///data/f2.parquet");
     }
   }
 }

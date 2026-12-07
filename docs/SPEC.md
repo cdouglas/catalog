@@ -866,7 +866,11 @@ that says nothing took effect and the operation may be run again; a create
 reads the catalog once more first, and if its table exists by then throws
 the conflict, which Iceberg's builder reports as `AlreadyExistsException`, so
 no create reports a table that does not exist as existing (Bug 107 (create
-conflict reported as exists)). `commitTransaction` does not retry. A
+conflict reported as exists)). `commitTransaction` does not retry; a
+catalog transaction's commit, staged on its catalog's newest read, is staged
+again once, on a newer read, where that read may be what fails it: a refused
+change, or a record rejected only on its writes that read nothing
+([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) "One read"). A
 catalog transaction sends its update of an inline table that adds snapshots
 and moves branches to them as a delta from the version it first read, which
 the encoding judges where the record lands and the commit loop carries over

@@ -982,9 +982,13 @@ attempts (`LogCatalog.commitOnAFreshRead`, `dropTable`,
 `FileIOTableOperations.commitCreate`), waiting before each retry as the loop
 waits after a lost race (`LogRuntime.waitAfterLostRace`), and Iceberg
 re-applies a table commit.
-A catalog transaction is not restaged: its deltas are judged where they land,
-and each table it pins conflicts on its whole version ([errata.md](errata.md)
-§D12).
+A catalog transaction is staged again once only where a newer read than its
+commit's can change the outcome: on a fresh read where its staging refused a
+change, and on the state its record lost to where only its writes that read
+nothing failed (drops, renames, namespace drops and property changes, name
+bindings), sent under a new id ([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md)
+"One read"); its deltas are judged where they land, and each table it pins
+conflicts on its whole version ([errata.md](errata.md) §D12).
 
 ### Tracing
 

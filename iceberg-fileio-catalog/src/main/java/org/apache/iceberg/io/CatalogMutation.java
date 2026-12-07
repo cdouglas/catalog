@@ -163,6 +163,8 @@ public class CatalogMutation {
       new java.util.concurrent.ConcurrentLinkedQueue<>();
   // Whether a commit of this transaction ended in a way that leaves its record possibly landed
   private volatile boolean mayHaveLanded = false;
+  // The read its commit's record was rejected on as a conflict, if it was
+  private volatile Replica<CatalogState> rejectedOn = null;
 
   /**
    * A transaction staged on {@code base}, a read of the catalog's log, whose names bind by {@link
@@ -996,6 +998,27 @@ public class CatalogMutation {
    */
   boolean mayHaveLanded() {
     return mayHaveLanded;
+  }
+
+  /** Notes {@code lostTo}, the read its commit's record was rejected on as a conflict. */
+  void rejectedOn(Replica<CatalogState> lostTo) {
+    this.rejectedOn = lostTo;
+  }
+
+  /**
+   * The read this transaction's record was rejected on as a conflict, where its preconditions do
+   * not hold ({@link CatalogLog#commit}); null if it was not.
+   */
+  Replica<CatalogState> rejectedOn() {
+    return rejectedOn;
+  }
+
+  /**
+   * Whether this transaction's record fails on {@code state} only on conditions of its writes that
+   * read nothing ({@link ProtoCodec.CatalogIntention#failsOnBlindWritesAlone}).
+   */
+  boolean failsOnBlindWritesAlone(CatalogState state) {
+    return intention().failsOnBlindWritesAlone(state.toBuilder());
   }
 
   /**

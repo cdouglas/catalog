@@ -200,8 +200,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   private volatile java.util.Optional<CatalogReach> reach = null;
   // What the catalog's own parallel work runs on (executeWith): null for Iceberg's worker pool
   private volatile java.util.concurrent.ExecutorService workers = null;
-  // The read the last catalog transaction's commit staged on, whose versions its record conditions
-  // on (commitTransactionOn): for tests, which judge its rejection by what moved since
+  // The read the last catalog transaction's commit last staged on, whose versions its record
+  // conditions on (commitTransactionOn): for tests, which judge its rejection by what moved since
   volatile Replica<CatalogState> transactionStagedOn = null;
 
   /**
@@ -4280,7 +4280,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * CommitCleanup}): the metadata files of the updates and creates that do not go inline, and the
    * versions of the inline tables it drops keeping their files. A transaction of this catalog
    * ({@link #createTransaction}) stages its commit on the newest read the catalog has instead,
-   * unless it has no changes, and on a fresh read if a change is refused there.
+   * unless it has no changes, and again, once, on a newer read where that one may be what fails it
+   * (a change refused there, a record rejected only on its writes that read nothing).
    */
   @Override
   public void commitTransaction(CatalogCommit commit) {
@@ -4292,12 +4293,33 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * current}: a read at least as new as every read the transaction took, its loads' and its names'
    * and those it asked the catalog again before a refusal, so that what they let it stage, the
    * commit stages too. If {@code restages} ({@code current} is the newest read this catalog has,
-   * which may be older than the catalog), a refusal of a change as it stages there ({@link
-   * #refusal}) is not the commit's answer: it stages again on a fresh read, and refuses only if
-   * that refuses too, as the transaction asked the catalog again before any refusal of its own.
-   * Its writes that read nothing then bind to the versions of the fresh read, as on any read the
-   * commit stages on; its table updates, view changes and reads stay bound to the transaction's
-   * read, which the fresh read must still hold as it does.
+   * which may be older than the catalog), the commit stages again, once, on a newer read where
+   * the newest one's may be what fails it:
+   *
+   * <ul>
+   *   <li>a refusal of a change as it stages there ({@link #refusal}) is not the commit's answer:
+   *       it stages again on a fresh read, and refuses only if that refuses too, as the
+   *       transaction asked the catalog again before any refusal of its own;
+   *   <li>a record rejected as a conflict only on conditions of its writes that read nothing
+   *       ({@link CatalogMutation#failsOnBlindWritesAlone}: a drop's or a rename's table version,
+   *       a namespace's version, properties version or removals, a name's binding) is staged again
+   *       on the read it was rejected on, and sent under a new id. One that fails a table update's
+   *       or a read's condition is a real conflict, as is one rejected again, or staged on a
+   *       fresh read already; and one whose rejection that read explains by its names (a name
+   *       taken, a table gone: {@link CatalogMutation#explain}), which a staging there refuses as
+   *       well, fails as that.
+   * </ul>
+   *
+   * <p>The writes that read nothing bind to the versions of the newer read, as on any read the
+   * commit stages on; the table updates, view changes and reads stay bound to the transaction's
+   * read, which the newer read must still hold as it does ({@link TableRead#unchangedIn}). The
+   * transaction applies at most once: its rejected record never applies, since an action's verify,
+   * once false, stays false over every later record (S2, SPEC.md "Action Verification Rules";
+   * checked as N1), and so does a copy
+   * of it landing late; the record staged again has an id of its own. What the rejected record
+   * wrote ahead (the version of an inline table dropped keeping its files, the metadata files of
+   * its updates) is deleted once the outcome of the record staged again is known, landed or not;
+   * not while it may have landed.
    */
   private void commitTransactionOn(
       CatalogCommit commit, Replica<CatalogState> current, boolean restages) {
@@ -4309,19 +4331,38 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         throw e;
       }
       log.restaged();
+      restages = false; // staged on a fresh read: a conflict there is a real one
       staged = stageTransaction(commit, log.read());
     }
     if (staged == null) {
       return;
     }
-    CatalogMutation newCatalog = staged.mutation;
+    // What the rejected record of a staging the commit staged again wrote ahead
+    List<String> superseded = List.of();
     Replica<CatalogState> landed;
     try {
-      landed = newCatalog.commit(log);
+      try {
+        landed = staged.mutation.commit(log);
+      } catch (RuntimeException e) {
+        Replica<CatalogState> lostTo = staged.mutation.rejectedOn();
+        if (!restages || !(e instanceof CommitFailedException) || lostTo == null
+            || !staged.mutation.failsOnBlindWritesAlone(lostTo.state())) {
+          throw e;
+        }
+        log.restaged();
+        StagedTransaction again = stageTransaction(commit, lostTo);
+        superseded = staged.mutation.abandonedFiles();
+        staged = again;
+        landed = staged.mutation.commit(log);
+      }
     } catch (RuntimeException e) {
-      cleanup.delete(newCatalog.abandonedFiles());
+      cleanup.delete(staged.mutation.abandonedFiles());
+      if (CommitCleanup.definitelyFailed(e)) {
+        cleanup.delete(superseded);
+      }
       throw e;
     }
+    cleanup.delete(superseded);
     current = staged.on;
     Map<TableIdentifier, Purged> purged = staged.purged;
     Map<TableIdentifier, ViewMetadata> droppedViews = staged.droppedViews;
@@ -4848,7 +4889,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * other. Its commit stages on the newest read the catalog has, which is that read unless the
    * transaction or another operation of this catalog read since, and checks every name where it
    * lands; a change refused there is staged again on a fresh read, and refused only if it is there
-   * too. A commit with no changes checks its reads on a fresh read.
+   * too, and a record rejected only on its writes that read nothing is staged again on the read it
+   * was rejected on ({@link #commitTransactionOn}). A commit with no changes checks its reads on a
+   * fresh read.
    */
   @Override
   public CatalogTransaction createTransaction(CatalogTransaction.IsolationLevel isolationLevel) {
