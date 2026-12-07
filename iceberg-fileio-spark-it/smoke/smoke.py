@@ -801,7 +801,8 @@ def register(lake, c):
                    "the registered table reads otherwise")
     else:
         lake.check(after == before, "the registered table reads otherwise")
-    return after
+    # compared across catalogs without the log's length, which differs by kind as above
+    return without_metadata_log(after)
 
 
 def without_metadata_log(lines):
