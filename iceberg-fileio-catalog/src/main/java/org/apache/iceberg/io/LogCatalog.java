@@ -180,6 +180,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   private LongSupplier snapshotIds = null;
   // What the names its writes bind require of their namespaces (fileio.catalog.create.condition)
   private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
+  // When a commit's first attempt refreshes the table it stages on (fileio.catalog.commit.refresh)
+  private LogCatalogProperties.CommitRefresh commitRefresh = LogCatalogProperties.CommitRefresh.STALE;
   // The InlineSnapshots this catalog's loads of inline tables made, for later loads to reuse
   private final InlineSnapshots inlineSnapshots = new InlineSnapshots(-1, this::newestState);
   // The inline tables this catalog dropped keeping their files, which their FileIOs read as the
@@ -301,6 +303,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     inlineSettings(); // validates the inline properties
     LogCatalogProperties.dropForce(catalogProperties); // validates it
     createCondition = LogCatalogProperties.createCondition(catalogProperties);
+    commitRefresh = LogCatalogProperties.commitRefresh(catalogProperties);
     ConflictEncodings.Config conflictEncoding =
         LogCatalogProperties.conflictEncoding(catalogProperties);
     LogCatalogProperties.snapshotPaging(catalogProperties); // validates them
@@ -842,6 +845,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     ops.tableIO.reaches(reach());
     ops.pinsExpiries = !LogCatalogProperties.expiryMerge(catalogProperties);
     ops.createCondition = createCondition;
+    ops.commitRefresh = commitRefresh;
     return ops;
   }
 
@@ -1368,6 +1372,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // Where what a commit through these operations wrote goes once the commit definitely failed
     private final CommitCleanup cleanup;
     private volatile Replica<CatalogState> lastRead = null;
+    // When these operations read lastRead (System.nanoTime() as the read, or the commit it landed
+    // in, returned); NOT_READ where they were given it, of unknown age
+    private volatile long lastReadNanos = NOT_READ;
     // Whether these operations have loaded the table inline: the first load is a use of it
     // (docs/CLIENT_MEMORY.md, rule 2)
     private boolean usedInline = false;
@@ -1394,6 +1401,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private boolean replaces = false;
     // What a create through these operations requires of its namespace
     private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
+    // When a commit's first attempt may stage on the table these hold (canStageOnCurrent)
+    private LogCatalogProperties.CommitRefresh commitRefresh =
+        LogCatalogProperties.CommitRefresh.STALE;
+    private static final long NOT_READ = Long.MIN_VALUE;
 
     @Override
     public long newSnapshotId() {
@@ -1901,17 +1912,50 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     @Override
     protected void doRefresh() {
       Replica<CatalogState> read = log.read();
+      long readAt = System.nanoTime();
       while (true) {
         try {
           loadFrom(read.state());
           // Only once the table is loaded from it: a commit stages on the read its base came
           // from, and a load that fails leaves both as they were (Bug 95)
           lastRead = read;
+          lastReadNanos = readAt;
           return;
         } catch (org.apache.iceberg.exceptions.NotFoundException e) {
           read = readPastMissing(read, e);
+          readAt = System.nanoTime();
         }
       }
+    }
+
+    /**
+     * Whether a commit's first attempt through Iceberg's snapshot producers stages on the table as
+     * these operations hold it ({@code fileio.catalog.commit.refresh}; docs/TAIL_READS.md "A
+     * commit's first attempt"): where they read it (a load, a refresh, or the replica their last
+     * commit landed in) less than one read of the log ago, by the log's observed read latency
+     * ({@code stale}, the default), or however long ago ({@code never}); never under {@code always},
+     * nor while they hold no table. Its record is judged where it lands, as one raced between a
+     * refresh and its write is: staged on an older version it may conflict more, never land what a
+     * retry would not commit. A first attempt that fails as it applies there (a file of the held
+     * version another writer's expiry deleted) is applied again on a refresh; a retry, and {@code
+     * Table.refresh()}, refresh.
+     */
+    @Override
+    public boolean canStageOnCurrent() {
+      switch (commitRefresh) {
+        case ALWAYS:
+          return false;
+        case NEVER:
+          return current() != null;
+        default:
+          return current() != null && readWithin(log.readLatencyNanos());
+      }
+    }
+
+    /** Whether these operations read the table they hold less than {@code nanos} ago. */
+    private boolean readWithin(long nanos) {
+      long at = lastReadNanos;
+      return at != NOT_READ && nanos > 0 && System.nanoTime() - at < nanos;
     }
 
     /**
@@ -2202,6 +2246,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         try {
           loadFrom(committed.state(), wrote, true);
           lastRead = committed;
+          lastReadNanos = System.nanoTime();
           return current();
         } catch (NoSuchTableException e) {
           // dropped just after the commit landed: the refresh reports it

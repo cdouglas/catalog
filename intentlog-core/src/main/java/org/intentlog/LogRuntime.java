@@ -92,6 +92,11 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   // 1/8, as TCP's smoothed round trip) of each send that landed or lost its race, in nanoseconds;
   // 0 before the first. The wait after a lost race follows it (RuntimeConfig#raceByLatency).
   private final AtomicLong writeLatencyNanos = new AtomicLong();
+  // The latency of this runtime's reads of the log (read(), read(floor)), from the request to the
+  // replica, replay included: the same moving average, in nanoseconds; 0 before the first. A
+  // replica younger than it is about as fresh as another read would make it: a reader may stage
+  // on it rather than read again (readLatencyNanos).
+  private final AtomicLong readLatencyNanos = new AtomicLong();
   // Pages this runtime put. A name's bytes never change, and a name is deleted only once the
   // floor has passed its node, after which no compactor proposes it again: so a put once is put.
   private final Set<String> pagesPut =
@@ -117,9 +122,11 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
 
   /** A replica of the log as a fresh read finds it. A read failure is thrown as it is. */
   public Replica<S> read() {
+    long start = System.nanoTime();
     CommitTrace.event(CommitTrace.Kind.READ, 0, 0);
     Replica<S> read = replay(viewed(log.read()), null).replica();
     CommitTrace.event(CommitTrace.Kind.BUILT);
+    observeRead(System.nanoTime() - start);
     return read;
   }
 
@@ -133,12 +140,14 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * SharedLog#readAfter}), when the log still continues it.
    */
   public Replica<S> read(Replica<S> floor) {
+    long start = System.nanoTime();
     boolean after = floor != null && config.tailReads();
     CommitTrace.event(CommitTrace.Kind.READ, after ? 1 : 0, 0);
     Replica<S> read = after
         ? readAfter(floor, null, floor.logId()).replica()
         : replay(viewed(log.read()), null, null, floor).replica();
     CommitTrace.event(CommitTrace.Kind.BUILT);
+    observeRead(System.nanoTime() - start);
     return newer(floor, read);
   }
 
@@ -769,8 +778,27 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
 
   /** Adds a send's latency, from its request to its answer, to the moving average. */
   private void observeWrite(long nanos) {
+    observe(writeLatencyNanos, nanos);
+  }
+
+  /**
+   * The latency of this runtime's reads of the log as it has seen them ({@link #read()}, {@link
+   * #read(Replica)}: the request and the replay), a moving average of weight 1/8 as the writes'
+   * is; 0 before the first. What another read of the log costs a reader holding a replica, and
+   * about how much fresher it would make it.
+   */
+  public long readLatencyNanos() {
+    return readLatencyNanos.get();
+  }
+
+  /** Adds a read's latency, from its request to its replica, to the moving average. */
+  private void observeRead(long nanos) {
+    observe(readLatencyNanos, nanos);
+  }
+
+  private static void observe(AtomicLong average, long nanos) {
     long sample = Math.max(1L, nanos);
-    writeLatencyNanos.accumulateAndGet(sample, (avg, s) -> avg == 0L ? s : avg + (s - avg) / 8);
+    average.accumulateAndGet(sample, (avg, s) -> avg == 0L ? s : avg + (s - avg) / 8);
   }
 
   private static void sleep(long ms, RuntimeException cause) {

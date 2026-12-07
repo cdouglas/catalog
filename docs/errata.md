@@ -438,6 +438,46 @@ installing early costs only an empty segment that exists sooner.
 **Trigger to revisit:** the next Azure campaigns (w1-w4 on the segmented log), before the paper's
 runs.
 
+### D44. A load reads the log even where the client holds a recent replica
+
+Every load through the catalog's API (`loadTable`, `loadView`, the listings) reads the log: a tail
+read from the newest replica the client holds, one GET on the segmented log and on one object.
+Two savings since 2026-12-06: a catalog transaction reads the log once for every table it
+loads and for its commit (CATALOG_TRANSACTIONS.md "One read"), and a commit's first attempt
+stages on what the table's operations read within one read latency rather than refreshing
+(TAIL_READS.md "A commit's first attempt"). With both, catalog-bench's fast append (a load, then
+the append) reads the log once, for the load, and again only through an append that other
+records beat. The load itself could be served from the client's newest replica, unread, while
+that replica is younger than a bound (the investigation's option B, deferred): then a client
+that loads and commits in a loop would read the log only through its appends.
+
+Its hazards, which the two savings do not have:
+
+- **Staleness across clients.** A load served from a replica shows only what this client read or
+  committed; a commit another client made since is invisible until the bound passes. Iceberg's
+  `loadTable` returns the table as the catalog has it now: a job that commits through one client
+  and tells another, which then loads, expects the commit. Any bound above 0 breaks that, where
+  staging a commit on an older version (the first attempt's saving) changes no answer a reader
+  gets: the record is judged where it lands. A bound would have to be derived (errata D14's
+  rule), and a read-after-message guarantee given up or kept by a flag.
+- **Wider conflict windows.** A commit staged on a served table is staged on a state up to the
+  bound older than a read's, plus the first attempt's own allowance, so more of its records meet
+  records they did not see: more rejections under `lamport`, and more merges, each judged, under
+  the merging encodings.
+
+A conflict's retry does not adopt the replica its conflict was lost to. The commit loop reads the
+log through the records its commit lost to before it reports the conflict
+(`CommitRejectedException.state()`, `lostTo` in `CatalogLog.send`), but `CatalogLog` neither
+records it as the catalog's newest replica nor gives it to the table's operations, so Iceberg's
+retry refreshes from the replica before them and reads the same records again (one GET:
+`TestSegmentedCommitRequests.aRetryAfterAConflictReadsTheLog`). Adopting it would make a retry's
+refresh free; it is part of this entry because the retry's refresh is an explicit
+`TableOperations.refresh`, which serves only what a read returns, and an adopted replica is one,
+read microseconds before: a bound of 0 past the commit loop's own read.
+
+**Trigger to revisit:** measurements where a load's read dominates an operation's latency (w1 on
+the segmented log at its knee), or a workload whose clients load far more often than they commit.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention

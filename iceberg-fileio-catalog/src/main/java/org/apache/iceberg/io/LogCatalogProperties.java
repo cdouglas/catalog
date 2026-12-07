@@ -113,6 +113,51 @@ public final class LogCatalogProperties {
   }
 
   /**
+   * What a commit's first attempt through Iceberg's snapshot producers stages on (docs/TAIL_READS.md
+   * "A commit's first attempt"): Iceberg refreshes the table before each attempt, as a catalog that
+   * commits only on the version it read needs; this catalog judges a record where it lands, so the
+   * first attempt may stage on the table as its operations hold it, if they read it recently.
+   * {@code stale} (default): the first attempt refreshes only a table its operations read (by a
+   * load, a refresh or their last commit) longer ago than the log's reads take, by their observed
+   * latency ({@code LogRuntime.readLatencyNanos}): within it, another read would make the table
+   * fresher by at most what it costs. {@code always}: every attempt refreshes, as Iceberg's (for
+   * ablation). {@code never}: the first attempt stages on what its operations hold, however old (for
+   * tests: it lands or fails as any commit staged on an old version does, judged where it lands,
+   * but conflicts more). A first attempt that fails as it applies on the table held (a file of it
+   * deleted since) is applied again on a refresh. A retry refreshes whatever this says, and so does
+   * {@code Table.refresh}.
+   */
+  public static final String COMMIT_REFRESH = "fileio.catalog.commit.refresh";
+  public static final String DEFAULT_COMMIT_REFRESH = "stale";
+
+  /** When a commit's first attempt refreshes the table it stages on ({@link #COMMIT_REFRESH}). */
+  enum CommitRefresh {
+    /** When its operations read it longer ago than the log's observed read latency. */
+    STALE,
+    /** Always, as Iceberg does. */
+    ALWAYS,
+    /** Never, unless its operations hold no table. */
+    NEVER
+  }
+
+  /**
+   * When {@code properties} have a commit's first attempt refresh ({@link #COMMIT_REFRESH}): unset,
+   * the default, or where a test JVM sets {@code fileio.catalog.test.commit.refresh}, that.
+   */
+  static CommitRefresh commitRefresh(Map<String, String> properties) {
+    String value = properties.get(COMMIT_REFRESH);
+    if (value == null) {
+      value = System.getProperty("fileio.catalog.test.commit.refresh", DEFAULT_COMMIT_REFRESH);
+    }
+    try {
+      return CommitRefresh.valueOf(value.trim().toUpperCase(java.util.Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(
+          "Invalid " + COMMIT_REFRESH + ": " + value + " (stale, always or never)", e);
+    }
+  }
+
+  /**
    * Whether a serializable catalog transaction's record names what it read of each table: the
    * branches and tags it read and the snapshot each named (a read witness, errata D12). Replay then
    * holds the transaction to those where it sees them, on an inline table, rather than to the

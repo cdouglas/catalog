@@ -91,6 +91,14 @@ public final class CatalogLog {
     return newest.get();
   }
 
+  /**
+   * The latency of this catalog's reads of its log, as it has seen them ({@link
+   * LogRuntime#readLatencyNanos}); 0 before its first.
+   */
+  long readLatencyNanos() {
+    return runtime.readLatencyNanos();
+  }
+
   /** Records {@code replica}, read or committed in, as the newest this catalog has seen. */
   private Replica<CatalogState> seen(Replica<CatalogState> replica) {
     newest.accumulateAndGet(replica, runtime::newer);

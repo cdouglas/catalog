@@ -589,6 +589,65 @@ R2.3's to weigh: after a compaction every reader pays the whole object.
 A process that makes a `FileIOCatalog` per query holds no replica and reads
 whole; a replica shared by location across a process's catalogs is open.
 
+## A commit's first attempt
+
+Iceberg's snapshot producers refresh the table before every attempt of a
+commit (`SnapshotProducer.apply`): a catalog that commits only on the version
+the changes were staged on (a CAS of the table's metadata location) needs the
+newest. This catalog judges a record where it lands, by its conflict encoding,
+so a commit staged on an older version lands or fails as one does that another
+writer raced between its refresh and its append: it may conflict more, but it
+never lands what a retry would not commit. The first attempt may then stage on
+the table as its operations hold it, where that is about as fresh as a read
+would make it. The fork's `TableOperations.canStageOnCurrent` (core-perf) is
+what `SnapshotProducer` asks before a commit's first attempt, and only then:
+where it answers true, the attempt stages on `current()` rather than on a
+`refresh()`. It answers false by default, so every other catalog refreshes as
+before. `FileIOTableOperations` overrides it (`fileio.catalog.commit.refresh`,
+default `stale`). A first attempt staged on the table held that fails as it
+applies there (another writer's expiry deleted a manifest list of that
+version, a check fails on it) is applied again on a refresh, as it would have
+been applied had it refreshed: staging on the table held never fails a commit
+that a refresh would let land; it costs the read it saved.
+
+**The rule.** The first attempt stages on the table its operations hold if
+they read it (a load, a refresh, or the replica their last commit landed in)
+less than one read of the log ago, by the log's observed read latency L
+(`LogRuntime.readLatencyNanos`: a moving average of weight 1/8 of the
+runtime's reads, request and replay, as the write latency the race backoff
+follows is); else it refreshes. Why L: a commit conflicts with the records
+that land between the read its changes were staged on and the point its own
+record lands. Staged on a table read a ago, its record lands one read sooner
+than after a refresh (it does not wait for one), and its base is a older, at
+that point, than a refreshed base would be. Bounding a by L makes the trade
+even: at most one read latency more of conflict window for one read latency
+less of commit latency. Past it, the base would be older than the read costs.
+L is the store's and the client's, observed as it runs, so the rule needs no
+setting per store (errata D14's rule); a runtime that has timed no read
+refreshes. In catalog-bench's jobs (a load, then the commit) a is the time to
+build the update, well under a read; in an engine that loads a table, writes
+for minutes and then commits, a is minutes, and the commit refreshes as
+before.
+
+A retry refreshes whatever the rule says: it lost to records it has not read
+(errata D44 (loads not served from replicas): it does not adopt the replica
+it lost to, which would make that read free). `Table.refresh()` stays exact,
+a read each time. A table transaction's and a catalog transaction's producers
+stage on the transaction's own state, which the rule does not touch; a
+catalog transaction reads the log once for all its tables
+(CATALOG_TRANSACTIONS.md "One read"). `always` refreshes before every attempt,
+as Iceberg does (for ablation); `never` stages every first attempt on what the
+operations hold, however old (for tests: the catalog module's suites run with
+`fileio.catalog.test.commit.refresh=never`, so every first attempt of theirs
+stages on its handle's table, and the fuzzers draw the setting per writer).
+
+**What it saves** (`TestSegmentedCommitRequests`, on the segmented log and on
+one object alike): a fast append through catalog-bench's driver, a load and
+then the append, reads the log once, for the load, where it read twice (the
+load and the refresh), and three times where another writer's record landed
+before its append (the read through the append), now twice. A retry after a
+conflict reads through its first append, then refreshes.
+
 ## Pricing
 
 The latency model must price a ranged GET by its bytes. `LatencyFileIO`

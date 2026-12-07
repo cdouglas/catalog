@@ -177,10 +177,14 @@ refresh is one GET. A whole read is two (v1 needed three: head, checkpoint, segm
 A segment that is gone (swept) is `TrimmedException`, and the runtime reads afresh.
 
 What an operation through Iceberg's API reads, counted by `TestSegmentedCommitRequests` (and on
-one object alike): a catalog transaction reads the log once, when it first needs the catalog,
-loads every table it touches from that read, and stages its commit on it, so a transaction of two
-merge appends is one GET, and a second where its append reads through records that landed first
-([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) "One read").
+one object alike): a fast append after a load reads the log once, for the load, since its first
+attempt stages on the table the load just read ([TAIL_READS.md](TAIL_READS.md) "A commit's first
+attempt"), and a second time where its append reads through records that landed first; a retry
+after a conflict reads through its first append and refreshes. A catalog transaction reads the log
+once, when it first needs the catalog, loads every table it touches from that read, and stages its
+commit on it, so a transaction of two merge appends is one GET, and a second where its append
+reads through records that landed first ([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) "One
+read").
 
 Replay of the catalog object discards any record frame other than an Install or a
 Retired after the first Install. That is the review's rule, "records in the catalog

@@ -323,6 +323,12 @@
                  docs/CLIENT_MEMORY.md): every load after the first makes again what it reads.
                  Only memory and work depend on it: no byte a writer writes. -->
             <fileio.catalog.test.decoded.budget>0</fileio.catalog.test.decoded.budget>
+            <!-- A commit's first attempt stages on the table its operations hold, however long ago
+                 they read it (fileio.catalog.commit.refresh never; docs/TAIL_READS.md "A commit's
+                 first attempt"), not by the reads' latency, which in memory is a few microseconds:
+                 every suite's commits then stage on what their handles hold, deterministically,
+                 and its retries refresh. Only how often a commit conflicts depends on it. -->
+            <fileio.catalog.test.commit.refresh>never</fileio.catalog.test.commit.refresh>
           </systemPropertyVariables>
           <excludes>
             <exclude>**/aws/**</exclude>

@@ -67,6 +67,11 @@ import net.jqwik.api.Tuple;
  *       fileio.catalog.decoded.budget}, docs/CLIENT_MEMORY.md): no bound, or a few tables'
  *       worth, so that it evicts some; 0 keeps the run's, which the catalog module's test JVM sets to
  *       0 (it evicts every table after each use).
+ *   <li>{@code commitRefresh}: when a commit's first attempt refreshes the table it stages on
+ *       ({@code fileio.catalog.commit.refresh}, docs/TAIL_READS.md "A commit's first attempt"):
+ *       {@code always} (Iceberg's), or {@code stale} (the default, by the log's read latency);
+ *       empty keeps the run's, which the catalog module's test JVM sets to {@code never} (every
+ *       first attempt stages on what its handle holds).
  * </ul>
  *
  * <p>Not drawn: {@code fileio.catalog.drop.materialize} and {@code .drop.force}, whose ablations
@@ -88,7 +93,8 @@ record WriterKnobs(
     boolean retireAtOnce,
     int contentBudget,
     boolean mismatched,
-    long decodedBudget) {
+    long decodedBudget,
+    String commitRefresh) {
 
   /** The committed set's admission window A and page threshold T of a writer that pages. */
   record Paging(long admissionMs, long thresholdBytes) {
@@ -103,13 +109,13 @@ record WriterKnobs(
   /** Every knob at its default: what a writer was before the fuzzers drew them. */
   static final WriterKnobs DEFAULTS = new WriterKnobs(
       0, 0, false, false, true, true, true, true, Paging.EVERY_BLOCK, 0, false, false, 0, false,
-      0);
+      0, "");
 
   /** These knobs, with properties that name the catalog's own settings: a creating writer's. */
   WriterKnobs matched() {
     return new WriterKnobs(maxUpdateSize, maxAppendSize, objectBasis, readLookup, lazyLoad,
         memoize, expiryMerge, readWitness, paging, segmentRecords, copies, retireAtOnce,
-        contentBudget, false, decodedBudget);
+        contentBudget, false, decodedBudget, commitRefresh);
   }
 
   /** {@code n} writers', each at {@link #DEFAULTS}. */
@@ -147,12 +153,16 @@ record WriterKnobs(
         Arbitraries.frequency(Tuple.of(2, 0), Tuple.of(1, 64), Tuple.of(1, 512)).asGeneric(),
         rarely(true),
         Arbitraries.frequency(Tuple.of(3, 0L), Tuple.of(1, -1L), Tuple.of(1, 16_384L))
+            .asGeneric(),
+        Arbitraries.frequencyOf(
+            Tuple.of(4, Arbitraries.just("")),
+            Tuple.of(1, Arbitraries.of("always", "stale")))
             .asGeneric());
     return Combinators.combine(knobs).as(v -> new WriterKnobs(
         (Integer) v.get(0), (Long) v.get(1), (Boolean) v.get(2), (Boolean) v.get(3),
         (Boolean) v.get(4), (Boolean) v.get(5), (Boolean) v.get(6), (Boolean) v.get(7),
         (Paging) v.get(8), (Integer) v.get(9), (Boolean) v.get(10), (Boolean) v.get(11),
-        (Integer) v.get(12), (Boolean) v.get(13), (Long) v.get(14)));
+        (Integer) v.get(12), (Boolean) v.get(13), (Long) v.get(14), (String) v.get(15)));
   }
 
   /**
@@ -206,6 +216,9 @@ record WriterKnobs(
     }
     if (decodedBudget != 0) {
       properties.put(LogCatalogProperties.DECODED_BUDGET, String.valueOf(decodedBudget));
+    }
+    if (!commitRefresh.isEmpty()) {
+      properties.put(LogCatalogProperties.COMMIT_REFRESH, commitRefresh);
     }
     if (pages) {
       properties.put(LogCatalogProperties.COMMITTED_ADMISSION_MS,
@@ -317,6 +330,9 @@ record WriterKnobs(
     }
     if (mismatched) {
       knobs.add(new String[] {"mismatched settings", "mismatched settings"});
+    }
+    if (!commitRefresh.isEmpty()) {
+      knobs.add(new String[] {"commit refresh", "commit refresh " + commitRefresh});
     }
     return knobs;
   }

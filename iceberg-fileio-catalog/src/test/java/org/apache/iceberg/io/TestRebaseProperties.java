@@ -126,10 +126,17 @@ class TestRebaseProperties {
 
   private static final String WAREHOUSE = "mem:///warehouse";
   private static final String CATALOG = WAREHOUSE + "/catalog-c";
-  // No backoff between Iceberg's retries, which every raced commit of the reference makes.
-  private static final Map<String, String> PROPERTIES =
-      Map.of(CatalogProperties.TABLE_DEFAULT_PREFIX + TableProperties.COMMIT_MIN_RETRY_WAIT_MS,
-          "0");
+  // No backoff between Iceberg's retries, which every raced commit of the reference makes. And
+  // every commit's first attempt refreshes, as Iceberg's do (fileio.catalog.commit.refresh
+  // always, where the test JVM sets never): the window's commits and its racers must commit as
+  // Iceberg commits once, on a fresh read, for their snapshots to compare exactly (row ids
+  // included) with the reference's; staged on what their handles hold (the inner racer's, the
+  // prefix's table), replay would merge them, which gives their new rows other ids, as it may a
+  // merged R's. R lands after the window whatever its first attempt stages on: the window lands
+  // just before its first write.
+  private static final Map<String, String> PROPERTIES = Map.of(
+      CatalogProperties.TABLE_DEFAULT_PREFIX + TableProperties.COMMIT_MIN_RETRY_WAIT_MS, "0",
+      LogCatalogProperties.COMMIT_REFRESH, "always");
 
   @Property(tries = 300)
   void anAdmittedCommitIsWhatItsRetryWouldCommit(

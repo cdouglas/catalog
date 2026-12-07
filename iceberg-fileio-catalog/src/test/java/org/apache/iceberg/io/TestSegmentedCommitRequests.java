@@ -87,6 +87,21 @@ class TestSegmentedCommitRequests {
     final List<Request> requests = Collections.synchronizedList(new ArrayList<>());
     // run once, muted, just before the next write of the log by an unmuted thread
     volatile Runnable beforeWrite = null;
+    // how long each read of the log takes, any thread's (0: none)
+    volatile long readDelayMs = 0;
+
+    void read(String object) {
+      add("GET", object);
+      long delay = readDelayMs;
+      if (delay > 0) {
+        try {
+          Thread.sleep(delay);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      }
+    }
 
     void add(String kind, String object) {
       if (on && !muted.get()) {
@@ -145,7 +160,7 @@ class TestSegmentedCommitRequests {
 
     @Override
     public Blob read(String name, long from) {
-      rec.add("GET", "segment");
+      rec.read("segment");
       return store.read(name, from);
     }
 
@@ -231,7 +246,11 @@ class TestSegmentedCommitRequests {
       // the catalog object's requests: a lookup binds a version (a HEAD), a GET reads one
       io.injectReadFaults(location -> {
         if (location.equals(object)) {
-          rec.add(isGet() ? "GET" : "HEAD", "catalog object");
+          if (isGet()) {
+            rec.read("catalog object");
+          } else {
+            rec.add("HEAD", "catalog object");
+          }
         }
         return InMemoryAtomicFileIO.ReadFault.NONE;
       });
@@ -303,6 +322,11 @@ class TestSegmentedCommitRequests {
       return all.stream().filter(r -> r.kind().equals("HEAD")).count();
     }
 
+    /** Its writes of the log: appends, and replaces of the catalog object. */
+    long writes() {
+      return all.stream().filter(r -> !r.kind().equals("GET") && !r.kind().equals("HEAD")).count();
+    }
+
     @Override
     public String toString() {
       return all.toString();
@@ -311,7 +335,11 @@ class TestSegmentedCommitRequests {
 
   /** Two writers, each warm (it has read the log and committed), on four tables with a file each. */
   private static World setUp(Log log, LogCatalog[] writers, Map<String, String> extra) {
-    World w = new World(log, extra);
+    return setUpOn(new World(log, extra), writers);
+  }
+
+  /** As {@link #setUp}, on {@code w}. */
+  private static World setUpOn(World w, LogCatalog[] writers) {
     LogCatalog a = w.writer("a");
     LogCatalog b = w.writer("b");
     a.createNamespace(DB);
@@ -328,6 +356,138 @@ class TestSegmentedCommitRequests {
   /** Writer {@code b}'s fast append to {@code t}: another writer's, uncounted. */
   private static void racer(World w, LogCatalog b, TableIdentifier t) {
     w.rec.muted(() -> b.loadTable(t).newFastAppend().appendFile(file(t)).commit());
+  }
+
+  /** catalog-bench's {@code fast_append}: a load of the table, then a fast append of one file. */
+  private static void fastAppend(LogCatalog a, TableIdentifier t) {
+    a.loadTable(t).newFastAppend().appendFile(file(t)).commit();
+  }
+
+  /** The catalog properties of a writer whose commits' first attempts refresh as {@code refresh}. */
+  private static Map<String, String> refreshing(String refresh, String... more) {
+    Map<String, String> properties = Maps.newHashMap();
+    properties.put(LogCatalogProperties.COMMIT_REFRESH, refresh);
+    for (int i = 0; i < more.length; i += 2) {
+      properties.put(more[i], more[i + 1]);
+    }
+    return properties;
+  }
+
+  /**
+   * A fast append through catalog-bench's driver reads the log once, for the load: its first
+   * attempt stages on the table the load just read (docs/TAIL_READS.md "A commit's first
+   * attempt"), and with nothing landed since, its append's receipt says what the log holds. With
+   * Iceberg's refresh before the attempt ({@code always}) it reads twice.
+   */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void aFastAppendReadsTheLogOnce(Log log) {
+    for (String refresh : List.of("never", "always")) {
+      LogCatalog[] ws = new LogCatalog[2];
+      World w = setUp(log, ws, refreshing(refresh));
+      LogCatalog a = ws[0];
+      fastAppend(a, T0);
+      Requests requests = w.measure(() -> fastAppend(a, T0));
+      assertThat(requests.reads()).as("%s: %s", refresh, requests)
+          .isEqualTo(refresh.equals("never") ? 1 : 2);
+      assertThat(requests.writes()).as("%s: %s", refresh, requests).isEqualTo(1);
+      assertThat(snapshots(ws[1], T0)).isEqualTo(4);
+    }
+  }
+
+  /**
+   * Another writer's records landing before the load and before the append: the append reads the
+   * log for its load and through its append, to the record that landed first (it read three
+   * times: the load, the refresh, and the read through).
+   */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void aRacedFastAppendReadsTheLogTwice(Log log) {
+    for (String refresh : List.of("never", "always")) {
+      LogCatalog[] ws = new LogCatalog[2];
+      World w = setUp(log, ws, refreshing(refresh));
+      LogCatalog a = ws[0];
+      LogCatalog b = ws[1];
+      racer(w, b, T1);
+      racer(w, b, T2);
+      Requests requests = w.measure(() -> {
+        w.rec.beforeWrite = () -> racer(w, b, T3);
+        fastAppend(a, T0);
+      });
+      assertThat(requests.reads()).as("%s: %s", refresh, requests)
+          .isEqualTo(refresh.equals("never") ? 2 : 3);
+      assertThat(snapshots(b, T0)).isEqualTo(3);
+    }
+  }
+
+  /**
+   * A retry after a conflict reads the log: its first attempt, staged on the table the load read,
+   * loses to another writer's commit to the table (under {@code lamport}, any change to it), whose
+   * record its append reads through; Iceberg's retry then refreshes (a read: it does not adopt the
+   * replica the conflict was lost to, errata D44 (loads not served from replicas)) and lands. It
+   * read four times: the load, the refresh before each attempt, and the read through.
+   */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void aRetryAfterAConflictReadsTheLog(Log log) {
+    LogCatalog[] ws = new LogCatalog[2];
+    World w = setUp(log, ws, refreshing("never",
+        LogCatalogProperties.CONFLICT_ENCODING, "lamport",
+        org.apache.iceberg.CatalogProperties.TABLE_DEFAULT_PREFIX
+            + org.apache.iceberg.TableProperties.COMMIT_MIN_RETRY_WAIT_MS, "0"));
+    LogCatalog a = ws[0];
+    LogCatalog b = ws[1];
+    long conflicts = a.log().counts().conflicts();
+    Requests requests = w.measure(() -> {
+      w.rec.beforeWrite = () -> racer(w, b, T0);
+      fastAppend(a, T0);
+    });
+    assertThat(a.log().counts().conflicts() - conflicts).as("its first attempt conflicted")
+        .isEqualTo(1);
+    assertThat(requests.reads()).as("%s", requests).isEqualTo(3);
+    assertThat(snapshots(b, T0)).isEqualTo(4);
+  }
+
+  /** An explicit refresh of a table reads the log, however recently the table was read. */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void aRefreshReadsTheLog(Log log) {
+    LogCatalog[] ws = new LogCatalog[2];
+    World w = setUp(log, ws, refreshing("never"));
+    LogCatalog a = ws[0];
+    Table table = a.loadTable(T0);
+    Requests requests = w.measure(table::refresh);
+    assertThat(requests.reads()).as("%s", requests).isEqualTo(1);
+  }
+
+  /**
+   * The default rule ({@code stale}): a first attempt stages on a table its operations read less
+   * than one read of the log ago, by the log's observed read latency, and refreshes one read
+   * longer ago. Each read of the log here takes 40 ms; the append that follows its load at once
+   * reads once, and one made 200 ms after its load reads twice.
+   */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void aFirstAttemptRefreshesATableReadLongerAgoThanAReadTakes(Log log) {
+    LogCatalog[] ws = new LogCatalog[2];
+    World w = new World(log, refreshing("stale"));
+    w.rec.readDelayMs = 40;
+    World set = setUpOn(w, ws);
+    LogCatalog a = ws[0];
+    assertThat(a.log().readLatencyNanos()).as("the reads' observed latency")
+        .isGreaterThanOrEqualTo(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40));
+    Requests prompt = set.measure(() -> fastAppend(a, T0));
+    assertThat(prompt.reads()).as("committed at once after its load: %s", prompt).isEqualTo(1);
+    Requests late = set.measure(() -> {
+      Table table = a.loadTable(T0);
+      try {
+        Thread.sleep(200);
+      } catch (InterruptedException e) {
+        throw new IllegalStateException(e);
+      }
+      table.newFastAppend().appendFile(file(T0)).commit();
+    });
+    assertThat(late.reads()).as("committed 200 ms after its load: %s", late).isEqualTo(2);
   }
 
   /**

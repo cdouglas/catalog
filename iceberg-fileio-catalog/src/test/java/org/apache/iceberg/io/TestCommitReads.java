@@ -46,9 +46,11 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * How often a commit through Iceberg's API reads the catalog object (errata D20): once, for the
- * refresh {@code SnapshotProducer.apply} makes. The read through its own write takes the object
- * from the write, and the table's operations take the catalog the commit landed in, in which
- * {@code SnapshotProducer} finds its snapshot. A read through the catalog's API reads it once too.
+ * refresh {@code SnapshotProducer.apply} makes before an attempt, and not at all where its first
+ * attempt stages on a table its operations read recently (docs/TAIL_READS.md "A commit's first
+ * attempt"). The read through its own write takes the object from the write, and the table's
+ * operations take the catalog the commit landed in, in which {@code SnapshotProducer} finds its
+ * snapshot. A read through the catalog's API reads it once too.
  */
 class TestCommitReads {
 
@@ -98,8 +100,86 @@ class TestCommitReads {
   @EnumSource(value = LocalCatalogMode.class, names = {"APPEND", "APPEND_TM", "APPEND_ML", "CAS",
       "CAS_TM", "CAS_ML"})
   void aCommitReadsTheCatalogOnce(LocalCatalogMode mode) {
+    commitsRead(mode, "always", 1);
+  }
+
+  /**
+   * A commit's first attempt stages on the table as its operations hold it, where they read it
+   * recently (docs/TAIL_READS.md "A commit's first attempt"; here {@code never}, which takes any
+   * age): the load's, then the one each commit landed in, so the commits read the catalog not at
+   * all. The read through its own write takes the object from the write, as above.
+   */
+  @ParameterizedTest
+  @EnumSource(value = LocalCatalogMode.class, names = {"APPEND", "APPEND_TM", "APPEND_ML", "CAS",
+      "CAS_TM", "CAS_ML"})
+  void aFirstAttemptOnATableReadRecentlyReadsNothing(LocalCatalogMode mode) {
+    commitsRead(mode, "never", 0);
+  }
+
+  /**
+   * A first attempt staged on the table its operations hold, whose manifest list another writer's
+   * append and expiry have deleted since, is applied again on a refresh (the fork's {@code
+   * SnapshotProducer}) and lands: staging on the table held never fails a commit that a refresh
+   * would let land. Where lists are files, the failed apply costs the refresh the first attempt
+   * saved, and the commit then reads nothing more; an inline list stays in the catalog, so the
+   * attempt applies on the table held and its record is judged where it lands.
+   */
+  @ParameterizedTest
+  @EnumSource(value = LocalCatalogMode.class, names = {"APPEND", "APPEND_TM", "APPEND_ML", "CAS",
+      "CAS_TM", "CAS_ML"})
+  void aFirstAttemptWhoseHeldListIsGoneIsAppliedAgainOnARefresh(LocalCatalogMode mode) {
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
-    FileIOCatalog catalog = mode.catalog(io, WAREHOUSE, "c", Map.of());
+    Map<String, String> properties = Map.of(LogCatalogProperties.COMMIT_REFRESH, "never");
+    FileIOCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
+    String object = WAREHOUSE + "/catalog-c";
+    catalog.createNamespace(Namespace.of("db"));
+    catalog.createTable(TABLE, SCHEMA).newFastAppend().appendFile(file(0)).commit();
+    Table held = catalog.loadTable(TABLE);
+    String heldList = held.currentSnapshot().manifestListLocation();
+
+    // Another writer appends, then expires the snapshot the handle holds, deleting its list
+    Table other = mode.<FileIOCatalog>catalog(io, WAREHOUSE, "c", properties).loadTable(TABLE);
+    other.newFastAppend().appendFile(file(1)).commit();
+    other.expireSnapshots()
+        .expireOlderThan(System.currentTimeMillis() + 60_000)
+        .retainLast(1)
+        .commit();
+    if (!mode.inlineML) {
+      assertThat(io.newInputFile(heldList).exists()).as("the held version's list").isFalse();
+    }
+
+    int reads = catalogRequests(
+        io, object, () -> held.newFastAppend().appendFile(file(2)).commit());
+    if (!mode.inlineML) {
+      // a tail read, and where the other writer's commits replaced the object (CAS) the whole
+      // read the tail read then needs, as any refresh after a replace
+      assertThat(reads).as("the refresh after the apply on the table held failed")
+          .isEqualTo(mode.maxAppendCount == 0 ? 2 : 1);
+    }
+
+    Table fresh = mode.<FileIOCatalog>catalog(io, WAREHOUSE, "c", properties).loadTable(TABLE);
+    assertThat(fresh.currentSnapshot().snapshotId())
+        .isEqualTo(held.currentSnapshot().snapshotId());
+    List<String> files = new ArrayList<>();
+    try (org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+        fresh.newScan().planFiles()) {
+      tasks.forEach(task -> files.add(task.file().location()));
+    } catch (java.io.IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
+    assertThat(files).containsExactlyInAnyOrder(
+        file(0).location(), file(1).location(), file(2).location());
+  }
+
+  /**
+   * Three merge appends through one handle, after its load, whose first attempts refresh as {@code
+   * refresh} says ({@code fileio.catalog.commit.refresh}): each reads the catalog {@code reads}
+   * times.
+   */
+  private static void commitsRead(LocalCatalogMode mode, String refresh, int reads) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    Map<String, String> properties = Map.of(LogCatalogProperties.COMMIT_REFRESH, refresh);
+    FileIOCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
     String object = WAREHOUSE + "/catalog-c";
     catalog.createNamespace(Namespace.of("db"));
     catalog.createTable(TABLE, SCHEMA).newAppend().appendFile(file(0)).commit();
@@ -111,15 +191,15 @@ class TestCommitReads {
     for (int i = 1; i <= 3; i++) {
       DataFile added = file(i);
       assertThat(catalogRequests(io, object, () -> table[0].newAppend().appendFile(added).commit()))
-          .as("merge append %d reads the catalog once, to refresh before it applies", i)
-          .isEqualTo(1);
+          .as("merge append %d reads the catalog %d times (%s)", i, reads, refresh)
+          .isEqualTo(reads);
       assertThat(table[0].currentSnapshot().addedDataFiles(table[0].io()))
           .extracting(f -> f.location())
           .containsExactly(file(i).location());
     }
 
     // The appends landed, and a fresh reader sees them
-    assertThat(mode.<FileIOCatalog>catalog(io, WAREHOUSE, "c", Map.of()).loadTable(TABLE)
+    assertThat(mode.<FileIOCatalog>catalog(io, WAREHOUSE, "c", properties).loadTable(TABLE)
             .currentSnapshot().snapshotId())
         .isEqualTo(table[0].currentSnapshot().snapshotId());
   }
