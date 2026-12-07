@@ -936,11 +936,6 @@ inline-ML table.
 Tail reads and one request a read (TAIL_READS.md steps 1-7) are merged and
 measured at E1's and E3's points on `s3x-2026-11`. Still to take:
 
-- **Step 7's real-cloud contract run.** Fork atomicio fbd1036bf9 (a GET's
-  reply reports the version and length it read; a GET from an object's end is
-  the stream's end) has passed the local suites, the fork's mock tests and its
-  S3 contract on the AWS Emulator (T3), not the contract suite on the real
-  stores.
 - **`read_lookup` on and off** (`fileio.catalog.read.lookup`): the cost of the
   lookup step 7 saves, measured alone.
 - **E1's 300 tables at 256 workers**, the driver pool's limit in every arm of
