@@ -790,8 +790,23 @@ def register(lake, c):
     lake.sql(f"CALL {c}.system.register_table(table => 'registry.events', "
              f"metadata_file => '{metadata}')")
     after = lake.describe(t)
-    lake.check(after == before, "the registered table reads otherwise")
+    if c in INLINE:
+        # the file a drop writes for an inline table names no inline version in its log
+        # (docs/ENGINE_INTEGRATION.md E7), and this table was inline from its create: the
+        # registered table, inline again, has its own version alone in its log
+        log = [r[0] for r in lake.sql(f"SELECT file FROM {t}.metadata_log_entries").collect()]
+        own = lake.metadata_location(lake.table(t))
+        lake.check(log == [own], f"the registered table's metadata log: {log}, not [{own}]")
+        lake.check(without_metadata_log(after) == without_metadata_log(before),
+                   "the registered table reads otherwise")
+    else:
+        lake.check(after == before, "the registered table reads otherwise")
     return after
+
+
+def without_metadata_log(lines):
+    """`lines` of Lake.describe but the metadata log's length."""
+    return [line for line in lines if not line.startswith("metadata log ")]
 
 
 def streaming(lake, c):
