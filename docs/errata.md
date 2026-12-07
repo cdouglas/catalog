@@ -526,9 +526,10 @@ set must cover is how late a copy of a record can land, which a store may bound
 (SigV4 and Azure Shared Key reject a request signed about 15 minutes earlier;
 to be checked per store), and how long a writer may ask whether its commit
 landed, which the snapshot oracle (LOG.md) answers past the horizon. A commit
-whose id the floor passes before it applies is rejected (`BEYOND_FLOOR`), so A
-must outlast a commit's retries, which the runtime could derive from the commit
-durations it observes (D14). Only A sizes the checkpoint, so the retention
+whose id the floor passes before it applies is rejected (`BEYOND_FLOOR`) and its
+record sent again under a new id (LOG.md "The commit loop"), so a commit slower
+than A costs a resend: A should outlast a commit's retries, which the runtime
+could derive from the commit durations it observes (D14). Only A sizes the checkpoint, so the retention
 could grow cheaply.
 
 **Trigger to revisit:** a store whose late landings the retention does not

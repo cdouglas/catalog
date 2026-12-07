@@ -198,8 +198,9 @@ stamps. An id is stamped when its commit starts, so it lands at most one
 commit's duration late; a job that runs for hours stamps its commit when it
 commits, not when it starts. A late id lands in the block whose node holds it,
 above F. A sealed block never gains an id: replay rejects every id at or below
-F without looking, so the late commit fails (`BEYOND_FLOOR`) and Iceberg's
-retry commits it under a new id, in the newest block. A compactor seals a
+F without looking, so the late commit is rejected (`BEYOND_FLOOR`) and the
+catalog sends its record again under a new id, in the newest block (Bug 176
+(txn id minted at first read); LOG.md "The commit loop"). A compactor seals a
 block only once its top is A old ([Compaction](#compaction-when-and-how-to-page)),
 so only a commit slower than A meets a sealed block.
 
@@ -358,8 +359,9 @@ past the id, and reading again finds the id unknown.
   runtime, which resolves pages the same way. `CommittedSet.contains` alone
   throws `PagedOut`, since the set holds references, not pages.
 - **Exceeding A.** An id at or below F whose record is not in its page, or
-  that no page holds, is REJECTED (`BEYOND_FLOOR`; the catalog throws `CommitFailedException`), since
-  replay rejects that record from then on.
+  that no page holds, is REJECTED (`BEYOND_FLOOR`), since replay rejects that record from then
+  on; the catalog sends the record again under a new id, minted above the floor of the read that
+  rejection carries.
 - **P3's caveat goes away within R.** P3 notes that a view whose checkpoint
   already holds the record cannot say whether it applied once GC drops the id.
   Within R, the page now says.

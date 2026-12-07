@@ -50,6 +50,9 @@ public final class CatalogLog {
   // from the catalog right after committing to it (Bug 72).
   private final AtomicReference<Replica<CatalogState>> newest = new AtomicReference<>();
   private final CommitCounts counts = new CommitCounts();
+  // The times a commit's record is sent again under a new id, once the log's floor or horizon
+  // passed the one it had (send): the commit loop's attempts
+  private final int maxRenewals;
 
   public CatalogLog(SharedLog log, RuntimeConfig config) {
     this(log, config, LogCatalogProperties.DEFAULT_CHECKPOINT_MEMOIZE);
@@ -72,6 +75,7 @@ public final class CatalogLog {
     this.log = log;
     this.machine = CatalogStateMachine.forCatalog(memoizeCheckpoints, skipped);
     this.runtime = new LogRuntime<>(log, machine, config);
+    this.maxRenewals = config.maxAttempts();
   }
 
   /**
@@ -262,36 +266,62 @@ public final class CatalogLog {
     }
   }
 
+  /**
+   * Sends {@code mutation}'s record, and maps the commit's outcome. A record whose id the log's
+   * floor passed before any copy of it applied, or its horizon with no send of it that may land
+   * ({@code BEYOND_FLOOR}, {@code BEYOND_HORIZON}), is sent again as it is, under an id minted
+   * after the floor of the read that found it passed (Bug 176 (txn id minted at first read)): no
+   * copy of it can apply, so the new id applies it at most once. A commit mints its id after the
+   * floor of the read it starts from, on its writer's clock; a catalog transaction's commit starts
+   * from the transaction's read, which may be long past (docs/CATALOG_TRANSACTIONS.md "One read"),
+   * and another writer's clock may lead its own by more than the admission window, or its GC
+   * retention.
+   */
   private Replica<CatalogState> send(CatalogMutation mutation) {
-    try {
-      Replica<CatalogState> landed = seen(runtime.commit(mutation.base(), mutation.intention()));
-      counts.committed.increment();
-      return landed;
-    } catch (CommitRejectedException e) {
-      switch (e.reason()) {
-        case CONFLICT:
-          counts.conflicts.increment();
-          counts.conflicted(e.rejection());
-          Replica<CatalogState> lostTo = e.state();
-          throw mutation.explain(lostTo.state(), e.getMessage() + " at " + log);
-        case CREATE_LOST:
-          counts.rejected.increment();
-          throw new CommitFailedException(e, "Catalog creation failed: %s exists", log);
-        case TOO_LARGE:
-          // the same record again is as large: not a CommitFailedException, which Iceberg retries
-          counts.rejected.increment();
-          throw new RecordTooLargeException(e, e.getMessage());
-        case REFUSED:
-          // the store refuses the same write again: not a CommitFailedException either (Bug 118)
-          counts.rejected.increment();
-          throw new CommitRefusedException(e, e.getMessage() + " at " + log);
-        default:
-          counts.rejected.increment();
-          throw new CommitFailedException(e, "%s", e.getMessage());
+    Replica<CatalogState> on = mutation.base();
+    for (int renewals = 0; ; renewals++) {
+      try {
+        Replica<CatalogState> landed = seen(runtime.commit(on, mutation.intention()));
+        counts.committed.increment();
+        return landed;
+      } catch (CommitRejectedException e) {
+        if (renewals < maxRenewals && e.state() != null
+            && (e.reason() == CommitRejectedException.Reason.BEYOND_FLOOR
+                || e.reason() == CommitRejectedException.Reason.BEYOND_HORIZON)) {
+          counts.renewed.increment();
+          on = seen(e.state());
+          continue;
+        }
+        throw rejected(mutation, e);
+      } catch (CommitOutcomeUnknownException e) {
+        counts.unknown.increment();
+        throw new CommitStateUnknownException(e.getCause());
       }
-    } catch (CommitOutcomeUnknownException e) {
-      counts.unknown.increment();
-      throw new CommitStateUnknownException(e.getCause());
+    }
+  }
+
+  /** What a commit of {@code mutation} rejected as {@code e} throws, counted. */
+  private RuntimeException rejected(CatalogMutation mutation, CommitRejectedException e) {
+    switch (e.reason()) {
+      case CONFLICT:
+        counts.conflicts.increment();
+        counts.conflicted(e.rejection());
+        Replica<CatalogState> lostTo = e.state();
+        return mutation.explain(lostTo.state(), e.getMessage() + " at " + log);
+      case CREATE_LOST:
+        counts.rejected.increment();
+        return new CommitFailedException(e, "Catalog creation failed: %s exists", log);
+      case TOO_LARGE:
+        // the same record again is as large: not a CommitFailedException, which Iceberg retries
+        counts.rejected.increment();
+        return new RecordTooLargeException(e, e.getMessage());
+      case REFUSED:
+        // the store refuses the same write again: not a CommitFailedException either (Bug 118)
+        counts.rejected.increment();
+        return new CommitRefusedException(e, e.getMessage() + " at " + log);
+      default:
+        counts.rejected.increment();
+        return new CommitFailedException(e, "%s", e.getMessage());
     }
   }
 
@@ -346,6 +376,7 @@ public final class CatalogLog {
     private final LongAdder unknown = new LongAdder();
     private final LongAdder evicted = new LongAdder();
     private final LongAdder evictedHoldingContent = new LongAdder();
+    private final LongAdder renewed = new LongAdder();
 
     public long committed() {
       return committed.sum();
@@ -379,6 +410,14 @@ public final class CatalogLog {
      */
     public long evictedHoldingContent() {
       return evictedHoldingContent.sum();
+    }
+
+    /**
+     * The records sent again under a new id because the log's floor or horizon passed the one
+     * they had before any copy applied ({@link CatalogLog#send}), whatever then became of them.
+     */
+    public long renewed() {
+      return renewed.sum();
     }
 
     /** Conflicts by their reason, in its order. */

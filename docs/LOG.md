@@ -612,9 +612,10 @@ second, and 1.8 million (20 MB) at 1,000.
 **A short retention is lossy.** A concurrent GC can drop a committed id newer
 than an in-flight writer's id, or minted in the same millisecond (with a
 retention of 0, every GC drops every id older than its writer's clock). The
-horizon then covers the writer's id, replay rejects its record, and the writer
-is rejected (`BEYOND_HORIZON`) or, if a write of it may have landed before,
-cannot learn its outcome. The log is never made incorrect or unreadable.
+horizon then covers the writer's id, replay rejects its record, and the commit
+loop rejects it (`BEYOND_HORIZON`, which the catalog sends again under a new
+id) or, if a write of it may have landed before, cannot learn its outcome. The
+log is never made incorrect or unreadable.
 
 **Clock skew.** A watermark compares its writer's clock with ids other writers
 minted. A writer whose clock is 10 minutes behind has its ids appear 10
@@ -622,7 +623,7 @@ minutes older, which shrinks its retention by as much. Keep clocks
 NTP-synced. That is a deployment requirement, not a correctness invariant: a
 writer behind by more than the retention still mints its id above the horizon
 it read, and a record that lands at or below the horizon is rejected, never
-applied twice or left to fail reads. Skew costs spurious rejections and
+applied twice or left to fail reads. Skew costs resends under new ids and
 unknown outcomes. Nothing bounds a stamp from above, so a clock far ahead
 costs more: its ids stay until the clocks reach them, and its compactions can
 move the horizon ahead of every clock (errata D21).
@@ -674,7 +675,13 @@ large), `REFUSED` to `CommitRefusedException` (likewise: the store refuses
 the same write again until whatever its error names, permissions say, is
 fixed), the other rejections to `CommitFailedException`, which Iceberg
 retries on a fresh read, and an unknown outcome to
-`CommitStateUnknownException`.
+`CommitStateUnknownException`. `BEYOND_FLOOR` and `BEYOND_HORIZON` first send
+the record again, as it is, on the replica the rejection carries (the read
+that found its id passed), whose floor its new id is minted above, up to the
+loop's attempts: no copy of the record applied, and none can, so the new id
+applies it at most once, and an operation nothing retries (a catalog
+transaction, staged on a read that may be long past) does not fail for a
+clock behind a compactor's (Bug 176 (txn id minted at first read)).
 
 The loop has one branch per capability: a log that replaces itself replaces
 itself with the commit's record when no append can carry it, and is compacted

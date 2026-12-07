@@ -1989,6 +1989,13 @@ class TestCatalogFaultProperties {
           }
         });
       }
+      // Records sent again under a new id, the floor or horizon past theirs (Bug 176)
+      long renewed = 0;
+      for (Writer w : writers) {
+        renewed += w.catalog.log().counts().renewed();
+      }
+      Statistics.label("records sent again under a new id").collect(
+          renewed == 0 ? "none" : renewed < 3 ? "1-2" : "3 or more");
       long pageOuts = pageOuts();
       Statistics.label("PageOut records").collect(
           pageOuts == 0 ? "none" : pageOuts < 4 ? "1-3" : "4 or more");

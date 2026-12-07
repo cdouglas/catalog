@@ -205,6 +205,17 @@ record landed before it, two GETs at most where it took four (a read a load, the
 the read through); `TestCommitReads.aTreeCopiedInOneTransactionStagesOnOneRead`'s commit reads
 nothing more on one object.
 
+The record's id is minted as the commit sends it, after the floor of the committed set in the read
+it stages on, on the writer's clock (LOG.md "The commit loop"). That read may be long past, and
+another writer's clock may lead the writer's: where it leads by more than the admission window,
+that writer's compactions page the committed set past the id (or, by more than the retention, its
+GC drops the ids below it), and replay rejects the record wherever it lands. The commit loop then
+rejects it beyond the floor (or the horizon), with no copy of it applied and none that can, and
+the catalog sends the record again as it is, under an id minted after the floor of the read that
+found the old one passed (`CatalogLog.send`, up to the commit loop's attempts; `CommitCounts.renewed`
+counts them; Bug 176 (txn id minted at first read)). Nothing else retries a catalog transaction:
+this resend is what commits it (`TestCatalogRegressions.ARecordWhoseIdTheFloorPassed`).
+
 The transaction sees its own changes: a dropped table no longer loads, a renamed one loads under its
 new name only, a created one loads and takes updates, listings include them. Every table it loads is
 the transaction's, its changes staged into the transaction, including one another writer creates

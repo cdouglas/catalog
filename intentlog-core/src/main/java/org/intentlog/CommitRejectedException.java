@@ -28,13 +28,18 @@ public class CommitRejectedException extends RuntimeException {
   public enum Reason {
     /** Its preconditions do not hold on {@link #state()}, the state it lost a race to. */
     CONFLICT,
-    /** Its id is at or below the committed set's horizon, so replay rejects its record. */
+    /**
+     * Its id is at or below the committed set's horizon, so replay rejects its record, and no write
+     * of it may have landed before: no copy of it applied, and none can. The intention may be
+     * committed again, under a new id, on {@link #state()}.
+     */
     BEYOND_HORIZON,
     /**
      * Its id is at or below the committed set's floor, and its record did not apply before the
      * floor passed it (the page that holds the ids there lacks it, or none can hold it): replay
-     * rejects its record from then on. A commit slower than the admission window
-     * (docs/COMMITTED_PAGING.md).
+     * rejects its record from then on. A commit slower than the admission window, or minted on a
+     * clock behind a compactor's by more than it (docs/COMMITTED_PAGING.md). As with {@link
+     * #BEYOND_HORIZON}, the intention may be committed again, under a new id, on {@link #state()}.
      */
     BEYOND_FLOOR,
     /** It would create the log, and another writer created it first. */
@@ -87,7 +92,9 @@ public class CommitRejectedException extends RuntimeException {
 
   /**
    * For {@link Reason#CONFLICT} and {@link Reason#CREATE_LOST}, the state the commit lost to (the
-   * {@link Replica} of a fresh read), for the caller to explain the conflict; else null.
+   * {@link Replica} of a fresh read), for the caller to explain the conflict; for {@link
+   * Reason#BEYOND_HORIZON} and {@link Reason#BEYOND_FLOOR}, the read that found the commit's id
+   * passed, whose floor a commit of the intention again mints its id above; else null.
    */
   @SuppressWarnings("unchecked")
   public <S> Replica<S> state() {

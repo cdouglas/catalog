@@ -11054,4 +11054,106 @@ public class TestCatalogRegressions {
       }
     }
   }
+
+  /**
+   * Bug 176 (txn id minted at first read): a commit mints its record's id after the floor of the
+   * read it starts from, on its writer's clock, and a catalog transaction's commit starts from the
+   * transaction's read (docs/CATALOG_TRANSACTIONS.md "One read"). Where another writer's clock led
+   * the transaction's by more than the admission window, that writer's compactions paged the
+   * committed set past the id, replay rejected the record wherever it landed, and the commit was
+   * rejected beyond the floor (or, past a GC with a short retention, beyond the horizon): the
+   * transaction failed, though no copy of its record applied (havoc round p59-r0, faultA1.2 and
+   * faultB2.2, clocks off by 300 ms and an admission window or retention of 0). The catalog sends
+   * the record again, as it is, under an id minted after the floor of the read that found it
+   * passed.
+   */
+  @Nested
+  class ARecordWhoseIdTheFloorPassed {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final long t0 = System.currentTimeMillis();
+    private final java.util.concurrent.atomic.AtomicLong aheadClock =
+        new java.util.concurrent.atomic.AtomicLong(t0 + 1_000L);
+    private final Namespace ns = Namespace.of("ns");
+    // where the leading writer commits, apart from what the transaction changes
+    private final Namespace other = Namespace.of("other");
+
+    /** The transaction's writer, whose clock stays at t0. */
+    private LogCatalog slow(LocalCatalogMode mode) {
+      return mode.catalog(io, "mem:///warehouse", "c", Map.of(), () -> t0);
+    }
+
+    /**
+     * A writer whose clock leads, with {@code extra} its committed set's settings, compacting
+     * after every commit on one object.
+     */
+    private LogCatalog ahead(LocalCatalogMode mode, Map<String, String> extra) {
+      Map<String, String> properties = new HashMap<>(extra);
+      properties.put(LogCatalogProperties.MAX_APPEND_COUNT, "1");
+      return mode.catalog(io, "mem:///warehouse", "c", properties, aheadClock::get);
+    }
+
+    /** Commits 20 times, a millisecond apart, then once more at {@code compactAt}, and compacts. */
+    private void commitsAndCompacts(LogCatalog writer, long compactAt) {
+      for (int i = 0; i < 20; i++) {
+        aheadClock.incrementAndGet();
+        writer.setProperties(other, Map.of("i", String.valueOf(i)));
+      }
+      aheadClock.set(compactAt);
+      writer.setProperties(other, Map.of("i", "last"));
+      try {
+        writer.log().compact();
+      } catch (UnsupportedOperationException e) {
+        // one object: its commit compacted it
+      }
+    }
+
+    private void commitsAfterItsIdIsPassed(LocalCatalogMode mode, Map<String, String> settings,
+        long lead, java.util.function.ToLongFunction<Replica<CatalogState>> mark) {
+      LogCatalog ahead = ahead(mode, settings);
+      ahead.createNamespace(ns);
+      ahead.createNamespace(other);
+      LogCatalog slow = slow(mode);
+      CatalogTransaction txn = slow.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      ((org.apache.iceberg.catalog.SupportsNamespaces) txn.asCatalog())
+          .setProperties(ns, Map.of("k", "v"));
+      // Later on the leading writer's clock, its commits and compaction pass every id the
+      // transaction's writer mints at t0
+      commitsAndCompacts(ahead, t0 + lead);
+      assertThat(mark.applyAsLong(ahead.log().read())).isGreaterThanOrEqualTo(t0);
+
+      txn.commitTransaction();
+
+      assertThat(slow.log().counts().renewed()).isEqualTo(1);
+      LogCatalog reader = mode.catalog(io, "mem:///warehouse", "c", Map.of());
+      assertThat(reader.loadNamespaceMetadata(ns)).containsEntry("k", "v");
+      assertThat(reader.loadNamespaceMetadata(other)).containsEntry("i", "last");
+    }
+
+    /**
+     * The leading writer, ten minutes ahead, pages every block of the committed set older than its
+     * admission window, five minutes (inside its retention, so the horizon stays behind t0).
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND", "CAS", "MEMLOG", "AZLOG", "KAFLOG"})
+    void aTransactionWhoseReadIsOlderThanTheAdmissionWindowCommits(LocalCatalogMode mode) {
+      commitsAfterItsIdIsPassed(mode,
+          Map.of(LogCatalogProperties.COMMITTED_ADMISSION_MS, "300000",
+              LogCatalogProperties.COMMITTED_PAGE_THRESHOLD, "0"),
+          600_000L, read -> read.committed().floor());
+    }
+
+    /**
+     * The leading writer keeps no committed id older than its own clock. On the logs whose appends
+     * say where they landed: on one object, a conditional write that lost may be a transport retry
+     * of one that landed, and once the horizon passed its id, nothing says whether it did, so the
+     * commit's outcome is unknown (LOG.md "The commit loop").
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"MEMLOG", "AZLOG", "KAFLOG"})
+    void aTransactionWhoseIdAGcPassedCommits(LocalCatalogMode mode) {
+      commitsAfterItsIdIsPassed(mode,
+          Map.of(LogCatalogProperties.COMMITTED_RETENTION_MS, "0"),
+          3_600_000L, read -> read.committed().horizon());
+    }
+  }
 }

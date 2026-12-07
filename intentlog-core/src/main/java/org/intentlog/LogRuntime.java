@@ -2087,7 +2087,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
           throw new CommitOutcomeUnknownException(earlier);
         }
         throw new CommitRejectedException(
-            CommitRejectedException.Reason.BEYOND_HORIZON, null,
+            CommitRejectedException.Reason.BEYOND_HORIZON, fresh.replica(),
             String.format(
                 "Cannot commit: transaction %s is at or below the log's committed-set horizon",
                 id),
@@ -2095,7 +2095,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       }
       if (UuidV7.timestampMs(id) <= set.floor()) {
         // In (H, F] where no page can hold it: nothing applied there, and nothing can
-        throw beyondFloor();
+        throw beyondFloor(fresh);
       }
       return false;
     }
@@ -2134,7 +2134,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       if (holds) {
         return true; // applied before its id was paged: this is a copy, or a late lookup
       }
-      throw beyondFloor();
+      throw beyondFloor(fresh);
     }
 
     /** A page that could not be read: unknown if {@code earlier} may have landed, else a failed read. */
@@ -2146,9 +2146,10 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       throw new UnreadableLog(failure);
     }
 
-    private CommitRejectedException beyondFloor() {
+    /** The rejection of a commit whose id the floor of {@code fresh} passed before it applied. */
+    private CommitRejectedException beyondFloor(Replayed fresh) {
       return new CommitRejectedException(
-          CommitRejectedException.Reason.BEYOND_FLOOR, null,
+          CommitRejectedException.Reason.BEYOND_FLOOR, fresh.replica(),
           String.format("Cannot commit: transaction %s is at or below the log's committed-set"
               + " floor, and its record did not apply before the floor passed it", id),
           null);
