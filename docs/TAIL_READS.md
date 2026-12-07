@@ -662,7 +662,13 @@ Iceberg does, and `never` stages every first attempt on what the operations
 hold, however old, on every log. The catalog module's suites run with
 `fileio.catalog.test.commit.refresh=never`, so every first attempt of theirs
 stages on its handle's table, and the fuzzers draw `always`, `stale` or
-`auto` for a fifth of their writers.
+`auto` for a fifth of their writers. The differential and rebase properties
+refresh `always`: a first attempt staged on a table another writer changed
+since merges where it lands, as its encoding admits, which commits what
+Iceberg's retry would but not in the retry's layout (the summary's manifest
+counts are the writer's, and the list keeps the order and the manifests of
+the one it was staged on), and those two compare layouts, or a commit with
+the retry exactly.
 
 **What it saves** (`TestSegmentedCommitRequests`, on the segmented log, the
 stream log and one object alike): a fast append through catalog-bench's

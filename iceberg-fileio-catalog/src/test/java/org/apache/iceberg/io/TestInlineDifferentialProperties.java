@@ -51,6 +51,17 @@ import org.apache.iceberg.catalog.Namespace;
  * Once the wall clock steps during a try, the metadata-table columns Iceberg derives from the
  * order of timestamps ({@link ClockSteps#CLOCK_ORDERED}) are not compared for the rest of it.
  *
+ * <p>Every catalog's commits refresh before their first attempt, as Iceberg's producers do
+ * ({@code fileio.catalog.commit.refresh} always, where the test JVM sets never), so each arm
+ * stages each commit on the table as it is. Staged on what its handle holds, a commit whose table
+ * another handle changed since (a stale handle's, a catalog transaction's) lands in a pointer
+ * catalog only by Iceberg's retry on a fresh read, and in an inline one may merge where it lands,
+ * as its encoding admits: what the retry would commit, but not in the retry's layout (its summary's
+ * manifest counts are its writer's, and its list keeps the order and the manifests of the list it
+ * was staged on, a manifest with only deleted entries too). The rebase oracle compares a merge
+ * with the retry by what the table holds ({@link TableViews#logical}); this comparison is of
+ * layouts.
+ *
  * <p>A paged catalog reads like one that never pages, the same way ({@link
  * #aPagedCatalogReadsLikeOneThatNeverPages}).
  */
@@ -72,7 +83,7 @@ class TestInlineDifferentialProperties {
     ClockSteps clock = new ClockSteps();
     InMemoryAtomicFileIO pointerIo = new InMemoryAtomicFileIO();
     InMemoryAtomicFileIO inlineIo = new InMemoryAtomicFileIO();
-    LogCatalog pointer = LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", Map.of());
+    LogCatalog pointer = LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", REFRESHING);
     LogCatalog inline = mode.catalog(inlineIo, WAREHOUSE, "c", inlineProperties);
     pointer.createNamespace(Namespace.of("ns"));
     inline.createNamespace(Namespace.of("ns"));
@@ -83,7 +94,7 @@ class TestInlineDifferentialProperties {
             gzip ? "gzip" : "structural", otherMode, otherGzip ? "gzip" : "structural"));
     TableScript.Runner p =
         new TableScript.Runner(pointer,
-            LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", Map.of()),
+            LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", REFRESHING),
             formatVersion, partitioned, new StringBuilder());
     LogCatalog inlineOther =
         otherMode.catalog(inlineIo, WAREHOUSE, "c", properties(maxUpdateSize, otherGzip));
@@ -182,9 +193,9 @@ class TestInlineDifferentialProperties {
    * whatever the run's {@code fileio.catalog.test.snapshot.block}, the reference never does. Each
    * step must end alike in both, and the tables read the same after it ({@link #compare}, the
    * paged table also as a worker reads it, from its pages). The reference's replay checks each
-   * delta against the builder, which replay skips on a table with sealed blocks. Iceberg's
-   * producers refresh before they commit, so a record that needs a sealed snapshot it lacks is
-   * rare here; {@link TestRebaseProperties} compares the admission of one that lands behind a
+   * delta against the builder, which replay skips on a table with sealed blocks. The producers
+   * refresh before they commit, as Iceberg's do, so a record that needs a sealed snapshot it lacks
+   * is rare here; {@link TestRebaseProperties} compares the admission of one that lands behind a
    * window, paged and not.
    */
   @Property(tries = 200)
@@ -345,6 +356,30 @@ class TestInlineDifferentialProperties {
           + " REPLACE(8,10,4) FAST_APPEND(1,1,1) ADD_COLUMN(0,0,0) FAST_APPEND(1,1,1)"
           + " EXPIRE_SNAPSHOTS(0,0,%d) STALE(11,10,10) POSITION_DELETE(9,1,9)";
 
+  /**
+   * A commit through a handle whose table another handle changed since stages on a refresh in
+   * every arm. Round p59-r0's differential failures (fileio bef68c2d, where the test JVM's commits
+   * first stage on what their handles hold), shrunk: the first, diff.5's, an equality delete
+   * through the runner's handle, which holds the table as its append left it, after a stale
+   * handle's delete of every row: staged there, the inline catalog's record merged onto the delete,
+   * keeping the manifest of its deleted entries, which the pointer catalog's retry dropped; the
+   * second, diff.1's, an equality delete through a stale handle, which the unpaged catalog merged
+   * and the paged one, its parent sealed, retried ({@code sealed: parent}): manifest counts and
+   * order. Each arm read alike by what its table holds.
+   */
+  @Example
+  void aCommitThroughAHandleAnotherChangedStagesOnARefreshInEveryArm() {
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, false, LocalCatalogMode.COMPACT_ML, InlineDeltaCodec.APPEND_LIMIT, true,
+        LocalCatalogMode.APPEND_ML, true,
+        schedule("FAST_APPEND(2,1,1) STALE(0,0,0) DELETE_FILE(3,0,9) EQUALITY_DELETE(8,4,6)"));
+    aPagedCatalogReadsLikeOneThatNeverPages(
+        3, false, LocalCatalogMode.COMPACT_ML, 2048, false, LocalCatalogMode.CAS_ML, false, 2,
+        schedule("OVERWRITE(1,10,11) FAST_APPEND(11,1,0) DELETE_PARTITION(8,0,10) STALE(0,0,0)"
+            + " REMOVE_PROPERTY(5,9,8) POSITION_DELETE(9,10,4) CHECKPOINT_APPEND(7,7,9)"
+            + " STALE(0,0,0) EQUALITY_DELETE(11,0,0)"));
+  }
+
   /** A schedule as a trace prints it: {@code KIND(a,b,c)} for each command. */
   private static List<TableScript.Cmd> schedule(String trace) {
     List<TableScript.Cmd> schedule = new ArrayList<>();
@@ -389,10 +424,15 @@ class TestInlineDifferentialProperties {
     return Arbitraries.of(LocalCatalogMode.fileModes());
   }
 
+  /** A commit's first attempt refreshes, as Iceberg's do: see the class's comment. */
+  private static final Map<String, String> REFRESHING =
+      Map.of(LogCatalogProperties.COMMIT_REFRESH, "always");
+
   private static Map<String, String> properties(int maxUpdateSize, boolean gzip) {
     return Map.of(
         FileIOCatalog.INLINE_MAX_UPDATE_SIZE, String.valueOf(maxUpdateSize),
-        FileIOCatalog.INLINE_TM_CODEC, gzip ? "gzip" : "structural");
+        FileIOCatalog.INLINE_TM_CODEC, gzip ? "gzip" : "structural",
+        LogCatalogProperties.COMMIT_REFRESH, "always");
   }
 
   @Provide

@@ -327,7 +327,10 @@
                  they read it (fileio.catalog.commit.refresh never; docs/TAIL_READS.md "A commit's
                  first attempt"), not by the reads' latency, which in memory is a few microseconds:
                  every suite's commits then stage on what their handles hold, deterministically,
-                 and its retries refresh. Only how often a commit conflicts depends on it. -->
+                 and its retries refresh. A commit whose table changed since its handle read it
+                 conflicts, or merges where it lands, which commits what a retry would but not in
+                 the retry's layout: the differential and rebase properties, which compare
+                 layouts or a commit with Iceberg's retry, refresh always. -->
             <fileio.catalog.test.commit.refresh>never</fileio.catalog.test.commit.refresh>
           </systemPropertyVariables>
           <excludes>
