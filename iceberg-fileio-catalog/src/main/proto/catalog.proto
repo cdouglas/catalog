@@ -769,8 +769,10 @@ message CommitFootprint {
 // BLIND: the commit validates nothing and writes only new manifests (a fast
 // or merge append); its retry commits on any version of its branch.
 // VALIDATED: its retry checks only its checks (an overwrite, a row delta, a
-// rewrite, a delete, a dynamic partition overwrite). OPAQUE: anything else.
-// A kind a reader does not know (UNSPECIFIED included) fails the read.
+// rewrite, a delete, a dynamic partition overwrite). OPAQUE: anything else,
+// a delete that names a file its parent lacks among them (its retry, on a
+// table that has the file, deletes it). A kind a reader does not know
+// (UNSPECIFIED included) fails the read.
 enum FootprintKind {
   FOOTPRINT_KIND_UNSPECIFIED = 0;
   BLIND                      = 1;

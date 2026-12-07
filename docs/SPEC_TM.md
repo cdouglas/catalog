@@ -330,7 +330,10 @@ its `checks`: each of its validations, in its scope, and for a row filter
 it deletes by or a partition it drops, that no data or delete files were
 added there (the retry would delete them too); `OPAQUE` for anything else
 (a commit that validates its ancestry, appends a manifest that keeps its
-path, has no parent, or cherry-picks). A partition value is the field's
+path, has no parent, or cherry-picks, and a merging producer that names a
+file to delete, by path or as a file, that its parent lacks: it deleted
+nothing for the name, where its retry on a table that has the file deletes
+it). A partition value is the field's
 Iceberg single-value serialization, as a manifest's partition summaries
 bound it. A footprint or check of a kind a reader does not know fails the
 read: a reader that knew the kind might merge the record. A snapshot whose producer the writer

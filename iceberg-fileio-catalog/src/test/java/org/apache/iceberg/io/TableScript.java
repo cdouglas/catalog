@@ -50,11 +50,11 @@ import org.apache.iceberg.types.Types;
 /**
  * Generated schedules of Iceberg operations on one table, for the properties that check how an
  * inline catalog stores what they commit ({@link TestInlineDeltaProperties}, {@link
- * TestInlineDifferentialProperties}): appends (fast, merge, staged, to a branch), deletes,
- * equality and position deletes (deletion vectors in v3), schema, partition-spec and sort-order
- * evolution, properties (some too big to keep inline), branches and tags, rollbacks, cherry-picks,
- * snapshot expiry, location changes, upgrades to v3 and replace transactions, alone or several in
- * a table transaction. Some validate against concurrent commits as engines configure them: an
+ * TestInlineDifferentialProperties}): appends (fast, merge, staged, to a branch), deletes (by a
+ * row filter, and by name, of files the table may lack), equality and position deletes (deletion
+ * vectors in v3), schema, partition-spec and sort-order evolution, properties (some too big to keep
+ * inline), branches and tags, rollbacks, cherry-picks, snapshot expiry, location changes, upgrades
+ * to v3 and replace transactions, alone or several in a table transaction. Some validate against concurrent commits as engines configure them: an
  * overwrite of a partition and a merge-on-read row delta as Spark's copy-on-write and
  * merge-on-read writes do, an insert-only row delta that validates the data added under its
  * filter, a compaction that keeps its starting sequence number, a validated dynamic overwrite, and
@@ -123,6 +123,16 @@ final class TableScript {
     STAGED_APPEND,
     BRANCH_APPEND,
     DELETE_FILE,
+    /**
+     * Deletes data files by name, as a job does that names the files another reader listed: the
+     * {@code c}-th live data file by path ({@code b % 3} 0 or 2) and a name another writer gives
+     * one of its files ({@code b % 3} 1 or 2; the {@code b / 3}-th of those {@link Runner#naming}
+     * gives), which the table may lack: Iceberg deletes nothing for a name its table lacks, where
+     * its retry, on a table that has the file, deletes it. By path ({@code a % 4} 0), by data file
+     * (1), by an overwrite's data file (2), or by a row delta's removed rows (3); a data file for a
+     * name the table lacks is in partition {@code c % 4}.
+     */
+    DELETE_BY_NAME,
     /** Adds an equality delete file. */
     EQUALITY_DELETE,
     /** Adds a position delete file for a live data file: in v3, a deletion vector. */
@@ -317,6 +327,8 @@ final class TableScript {
     private boolean severalFiles = false;
     // Whether a transaction with a member that changed nothing is not applicable (noOpMembers)
     private boolean refuseNoOpMembers = false;
+    // The names other writers give their files, which a delete by name may name (DELETE_BY_NAME)
+    private List<String> othersNames = List.of("mem:///data/nowhere/f0.parquet");
 
     /**
      * Creates the tables, in {@code formatVersion}, partitioned by cat if {@code partitioned}.
@@ -402,6 +414,15 @@ final class TableScript {
     private static TableMetadata metadataOf(Table t) {
       return t instanceof HasTableOperations ? ((HasTableOperations) t).operations().current()
           : null;
+    }
+
+    /**
+     * Has deletes by name ({@link Kind#DELETE_BY_NAME}) name {@code names}, the names other writers
+     * give their files, as well as the table's live files; by default one no writer gives.
+     */
+    Runner naming(List<String> names) {
+      this.othersNames = List.copyOf(names);
+      return this;
     }
 
     /**
@@ -716,6 +737,9 @@ final class TableScript {
           break;
         case DELETE_FILE:
           target.newDelete().deleteFromRowFilter(Expressions.alwaysTrue()).commit();
+          break;
+        case DELETE_BY_NAME:
+          deleteByName(cmd, target);
           break;
         case EQUALITY_DELETE:
           target.newRowDelta().addDeletes(
@@ -1152,6 +1176,59 @@ final class TableScript {
         replace.newFastAppend().appendFile(newFile(replace.table(), cmd.c)).commit();
       }
       replace.commitTransaction();
+    }
+
+    /** A {@link Kind#DELETE_BY_NAME}: the files it names, and how it deletes them. */
+    private void deleteByName(Cmd cmd, Table target) {
+      List<DataFile> live = liveFiles(target);
+      List<DataFile> named = new ArrayList<>();
+      if (cmd.b % 3 != 1 && !live.isEmpty()) {
+        named.add(live.get(cmd.c % live.size()));
+      }
+      if (cmd.b % 3 != 0) {
+        String name = othersNames.get(cmd.b / 3 % othersNames.size());
+        named.add(live.stream().filter(file -> file.location().equals(name)).findFirst()
+            .orElseGet(() -> namedFile(target, name, cmd.c)));
+      }
+      if (named.isEmpty()) {
+        throw new NotApplicable("no live data file");
+      }
+      switch (cmd.a % 4) {
+        case 0:
+          org.apache.iceberg.DeleteFiles byPath = target.newDelete();
+          named.forEach(file -> byPath.deleteFile(file.location()));
+          byPath.commit();
+          break;
+        case 1:
+          org.apache.iceberg.DeleteFiles byFile = target.newDelete();
+          named.forEach(byFile::deleteFile);
+          byFile.commit();
+          break;
+        case 2:
+          org.apache.iceberg.OverwriteFiles overwrite = target.newOverwrite();
+          named.forEach(overwrite::deleteFile);
+          overwrite.commit();
+          break;
+        default:
+          org.apache.iceberg.RowDelta delta = target.newRowDelta();
+          named.forEach(delta::removeRows);
+          delta.commit();
+      }
+    }
+
+    /**
+     * A data file of one row named {@code path}, in partition {@code index % 4} of the table's
+     * spec, as another writer's {@link #newFile} there: one this runner did not write.
+     */
+    private static DataFile namedFile(Table target, String path, int index) {
+      int k = Math.floorMod(index, 4);
+      return DataFiles.builder(target.spec())
+          .withPath(path)
+          .withFileSizeInBytes(10)
+          .withRecordCount(1)
+          .withPartitionPath(partitionPath(target.spec(), k))
+          .withMetrics(catMetrics(1, k + 1))
+          .build();
     }
 
     /** The live data files of the main branch, by path, with their column bounds ({@link #cat}). */

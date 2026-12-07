@@ -95,8 +95,10 @@ import org.apache.iceberg.io.InMemoryAtomicFileIO.Fault;
  * to v3. The other properties aim at what each encoding reads: blind-append's appends, the
  * validated commits partition-vector and manifest-window judge by their checks (also racing the
  * removal of the files they read, delete files their retries drop, and writers that store the
- * table otherwise than R's writer: C1 (list-file snapshots stamp nothing)), and the guards all of
- * them read whatever a record checks.
+ * table otherwise than R's writer: C1 (list-file snapshots stamp nothing)), deletes by name of
+ * files R's table lacks, which the window appends ({@link
+ * #aDeleteOfAFileItsTableLacksIsWhatItsRetryWouldCommit}: Bug 175 (delete of unseen file merged),
+ * which the fault fuzzer found), and the guards all of them read whatever a record checks.
  *
  * <p>R may be a step of several commands (the review's C3, gap plan 2.6): a table transaction,
  * whose record adds a snapshot per data commit in it, and whose reference is Iceberg's {@code
@@ -137,6 +139,14 @@ class TestRebaseProperties {
   private static final Map<String, String> PROPERTIES = Map.of(
       CatalogProperties.TABLE_DEFAULT_PREFIX + TableProperties.COMMIT_MIN_RETRY_WAIT_MS, "0",
       LogCatalogProperties.COMMIT_REFRESH, "always");
+
+  /**
+   * The names the window's first writer gives its first files ({@link Run#racers}: "w"), which R's
+   * deletes by name may name besides the table's files ({@link TableScript.Kind#DELETE_BY_NAME}):
+   * files R's table lacks until the window appends them.
+   */
+  static final List<String> WINDOW_NAMES = List.of(
+      "mem:///data/w/f0.parquet", "mem:///data/w/f1.parquet", "mem:///data/w/f2.parquet");
 
   @Property(tries = 300)
   void anAdmittedCommitIsWhatItsRetryWouldCommit(
@@ -311,6 +321,66 @@ class TestRebaseProperties {
       @ForAll("twins") int twin) {
     check(twin, encoding, formatVersion, true, mode, true, merging, List.of(), sample.get(0),
         sample.get(1), sample.get(2).get(0));
+  }
+
+  /**
+   * Bug 175 (delete of unseen file merged): R deletes files by name ({@link
+   * TableScript.Kind#DELETE_BY_NAME}: by path, by data file, through an overwrite or a row delta),
+   * among them a name the window's first writer gives a file it appends ({@link #WINDOW_NAMES}),
+   * which R's table lacks, and half the time a file R's table holds too. Iceberg's delete deletes
+   * nothing for a name its table lacks, and its retry, on the table the window left, deletes the
+   * file. The window: an append (to main, or to a branch, which R's delete of main's files does not
+   * reach) in the partition of the data file R names, then up to two data commits or single
+   * commands.
+   */
+  @Property(tries = 300)
+  void aDeleteOfAFileItsTableLacksIsWhatItsRetryWouldCommit(
+      @ForAll("guardedEncodings") String encoding,
+      @ForAll @IntRange(min = 2, max = 3) int formatVersion,
+      @ForAll boolean partitioned,
+      @ForAll("inlineManifestModes") LocalCatalogMode mode,
+      @ForAll("prefixesOrNone") List<TableScript.Cmd> prefix,
+      @ForAll("unseenDeletes") Race race,
+      @ForAll boolean merging,
+      @ForAll("twins") int twin) {
+    check(twin, encoding, formatVersion, partitioned, mode, true, merging, race.writers(), prefix,
+        race.window(), race.r());
+    TableScript.Cmd append = race.window().get(0);
+    int written = merging ? append.a % 3 + 1 : 1;
+    int named = race.r().b / 3 % WINDOW_NAMES.size();
+    Statistics.label("the name R's table lacks")
+        .collect((named >= written ? "a file no writer adds"
+            : append.kind == TableScript.Kind.BRANCH_APPEND ? "a file the window appends to a branch"
+                : "a file the window appends to main")
+            + (race.r().b % 3 == 2 ? ", with a file R's table holds" : ", alone"));
+  }
+
+  /**
+   * R a delete by name of a name the window's first writer gives its first files, alone or with a
+   * live file ({@code b % 3} 1 or 2), and the window it races: an append in the partition R's data
+   * file for that name has ({@code c}), then up to two data commits or single commands.
+   */
+  @Provide
+  Arbitrary<Race> unseenDeletes() {
+    Arbitrary<Integer> small = Arbitraries.integers().between(0, 11);
+    Arbitrary<TableScript.Kind> appends = Arbitraries.frequency(
+        Tuple.of(2, TableScript.Kind.FAST_APPEND), Tuple.of(2, TableScript.Kind.MERGE_APPEND),
+        Tuple.of(1, TableScript.Kind.BRANCH_APPEND));
+    Arbitrary<Integer> names = Arbitraries.of(1, 2, 4, 5, 7, 8, 10, 11);
+    Arbitrary<List<TableScript.Cmd>> rest = Arbitraries.oneOf(
+            TableScript.commands(VALIDATED::contains),
+            TableScript.windowCommands(TestRebaseProperties::single))
+        .withoutEdgeCases()
+        .list().ofMaxSize(2);
+    return Combinators.combine(appends, small, small, rest, small, names, small)
+        .as((kind, a, b, after, ra, rb, c) -> {
+          List<TableScript.Cmd> window = new ArrayList<>();
+          window.add(new TableScript.Cmd(kind, a, b, c));
+          window.addAll(after);
+          return new Race(window, List.of(),
+              new TableScript.Cmd(TableScript.Kind.DELETE_BY_NAME, ra, rb, c));
+        })
+        .withoutEdgeCases();
   }
 
   /**
@@ -1417,10 +1487,15 @@ class TestRebaseProperties {
         .list().ofMinSize(1).ofMaxSize(3);
   }
 
+  /**
+   * Data commits whose producers' footprints are validated or blind: a delete by name of a file its
+   * table lacks is opaque.
+   */
   private static final java.util.Set<TableScript.Kind> VALIDATED =
       java.util.EnumSet.of(TableScript.Kind.FAST_APPEND, TableScript.Kind.MERGE_APPEND,
           TableScript.Kind.BRANCH_APPEND, TableScript.Kind.INSERT_ROW_DELTA,
-          TableScript.Kind.DELETE_FILE, TableScript.Kind.EQUALITY_DELETE,
+          TableScript.Kind.DELETE_FILE, TableScript.Kind.DELETE_BY_NAME,
+          TableScript.Kind.EQUALITY_DELETE,
           TableScript.Kind.POSITION_DELETE, TableScript.Kind.REWRITE_FILES,
           TableScript.Kind.OVERWRITE, TableScript.Kind.REPLACE_PARTITIONS,
           TableScript.Kind.OVERWRITE_PARTITION, TableScript.Kind.MERGE_ROW_DELTA,
@@ -1986,7 +2061,7 @@ class TestRebaseProperties {
       }
       catalog.createNamespace(Namespace.of("ns"));
       TableScript.Runner writer = new TableScript.Runner(catalog, formatVersion, partitioned,
-          trace).severalFiles(merging);
+          trace).severalFiles(merging).naming(WINDOW_NAMES);
       for (List<TableScript.Cmd> step : TableScript.steps(prefix)) {
         writer.run(step);
         lookAtClock();
@@ -2176,7 +2251,7 @@ class TestRebaseProperties {
       LogCatalog chooser = mode.catalog(scratch, WAREHOUSE, "c", properties(merging));
       chooser.createNamespace(Namespace.of("ns"));
       TableScript.Runner chooses = new TableScript.Runner(chooser, formatVersion, partitioned,
-          new StringBuilder()).severalFiles(merging);
+          new StringBuilder()).severalFiles(merging).naming(WINDOW_NAMES);
       for (List<TableScript.Cmd> step : TableScript.steps(prefix)) {
         chooses.run(step);
       }
@@ -2195,7 +2270,7 @@ class TestRebaseProperties {
       LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
       catalog.createNamespace(Namespace.of("ns"));
       TableScript.Runner writer = new TableScript.Runner(catalog, formatVersion, partitioned,
-          new StringBuilder()).severalFiles(merging);
+          new StringBuilder()).severalFiles(merging).naming(WINDOW_NAMES);
       for (List<TableScript.Cmd> step : TableScript.steps(prefix)) {
         writer.run(step);
         lookAtClock();

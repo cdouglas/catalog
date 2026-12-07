@@ -779,8 +779,16 @@ each new snapshot, [SPEC_TM.md](SPEC_TM.md)): each says that no commit
 since its parent added data files, added delete files, or removed data
 files in a scope (every file; a row filter; partitions), the checks its
 retry's validation would make and, for a filter it deletes by or the
-partitions it drops, the files its retry would delete afresh. Every
-commit's files count, whatever its operation and branch under
+partitions it drops, the files its retry would delete afresh. A producer
+that names a file to delete (by path, or as a data or delete file) that
+its parent lacks says it is opaque: it deleted nothing for that name, where
+its retry, on a table that has the file, deletes it, and no check tells
+whether a commit since added it (replay judges by stamps and manifests'
+summaries, never by path). So the record is judged as `concern-vector`
+judges it, and lands only where its branch has not moved. A file it named
+and found needs no check: a commit since that removed it rewrote the
+manifest the record removes, which must be in the branch's head (below).
+Every commit's files count, whatever its operation and branch under
 `partition-vector`, and whatever its operation under `manifest-window`:
 Iceberg's validations skip some operations (a compaction's new files are
 not data added), so both admit fewer than Iceberg's retry would, never more.

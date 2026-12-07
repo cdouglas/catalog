@@ -10904,4 +10904,154 @@ public class TestCatalogRegressions {
           new org.intentlog.wire.PageOut(0, 1_767_225_600_000L, 1, new byte[16]))));
     }
   }
+
+  /** The inline-ML modes and encodings of Bug 175's trace. */
+  static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments>
+      unseenDeleteWriters() {
+    List<org.junit.jupiter.params.provider.Arguments> cases = new ArrayList<>();
+    for (LocalCatalogMode mode : List.of(LocalCatalogMode.MEMLOG_ML, LocalCatalogMode.APPEND_ML,
+        LocalCatalogMode.COMPACT_ML, LocalCatalogMode.KAFLOG_ML)) {
+      for (String encoding : LocalCatalogMode.ENCODINGS) {
+        cases.add(org.junit.jupiter.params.provider.Arguments.of(mode, encoding));
+      }
+    }
+    return cases.stream();
+  }
+
+  /**
+   * Bug 175 (delete of unseen file merged): a delete by name (a path, or a data file) whose base
+   * lacks the file it names deletes nothing for it, where Iceberg's retry, on a table that has the
+   * file, deletes it. Its producer's footprint was validated with no checks (only a delete by
+   * filter or a dropped partition checks anything), so partition-vector and manifest-window
+   * admitted it on a table that had gained the file since, with no effect: an acknowledged delete
+   * that left the file. Its producer now says it is opaque, and it lands only where its branch has
+   * not moved. Round p59-r0 (faultA2.4, faultA1.1, faultB2.4): w0 appended f1, so its table's
+   * operations held v1; w1 appended f2; w0's delete of f2, its first attempt staged on v1
+   * (fileio.catalog.commit.refresh never), landed on v2 with no effect. A refresh does not close
+   * it: the append may land between the delete's refresh and its write.
+   */
+  @Nested
+  class ADeleteOfAFileItsTableLacks {
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+
+    private Map<String, String> properties(String encoding, String refresh) {
+      return Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding,
+          LogCatalogProperties.COMMIT_REFRESH, refresh);
+    }
+
+    /** The trace of round p59-r0's faultA2.4: w0's first attempt stages on the table it holds. */
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#unseenDeleteWriters")
+    void stagedOnTheTableItsOperationsHold(LocalCatalogMode mode, String encoding) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog w0 = mode.catalog(io, WAREHOUSE, "c", properties(encoding, "never"));
+      w0.createNamespace(id.namespace());
+      Table t0 = w0.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION, "3").create();
+      LogCatalog w1 = mode.catalog(io, WAREHOUSE, "c", properties(encoding, "never"));
+      t0.newFastAppend().appendFile(dataFile("f1")).commit();
+      w1.loadTable(id).newFastAppend().appendFile(dataFile("f2")).commit();
+
+      t0.newDelete().deleteFile("mem:///data/f2.parquet").commit();
+
+      assertThat(dataFiles(w1.loadTable(id))).containsExactly("mem:///data/f1.parquet");
+    }
+
+    /**
+     * With every first attempt refreshed, an append landing between the delete's refresh and its
+     * write: by path, by data file, and through an overwrite and a row delta, each alone and with
+     * a file the delete found.
+     */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2, 3, 4, 5, 6, 7})
+    void racedBetweenItsRefreshAndItsWrite(int how) {
+      for (String encoding : List.of(ManifestWindowEncoding.NAME, PartitionVectorEncoding.NAME)) {
+        for (LocalCatalogMode mode : List.of(LocalCatalogMode.APPEND_ML, LocalCatalogMode.CAS_ML)) {
+          InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+          LogCatalog w0 = mode.catalog(io, WAREHOUSE, "c", properties(encoding, "always"));
+          w0.createNamespace(id.namespace());
+          Table t0 = w0.createTable(id, SCHEMA);
+          LogCatalog w1 = mode.catalog(io, WAREHOUSE, "c", properties(encoding, "always"));
+          org.apache.iceberg.DataFile f1 = dataFile("f1");
+          org.apache.iceberg.DataFile f2 = dataFile("f2");
+          t0.newFastAppend().appendFile(f1).commit();
+          boolean[] raced = {false};
+          io.injectFaults((location, strategy) -> {
+            if (!raced[0] && location.equals(CATALOG)) {
+              raced[0] = true; // just before the delete's write, another writer appends f2
+              w1.loadTable(id).newFastAppend().appendFile(f2).commit();
+            }
+            return Fault.NONE;
+          });
+          List<org.apache.iceberg.DataFile> named = how >= 4 ? List.of(f1, f2) : List.of(f2);
+          try {
+            switch (how % 4) {
+              case 0:
+                org.apache.iceberg.DeleteFiles byPath = t0.newDelete();
+                named.forEach(file -> byPath.deleteFile(file.location()));
+                byPath.commit();
+                break;
+              case 1:
+                org.apache.iceberg.DeleteFiles byFile = t0.newDelete();
+                named.forEach(byFile::deleteFile);
+                byFile.commit();
+                break;
+              case 2:
+                org.apache.iceberg.OverwriteFiles overwrite = t0.newOverwrite();
+                named.forEach(overwrite::deleteFile);
+                overwrite.commit();
+                break;
+              default:
+                org.apache.iceberg.RowDelta delta = t0.newRowDelta();
+                named.forEach(delta::removeRows);
+                delta.commit();
+            }
+          } finally {
+            io.injectFaults((location, strategy) -> Fault.NONE);
+          }
+          assertThat(raced[0]).isTrue();
+          assertThat(dataFiles(w1.loadTable(id)))
+              .as("%s, %s: delete %s", mode, encoding, how)
+              .isEqualTo(how >= 4 ? List.of() : List.of("mem:///data/f1.parquet"));
+        }
+      }
+    }
+
+    /**
+     * A file the delete found needs no witness: one another writer deleted since rewrote the
+     * manifest the record removes, which a merge requires in its branch's head, so the record is
+     * rejected and Iceberg's retry deletes nothing.
+     */
+    @Test
+    void aFileItFoundThatAnotherWriterDeletedSince() {
+      for (String encoding : List.of(ManifestWindowEncoding.NAME, PartitionVectorEncoding.NAME)) {
+        InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+        LogCatalog w0 = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c",
+            properties(encoding, "always"));
+        w0.createNamespace(id.namespace());
+        Table t0 = w0.createTable(id, SCHEMA);
+        LogCatalog w1 = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c",
+            properties(encoding, "always"));
+        t0.newFastAppend().appendFile(dataFile("f1")).appendFile(dataFile("f2")).commit();
+        boolean[] raced = {false};
+        io.injectFaults((location, strategy) -> {
+          if (!raced[0] && location.equals(CATALOG)) {
+            raced[0] = true;
+            w1.loadTable(id).newDelete().deleteFile("mem:///data/f1.parquet").commit();
+          }
+          return Fault.NONE;
+        });
+        try {
+          t0.newDelete().deleteFile("mem:///data/f1.parquet").commit();
+        } finally {
+          io.injectFaults((location, strategy) -> Fault.NONE);
+        }
+        assertThat(raced[0]).isTrue();
+        assertThat(w0.log().counts().conflictReasons().keySet())
+            .as(encoding)
+            .containsExactly("merge: a manifest it removes is not in its branch's head");
+        assertThat(dataFiles(w1.loadTable(id))).containsExactly("mem:///data/f2.parquet");
+      }
+    }
+  }
 }

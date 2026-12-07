@@ -71,6 +71,16 @@ class TestConflictMatrix {
             cmd(Kind.FAST_APPEND, 0, 0), cmd(Kind.OVERWRITE_PARTITION, 0, 0)),
         row("append", "delete by filter, another partition", "RRRRMM",
             cmd(Kind.FAST_APPEND, 0, 2), cmd(Kind.DELETE_PARTITION, 0, 0)),
+        // a delete by path of a file its table holds checks nothing ...
+        row("append", "delete by path, another partition", "RRRRMM",
+            cmd(Kind.FAST_APPEND, 0, 2), cmd(Kind.DELETE_BY_NAME, 0, 0)),
+        // ... but one of a file its table lacks deleted nothing for it, where the retry deletes
+        // the file W appended (Bug 175 (delete of unseen file merged))
+        row("append", "delete by path of the file appended", "RRRRRR",
+            cmd(Kind.FAST_APPEND, 0, 2), cmd(Kind.DELETE_BY_NAME, 1, 2)),
+        // ... and one of a file W deleted removes a manifest W rewrote
+        row("delete by path", "delete by path of the same file", "RRRRRR",
+            cmd(Kind.DELETE_BY_NAME, 0, 0), cmd(Kind.DELETE_BY_NAME, 0, 0)),
         row("append", "compaction, another partition", "RRRRMM",
             cmd(Kind.FAST_APPEND, 0, 2), cmd(Kind.REWRITE_FILES, 0, 0)),
         row("append", "compaction, same partition", "RRRRMM",

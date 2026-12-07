@@ -75,8 +75,8 @@ summaries bound it; a tuple has a value for each field of its spec, in order, ab
 | Kind | Its producer | Its retry |
 |---|---|---|
 | `BLIND` | a fast or merge append | commits on any version of its branch: it validates nothing and writes only new manifests |
-| `VALIDATED` | an overwrite, a row delta, a rewrite, a delete, a dynamic partition overwrite | checks only its `checks`: each validation, in its scope, and that no data or delete files were added where it deletes by a filter or drops a partition (its retry would delete them too) |
-| `OPAQUE` | anything else: a commit that validates its ancestry, appends a manifest that keeps its path, has no parent, or cherry-picks | may check anything: an encoding judges it as a commit it knows nothing of |
+| `VALIDATED` | an overwrite, a row delta, a rewrite, a delete, a dynamic partition overwrite | checks only its `checks`: each validation, in its scope, and that no data or delete files were added where it deletes by a filter or drops a partition (its retry would delete them too). A file it names to delete and finds needs no check: a commit since that removed it rewrote the manifest the record removes, which must be in its branch's head |
+| `OPAQUE` | anything else: a commit that validates its ancestry, appends a manifest that keeps its path, has no parent, or cherry-picks; and a delete, overwrite or row delta that names a file to delete (by path, or as a data or delete file) that its parent lacks | may check anything: an encoding judges it as a commit it knows nothing of. A delete of a name its parent lacks deleted nothing for it, where its retry on a table that has the file deletes it, which no check of the commits since can tell |
 
 | Check | Holds when no commit since its parent |
 |---|---|

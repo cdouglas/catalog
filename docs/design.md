@@ -773,6 +773,9 @@ no data or deletes were added in it.
 | append, merge append | ↻ | ↻ | ↻ | ✓ | ✓ | ✓ |
 | append, overwrite of another partition | ↻ | ↻ | ↻ | ↻ | ✓ | ✓ |
 | append, delete by filter in another partition | ↻ | ↻ | ↻ | ↻ | ✓ | ✓ |
+| append, delete by path in another partition | ↻ | ↻ | ↻ | ↻ | ✓ | ✓ |
+| append, delete by path of the file appended | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| delete by path, delete by path of the same file | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
 | append, compaction (another partition or the same) | ↻ | ↻ | ↻ | ↻ | ✓ | ✓ |
 | append to a branch, overwrite on main of the same partition | ↻ | ↻ | ✓ | ✓ | ↻ | ✓ |
 | schema change, append | ↻ | ↻ | ↻ | ✓ | ✓ | ✓ |
@@ -828,6 +831,13 @@ What the per-encoding matrix says:
    an append to an inline-ML table merges onto a moved branch. Any other
    update of a table it writes is pinned (D12) and conflicts under every
    encoding as under `lamport`.
+7. A delete by path (or of a data file) checks nothing of the files it
+   found: one W removed was in a manifest W rewrote, which R removes, and
+   a merge needs the manifests a record removes in its branch's head. One
+   that names a file its table lacked, which W appended, deleted nothing
+   for it, where the retry deletes it: its producer says it is opaque
+   (SPEC.md "Conflict Encodings"), so it lands only where its branch has
+   not moved.
 
 ## Late-Binding
 
