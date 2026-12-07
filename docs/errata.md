@@ -16,7 +16,7 @@ Flink module, `MaintenanceIT`); on stock Iceberg 1.12.0 C2-C37 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, D37, T1, T2, T4, T5, T7, T8, T10, U2, U3, U7, U8, U9
+D32, D34, D35, D36, D37, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -931,32 +931,3 @@ snapshot's manifests exist.
 **Trigger:** any retention or cleanup bug report that involves an
 inline-ML table.
 
-### U6. Measurements still to take on the merged mains
-
-Tail reads and one request a read (TAIL_READS.md steps 1-7) are merged and
-measured at E1's and E3's points on `s3x-2026-11`. Still to take:
-
-- **`read_lookup` on and off** (`fileio.catalog.read.lookup`): the cost of the
-  lookup step 7 saves, measured alone.
-- **E1's 300 tables at 256 workers**, the driver pool's limit in every arm of
-  `tr6x`, `p4r` and `e1-d20`, which did not tell the arms apart.
-- **Reruns under today's latency model.** Campaigns run on code from before
-  2026-11-12 had a latency model that charged no HEAD for a lookup after an
-  open and saw a lookup at the end of its latency and a GET at its start, and a
-  fold that rebuilt the whole catalog state; until 2026-11-13 both models
-  priced a HEAD as a GET of nothing, which only `azure-2026-11` tells apart
-  (5.85 ms against 9.84). Comparisons whose arms read alike stand;
-  absolute numbers are a HEAD a read low; tail reads against probes, where the
-  commit loop sets the limit, favour the probes; and FileIOCatalog's CPU per
-  commit grows with the catalog's tables. catalog-bench's JDBC reruns on
-  `core-perf` (`e1j-cp`, `e3j-cp`, `p4rj-cp`) predate the new model and run
-  again.
-
-- **The race backoff by latency against the fixed bound**
-  (`fileio.catalog.race.retry.basis` `latency` and `fixed`): at E1's knee,
-  and on `s3`, where every commit replaces the object and each lost race is
-  another read of it (there `partition-vector` committed less than `lamport`
-  under overload, lab page `c6-endive`, as `lamport`'s conflicts went back to
-  Iceberg's retry, whose longer backoff throttled the writers).
-
-**Trigger:** before the paper's cloud runs.
