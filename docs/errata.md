@@ -501,6 +501,20 @@ through the store's own append, 1.58 ms at the median on one broker in Docker).
 **Trigger to revisit:** a rerun of the Kafka arms, or a comparison of the Kafka log's commit
 latency with the segmented log's.
 
+### D46. A merged delete by name leaves a file of the same path a commit since appended
+
+A delete that names a file (by path, or as a data or delete file) and finds it in its parent checks
+nothing of that name (SPEC.md "Conflict Encodings"): a commit since that removed the file rewrote
+the manifest the record removes, which a merge needs in its branch's head. If a commit since
+appended a second file with the same path, Iceberg's retry, deleting by path, removes both
+entries, where the merged record removes only its parent's. Iceberg does not forbid two live
+entries of one path, though its writers do not make them (a data file's name holds a UUID).
+A check would be `NO_DATA_ADDED` in the deleted files' partitions, which would fail the record
+against every append there.
+
+**Trigger to revisit:** a writer that reuses data file paths, or an engine that depends on a
+delete by path removing every entry of the path.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention
