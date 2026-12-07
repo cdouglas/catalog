@@ -58,6 +58,7 @@ import org.apache.iceberg.io.InMemoryAtomicFileIO.ReadFault;
 import org.intentlog.fileio.AtomicFileLog;
 import org.intentlog.CommittedSet;
 import org.intentlog.DedupHorizonExceededException;
+import org.intentlog.Replay;
 import org.intentlog.Replica;
 import org.intentlog.memory.InMemorySharedLog;
 import org.intentlog.wire.LogEnvelope;
@@ -11864,6 +11865,256 @@ public class TestCatalogRegressions {
 
         assertMerged(mode, io, w0, t1.currentSnapshot().snapshotId(), 1, 1, 2);
       }
+    }
+  }
+
+  /**
+   * S2 for a copy of a rejected record whose retry's snapshot is sealed (snapshot paging at block
+   * 2, window 1). Iceberg's retry of a rejected record R1 is a record R2 of another id with R1's
+   * snapshot S and manifest M (a producer keeps both across retries). R1, a fast append on P by a
+   * writer that inlines manifest lists, lands just after a commit H by one that does not (main's
+   * head has a list file, which the merge cannot build on), and R2 lands on H. Commits on main
+   * then seal S's block (and P's and H's), a merge append folds M into another manifest, so that
+   * the pool no longer holds M once S's block seals, and a tag on P brings P back inline; main is
+   * never reset, and nothing is removed. A copy of R1 (on a log of blind appends, a resend that
+   * lands late) is judged afresh, since R1 never applied, and Landing's checks that its snapshot
+   * id and its manifest are not in the table read only what is inline, while the removal stamp
+   * that the Kept check waits on has not moved. The copy stays rejected: its walk of main's
+   * history back to P ({@link SnapshotSealing#reason}, for a record landing past the version it
+   * read) meets a sealed snapshot, S itself once all else there is back inline; once S is back
+   * too, Landing's checks see it. Under partition-vector and blind-append that walk alone holds
+   * the copy once P is back: without it the copy is admitted, and its apply, which counts sealed
+   * ids as taken (NativeDelta), fails the read ({@code Snapshot already exists}); manifest-window's
+   * own window walk holds it too. Found reviewing Landing's duplicate checks against paging.
+   */
+  @Nested
+  class ACopyOfARecordWhoseRetrysSnapshotIsSealed {
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final InMemorySharedLog log = LocalCatalogMode.sharedLog(io, CATALOG);
+    private int tags = 0;
+
+    private Map<String, String> properties(String encoding) {
+      Map<String, String> properties = new HashMap<>();
+      properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+      properties.put(LogCatalogProperties.SNAPSHOT_BLOCK, "2");
+      properties.put(LogCatalogProperties.SNAPSHOT_WINDOW, "1");
+      // no compaction: the log's records replay from its first checkpoint
+      properties.put(LogCatalogProperties.MAX_APPEND_COUNT, "1000");
+      properties.put(CatalogProperties.TABLE_DEFAULT_PREFIX
+          + org.apache.iceberg.TableProperties.COMMIT_MIN_RETRY_WAIT_MS, "0");
+      // a merge append folds the manifests of its list once there are two
+      properties.put(CatalogProperties.TABLE_DEFAULT_PREFIX
+          + org.apache.iceberg.TableProperties.MANIFEST_MIN_MERGE_COUNT, "2");
+      return properties;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        PartitionVectorEncoding.NAME, BlindAppendEncoding.NAME, ManifestWindowEncoding.NAME})
+    void staysRejectedOnceItsRetrysSnapshotIsSealedAndItsParentBroughtBack(String encoding) {
+      Map<String, String> properties = properties(encoding);
+      LogCatalog writer = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties);
+      writer.createNamespace(id.namespace());
+      writer.createTable(id, SCHEMA, org.apache.iceberg.PartitionSpec.unpartitioned(),
+          Map.of(org.apache.iceberg.TableProperties.FORMAT_VERSION, "2"));
+      writer.loadTable(id).newFastAppend().appendFile(dataFile("a")).commit();
+      writer.loadTable(id).newFastAppend().appendFile(dataFile("b")).commit();
+      long parent = writer.loadTable(id).currentSnapshot().snapshotId();
+      LogCatalog other = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties);
+      LogCatalog listFiles = LocalCatalogMode.MEMLOG_TM.catalog(io, WAREHOUSE, "c", properties);
+
+      // R1, kept as it is appended, just after H; its retry R2 lands on H
+      byte[] r1 = firstRecord(
+          () -> listFiles.loadTable(id).newFastAppend().appendFile(dataFile("h")).commit(),
+          () -> writer.loadTable(id).newFastAppend().appendFile(dataFile("r")).commit());
+      Replay.Result<CatalogState.Builder> landed =
+          replay(LogEnvelope.decodeRecord(r1).id());
+      assertThat(landed.outcome()).as("R1 where it landed").isEqualTo(Replay.Outcome.REJECTED);
+      Table table = other.loadTable(id);
+      org.apache.iceberg.Snapshot retry = table.currentSnapshot();
+      long s = retry.snapshotId();
+      List<String> written = new ArrayList<>();
+      for (ManifestFile manifest : retry.allManifests(table.io())) {
+        if (manifest.snapshotId() != null && manifest.snapshotId() == s) {
+          written.add(manifest.path());
+        }
+      }
+      assertThat(written).as("M, the manifest R2 wrote").hasSize(1);
+      String m = written.get(0);
+      InlineDeltaCodec.DecodedDelta delta = delta(r1);
+      String prefix = replay(null).builder().build().manifestListPrefix(tableId());
+      List<String> sent = new ArrayList<>();
+      for (InlineDeltaCodec.DeltaUpdate update : delta.updates) {
+        if (update instanceof InlineDeltaCodec.AddSnapshotUpdate) {
+          InlineDeltaCodec.AddSnapshotUpdate add = (InlineDeltaCodec.AddSnapshotUpdate) update;
+          assertThat(add.snapshotId).as("R1's snapshot, R2's").isEqualTo(s);
+          assertThat(add.parentSnapshotId).as("R1's parent").isEqualTo(parent);
+        } else if (update instanceof InlineDeltaCodec.AddManifestUpdate) {
+          sent.add(InlineDeltaCodec.resolvedPath(
+              ((InlineDeltaCodec.AddManifestUpdate) update).manifest, prefix));
+        }
+      }
+      assertThat(sent).as("R1's manifests, R2's").containsExactly(m);
+      assertThat(retry.parentId()).as("R2's parent, H").isNotEqualTo(parent);
+      long h = retry.parentId();
+
+      Map<String, String> reasons = new java.util.LinkedHashMap<>();
+      reasons.put("R1 where it landed", landed.rejection());
+      reasons.put("a copy just after R2", copyRejected(r1));
+
+      // Main moves on (y, z merging M into another manifest, w): S's block seals with y, P's
+      // with H, and M leaves the pool
+      table.newFastAppend().appendFile(dataFile("y")).commit();
+      long y = table.currentSnapshot().snapshotId();
+      table.newAppend().appendFile(dataFile("z")).commit();
+      table.newFastAppend().appendFile(dataFile("w")).commit();
+      CatalogState state = state();
+      for (long sealed : List.of(parent, h, s, y)) {
+        assertThat(inline(state, sealed)).as("%s inline", sealed).isFalse();
+        assertThat(state.sealedBlockOf(tableId(), sealed)).as("%s sealed", sealed).isNotNull();
+      }
+      assertThat(state.manifestPool(tableId())).as("the pool").doesNotContainKey(m);
+      reasons.put("S sealed, M out of the pool", copyRejected(r1));
+
+      // A tag on P brings it back inline
+      tag(other, parent);
+      state = state();
+      assertThat(inline(state, parent)).as("P inline").isTrue();
+      assertThat(inline(state, s)).as("S inline").isFalse();
+      assertThat(state.manifestPool(tableId())).as("the pool").doesNotContainKey(m);
+      reasons.put("P brought back", copyRejected(r1));
+
+      // Tags bring back the rest of main's history back to P, but S
+      tag(other, y);
+      tag(other, h);
+      state = state();
+      for (long at = state.inlineTable(tableId()).fields().currentSnapshotId; at != parent; ) {
+        if (at != s) {
+          assertThat(inline(state, at)).as("%s inline", at).isTrue();
+        }
+        at = at == s ? h : state.inlineTable(tableId()).fields().snapshot(at).parentId();
+      }
+      assertThat(inline(state, s)).as("S inline").isFalse();
+      reasons.put("all but S back", copyRejected(r1));
+
+      // And S
+      tag(other, s);
+      assertThat(inline(state(), s)).as("S inline").isTrue();
+      reasons.put("S back", copyRejected(r1));
+
+      // The copy lands: the table holds S once, and R's file once
+      log.append(r1, null);
+      Table read = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties).loadTable(id);
+      assertThat(Lists.newArrayList(read.snapshots()))
+          .filteredOn(snapshot -> snapshot.snapshotId() == s).hasSize(1);
+      assertThat(dataFiles(read)).containsExactly(
+          "mem:///data/a.parquet", "mem:///data/b.parquet", "mem:///data/h.parquet",
+          "mem:///data/r.parquet", "mem:///data/w.parquet", "mem:///data/y.parquet",
+          "mem:///data/z.parquet");
+      CheckpointRoundTrip.assertEveryCheckpoint(log);
+
+      // Where S is inline, Landing's check of its manifest (the pool holds M again, with S's
+      // list) or manifest-window's window (H's list is a file); where S is sealed, the walk of
+      // main back to P meets a sealed snapshot, S itself at the last
+      boolean window = encoding.equals(ManifestWindowEncoding.NAME);
+      String inline = window ? "window: a snapshot without an inline list"
+          : "merge: a manifest it wrote is in the table already";
+      Map<String, String> expected = new java.util.LinkedHashMap<>();
+      expected.put("R1 where it landed", window ? inline
+          : "merge: the head of its branch has no inline manifest list");
+      expected.put("a copy just after R2", inline);
+      expected.put("S sealed, M out of the pool", "sealed: parent " + parent);
+      expected.put("P brought back", "sealed: window reaches " + y);
+      expected.put("all but S back", "sealed: window reaches " + s);
+      expected.put("S back", inline);
+      assertThat(reasons).as("P %s, H %s, S %s, y %s", parent, h, s, y)
+          .containsExactlyEntriesOf(expected);
+    }
+
+    /**
+     * The first record {@code operation} appends to the log, with {@code window} committed just
+     * before it is appended.
+     */
+    private byte[] firstRecord(Runnable window, Runnable operation) {
+      byte[][] record = {null};
+      boolean[] in = {false};
+      log.intercept(new InMemorySharedLog.Interceptor() {
+        @Override
+        public InMemorySharedLog.WriteFault beforeWrite(
+            InMemorySharedLog.Request request, byte[] payload) {
+          if (request == InMemorySharedLog.Request.APPEND && record[0] == null && !in[0]) {
+            record[0] = payload;
+            in[0] = true;
+            try {
+              window.run();
+            } finally {
+              in[0] = false;
+            }
+          }
+          return InMemorySharedLog.WriteFault.NONE;
+        }
+      });
+      try {
+        operation.run();
+      } finally {
+        log.intercept(new InMemorySharedLog.Interceptor() {});
+      }
+      assertThat(record[0]).isNotNull();
+      return record[0];
+    }
+
+    /** The replay of the log's records, watching {@code watch}. */
+    private Replay.Result<CatalogState.Builder> replay(java.util.UUID watch) {
+      return Replay.replay(
+          CatalogStateMachine.INSTANCE, log.checkpoints().get(0L), log.records(), watch);
+    }
+
+    private CatalogState state() {
+      return replay(null).builder().build();
+    }
+
+    private int tableId() {
+      return replay(null).builder().build().tableId(id);
+    }
+
+    private boolean inline(CatalogState state, long snapshotId) {
+      return state.inlineTable(tableId()).fields().snapshot(snapshotId) != null;
+    }
+
+    /** The delta of the table update {@code record} carries. */
+    private InlineDeltaCodec.DecodedDelta delta(byte[] record) {
+      for (ProtoCodec.Action action : ProtoCodec.decodeIntention(
+          LogEnvelope.decodeRecord(record).intention()).actions()) {
+        if (action instanceof ProtoCodec.UpdateTableInlineAction) {
+          return ((ProtoCodec.UpdateTableInlineAction) action).table().delta();
+        }
+      }
+      throw new AssertionError("no table update");
+    }
+
+    /**
+     * Why a copy of {@code record} landing at the log's tail is rejected there; fails if it
+     * applies (a read it fails throws).
+     */
+    private String copyRejected(byte[] record) {
+      Replay.Result<CatalogState.Builder> tail = replay(null);
+      Replay.Result<CatalogState.Builder> copy = Replay.replayOnto(CatalogStateMachine.INSTANCE,
+          tail.builder(), tail.committed(), tail.logId(), tail.intentionRecords(),
+          List.of(record), LogEnvelope.decodeRecord(record).id());
+      assertThat(copy.outcome()).as("a copy of R1 at the tail").isEqualTo(Replay.Outcome.REJECTED);
+      return copy.rejection();
+    }
+
+    /** Tags {@code snapshotId}, by a name in a ref bucket other than main's. */
+    private void tag(LogCatalog catalog, long snapshotId) {
+      int buckets = 16; // the catalog's default
+      String name;
+      do {
+        name = "keep" + tags++;
+      } while (BucketHash.MURMUR3_X86_32.bucket(name, buckets)
+          == BucketHash.MURMUR3_X86_32.bucket(org.apache.iceberg.SnapshotRef.MAIN_BRANCH, buckets));
+      catalog.loadTable(id).manageSnapshots().createTag(name, snapshotId).commit();
     }
   }
 }
