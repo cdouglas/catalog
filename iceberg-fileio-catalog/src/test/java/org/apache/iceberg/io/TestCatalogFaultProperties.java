@@ -1240,6 +1240,9 @@ class TestCatalogFaultProperties {
     List<TableIdentifier> keeping = List.of();
     // For a catalog transaction's commit: whether it changes views
     boolean changesViews = false;
+    // For a catalog transaction's commit: which counter of a namespace its record conditions on
+    // moved between the read it was staged on and the catalog after its rejection (null if none)
+    java.util.function.Supplier<String> namespaceMoved = null;
 
     Op(String description, Action action, Effect effect) {
       this.description = description;
@@ -1486,6 +1489,12 @@ class TestCatalogFaultProperties {
     final List<TableIdentifier> purging = new ArrayList<>();
     final List<TableIdentifier> keeping = new ArrayList<>();
     final Set<Namespace> createdNamespaces = new HashSet<>();
+    // The namespaces whose properties it changed, and those it drops
+    final Set<Namespace> propertyNamespaces = new HashSet<>();
+    final Set<Namespace> droppedNamespaces = new HashSet<>();
+    // Whether its catalog binds the names it creates by the namespace's version
+    // (fileio.catalog.create.condition namespace), else by name
+    boolean bindsByVersion = false;
     // The views the open transaction touched, as BaseCatalogTransaction keeps them: each by the
     // name it has in the transaction, and the names it freed of views (dropped, renamed out)
     final List<TxnView> views = new ArrayList<>();
@@ -1512,6 +1521,8 @@ class TestCatalogFaultProperties {
       purging.clear();
       keeping.clear();
       createdNamespaces.clear();
+      propertyNamespaces.clear();
+      droppedNamespaces.clear();
       views.clear();
       viewsByName.clear();
       viewsGone.clear();
@@ -1761,6 +1772,8 @@ class TestCatalogFaultProperties {
             writerProperties, offset == 0 ? null : () -> System.currentTimeMillis() + offset,
             () -> draw), modes.get(i).inlineTM || modes.get(i).inlineML, modes.get(i).inlineML,
             ownLimit);
+        this.writers[i].bindsByVersion =
+            "namespace".equals(writerProperties.get(LogCatalogProperties.CREATE_CONDITION));
         if (i == 0) {
           Map<String, String> created = LocalCatalogMode.withTestPaging(writerProperties);
           this.createdEncoding = LogCatalogProperties.conflictEncoding(created);
@@ -3710,12 +3723,35 @@ class TestCatalogFaultProperties {
                   .operations().current();
             }
           });
+          // The counters of namespaces its record conditions on (the namespace witness): the
+          // properties' version of each namespace whose properties it changes; the version (its
+          // children's) of each it drops; and where it binds a name (a namespace's, a table's or
+          // a view's create, a rename's new name), in a namespace it does not create, the
+          // namespace's version if its catalog binds by it or the name is one the read holds (one
+          // the transaction frees), else its removals
+          List<Namespace> propertyNamespaces = new ArrayList<>(w.propertyNamespaces);
+          propertyNamespaces.removeAll(w.createdNamespaces);
+          List<Namespace> droppedNamespaces = new ArrayList<>(w.droppedNamespaces);
+          Set<Namespace> createdNamespaces = new HashSet<>(w.createdNamespaces);
+          List<TableIdentifier> bindings = new ArrayList<>();
+          w.created.values().forEach(c -> bindings.add(c.name));
+          renames.forEach(r -> bindings.add(r.getValue()));
+          viewChanges.forEach(v -> {
+            if (!v.dropped && (v.start == null || !v.name.equals(v.start))) {
+              bindings.add(v.name);
+            }
+          });
+          boolean byVersion = w.bindsByVersion;
+          CatalogState[] stagedOn = {null};
           w.closeTxn();
           boolean[] landed = {false};
           Op commit = new Op(
               "txn.commit(" + txn.isolationLevel() + ", " + changes
                   + (viewChanges.isEmpty() ? "" : ", views " + viewChanges) + ")",
               () -> {
+                // the read its commit stages on: the newest its catalog holds, as it commits
+                Replica<CatalogState> newest = w.catalog.log().newest();
+                stagedOn[0] = newest != null ? newest.state() : null;
                 txn.commitTransaction();
                 landed[0] = true;
               },
@@ -3734,6 +3770,8 @@ class TestCatalogFaultProperties {
           commit.loaded = loaded;
           commit.keeping = keepingFiles;
           commit.changesViews = !viewChanges.isEmpty();
+          commit.namespaceMoved = () -> namespaceMoved(stagedOn[0], propertyNamespaces,
+              droppedNamespaces, createdNamespaces, bindings, byVersion);
           return commit;
         default:
           throw new IllegalStateException("Unknown kind " + cmd.kind);
@@ -4248,6 +4286,7 @@ class TestCatalogFaultProperties {
             if (!txc.dropNamespace(ns)) {
               throw new NoSuchNamespaceException("dropNamespace returned false: %s", ns);
             }
+            w.droppedNamespaces.add(ns);
             return new Staged("drop " + ns, Staged.NAMESPACE_DROPS, (m, actual) -> {
               if (!m.namespaces.containsKey(ns)) {
                 throw new IllegalStateException(ns + " does not exist");
@@ -4265,6 +4304,7 @@ class TestCatalogFaultProperties {
           String value = "v" + nextValue++;
           return staging(w, "txn.setProperties(" + ns + ", " + key + "=" + value + ")", () -> {
             txc.setProperties(ns, Map.of(key, value));
+            w.propertyNamespaces.add(ns);
             return new Staged("set " + key + " on " + ns, Staged.NAMESPACES, (m, actual) -> {
               if (!m.namespaces.containsKey(ns)) {
                 throw new IllegalStateException(ns + " does not exist");
@@ -4275,6 +4315,7 @@ class TestCatalogFaultProperties {
         default:
           return staging(w, "txn.removeProperties(" + ns + ", " + key + ")", () -> {
             txc.removeProperties(ns, Set.of(key));
+            w.propertyNamespaces.add(ns);
             return new Staged("remove " + key + " from " + ns, Staged.NAMESPACES, (m, actual) -> {
               if (!m.namespaces.containsKey(ns)) {
                 throw new IllegalStateException(ns + " does not exist");
@@ -4535,6 +4576,66 @@ class TestCatalogFaultProperties {
     }
 
     /**
+     * Which counter of a namespace a catalog transaction's record conditions on moved between
+     * {@code stagedOn}, the read its commit staged on, and the catalog now, or null if none did (or
+     * the read is unknown): the version of the properties of each of {@code propertyNamespaces};
+     * the version (its children's) of each of {@code droppedNamespaces}; and for each name it binds
+     * (each of {@code bound}, and each namespace it creates, which it binds under the root), in a
+     * namespace it does not create, the namespace's version if {@code byVersion} or the read holds
+     * the name (the transaction frees it), else its removals. A change of another counter of a
+     * namespace (a property where it binds a name, a table created where it changes properties)
+     * justifies nothing.
+     */
+    private String namespaceMoved(CatalogState stagedOn, List<Namespace> propertyNamespaces,
+        List<Namespace> droppedNamespaces, Set<Namespace> createdNamespaces,
+        List<TableIdentifier> bound, boolean byVersion) {
+      if (stagedOn == null) {
+        return null;
+      }
+      CatalogState now = checker.log().read().state();
+      for (Namespace ns : propertyNamespaces) {
+        Integer id = stagedOn.namespaceId(ns);
+        if (id != null && now.namespacePropertiesVersion(id)
+            != stagedOn.namespacePropertiesVersion(id)) {
+          return "properties";
+        }
+      }
+      for (Namespace ns : droppedNamespaces) {
+        Integer id = stagedOn.namespaceId(ns);
+        if (id != null && now.namespaceVersion(id) != stagedOn.namespaceVersion(id)) {
+          return "version (a drop)";
+        }
+      }
+      List<Map.Entry<Integer, Boolean>> bindings = new ArrayList<>(); // namespace id, by version
+      for (Namespace ns : createdNamespaces) {
+        Namespace parent = Namespace.of(
+            java.util.Arrays.copyOf(ns.levels(), ns.length() - 1));
+        Integer id = parent.isEmpty() ? Integer.valueOf(CatalogState.ROOT_ID)
+            : createdNamespaces.contains(parent) ? null : stagedOn.namespaceId(parent);
+        if (id != null) {
+          bindings.add(Map.entry(id, byVersion));
+        }
+      }
+      for (TableIdentifier name : bound) {
+        Integer id = createdNamespaces.contains(name.namespace())
+            ? null : stagedOn.namespaceId(name.namespace());
+        if (id != null) {
+          bindings.add(Map.entry(id, byVersion || stagedOn.containsTable(name)
+              || stagedOn.containsView(name)));
+        }
+      }
+      for (Map.Entry<Integer, Boolean> b : bindings) {
+        int id = b.getKey();
+        if (b.getValue()
+            ? now.namespaceVersion(id) != stagedOn.namespaceVersion(id)
+            : now.namespaceRemovals(id) != stagedOn.namespaceRemovals(id)) {
+          return b.getValue() ? "version (a binding)" : "removals";
+        }
+      }
+      return null;
+    }
+
+    /**
      * Why {@code op}, {@code w}'s, rejected as a conflict with no fault injected, must have
      * committed if its model effect applies; null if it may conflict. {@code preempted}: a command
      * ran inside it; {@code unsent}: it wrote nothing to the catalog's log.
@@ -4585,6 +4686,14 @@ class TestCatalogFaultProperties {
             Statistics.label("a transaction's update that fits no delta").collect(true);
             judged = false;
           }
+        }
+        // A counter of a namespace its record conditions on, moved since the read it was staged
+        // on, rejects it as the spec's witness reads (SPEC.md "Action Verification Rules")
+        String moved = failure instanceof CommitFailedException && op.namespaceMoved != null
+            ? op.namespaceMoved.get() : null;
+        if (moved != null) {
+          Statistics.label("a transaction rejected for a namespace's counter").collect(moved);
+          return null;
         }
         if (unchanged || !(failure instanceof CommitFailedException)) {
           return unchanged ? "no other writer changed the tables it loaded since it loaded them"

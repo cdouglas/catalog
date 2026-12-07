@@ -140,6 +140,9 @@ message SnapshotPaging {
 // name. Its version orders top-level creates and drops like any parent's.
 message Namespace {
   int32 id = 1;
+  // The version of its children: each create, drop and rename (in or out) of
+  // a table, a view or a child namespace in it adds one. Read by its drop and
+  // by a binding by version (CreateTable.namespace_version).
   int32 version = 2;
   int32 parent_id = 3;      // 0 = root
   string name = 4;          // single level name, not full path
@@ -148,6 +151,10 @@ message Namespace {
   // there, adds one. It only grows, so a create by name
   // (CreateTable.namespace_removals) that failed stays failed. Absent while 0.
   int32 removals = 5;
+  // The version of its properties: each property set or removed adds one.
+  // Read by property changes alone, which read nothing else of it. Absent
+  // while 0.
+  int32 properties_version = 6;
 }
 
 message Table {
@@ -351,8 +358,9 @@ message Action {
 // An action that binds a name (a create, a rename's new name) says what it
 // requires of the namespace it binds it in, in a oneof the writer chooses
 // (fileio.catalog.create.condition), each written even when 0:
-//   *_version   the namespace is at the version the writer read, which any
-//               change there moves ("namespace");
+//   *_version   the namespace is at the version the writer read
+//               (Namespace.version), which any change of its children moves
+//               ("namespace");
 //   *_removals  the namespace exists, its removals (Namespace.removals) are
 //               those the writer read, and the name is free ("name"): of
 //               child namespaces for a namespace's create; of tables and
@@ -370,22 +378,26 @@ message CreateNamespace {
   string name = 5;
 }
 
-// Apply bumps the parent's version and removals.
+// Applies where the namespace's version (its children's) is the one read,
+// whatever its properties_version. Apply bumps the parent's version and
+// removals.
 message DropNamespace {
   int32 id = 1;
   int32 version = 2;                // must match for commit
 }
 
+// Apply bumps the namespace's properties_version (not its version).
 message SetNamespaceProperty {
   int32 namespace_id = 1;
-  int32 namespace_version = 2;      // -1 if namespace created in same txn
+  int32 properties_version = 2;     // must match; -1 if namespace created in same txn
   string key = 3;
   string value = 4;
 }
 
+// As SetNamespaceProperty.
 message RemoveNamespaceProperty {
   int32 namespace_id = 1;
-  int32 namespace_version = 2;
+  int32 properties_version = 2;     // must match; -1 if namespace created in same txn
   string key = 3;
 }
 

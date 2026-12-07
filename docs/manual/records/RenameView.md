@@ -107,7 +107,7 @@ rename. The new name then binds as a create's, against the destination's tables 
 | nothing                       | ✓                          | ✓                    |
 | a property of view `ns.w` set | `view: version`            | `view: version`      |
 | view `ns.w` dropped           | `view: gone`               | `view: gone`         |
-| a property of `ns` set        | ✓                          | `namespace: version` |
+| a property of `ns` set        | ✓                          | ✓                    |
 | table `ns.x` created          | ✓                          | `namespace: version` |
 | table `ns.y` created          | `name: taken`              | `namespace: version` |
 | `ns.old` dropped              | `name: a name freed since` | `namespace: version` |

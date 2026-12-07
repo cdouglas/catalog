@@ -1095,8 +1095,8 @@ committed.
   back and the set tries again on a fresh read, up to five attempts,
   then fails with `CommitFailedException`.
 - **In fileio-catalog:** nothing to work around. FileIOCatalog conditions
-  a property change on the namespace's version, so a race there is a
-  conflict.
+  a property change on the version of the namespace's properties, so a
+  race of two property changes there is a conflict.
 - **Canary:** `aJdbcPropertySetRacingAnotherWriterLandsWhole`: two
   `JdbcCatalog`s on one SQLite database, the second inserting, then
   removing, a key just before the first's write.

@@ -125,13 +125,16 @@ its hash fails the read: its replay could differ.
 // Every checkpoint holds the root namespace as a row: id 0, parent 0, empty
 // name. Its version orders top-level creates and drops like any parent's.
 message Namespace {
-  int32  id        = 1;
-  int32  version   = 2;
-  int32  parent_id = 3;       // 0 = root
-  string name      = 4;       // single-level name, not full path
-  int32  removals  = 5;       // the names it has freed (a table or a view
-                              //   dropped or renamed out of a name, a child
-                              //   dropped); only grows; absent while 0
+  int32  id                 = 1;
+  int32  version            = 2;  // its children's: each create, drop and
+                                  //   rename (in or out) in it adds one
+  int32  parent_id          = 3;  // 0 = root
+  string name               = 4;  // single-level name, not full path
+  int32  removals           = 5;  // the names it has freed (a table or a view
+                                  //   dropped or renamed out of a name, a child
+                                  //   dropped); only grows; absent while 0
+  int32  properties_version = 6;  // its properties': each set or removed adds
+                                  //   one; absent while 0
 }
 
 message Table {
@@ -238,7 +241,7 @@ the namespace it binds the name in, in a oneof its writer chooses
 differ), its member written even when 0:
 
 - `*_version` (`namespace`): the namespace is at the version the writer read,
-  which any change there moves;
+  which any change of its children moves (not of its properties);
 - `*_removals` (`name`, the default): the namespace exists, its `removals` are
   those the writer read, and the name is free.
 
@@ -262,17 +265,17 @@ message DropNamespace {         // bumps the parent's version and removals
   int32 version = 2;            // must match for commit
 }
 
-message SetNamespaceProperty {
-  int32  namespace_id      = 1;
-  int32  namespace_version = 2; // must match; -1 if created in same txn
-  string key               = 3;
-  string value             = 4;
+message SetNamespaceProperty {   // bumps the namespace's properties_version
+  int32  namespace_id       = 1;
+  int32  properties_version = 2; // must match; -1 if created in same txn
+  string key                = 3;
+  string value              = 4;
 }
 
-message RemoveNamespaceProperty {
-  int32  namespace_id      = 1;
-  int32  namespace_version = 2; // must match
-  string key               = 3;
+message RemoveNamespaceProperty {  // as SetNamespaceProperty
+  int32  namespace_id       = 1;
+  int32  properties_version = 2; // must match
+  string key                = 3;
 }
 
 message CreateTable {
@@ -951,9 +954,9 @@ late-bound ID, and replay binds it to a real ID:
   a new entity by its late-bound ID.
 - A create carries no version of its own: replay gives the new entity
   version 1. A field that names another entity's version or removals
-  (`parent_version`, `namespace_version`, `new_namespace_version`, and the
-  `*_removals` beside them) is `-1` when that entity is created in the
-  same txn.
+  (`parent_version`, `namespace_version`, `new_namespace_version`,
+  `properties_version`, and the `*_removals` beside them) is `-1` when that
+  entity is created in the same txn.
 - On replay, `CatalogIntention.apply` binds each late-bound ID, at its
   defining create, to the replaying state's next namespace / table ID
   (`ProtoCodec.IdBinding`), and resolves later references to it. Every
@@ -1025,8 +1028,9 @@ reserved:
 
 **Entry classes:**
 
-- `NsEntry(int parentId, String name, int version, int removals)` —
-  namespace metadata; `removals` counts the names it has freed.
+- `NsEntry(int parentId, String name, int version, int removals, int propertiesVersion)` —
+  namespace metadata; `version` is its children's, `removals` counts the names it has freed,
+  `propertiesVersion` is its properties'.
   The `namespaceLookup` map is rebuilt from `namespaceById` by walking
   parent chains.
 - `TblEntry(int namespaceId, String name, int version, String metadataLocation)`
@@ -1083,9 +1087,9 @@ could otherwise apply once the entry caught up.
 | Action                   | Precondition                                              |
 |--------------------------|-----------------------------------------------------------|
 | CreateNamespace          | the name binds in the parent (below)                      |
-| DropNamespace            | namespace version matches; a drop of the root (id 0) fails the read |
-| SetNamespaceProperty     | namespace version matches; skipped for a late-bound namespace (with -1) |
-| RemoveNamespaceProperty  | namespace version matches; skipped for a late-bound namespace (with -1) |
+| DropNamespace            | namespace version (its children's) matches; a drop of the root (id 0) fails the read |
+| SetNamespaceProperty     | the namespace's properties version matches (not its version); skipped for a late-bound namespace (with -1) |
+| RemoveNamespaceProperty  | the namespace's properties version matches (not its version); skipped for a late-bound namespace (with -1) |
 | CreateTable              | the name binds in the namespace (below)                   |
 | DropTable                | table version matches                                     |
 | UpdateTableLocation      | the conflict encoding admits it: the table version matches |
@@ -1111,7 +1115,7 @@ A name binds in a namespace by the condition the record names
 
 | Condition (the oneof's member) | Holds where the record lands if |
 |---|---|
-| `*_version` (`namespace`) | the namespace's version is the one read; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a version, fails the read |
+| `*_version` (`namespace`) | the namespace's version (its children's) is the one read; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a version, fails the read |
 | `*_removals` (`name`) | the namespace (by id) exists, its removals are those read, and no table or view of it (for a table's or a view's name) or no child namespace of it (for a namespace's) has the name; skipped if the namespace is late-bound (a negative id, with -1); a concrete namespace with -1, or a late-bound one with a count, fails the read |
 
 The name check is the one `CatalogMutation` makes as it stages: a table's
@@ -1135,10 +1139,13 @@ would apply once the table was dropped, from a late copy of its record.
 Each `apply()` bumps the version of any entity whose state it mutates: a
 table update or rename bumps the table (an update from its version where
 the record lands), and a create starts its entity at the record's
-`version` (1). A namespace's version covers its children and
-properties: creating, dropping or renaming a child bumps the parent
-namespace (a rename bumps both, when they differ), and setting or removing
-a property bumps that namespace. A namespace's removals count the names
+`version` (1). A namespace's version covers its children: creating,
+dropping or renaming a child bumps the parent namespace (a rename bumps
+both, when they differ). Its properties have a version of their own
+(`properties_version`), which setting or removing a property bumps, and
+which only those actions read: a property change and a change of the
+children never conflict, as a table's concerns are stamped apart
+([Conflict Encodings](#conflict-encodings)). A namespace's removals count the names
 freed in it: `DropTable` and `DropView` add one to their namespace's,
 `DropNamespace` to its parent's, and `RenameTable` and `RenameView` to the
 namespace they leave, even when the new name is in the same namespace. A

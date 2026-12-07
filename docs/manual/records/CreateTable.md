@@ -123,7 +123,7 @@ every conflict encoding, which must agree):
 | ---------------------- | -------------------------- | -------------------- |
 | nothing                | ✓                          | ✓                    |
 | an append to `ns.t`    | ✓                          | ✓                    |
-| a property of `ns` set | ✓                          | `namespace: version` |
+| a property of `ns` set | ✓                          | ✓                    |
 | `ns.other` created     | ✓                          | `namespace: version` |
 | table `ns.x` created   | ✓                          | `namespace: version` |
 | table `ns.u` created   | `name: taken`              | `namespace: version` |

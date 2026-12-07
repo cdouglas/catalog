@@ -1,36 +1,37 @@
 # SetNamespaceProperty
 
 **Action 3** · `message SetNamespaceProperty` in [catalog.proto][proto] · judged by the
-namespace's version, not the conflict encoding · changes a namespace's properties
+version of the namespace's properties, not the conflict encoding · changes a namespace's
+properties
 
 Sets one property of a namespace. A record carries one of these for each property it sets, each
-giving the version its writer read. Replay applies them only where the namespace is still at that
-version.
+giving the version of the namespace's properties its writer read. Replay applies them only where
+the namespace's properties are still at that version.
 
 ## At a glance
 
 | | |
 |---|---|
 | Written by | `setProperties` ([`LogCatalog#setProperties`][LogCatalog]), a namespace's create with properties, and a catalog transaction's property changes ([`CatalogMutation#updateProperties`][CatalogMutation]) |
-| Applies where | the namespace is at `namespace_version`; for a namespace the record creates (its late-bound id, with -1), wherever that create applies |
-| Changes | sets the property; bumps the namespace's version (not its removals) |
-| Rejections | `namespace: version`, `namespace: gone`; a version past the namespace's, a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Applies where | the namespace's properties are at `properties_version`, whatever its version (its children's); for a namespace the record creates (its late-bound id, with -1), wherever that create applies |
+| Changes | sets the property; bumps the namespace's `properties_version` (not its version or its removals) |
+| Rejections | `namespace: properties`, `namespace: gone`; a version past the namespace's properties', a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
 
 ### Fields
 
 <!-- generated: fields SetNamespaceProperty -->
 
-|   # | Field               | Type   | catalog.proto says                  |
-| --: | ------------------- | ------ | ----------------------------------- |
-|   1 | `namespace_id`      | int32  |                                     |
-|   2 | `namespace_version` | int32  | -1 if namespace created in same txn |
-|   3 | `key`               | string |                                     |
-|   4 | `value`             | string |                                     |
+|   # | Field                | Type   | catalog.proto says                              |
+| --: | -------------------- | ------ | ----------------------------------------------- |
+|   1 | `namespace_id`       | int32  |                                                 |
+|   2 | `properties_version` | int32  | must match; -1 if namespace created in same txn |
+|   3 | `key`                | string |                                                 |
+|   4 | `value`              | string |                                                 |
 
 <!-- end generated -->
 
 ProtoCodec writes all four fields always. A namespace that the same record creates is named by
-its late-bound id, with `namespace_version` -1. Replay binds the id when it applies the create,
+its late-bound id, with `properties_version` -1. Replay binds the id when it applies the create,
 which comes first in the record. Only a late-bound id comes with -1, and it with nothing else:
 replay rejects any other pairing.
 
@@ -39,14 +40,14 @@ replay rejects any other pairing.
 ```
 verify(s, S)                          s: the SetNamespaceProperty, S: the state where its record lands
   n := s.namespace_id                  n < 0: a namespace this record creates, late-bound
-  if n < 0 or s.namespace_version < 0:
-    if n < 0 and s.namespace_version = -1: admit
+  if n < 0 or s.properties_version < 0:
+    if n < 0 and s.properties_version = -1: admit
     else:                              fail the read                no pairing a writer sends
-  v := S.namespaces[n].version         -1 if it is gone
-  if v ≠ s.namespace_version:
+  v := S.namespaces[n].properties_version   -1 if it is gone
+  if v ≠ s.properties_version:
     if v < 0:                          reject "namespace: gone"
-    if v < s.namespace_version:        fail the read                 no writer reads one ahead
-    else:                              reject "namespace: version"
+    if v < s.properties_version:       fail the read                 no writer reads one ahead
+    else:                              reject "namespace: properties"
   admit
 ```
 
@@ -56,12 +57,12 @@ verify(s, S)                          s: the SetNamespaceProperty, S: the state 
 apply(s, S)
   n := bind(s.namespace_id)            a late-bound id: the namespace the record created
   S.namespaces[n].properties[s.key] := s.value
-  S.namespaces[n].version += 1
+  S.namespaces[n].properties_version += 1
 ```
 
 ### Example
 
-`comment` set to `sales` on `ns` (id 1), at version 3:
+`comment` set to `sales` on `ns` (id 1), whose properties no record has changed (version 0):
 
 <!-- generated: dump set-property -->
 
@@ -69,12 +70,12 @@ apply(s, S)
 offset  bytes                      field                              value
      0  1a 14                      Action.set_namespace_property = 3  SetNamespaceProperty, 20 bytes
      2  08 01                        namespace_id = 1                 1
-     4  10 03                        namespace_version = 2            3
+     4  10 00                        properties_version = 2           0
      6  1a 07 63 6f 6d 6d 65 6e …    key = 3                          "comment"
     15  22 05 73 61 6c 65 73         value = 4                        "sales"
 ```
 
-22 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:1a14080110031a07636f6d6d656e74220573616c6573)
+22 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:1a14080110001a07636f6d6d656e74220573616c6573)
 
 <!-- end generated -->
 
@@ -92,34 +93,40 @@ offset  bytes                      field                              value
 ### One action for each property
 
 `setProperties` with several properties writes one record with an action for each, all giving
-the version the writer read. Replay verifies every action on the state before the record, where
-the namespace is at that version, and then applies them in order, each bumping the version: a
-record that sets three properties moves the namespace three versions on. A property set to the
-value it already has is still set, and still bumps the version.
+the version of the properties the writer read. Replay verifies every action on the state before
+the record, where the properties are at that version, and then applies them in order, each
+bumping it: a record that sets three properties moves them three versions on. A property set to
+the value it already has is still set, and still bumps the version.
 
-### Judged by the version
+### Judged by the properties' version
 
-The version is the only stamp a namespace has, so a property set conflicts with any change to the
-namespace since its writer's read. That includes another property set or removed, even of a
-different key, and a table, view or child namespace created, dropped, or renamed in or out. It
-does not conflict with commits to the namespace's tables, or with changes to a child namespace's
-own properties: neither moves the namespace's version.
+A namespace has two versions: its own, of its children, which every table, view or child
+namespace created, dropped, or renamed in or out moves, and which its drop and a binding by
+version read; and `properties_version`, of its properties, which only property changes move and
+read. A property set conflicts with another property set or removed since its writer's read, even
+of a different key: one version covers them all. It does not conflict with a change of the
+namespace's children, with commits to its tables, or with changes to a child namespace's own
+properties: none moves its properties' version. Its record is staged on the versions its writer
+read and judged by them where it lands, never staged again, so a catalog transaction's property
+change lands past the tables other writers create in the namespace meanwhile, as a table's
+property change lands past commits to its data under the encodings that stamp a table's concerns
+apart ([concern stamps](../conflict/stamps.md)).
 
 What replay decides when another writer's change lands first (each cell a real replay, run under
 every conflict encoding, which must agree):
 
 <!-- generated: judge set-property nothing ns-property ns-comment ns-child ns-table old-dropped t-append old-property -->
 
-| Lands first                | Under every encoding |
-| -------------------------- | -------------------- |
-| nothing                    | ✓                    |
-| a property of `ns` set     | `namespace: version` |
-| `comment` of `ns` removed  | `namespace: version` |
-| `ns.other` created         | `namespace: version` |
-| table `ns.u` created       | `namespace: version` |
-| `ns.old` dropped           | `namespace: version` |
-| an append to `ns.t`        | ✓                    |
-| a property of `ns.old` set | ✓                    |
+| Lands first                | Under every encoding    |
+| -------------------------- | ----------------------- |
+| nothing                    | ✓                       |
+| a property of `ns` set     | `namespace: properties` |
+| `comment` of `ns` removed  | `namespace: properties` |
+| `ns.other` created         | ✓                       |
+| table `ns.u` created       | ✓                       |
+| `ns.old` dropped           | ✓                       |
+| an append to `ns.t`        | ✓                       |
+| a property of `ns.old` set | ✓                       |
 
 <!-- end generated -->
 
@@ -132,7 +139,7 @@ first record is rejected, and its retry, staged on a read that holds the first's
 
 - **A namespace the record creates.** Its `CreateNamespace` comes first, then one
   `SetNamespaceProperty` for each property, each with the create's late-bound id and
-  `namespace_version` -1 ([CreateNamespace](CreateNamespace.md#edge-cases)).
+  `properties_version` -1 ([CreateNamespace](CreateNamespace.md#edge-cases)).
 - **A key changed twice in one transaction.** The transaction keeps one change for each key, the
   last: a set and then a removal sends only a
   [`RemoveNamespaceProperty`](RemoveNamespaceProperty.md).

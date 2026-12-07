@@ -110,7 +110,7 @@ removals and the name free, a create by version to its version, as for a table i
 | Lands first            | `name`                     | `namespace`          |
 | ---------------------- | -------------------------- | -------------------- |
 | nothing                | ✓                          | ✓                    |
-| a property of `ns` set | ✓                          | `namespace: version` |
+| a property of `ns` set | ✓                          | ✓                    |
 | table `ns.x` created   | ✓                          | `namespace: version` |
 | table `ns.u` created   | `name: taken`              | `namespace: version` |
 | `ns.t` dropped         | `name: a name freed since` | `namespace: version` |

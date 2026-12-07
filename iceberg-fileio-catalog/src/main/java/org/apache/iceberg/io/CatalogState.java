@@ -56,7 +56,7 @@ public class CatalogState {
   private final int nextTableId;
   private final int nextViewId;
 
-  // Namespace state: id -> (parentId, name, version)
+  // Namespace state: id -> (parentId, name, version, removals, properties version)
   private final Map<Integer, NsEntry> namespaceById;
   private final Map<Namespace, Integer> namespaceLookup;
 
@@ -298,6 +298,7 @@ public class CatalogState {
     return namespaceLookup.get(ns);
   }
 
+  /** The version of namespace {@code nsId}'s children ({@link NsEntry#version}); -1 if it is gone. */
   public int namespaceVersion(int nsId) {
     NsEntry entry = namespaceById.get(nsId);
     return entry != null ? entry.version : -1;
@@ -307,6 +308,15 @@ public class CatalogState {
   public int namespaceRemovals(int nsId) {
     NsEntry entry = namespaceById.get(nsId);
     return entry != null ? entry.removals : -1;
+  }
+
+  /**
+   * The version of namespace {@code nsId}'s properties ({@link NsEntry#propertiesVersion}); -1 if
+   * it is gone.
+   */
+  public int namespacePropertiesVersion(int nsId) {
+    NsEntry entry = namespaceById.get(nsId);
+    return entry != null ? entry.propertiesVersion : -1;
   }
 
   public NsEntry namespaceEntry(int nsId) {
@@ -580,27 +590,34 @@ public class CatalogState {
   // ============================================================
 
   /**
-   * A namespace's row: its parent, name and version, and its removals, the names in it it has
-   * freed: each drop of a table or of a child namespace, and each rename of a table out of its
-   * name, adds one. It only grows, and a name in the namespace is freed only by an action that
-   * adds to it, so a create that found its name taken, or the count past what its writer read,
-   * finds the same on every later state (docs/SPEC.md, "Action Verification Rules").
+   * A namespace's row: its parent and name; its version, its children's, which each create, drop
+   * and rename of a table, a view or a child namespace in it (in or out) moves; its removals, the
+   * names in it it has freed: each drop of a table, a view or a child namespace, and each rename
+   * of a table or a view out of its name, adds one; and its properties' version, which each
+   * property set or removed moves. Removals only grow, and a name in the namespace is freed only
+   * by an action that adds to them, so a create that found its name taken, or the count past what
+   * its writer read, finds the same on every later state (docs/SPEC.md, "Action Verification
+   * Rules"). The two versions keep a namespace's children and its properties apart, as a table's
+   * concerns are stamped apart: a property change conflicts only with another property change,
+   * and a create only with a change of the children.
    */
   public static class NsEntry {
     public final int parentId;
     public final String name;
     public final int version;
     public final int removals;
+    public final int propertiesVersion;
 
     public NsEntry(int parentId, String name, int version) {
-      this(parentId, name, version, 0);
+      this(parentId, name, version, 0, 0);
     }
 
-    public NsEntry(int parentId, String name, int version, int removals) {
+    public NsEntry(int parentId, String name, int version, int removals, int propertiesVersion) {
       this.parentId = parentId;
       this.name = name;
       this.version = version;
       this.removals = removals;
+      this.propertiesVersion = propertiesVersion;
     }
   }
 
@@ -815,7 +832,16 @@ public class CatalogState {
 
     /** Adds namespace {@code id}, which has freed {@code removals} names ({@link NsEntry}). */
     public Builder addNamespace(int id, int parentId, String name, int version, int removals) {
-      NsEntry entry = new NsEntry(parentId, name, version, removals);
+      return addNamespace(id, parentId, name, version, removals, 0);
+    }
+
+    /**
+     * Adds namespace {@code id}, which has freed {@code removals} names, its properties at {@code
+     * propertiesVersion} ({@link NsEntry}).
+     */
+    public Builder addNamespace(
+        int id, int parentId, String name, int version, int removals, int propertiesVersion) {
+      NsEntry entry = new NsEntry(parentId, name, version, removals, propertiesVersion);
       namespaceById.put(id, entry);
       // Keep nextNamespaceId monotone: a transaction-replayed CreateNamespaceAction
       // adds an id that wasn't reflected in the (older) checkpoint header, so the
@@ -1006,21 +1032,22 @@ public class CatalogState {
     public Builder updateNamespaceVersion(int id, int newVersion) {
       NsEntry old = namespaceById.get(id);
       if (old != null) {
-        namespaceById.put(id, new NsEntry(old.parentId, old.name, newVersion, old.removals));
+        namespaceById.put(id, new NsEntry(
+            old.parentId, old.name, newVersion, old.removals, old.propertiesVersion));
       }
       return this;
     }
 
     /**
-     * Increments a namespace's version by one. Called from action applies that mutate
-     * the namespace (children set, properties) so that concurrent / replayed actions
-     * whose preconditions captured the pre-bump version fail {@code verify}.
+     * Increments the version of a namespace's children by one. Called from the applies of actions
+     * that change them (a create, drop or rename in or out of it) so that concurrent or replayed
+     * actions whose preconditions captured the pre-bump version fail {@code verify}.
      */
     public Builder bumpNamespaceVersion(int id) {
       NsEntry old = namespaceById.get(id);
       if (old != null) {
-        namespaceById.put(
-            id, new NsEntry(old.parentId, old.name, old.version + 1, old.removals));
+        namespaceById.put(id, new NsEntry(
+            old.parentId, old.name, old.version + 1, old.removals, old.propertiesVersion));
       }
       return this;
     }
@@ -1032,8 +1059,21 @@ public class CatalogState {
     public Builder bumpNamespaceRemovals(int id) {
       NsEntry old = namespaceById.get(id);
       if (old != null) {
-        namespaceById.put(
-            id, new NsEntry(old.parentId, old.name, old.version, old.removals + 1));
+        namespaceById.put(id, new NsEntry(
+            old.parentId, old.name, old.version, old.removals + 1, old.propertiesVersion));
+      }
+      return this;
+    }
+
+    /**
+     * Increments the version of a namespace's properties by one ({@link
+     * NsEntry#propertiesVersion}): a property set or removed.
+     */
+    public Builder bumpNamespacePropertiesVersion(int id) {
+      NsEntry old = namespaceById.get(id);
+      if (old != null) {
+        namespaceById.put(id, new NsEntry(
+            old.parentId, old.name, old.version, old.removals, old.propertiesVersion + 1));
       }
       return this;
     }
@@ -1615,6 +1655,15 @@ public class CatalogState {
     public int namespaceRemovals(int nsId) {
       NsEntry entry = namespaceById.get(nsId);
       return entry != null ? entry.removals : -1;
+    }
+
+    /**
+     * The version of namespace {@code nsId}'s properties ({@link NsEntry#propertiesVersion}); -1
+     * if it is gone.
+     */
+    public int namespacePropertiesVersion(int nsId) {
+      NsEntry entry = namespaceById.get(nsId);
+      return entry != null ? entry.propertiesVersion : -1;
     }
 
     /** Whether a table of namespace {@code nsId}, which exists, is named {@code name}. */

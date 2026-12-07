@@ -5119,7 +5119,8 @@ public class TestCatalogRegressions {
               UuidV7.newUuidV7(horizon, new java.util.Random(64)),
               List.of(new ProtoCodec.SetNamespacePropertyAction(
                   compacted.state().namespaceId(Namespace.of("y")),
-                  compacted.state().namespaceVersion(compacted.state().namespaceId(Namespace.of("y"))),
+                  compacted.state().namespacePropertiesVersion(
+                      compacted.state().namespaceId(Namespace.of("y"))),
                   "late", "v")));
       byte[] record = ProtoCodec.encodeTransaction(late);
       byte[] file;
@@ -7907,9 +7908,35 @@ public class TestCatalogRegressions {
       assertThat(catalog.namespaceExists(ns)).isFalse();
     }
 
-    /** A namespace drop that each attempt finds the namespace's properties changed before. */
+    /**
+     * A namespace drop that each attempt finds the namespace's children changed before: a table
+     * created and dropped again, which leaves the namespace empty.
+     */
     @Test
     void aNamespaceDropThatKeepsLosingIsUnavailable() {
+      LogCatalog catalog = memlog(LocalCatalogMode.MEMLOG);
+      catalog.createNamespace(ns);
+      LogCatalog other = memlog(LocalCatalogMode.MEMLOG);
+      int[] changes = {0};
+
+      Throwable thrown = raced(catalog,
+          () -> {
+            TableIdentifier sibling = TableIdentifier.of(ns, "s" + changes[0]++);
+            other.createTable(sibling, SCHEMA);
+            other.dropTable(sibling);
+          },
+          () -> catalog.dropNamespace(ns));
+
+      assertThat(thrown).isInstanceOf(org.apache.iceberg.exceptions.ServiceUnavailableException.class);
+      assertThat(catalog.namespaceExists(ns)).isTrue();
+    }
+
+    /**
+     * A namespace drop that each attempt finds the namespace's properties changed before lands: a
+     * drop reads the version of the namespace's children, not of its properties.
+     */
+    @Test
+    void aNamespaceDropRacedByPropertyChangesLands() {
       LogCatalog catalog = memlog(LocalCatalogMode.MEMLOG);
       catalog.createNamespace(ns);
       LogCatalog other = memlog(LocalCatalogMode.MEMLOG);
@@ -7919,8 +7946,9 @@ public class TestCatalogRegressions {
           () -> other.setProperties(ns, Map.of("k", "v" + changes[0]++)),
           () -> catalog.dropNamespace(ns));
 
-      assertThat(thrown).isInstanceOf(org.apache.iceberg.exceptions.ServiceUnavailableException.class);
-      assertThat(catalog.namespaceExists(ns)).isTrue();
+      assertThat(thrown).isNull();
+      assertThat(changes[0]).isEqualTo(1);
+      assertThat(catalog.namespaceExists(ns)).isFalse();
     }
 
     /** A property change that each attempt finds another landed before. */
@@ -9853,16 +9881,16 @@ public class TestCatalogRegressions {
   }
 
   /**
-   * Replays {@code file} (namespace 1 at version 2) with a record of {@code intention}, then a
-   * well-formed one: the read fails, naming the record; skipping it, replay rejects it unread and
-   * applies the next.
+   * Replays {@code file} (namespace 1, its properties at version 0) with a record of {@code
+   * intention}, then a well-formed one: the read fails, naming the record; skipping it, replay
+   * rejects it unread and applies the next.
    */
   static void unreadable(byte[] file, byte[] intention) {
     org.intentlog.LogView view = AtomicFileLog.decode(file);
     List<byte[]> records = new ArrayList<>(view.records());
     java.util.UUID bad = UuidV7.newUuidV7();
     records.add(org.intentlog.wire.LogEnvelope.encodeRecord(bad, intention));
-    ProtoCodec.Transaction after = TestProtoActions.txn(TestProtoActions.setNsProp(1, 2, "k", "v"));
+    ProtoCodec.Transaction after = TestProtoActions.txn(TestProtoActions.setNsProp(1, 0, "k", "v"));
     records.add(ProtoCodec.encodeTransaction(after));
     byte[] checkpoint = view.checkpoint().orElseThrow();
 
@@ -10373,7 +10401,7 @@ public class TestCatalogRegressions {
       List<byte[]> records = new ArrayList<>(view.records());
       java.util.UUID v4 = java.util.UUID.randomUUID();
       records.add(ProtoCodec.encodeTransaction(
-          new ProtoCodec.Transaction(v4, List.of(TestProtoActions.setNsProp(1, 2, "k", "v")))));
+          new ProtoCodec.Transaction(v4, List.of(TestProtoActions.setNsProp(1, 0, "k", "v")))));
       byte[] checkpoint = view.checkpoint().orElseThrow();
 
       assertThatThrownBy(() -> CatalogTestSupport.replay(AtomicFileLog.encode(checkpoint, records)))
@@ -10651,10 +10679,10 @@ public class TestCatalogRegressions {
    */
   @Nested
   class AReadAheadOfTheState {
-    // db (namespace 1) at version 2 with removals 0, holding table t (1) at version 3, inline
-    // table i (2) at version 3 and view v (1) at version 1
+    // db (namespace 1) at version 2 with removals 0 and its properties at version 2, holding table
+    // t (1) at version 3, inline table i (2) at version 3 and view v (1) at version 1
     private final byte[] file = TestProtoActions.catalog()
-        .ns(1, 0, "db", 2)
+        .ns(1, 0, "db", 2, 2)
         .prop(1, "k", "v")
         .tbl(1, 1, "t", 3, "s3://bucket/t/v3.metadata.json")
         .inlineTbl(2, 1, "i", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/i"),
@@ -11154,6 +11182,123 @@ public class TestCatalogRegressions {
       commitsAfterItsIdIsPassed(mode,
           Map.of(LogCatalogProperties.COMMITTED_RETENTION_MS, "0"),
           3_600_000L, read -> read.committed().horizon());
+    }
+  }
+
+  /**
+   * A namespace's children and properties versioned apart (havoc round p59-r0: faultB1.1,
+   * faultB1.2, faultA2.1-A2.3, faultA2.5). A catalog transaction staged a property change of a
+   * namespace on its read, another writer created a table in the namespace, and the transaction's
+   * record was rejected where it landed ({@code namespace: version}): the namespace had one
+   * version, which every create, drop or rename in it moved, and every property change too, and a
+   * property change read it. A record is staged on the versions its writer read and judged by
+   * them where it lands, never restaged (docs/CATALOG_TRANSACTIONS.md "One read"), so the
+   * rejection was sound but spurious. A namespace now keeps the version of its children (which
+   * creates, drops and renames move, and which its drop and a binding by version read) and the
+   * version of its properties (which property changes move, and read alone), as a table's
+   * concerns are stamped apart.
+   */
+  @Nested
+  class APropertyChangeOfANamespaceAnotherWriterCreatesIn {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier t2 = TableIdentifier.of(ns, "t2");
+
+    private LogCatalog writer(LocalCatalogMode mode) {
+      return mode.catalog(io, "mem:///warehouse", "c", Map.of());
+    }
+
+    private org.apache.iceberg.catalog.SupportsNamespaces namespaces(CatalogTransaction txn) {
+      return (org.apache.iceberg.catalog.SupportsNamespaces) txn.asCatalog();
+    }
+
+    /**
+     * faultB1.2's trace: w0 begins (SNAPSHOT) and stages the removal of fz.k1 from ns; w1 creates
+     * ns.t2; w0's commit lands.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
+    void aTransactionsPropertyRemovalCommitsPastATableCreatedSinceItsRead(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns, Map.of("fz.k1", "v0"));
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      namespaces(txn).removeProperties(ns, Set.of("fz.k1"));
+      w1.createTable(t2, SCHEMA);
+
+      txn.commitTransaction();
+
+      LogCatalog reader = writer(mode);
+      assertThat(reader.loadNamespaceMetadata(ns)).doesNotContainKey("fz.k1");
+      assertThat(reader.tableExists(t2)).isTrue();
+    }
+
+    /** As faultA2.1: a table's append and a property set, past a table created since the read. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "AZLOG"})
+    void aTransactionsAppendAndPropertySetCommitPastATableCreatedSinceItsRead(
+        LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns);
+      TableIdentifier t1 = TableIdentifier.of(ns, "t1");
+      w0.createTable(t1, SCHEMA);
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().loadTable(t1).newFastAppend().appendFile(
+          org.apache.iceberg.DataFiles.builder(org.apache.iceberg.PartitionSpec.unpartitioned())
+              .withPath("mem:///data/f1.parquet").withFileSizeInBytes(1).withRecordCount(1)
+              .build()).commit();
+      namespaces(txn).setProperties(ns, Map.of("fz.k2", "v1"));
+      w1.createTable(t2, SCHEMA);
+
+      txn.commitTransaction();
+
+      LogCatalog reader = writer(mode);
+      assertThat(reader.loadNamespaceMetadata(ns)).containsEntry("fz.k2", "v1");
+      assertThat(reader.loadTable(t1).currentSnapshot()).isNotNull();
+    }
+
+    /** A property change another writer made since the read still fails the transaction. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
+    void aTransactionsPropertyChangeFailsPastAnotherPropertyChange(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns, Map.of("fz.k1", "v0"));
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      namespaces(txn).removeProperties(ns, Set.of("fz.k1"));
+      w1.setProperties(ns, Map.of("fz.k2", "v1"));
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("namespace: properties");
+      assertThat(writer(mode).loadNamespaceMetadata(ns))
+          .containsEntry("fz.k1", "v0").containsEntry("fz.k2", "v1");
+    }
+
+    /**
+     * A transaction's drop of the namespace, which reads its children's version, fails past a
+     * table created and dropped since the read, and lands past a property change.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "MEMLOG", "AZLOG"})
+    void aTransactionsNamespaceDropReadsItsChildrenAlone(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns);
+      CatalogTransaction raced = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      namespaces(raced).dropNamespace(ns);
+      w1.createTable(t2, SCHEMA);
+      w1.dropTable(t2);
+      assertThatThrownBy(raced::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("namespace: version");
+
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      namespaces(txn).dropNamespace(ns);
+      w1.setProperties(ns, Map.of("fz.k1", "v0"));
+      txn.commitTransaction();
+      assertThat(writer(mode).namespaceExists(ns)).isFalse();
     }
   }
 }

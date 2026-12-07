@@ -260,16 +260,19 @@ record that ever landed, trimmed or compacted ones included, and require
 that the state, the committed set and the horizon do not change.
 
 The catalog adds a second line of defence: each action's `verify` checks
-preconditions (table version, namespace version, read-set versions), and
+preconditions (table version, namespace versions, read-set versions), and
 each action's `apply` mutates state so a replay of the same record against
 the post-apply state fails `verify` (S2, S3). Both must hold.
 
 `apply()` bumps the version of any entity whose state it mutates: the
-table on a table update or rename, the namespace itself on
-`SetNamespaceProperty` and `RemoveNamespaceProperty`, and the *parent
-namespace* on actions that change its children set (`CreateNamespace`,
-`DropNamespace`, `CreateTable`, `CreateTableInline`, `DropTable`).
-`RenameTable` bumps both the source and the destination namespace.
+table on a table update or rename, the namespace's *properties version*
+on `SetNamespaceProperty` and `RemoveNamespaceProperty`, and the *parent
+namespace's version* (its children's) on actions that change its children
+set (`CreateNamespace`, `DropNamespace`, `CreateTable`, `CreateTableInline`,
+`DropTable`, and the views'). `RenameTable` bumps both the source and the
+destination namespace. A namespace's two versions are apart, as a table's
+concerns are stamped apart: property changes read the properties version
+alone, a namespace's drop and a binding by version the children's.
 
 ### I3. Inline metadata rotation preserves the manifest pool
 
@@ -656,15 +659,15 @@ the same parent.
 
 |          | CN↓  | DN   | SP   | RP   | CT   | CTI  | DT    | UT    | RT'   | RT    |
 |----------|------|------|------|------|------|------|-------|-------|-------|-------|
-| **CN↓**  | ns v | ns v | ns v | ns v | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
-| **DN**   | —    | ns v | ns v | ns v | ns v | ns v | —     | —     | —     | —     |
-| **SP**   | ns v | ns v | ns v | ns v | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
-| **RP**   | ns v | ns v | ns v | ns v | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
-| **CT**   | ns v | ns v | ns v | ns v | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
-| **CTI**  | ns v | ns v | ns v | ns v | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
-| **DT**   | ns v | —    | ns v | ns v | ns v | ns v | —     | tbl v | tbl v | tbl v |
+| **CN↓**  | ns v | ns v | ✓    | ✓    | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
+| **DN**   | —    | ns v | gone | gone | ns v | ns v | —     | —     | —     | —     |
+| **SP**   | ✓    | ✓    | ns p | ns p | ✓    | ✓    | ✓     | ✓     | ✓     | ✓     |
+| **RP**   | ✓    | ✓    | ns p | ns p | ✓    | ✓    | ✓     | ✓     | ✓     | ✓     |
+| **CT**   | ns v | ns v | ✓    | ✓    | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
+| **CTI**  | ns v | ns v | ✓    | ✓    | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
+| **DT**   | ns v | —    | ✓    | ✓    | ns v | ns v | —     | tbl v | tbl v | tbl v |
 | **UT**   | ✓    | —    | ✓    | ✓    | ✓    | ✓    | tbl v | tbl v | tbl v | tbl v |
-| **RT'**  | ns v | —    | ns v | ns v | ns v | ns v | tbl v | tbl v | tbl v | tbl v |
+| **RT'**  | ns v | —    | ✓    | ✓    | ns v | ns v | tbl v | tbl v | tbl v | tbl v |
 | **RT**   | ✓    | ✓    | ✓    | ✓    | ✓    | ✓    | tbl v | tbl v | tbl v | ✓     |
 
 Views (VIEWS.md) add four actions that fall in the same pattern:
@@ -679,8 +682,9 @@ Legend: **CN↓** `CreateNamespace` (child), **DN** `DropNamespace`,
 **CT** `CreateTable`, **CTI** `CreateTableInline`, **DT** `DropTable`,
 **UT** `UpdateTableLocation` / `UpdateTableInline`,
 **RT'** `RenameTable` (in-place; bumps both source and destination ns),
-**RT** `ReadTable`. "ns v" = parent namespace's version conflicts;
-"tbl v" = table version conflicts. A `UT` or `RT` cell of the same table
+**RT** `ReadTable`. "ns v" = parent namespace's version (its children's)
+conflicts; "ns p" = the namespace's properties version conflicts; "gone" =
+the namespace was dropped; "tbl v" = table version conflicts. A `UT` or `RT` cell of the same table
 is the `lamport` encoding's; the others relax `UT` × `UT` (below).
 
 Under `name`, B in the four binding columns needs its namespace to exist
@@ -713,9 +717,13 @@ at the version it read (tbl v), as above.
 
 What the matrix says:
 
-1. All ns-level mutations under the same parent serialize on `ns v`,
-   but for creates by name: those of different names in one namespace
-   compose, and conflict only with a name freed there since their read.
+1. All changes of a namespace's children serialize on `ns v`, but for
+   creates by name: those of different names in one namespace compose,
+   and conflict only with a name freed there since their read. Its
+   property changes serialize on `ns p` alone, and compose with every
+   change of its children, so a catalog transaction's property change,
+   staged on a read that may be long past, fails only on another property
+   change since.
 2. `DT` and `UT` on the *same* table serialize on `tbl v`. Neither
    conflicts with unrelated ns-level ops except through the parent's
    children-set rule.

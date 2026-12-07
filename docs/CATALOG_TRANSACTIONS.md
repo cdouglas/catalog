@@ -132,8 +132,9 @@ read and the point the commit takes effect. A rejection then stays one, so a lat
 record never applies once the name is free again (SPEC.md, "Action Verification Rules"); a
 transaction whose read a sibling's drop overtook fails, as one that conflicts does. By
 `namespace`, it checks that the namespace's version is the one that read held, which any change
-there moves (a sibling created or dropped, a property set): a stricter condition than the table
-states, under which creates in one namespace land one at a time. A create or rename into a name the
+of its children moves (a sibling created, dropped or renamed; not a property, which moves the
+namespace's properties' version alone): a stricter condition than the table states, under which
+creates in one namespace land one at a time. A create or rename into a name the
 transaction frees, of a table or a view, binds by the namespace's version under either setting: the
 record drops or renames out what held the name before it takes it, but replay verifies each action
 on the state before the record, where the name is still taken (Bug 124 (rename into freed name
@@ -142,6 +143,14 @@ such a transaction fails if anything changed in that namespace since its read, w
 name of a free name would hold. (A table's create of a name its transaction drops is refused as it
 stages, for every catalog: `BaseCatalogTransaction` creates through the origin's table builder,
 which still finds the table.)
+
+FileIOCatalog stages a namespace's property change on the version of the namespace's properties
+that read held (`Namespace.properties_version`), which only property changes move: another
+writer's property change since fails the transaction (`namespace: properties`), and a change of
+the namespace's children (a table created there) does not. A namespace's drop reads the version
+of its children alone. The two are apart as a table's concerns are stamped apart, so a record
+staged on an old read, judged by the versions it read where it lands, fails only on what changed
+of what it read.
 
 **Staging checks.** `BaseCatalogTransaction` checks what it stages as it stages it, as early
 failures: a create's name free and its namespace present, a rename's target free, a namespace

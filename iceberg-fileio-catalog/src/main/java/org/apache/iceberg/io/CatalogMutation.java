@@ -1162,7 +1162,8 @@ public class CatalogMutation {
       }
     }
 
-    // Process namespace property updates (for existing namespaces).
+    // Process namespace property updates (for existing namespaces), each on the version of the
+    // namespace's properties this transaction read, not the version of its children.
     // updateProperties merges into the same map for both
     // sets and removes; a null value is the remove marker.
     for (Map.Entry<Namespace, Map<String, String>> entry : namespaceProperties.entrySet()) {
@@ -1171,7 +1172,7 @@ public class CatalogMutation {
         // Properties for existing namespace
         Integer nsId = original.namespaceId(ns);
         if (nsId != null) {
-          int version = original.namespaceVersion(nsId);
+          int version = original.namespacePropertiesVersion(nsId);
           for (Map.Entry<String, String> prop : entry.getValue().entrySet()) {
             if (prop.getValue() == null) {
               actions.add(new ProtoCodec.RemoveNamespacePropertyAction(

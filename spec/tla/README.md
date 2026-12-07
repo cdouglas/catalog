@@ -1309,6 +1309,11 @@ carry a named action (`nm`), which the writer stages on its read (`NamedOn`) and
 | rename to name tn in namespace tp | the entity's id and version; tp's removals and version | the entity at that version, and tn bound in tp as a create's name | moves it; the version read + 1; both namespaces' versions + 1; p's removals + 1 |
 | a namespace's drop | p's version | p's version unchanged | p dropped; p's version + 1 |
 
+A namespace's version here is the catalog's `Namespace.version`, the version of its children,
+which these actions move and read. Its properties have a version of their own
+(`Namespace.properties_version`), which only property changes move and read; no scenario changes
+a namespace's properties, and no action here reads that version, so the models leave it out.
+
 The writer checks its read first, as `CatalogMutation` does (`Refused`): a name held, an
 entity absent, or a namespace dropped or not empty ends the operation with no record
 (`AlreadyExistsException`, `NoSuchViewException`, `NamespaceNotEmptyException`). Named

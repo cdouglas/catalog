@@ -113,7 +113,7 @@ name then binds as a create's, so the two create conditions differ here as they 
 | a property of `ns.t` set | `table: version`           | `table: version`     |
 | an append to `ns.t`      | `table: version`           | `table: version`     |
 | `ns.t` dropped           | `table: gone`              | `table: gone`        |
-| a property of `ns` set   | ✓                          | `namespace: version` |
+| a property of `ns` set   | ✓                          | ✓                    |
 | table `ns.x` created     | ✓                          | `namespace: version` |
 | table `ns.v` created     | `name: taken`              | `namespace: version` |
 | `ns.old` dropped         | `name: a name freed since` | `namespace: version` |

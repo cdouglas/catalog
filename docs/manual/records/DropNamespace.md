@@ -1,19 +1,19 @@
 # DropNamespace
 
 **Action 2** · `message DropNamespace` in [catalog.proto][proto] · judged by the namespace's
-version, not the conflict encoding · frees a name
+version (its children's), not the conflict encoding · frees a name
 
 Drops an empty namespace. The record names the namespace by id and gives the version its writer
-read. Replay applies it only where the namespace is still at that version. Whether the namespace
-is empty is the writer's check, made on its read; the version keeps that check true where the
-record lands.
+read, the version of the namespace's children. Replay applies it only where the namespace is
+still at that version, whatever its properties' version. Whether the namespace is empty is the
+writer's check, made on its read; the version keeps that check true where the record lands.
 
 ## At a glance
 
 | | |
 |---|---|
 | Written by | `dropNamespace` ([`LogCatalog#dropNamespace`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#dropNamespace`][CatalogMutation]); each first checks on its read that the namespace is empty but for what the same transaction drops or renames out |
-| Applies where | the namespace is at `version` |
+| Applies where | the namespace is at `version`, whatever its `properties_version` |
 | Changes | removes the namespace with its properties; bumps its parent's version and removals |
 | Rejections | `namespace: version`, `namespace: gone`; a version below 0 or past the namespace's, or a drop of the root, fails the read |
 
@@ -90,9 +90,11 @@ it read ([`CatalogMutation#dropNamespace`][CatalogMutation] throws `NamespaceNot
 The version keeps that true where the record lands: every change that gives a namespace a child
 bumps its version, whether it creates a table, view or child namespace in it or renames a table
 or view into it. A drop that finds the version it read therefore finds the namespace as empty as
-it read it. Other changes bump the version too: a property set or removed, or a table or child
-dropped or renamed out. Those fail the drop although the namespace would still be empty, a false
-conflict that the writer resolves by reading again.
+it read it. Other changes of its children bump the version too: a table or child dropped or
+renamed out. Those fail the drop although the namespace would still be empty, a false conflict
+that the writer resolves by reading again. A property set or removed moves the namespace's
+`properties_version` alone, which the drop does not read: the drop removes the properties
+whatever they are.
 
 The drop holds the namespace to its version, not to the `removals` count by which creates by
 name commute ([CreateNamespace](CreateNamespace.md#two-conditions)). Removals move only when a
@@ -108,7 +110,7 @@ every conflict encoding, which must agree):
 | Lands first                | Under every encoding |
 | -------------------------- | -------------------- |
 | nothing                    | ✓                    |
-| a property of `ns.old` set | `namespace: version` |
+| a property of `ns.old` set | ✓                    |
 | `ns.old.x` created         | `namespace: version` |
 | table `ns.old.u` created   | `namespace: version` |
 | `ns.old` dropped           | `namespace: gone`    |

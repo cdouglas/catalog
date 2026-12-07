@@ -107,7 +107,7 @@ namespace's version as a table's does, so a namespace drop staged before it fail
 | Lands first            | `name`                     | `namespace`          |
 | ---------------------- | -------------------------- | -------------------- |
 | nothing                | ✓                          | ✓                    |
-| a property of `ns` set | ✓                          | `namespace: version` |
+| a property of `ns` set | ✓                          | ✓                    |
 | table `ns.x` created   | ✓                          | `namespace: version` |
 | table `ns.u` created   | `name: taken`              | `namespace: version` |
 | view `ns.u` created    | `name: taken`              | `namespace: version` |

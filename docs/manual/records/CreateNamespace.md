@@ -107,8 +107,9 @@ Both conditions are stable: once a record's condition fails, it fails on every l
 copy of a rejected record that lands later is rejected too (S2). That is what lets a writer
 report a rejection as a definite failure.
 
-- **By version** fails on any change to the parent: a sibling created, dropped or renamed, a
-  property set. Creates in one namespace land one at a time.
+- **By version** fails on any change to the parent's children: a sibling created, dropped or
+  renamed. Creates in one namespace land one at a time. A property set or removed moves the
+  parent's `properties_version` alone, which no binding reads.
 - **By name** fails only when the parent is gone, the name is taken, or the parent has freed a
   name since the read. Creates of different names land together. The removals clause is what
   keeps the condition stable: without it, a name taken and then freed again (a create and a drop
@@ -123,7 +124,7 @@ What replay decides when another writer's change lands first (each cell a real r
 | Lands first            | `name`                     | `namespace`          |
 | ---------------------- | -------------------------- | -------------------- |
 | nothing                | ✓                          | ✓                    |
-| a property of `ns` set | ✓                          | `namespace: version` |
+| a property of `ns` set | ✓                          | ✓                    |
 | `ns.other` created     | ✓                          | `namespace: version` |
 | table `ns.u` created   | ✓                          | `namespace: version` |
 | `ns.old` dropped       | `name: a name freed since` | `namespace: version` |

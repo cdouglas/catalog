@@ -127,6 +127,7 @@ public class ProtoCodec {
   private static final int NS_PARENT_ID = 3;
   private static final int NS_NAME = 4;
   private static final int NS_REMOVALS = 5;
+  private static final int NS_PROPERTIES_VERSION = 6;
 
   // Table field numbers
   private static final int TBL_ID = 1;
@@ -250,13 +251,13 @@ public class ProtoCodec {
 
   // SetNamespaceProperty field numbers
   private static final int SET_NSPROP_NS_ID = 1;
-  private static final int SET_NSPROP_NS_VERSION = 2;
+  private static final int SET_NSPROP_PROPERTIES_VERSION = 2;
   private static final int SET_NSPROP_KEY = 3;
   private static final int SET_NSPROP_VALUE = 4;
 
   // RemoveNamespaceProperty field numbers
   private static final int REMOVE_NSPROP_NS_ID = 1;
-  private static final int REMOVE_NSPROP_NS_VERSION = 2;
+  private static final int REMOVE_NSPROP_PROPERTIES_VERSION = 2;
   private static final int REMOVE_NSPROP_KEY = 3;
 
   // CreateTable field numbers
@@ -700,7 +701,7 @@ public class ProtoCodec {
 
     void namespace(
         CatalogState.Builder builder, int id, int parentId, String name, int version,
-        int removals) {
+        int removals, int propertiesVersion) {
       if (lastNamespace < 0) {
         check(id == CatalogState.ROOT_ID && parentId == CatalogState.ROOT_ID && name.isEmpty(),
             "its first namespace row is " + id + " under " + parentId + ", not the root's");
@@ -711,8 +712,9 @@ public class ProtoCodec {
         check(namespaceNames.add(parentId + "/" + name),
             "two namespaces named " + name + " under " + parentId);
       }
-      check(version >= 0 && removals >= 0,
-          "namespace " + id + " at version " + version + " with removals " + removals);
+      check(version >= 0 && removals >= 0 && propertiesVersion >= 0,
+          "namespace " + id + " at version " + version + " with removals " + removals
+              + " and properties at version " + propertiesVersion);
       lastNamespace = id;
     }
 
@@ -781,13 +783,17 @@ public class ProtoCodec {
       // absent while the namespace has freed no name, as in every catalog without a drop
       writeVarint(out, NS_REMOVALS, entry.removals);
     }
+    if (entry.propertiesVersion != 0) {
+      // absent while no property of the namespace was set or removed
+      writeVarint(out, NS_PROPERTIES_VERSION, entry.propertiesVersion);
+    }
     return out.toByteArray();
   }
 
   private static void decodeNamespace(
       byte[] bytes, CatalogState.Builder builder, CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int id = 0, version = 0, parentId = 0, removals = 0;
+    int id = 0, version = 0, parentId = 0, removals = 0, propertiesVersion = 0;
     String name = "";
 
     while (in.available() > 0) {
@@ -809,12 +815,15 @@ public class ProtoCodec {
         case NS_REMOVALS:
           removals = readVarint(in);
           break;
+        case NS_PROPERTIES_VERSION:
+          propertiesVersion = readVarint(in);
+          break;
         default:
           skipField(in, tag & 0x7);
       }
     }
-    rows.namespace(builder, id, parentId, name, version, removals);
-    builder.addNamespace(id, parentId, name, version, removals);
+    rows.namespace(builder, id, parentId, name, version, removals, propertiesVersion);
+    builder.addNamespace(id, parentId, name, version, removals, propertiesVersion);
   }
 
   private static byte[] encodeTable(int id, CatalogState.TblEntry entry, byte[] conflictState)
@@ -1541,7 +1550,7 @@ public class ProtoCodec {
       SetNamespacePropertyAction a = (SetNamespacePropertyAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, SET_NSPROP_NS_ID, a.namespaceId);
-      writeVarint(inner, SET_NSPROP_NS_VERSION, a.namespaceVersion);
+      writeVarint(inner, SET_NSPROP_PROPERTIES_VERSION, a.propertiesVersion);
       writeString(inner, SET_NSPROP_KEY, a.key);
       writeString(inner, SET_NSPROP_VALUE, a.value);
       writeLengthDelimited(out, ACTION_SET_NS_PROPERTY, inner.toByteArray());
@@ -1549,7 +1558,7 @@ public class ProtoCodec {
       RemoveNamespacePropertyAction a = (RemoveNamespacePropertyAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, REMOVE_NSPROP_NS_ID, a.namespaceId);
-      writeVarint(inner, REMOVE_NSPROP_NS_VERSION, a.namespaceVersion);
+      writeVarint(inner, REMOVE_NSPROP_PROPERTIES_VERSION, a.propertiesVersion);
       writeString(inner, REMOVE_NSPROP_KEY, a.key);
       writeLengthDelimited(out, ACTION_REMOVE_NS_PROPERTY, inner.toByteArray());
     } else if (action instanceof CreateTableAction) {
@@ -2076,7 +2085,7 @@ public class ProtoCodec {
 
   private static SetNamespacePropertyAction decodeSetNamespaceProperty(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int nsId = 0, nsVersion = 0;
+    int nsId = 0, propertiesVersion = 0;
     String key = "", value = "";
 
     while (in.available() > 0) {
@@ -2086,8 +2095,8 @@ public class ProtoCodec {
         case SET_NSPROP_NS_ID:
           nsId = readVarint(in);
           break;
-        case SET_NSPROP_NS_VERSION:
-          nsVersion = readVarint(in);
+        case SET_NSPROP_PROPERTIES_VERSION:
+          propertiesVersion = readVarint(in);
           break;
         case SET_NSPROP_KEY:
           key = readString(in);
@@ -2099,12 +2108,12 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new SetNamespacePropertyAction(nsId, nsVersion, key, value);
+    return new SetNamespacePropertyAction(nsId, propertiesVersion, key, value);
   }
 
   private static RemoveNamespacePropertyAction decodeRemoveNamespaceProperty(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int nsId = 0, nsVersion = 0;
+    int nsId = 0, propertiesVersion = 0;
     String key = "";
 
     while (in.available() > 0) {
@@ -2114,8 +2123,8 @@ public class ProtoCodec {
         case REMOVE_NSPROP_NS_ID:
           nsId = readVarint(in);
           break;
-        case REMOVE_NSPROP_NS_VERSION:
-          nsVersion = readVarint(in);
+        case REMOVE_NSPROP_PROPERTIES_VERSION:
+          propertiesVersion = readVarint(in);
           break;
         case REMOVE_NSPROP_KEY:
           key = readString(in);
@@ -2124,7 +2133,7 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new RemoveNamespacePropertyAction(nsId, nsVersion, key);
+    return new RemoveNamespacePropertyAction(nsId, propertiesVersion, key);
   }
 
   private static CreateTableAction decodeCreateTable(byte[] bytes) throws IOException {
@@ -3397,9 +3406,9 @@ public class ProtoCodec {
   }
 
   /**
-   * Why an action's check that namespace {@code nsId} is at {@code read}, the version its writer
-   * read, does not hold on {@code builder}, or null if it holds (a property change; a binding by
-   * the namespace's version, {@link #bindingProblem}): a namespace the same record creates has no
+   * Why an action's check that namespace {@code nsId}'s children are at {@code read}, the version
+   * its writer read, does not hold on {@code builder}, or null if it holds (a binding by the
+   * namespace's version, {@link #bindingProblem}): a namespace the same record creates has no
    * version to check ({@link #lateBound}); any other is at {@code read} ({@link #versionProblem}).
    *
    * @throws UndefinedValueException for a pairing of id and version no writer sends
@@ -3407,6 +3416,33 @@ public class ProtoCodec {
   static String namespaceReadProblem(CatalogState.Builder builder, int nsId, int read) {
     return lateBound("namespace", nsId, read) ? null
         : versionProblem("namespace", builder.namespaceVersion(nsId), read);
+  }
+
+  /**
+   * Why a property change's check that namespace {@code nsId}'s properties are at {@code read},
+   * the version of them its writer read, does not hold on {@code builder}, or null if it holds: a
+   * namespace the same record creates has none to check ({@link #lateBound}); any other is at
+   * {@code read} ({@code namespace: properties}), or gone ({@code namespace: gone}). Its children's
+   * version is not read: a create, drop or rename in the namespace leaves a property change
+   * alone.
+   *
+   * @throws UndefinedValueException for a pairing of id and version no writer sends, or a version
+   *     past the namespace's properties' where it lands
+   */
+  static String propertiesReadProblem(CatalogState.Builder builder, int nsId, int read) {
+    if (lateBound("namespace", nsId, read)) {
+      return null;
+    }
+    checkRead("namespace properties", read);
+    int current = builder.namespacePropertiesVersion(nsId);
+    if (current == read) {
+      return null;
+    }
+    if (current < 0) {
+      return "namespace: gone";
+    }
+    checkNotAhead("namespace", "properties version", current, read);
+    return "namespace: properties";
   }
 
   /** What an action binds a name for, which decides the names it may not take. */
@@ -3499,8 +3535,9 @@ public class ProtoCodec {
     public void apply(CatalogState.Builder builder) {
       builder.addNamespace(id, parentId, name, CatalogState.FIRST_VERSION);
       // Creating a child namespace mutates the parent's children set; bump so
-      // concurrent mutations of the parent (create sibling, drop parent, set
-      // property) fail verify if they captured the pre-bump version.
+      // concurrent changes of the parent's children (a sibling's create by its
+      // version, the parent's drop) fail verify if they captured the pre-bump
+      // version. Its properties' version is not moved.
       builder.bumpNamespaceVersion(parentId);
     }
   }
@@ -3543,15 +3580,20 @@ public class ProtoCodec {
     }
   }
 
+  /**
+   * Sets a property of a namespace, on the version of its properties its writer read ({@link
+   * #propertiesReadProblem}); its children's version is not read, and not moved.
+   */
   public static class SetNamespacePropertyAction implements Action {
     final int namespaceId;
-    final int namespaceVersion;
+    final int propertiesVersion;
     final String key;
     final String value;
 
-    public SetNamespacePropertyAction(int namespaceId, int namespaceVersion, String key, String value) {
+    public SetNamespacePropertyAction(
+        int namespaceId, int propertiesVersion, String key, String value) {
       this.namespaceId = namespaceId;
-      this.namespaceVersion = namespaceVersion;
+      this.propertiesVersion = propertiesVersion;
       this.key = key;
       this.value = value;
     }
@@ -3563,29 +3605,31 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return namespaceReadProblem(builder, namespaceId, namespaceVersion);
+      return propertiesReadProblem(builder, namespaceId, propertiesVersion);
     }
 
     @Override
     public Action bind(IdBinding ids) {
-      return new SetNamespacePropertyAction(ids.namespace(namespaceId), namespaceVersion, key, value);
+      return new SetNamespacePropertyAction(
+          ids.namespace(namespaceId), propertiesVersion, key, value);
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
       builder.setNamespaceProperty(namespaceId, key, value);
-      builder.bumpNamespaceVersion(namespaceId);
+      builder.bumpNamespacePropertiesVersion(namespaceId);
     }
   }
 
+  /** Removes a property of a namespace, as {@link SetNamespacePropertyAction} sets one. */
   public static class RemoveNamespacePropertyAction implements Action {
     final int namespaceId;
-    final int namespaceVersion;
+    final int propertiesVersion;
     final String key;
 
-    public RemoveNamespacePropertyAction(int namespaceId, int namespaceVersion, String key) {
+    public RemoveNamespacePropertyAction(int namespaceId, int propertiesVersion, String key) {
       this.namespaceId = namespaceId;
-      this.namespaceVersion = namespaceVersion;
+      this.propertiesVersion = propertiesVersion;
       this.key = key;
     }
 
@@ -3596,18 +3640,18 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return namespaceReadProblem(builder, namespaceId, namespaceVersion);
+      return propertiesReadProblem(builder, namespaceId, propertiesVersion);
     }
 
     @Override
     public Action bind(IdBinding ids) {
-      return new RemoveNamespacePropertyAction(ids.namespace(namespaceId), namespaceVersion, key);
+      return new RemoveNamespacePropertyAction(ids.namespace(namespaceId), propertiesVersion, key);
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
       builder.removeNamespaceProperty(namespaceId, key);
-      builder.bumpNamespaceVersion(namespaceId);
+      builder.bumpNamespacePropertiesVersion(namespaceId);
     }
   }
 
@@ -3672,7 +3716,8 @@ public class ProtoCodec {
     public void apply(CatalogState.Builder builder) {
       builder.addTable(id, namespaceId, name, CatalogState.FIRST_VERSION, metadataLocation);
       // Adding a table mutates the parent's children set; bump so concurrent
-      // ns mutations (drop, set-property, create sibling table) fail verify.
+      // changes of the children (the namespace's drop, a sibling's create by its
+      // version) fail verify.
       builder.bumpNamespaceVersion(namespaceId);
     }
   }
