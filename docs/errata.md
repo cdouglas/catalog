@@ -718,6 +718,24 @@ reference into another catalog cannot be bound.
 **Trigger to revisit:** an engine integration that can supply a view's
 resolved tables, or a claim about view integrity in the paper.
 
+### D49. A view replace carries the whole view, so a racing replace fails once
+
+Every view commit carries the whole `ViewMetadata` and applies only at the view version its writer
+read ([VIEWS.md](VIEWS.md) V2, V6). Iceberg's view replace is last-writer-wins in every catalog: a
+REST replace asserts only the view's UUID, and a client whose replace fails retries it on the
+fresh view. So when two replaces race here, the second fails with `CommitFailedException` and
+Iceberg's retry lands it on a fresh read: the outcome Iceberg's semantics give, one round trip
+later. Landing the record blind instead would drop what the version it lands on changed since its
+read (a property set, the version log's entries), which Iceberg's retry keeps.
+
+A delta would let it land blind: a replace's record names only its new version, the properties it
+sets and that it makes the version current, and replay assigns the version id where the record
+lands (past the view's last-assigned version id), as a create binds a late-bound id. A property
+change would be a delta of its own. The record is then judged by nothing, as a blind append is.
+
+**Trigger to revisit:** a workload whose view replaces race on one view often enough for the
+retries to show (w3 replaces views at Polaris' rate, spread over many views).
+
 ### D28. Pointer locations are full strings
 
 A pointer table's or view's metadata location is a full string in every
