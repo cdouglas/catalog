@@ -1,7 +1,8 @@
 # The Kafka log (design)
 
 **Status:** reviewed (2026-12-04): the user's answers are decisions K7, K13 and K14 (K14's
-placement, MSK beside S3 Standard, 2026-12-07) and K15 (a read asks the end first, 2026-12-07).
+placement, MSK beside S3 Standard, 2026-12-07), K15 (a read asks the end first, 2026-12-07) and
+K16 (a reader far behind replays the newest checkpoint, 2026-12-08).
 On main
 (2026-12-05): the log in memory, with its contract, its own tests and the commit-protocol fuzzer,
 calibrated (`fuzz/mutants/stream.sh`) (stage 2); the stream store on Kafka (intentlog-kafka), the
@@ -113,7 +114,9 @@ rebalances. Consumers are pooled, since one is not thread-safe.
 |---|---|---|
 | `read()` | the catalog object (one GET), then fetches from its `checkpoint_through` | the checkpoint and the records after it, to the high watermark |
 | `readAfter(since)` | fetches from `since` | the records after it; `TrimmedException` if the trim passed it |
+| `readAfter(since, catchUp)` | as `readAfter(since)`; where the first fetch finds more than `catchUp` records after `since` (and the log has not grown by `catchUp` records since a look found no checkpoint past its reader), the catalog object (one GET) unless the one held will do, then fetches from its `checkpoint_through` if that is past `since` | the checkpoint past `since` and the records after it; else the records after `since` ("Catching up") |
 | `readThrough(receipt, since, wait)` | fetches from `since` until the receipt's offset is read | the records after `since`, through the receipt's at least; a whole read if the trim passed `since` |
+| `readThrough(receipt, since, catchUp, wait)` | as `readThrough(receipt, since, wait)`, the receipt's offset saying, with no request, that `since` is at least that far behind; past `catchUp`, the catalog object as above, then fetches from its `checkpoint_through` if that is past `since` and not past the receipt's record | the checkpoint and the records after it through the receipt's; else as `readThrough(receipt, since, wait)` |
 | `readThrough(receipt, wait)` | as `read()`, until the receipt's offset is read | `TrimmedException` if the object's checkpoint is past the receipt's record |
 | `probe()` | a lookup of the catalog object and the partition's end offset | the tail |
 
@@ -181,6 +184,44 @@ that never resumed failed the load.
 
 A whole read whose fetch from `checkpoint_through` finds it trimmed reads the catalog object again:
 a compactor replaced it and trimmed in between. After `READ_ATTEMPTS` of those the read fails.
+
+### Catching up
+
+A reader folds only what follows its replica, so without a checkpoint a reader that fell far
+behind would fold every record since, however many checkpoints were written meanwhile; on a
+saturated client each read then takes longer, and the next starts further behind (catalog-bench's
+w1 on Kafka fell to 694 commits a second at 1,000 offered and to 204 at 3,000, its driver busy
+folding). The runtime passes each read after a tail a hint, the records the compaction policy lets
+the log grow past a checkpoint (LOG.md "Catching up": `fileio.catalog.max.append.count`, 1,000 by
+default, or fewer where the records reach `max.append.size` first). A reader further behind than
+that can expect a newer checkpoint, since writers compact at a point they draw past the limits
+(K16):
+
+- **When it looks.** The fetch a read sends anyway says how far behind it is, before it takes a
+  record (`RecordStreams.fetch(name, from, patience, stopPast)`): the end offset a fetch asks first
+  (K15), or the store's own acknowledged appends past the reader's offset, with no request; a read
+  through a write knows it from its receipt's offset before it fetches. Within the hint the fetch
+  goes on as any fetch, so a reader that keeps up sends no request more.
+- **When it jumps.** Past the hint, the reader takes the catalog object it holds if that one's
+  checkpoint is past its position and leaves no more than the hint to fold (a writer that
+  compacted holds its own), else reads it, one GET, whole (it has likely been replaced, and a tail
+  read would GET twice). If its `checkpoint_through` is past the reader's position, the read
+  returns that checkpoint and the records after it, fetched from there, which the runtime replays
+  afresh. A read through a write jumps only to a checkpoint not past its record (P3); one past it
+  could not say whether the record applied, so the read takes the records after its position.
+- **When there is none.** If the checkpoint is not past the reader's position (compactions lag,
+  or fail), the read fetches the records as it would have, and no read of this log looks again
+  until the stream holds the hint's records more than when it looked: a writer whose compactions
+  are best effort costs a reader far behind one GET as the stream grows by that many, not one a
+  read.
+
+A reader that keeps up sends what it sent before: at the end, one ListOffsets; for others'
+records, a ListOffsets and a fetch; through its own record, one fetch. A reader far behind with a
+newer checkpoint sends the ListOffsets its fetch asked (none through its own record), the catalog
+object's GET, then the ListOffsets and fetches of a read from the checkpoint, and folds what
+follows the checkpoint; before, it sent the ListOffsets and the fetches of its whole backlog (one
+per `max.partition.fetch.bytes` of records), and folded each record. A look that finds no
+checkpoint costs the GET and a second ListOffsets, then the backlog's fetches.
 
 ## Request counts
 
@@ -329,11 +370,21 @@ kafka-clients 3.9.2.
 3. **The log's own rules** (`TestStreamLog`): the stream named after the log, a creator that
    loses deleting its stream, a log created only in a stream no one wrote to, a stream created
    again failing reads (K10), a fetch that skips an offset failing the read (K4), the trim's lag
-   (K7) and a trim no checkpoint covers refused, a read through a write waiting for its record.
+   (K7) and a trim no checkpoint covers refused, a read through a write waiting for its record;
+   and catching up (K16): a reader far behind with a newer checkpoint reads from it (one GET of the
+   catalog object, two fetches), one within its hint sends no request more, one that finds no
+   checkpoint looks again only after the stream grew by another hint, and a read through a write
+   jumps only to a checkpoint before its record. Through the catalog, `TestKafkaLogCatchUp`: the
+   hint follows `max.append.count`, set (20) or not (1,000). On a broker, `KafkaRecordStreamsIT`
+   holds a fetch that may stop to its requests (the end offset alone; none from before the
+   store's own appends).
 4. **The commit-protocol fuzzer** on `StreamLog` (`TestStreamCommitProtocol`, through a
    `StreamLogHarness`). Writes may land and lose their reply, time out and land later, or fail
    before landing. Reads may fail part way, lag the high watermark, or meet a trim. Compactions
-   race the readers. Its oracles are the testkit's, and calibration set `fuzz/mutants/stream.sh`
+   race the readers. Its writers' policies compact every 0, 2 or 5 records, or never, so readers
+   fall behind their hint with checkpoints between (statistic "catch-ups": in a fifth of tries a
+   read replays a newer checkpoint, in one of twelve a look finds none). Its oracles are the
+   testkit's, and calibration set `fuzz/mutants/stream.sh`
    breaks the log's own rules: a trim past the newest checkpoint, a fetch that skips a trimmed
    offset, a checkpoint over a newer one, a read through a write that stops before its offset, a
    positional read of a trimmed tail that returns records.
@@ -369,6 +420,7 @@ checkpoint, where a read through a write may find that checkpoint past its recor
 | K13 | The catalog object holds only the newest checkpoint. A read through a write that finds it past its record (a compaction landed in between, and the read could not be by position) leaves the commit's outcome unknown. | Unlike one object or segments, a decoupled log needs a checkpoint only to bound how much a whole read replays (the user's review). Positional reads make the unknown case rare; the fuzzer reaches it. |
 | K14 | The paper's Kafka arms pair the log with S3 Standard, on MSK, provisioned: three brokers in three zones, the creator's among them, replication 3, `min.insync.replicas` 2. The topic's leader is in the creator's zone (K12); no follower reads. | S3 Standard spans zones, so the log does too, and survives a zone (the user's decision, 2026-12-07); managed, as the database is. A commit's produce and fetches stay in its zone; its replication crosses to the followers' zones, in parallel. Follower reads would save nothing with the leader in the reader's zone. |
 | K15 | A fetch asks the partition's end offset first (ListOffsets, through the consumer that reads), returns at once at the end, and otherwise polls until it reaches that offset; from before the store's own acknowledged append, it fetches without asking, until it is past that append and at a fetch's high watermark. Consumers stay assigned to their partition between reads. | A poll waits out its timeout when its fetches bring no record, and a fetch session leaves out a partition whose high watermark it reported already, so a read at the end waited out two polls of 100 ms (Bug 173 (Kafka tail read waits its poll timeout)). The end costs a reader up to date one round trip and a read of others' records one more; a commit's read through its write none. Assigning a consumer again asks for metadata. |
+| K16 | A reader further behind the stream's end than the compaction policy's records per checkpoint (the runtime's hint) reads the catalog object and, if its checkpoint is past the reader's position (and, for a read through a write, not past its record), replays it and the records after it instead of folding the backlog. It learns the backlog from the fetch it sends anyway, and after a look that finds none looks again only once the stream has grown by another hint. | A client that fell behind folded its whole backlog however many checkpoints were written, which on a saturated driver fed on itself (w1 on Kafka: 694 commits a second at 1,000 offered, 204 at 3,000). The threshold comes from the policy (`CompactionPolicy.recordsPerCheckpoint`), so a derived policy drives it unchanged. A reader that keeps up sends no request more, and best-effort compactions cost a reader far behind one GET per hint's growth of the stream (the user's design, 2026-12-08). |
 
 ## Plan
 

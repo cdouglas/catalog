@@ -112,6 +112,17 @@ public interface SharedLog {
   }
 
   /**
+   * As {@link #readAfter(LogTail)}, for a reader that would rather replay a newer checkpoint than
+   * fold more than {@code catchUp} records: where more than that many follow {@code since}, a log
+   * that keeps its checkpoints apart may return a whole view from a checkpoint past {@code since}
+   * (LOG.md "Catching up"). A hint, which changes no obligation: any read after a tail may return a
+   * whole view. By default {@link #readAfter(LogTail)}.
+   */
+  default LogView readAfter(LogTail since, long catchUp) {
+    return readAfter(since);
+  }
+
+  /**
    * A view whose records include {@code receipt}'s (P3), as {@link #readThrough(Receipt,
    * Duration)}, for a reader that holds the replica read at {@code since}, a tail this log
    * returned: the records after {@code since} through {@code receipt}'s, as a view without a
@@ -120,6 +131,18 @@ public interface SharedLog {
    */
   default LogView readThrough(Receipt receipt, LogTail since, Duration wait) {
     return readThrough(receipt, wait);
+  }
+
+  /**
+   * As {@link #readThrough(Receipt, LogTail, Duration)}, for a reader that would rather replay a
+   * newer checkpoint than fold more than {@code catchUp} records: where more than that many follow
+   * {@code since}, a log that keeps its checkpoints apart may return a whole view from a checkpoint
+   * past {@code since}, and not past the receipt's record, through that record (P3; LOG.md
+   * "Catching up"). A hint, which changes no obligation. By default {@link #readThrough(Receipt,
+   * LogTail, Duration)}.
+   */
+  default LogView readThrough(Receipt receipt, LogTail since, long catchUp, Duration wait) {
+    return readThrough(receipt, since, wait);
   }
 
   /**

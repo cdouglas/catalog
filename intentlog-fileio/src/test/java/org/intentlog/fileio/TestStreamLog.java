@@ -122,6 +122,195 @@ class TestStreamLog {
     assertThat(fetches[0]).isEqualTo(2);
   }
 
+  /** Requests a test counts: the catalog object's (lookups and GETs) and the stream's fetches. */
+  private final int[] objectReads = {0};
+  private final int[] fetches = {0};
+
+  /**
+   * Counts them, on a store whose reads report the version they read (S3, ADLS: a read of the
+   * catalog object is one GET; on GCS a lookup first).
+   */
+  private void countRequests() {
+    io.setReadsRecordVersion(true);
+    io.injectReadFaults(location -> {
+      if (location.equals(LOCATION)) {
+        objectReads[0]++;
+      }
+      return InMemoryAtomicFileIO.ReadFault.NONE;
+    });
+    streams.intercept((op, name) -> {
+      if (op == InMemoryRecordStreams.Op.FETCH) {
+        fetches[0]++;
+      }
+      return InMemoryRecordStreams.Fault.NONE;
+    });
+  }
+
+  private void resetRequests() {
+    objectReads[0] = 0;
+    fetches[0] = 0;
+  }
+
+  private static void append(StreamLog log, int records) {
+    for (int i = 0; i < records; i++) {
+      log.append(record(), null);
+    }
+  }
+
+  /** A checkpoint at the log's tail now. */
+  private static LogTail checkpointNow(StreamLog log, UUID logId) {
+    LogTail at = log.read().tail();
+    log.putCheckpoint(at, checkpoint(logId, "at " + java.util.Arrays.toString(at.position()), at));
+    return at;
+  }
+
+  /**
+   * docs/KAFKA_LOG.md "Catching up": a reader further behind the stream's end than its hint, with
+   * a checkpoint past its position, reads the catalog object and replays that checkpoint and the
+   * records after it, not every record since its position; it learns how far behind it is from
+   * the fetch it sends anyway, which then takes no record.
+   */
+  @Test
+  void aReaderFarBehindReadsFromANewerCheckpoint() {
+    StreamLog writer = log();
+    UUID id = UuidV7.newUuidV7();
+    create(writer, id);
+    StreamLog reader = log();
+    LogTail since = reader.read().tail();
+    append(writer, 25);
+    LogTail checkpointed = checkpointNow(writer, id);
+    append(writer, 5);
+    countRequests();
+
+    LogView folded = reader.readAfter(since);
+    assertThat(folded.checkpoint()).as("no hint: the records since").isEmpty();
+    assertThat(folded.records()).hasSize(30);
+    assertThat(objectReads[0]).isZero();
+    assertThat(fetches[0]).isEqualTo(1);
+
+    resetRequests();
+    LogView caughtUp = reader.readAfter(since, 10L);
+    assertThat(caughtUp.checkpoint()).hasValueSatisfying(
+        c -> assertThat(c).isEqualTo(checkpoint(id, "at " + java.util.Arrays.toString(
+            checkpointed.position()), checkpointed)));
+    assertThat(caughtUp.start()).isEqualTo(checkpointed.position());
+    assertThat(caughtUp.records()).hasSize(5).isEqualTo(folded.records().subList(25, 30));
+    assertThat(caughtUp.tail().continues(since)).isTrue();
+    assertThat(caughtUp.tail().position()).isEqualTo(folded.tail().position());
+    assertThat(objectReads[0]).as("the catalog object, read once").isEqualTo(1);
+    assertThat(fetches[0]).as("the fetch that found it behind, then from the checkpoint")
+        .isEqualTo(2);
+    assertThat(reader.catchUpLooks()).isEqualTo(1L);
+    assertThat(reader.catchUps()).isEqualTo(1L);
+  }
+
+  /**
+   * A reader within its hint of the stream's end folds the records since its position, and sends
+   * no request more than a read without one: it never reads the catalog object.
+   */
+  @Test
+  void aReaderWithinItsHintSendsNoRequestMore() {
+    StreamLog writer = log();
+    UUID id = UuidV7.newUuidV7();
+    create(writer, id);
+    StreamLog reader = log();
+    LogTail since = reader.read().tail();
+    append(writer, 10);
+    checkpointNow(writer, id);
+    countRequests();
+    LogView after = reader.readAfter(since, 10L);
+    assertThat(after.checkpoint()).isEmpty();
+    assertThat(after.records()).hasSize(10);
+    assertThat(objectReads[0]).isZero();
+    assertThat(fetches[0]).isEqualTo(1);
+    LogTail at = after.tail();
+    resetRequests();
+    assertThat(reader.readAfter(at, 10L).records()).as("at the end").isEmpty();
+    assertThat(objectReads[0]).isZero();
+    assertThat(fetches[0]).isEqualTo(1);
+    assertThat(reader.catchUpLooks()).isZero();
+  }
+
+  /**
+   * A reader far behind that finds no checkpoint past its position (compactions lag, or failed)
+   * fetches the records since, as without a hint; and reads the catalog object again only once
+   * the stream has grown by another hint's records past where it looked, not on every read.
+   */
+  @Test
+  void aReaderFarBehindWithNoNewerCheckpointLooksAgainOnlyAfterAnotherHint() {
+    StreamLog writer = log();
+    create(writer, UuidV7.newUuidV7());
+    StreamLog reader = log();
+    LogTail since = reader.read().tail();
+    append(writer, 30);
+    countRequests();
+    LogView after = reader.readAfter(since, 10L);
+    assertThat(after.checkpoint()).isEmpty();
+    assertThat(after.records()).hasSize(30);
+    assertThat(objectReads[0]).isEqualTo(1);
+    assertThat(fetches[0]).isEqualTo(2);
+    assertThat(reader.catchUpLooks()).isEqualTo(1L);
+
+    resetRequests();
+    assertThat(reader.readAfter(since, 10L).records()).hasSize(30);
+    append(writer, 9);
+    assertThat(reader.readAfter(since, 10L).records()).hasSize(39);
+    assertThat(objectReads[0]).as("the stream has not grown by 10 records since").isZero();
+    assertThat(fetches[0]).as("a fetch each").isEqualTo(2);
+    assertThat(reader.catchUpLooks()).isEqualTo(1L);
+
+    append(writer, 1);
+    assertThat(reader.readAfter(since, 10L).records()).hasSize(40);
+    assertThat(objectReads[0]).isEqualTo(1);
+    assertThat(reader.catchUpLooks()).isEqualTo(2L);
+    assertThat(reader.catchUps()).isZero();
+  }
+
+  /**
+   * A commit's read through its own write, far behind, reads from a checkpoint past its position
+   * and not past its record, and has the record (P3); its record's offset says how far behind it
+   * is before it fetches. A checkpoint past its record cannot say whether it applied: the read
+   * takes the records since its position, and the next read looks again.
+   */
+  @Test
+  void aReadThroughAWriteFarBehindReadsFromACheckpointBeforeItsRecord() {
+    StreamLog writer = log();
+    UUID id = UuidV7.newUuidV7();
+    create(writer, id);
+    StreamLog reader = log();
+    LogTail since = reader.read().tail();
+    append(writer, 25);
+    LogTail checkpointed = checkpointNow(writer, id);
+    append(writer, 5);
+    byte[] mine = record();
+    org.intentlog.Receipt receipt = reader.append(mine, null);
+    countRequests();
+    LogView through = reader.readThrough(receipt, since, 10L, Duration.ofSeconds(1));
+    assertThat(through.checkpoint()).isPresent();
+    assertThat(through.start()).isEqualTo(checkpointed.position());
+    assertThat(through.records()).hasSize(6).last().isEqualTo(mine);
+    assertThat(objectReads[0]).isEqualTo(1);
+    assertThat(fetches[0]).as("no fetch from its position: its record's offset says").isEqualTo(1);
+    assertThat(reader.catchUps()).isEqualTo(1L);
+
+    // a checkpoint past the record
+    LogTail at = through.tail();
+    org.intentlog.Receipt next = reader.append(mine, null);
+    append(writer, 20);
+    checkpointNow(writer, id);
+    resetRequests();
+    LogView pastIt = reader.readThrough(next, at, 10L, Duration.ofSeconds(1));
+    assertThat(pastIt.checkpoint()).isEmpty();
+    assertThat(pastIt.start()).isEqualTo(at.position());
+    assertThat(pastIt.records()).hasSize(21).first().isEqualTo(mine);
+    assertThat(objectReads[0]).isEqualTo(1);
+    assertThat(reader.catchUpLooks()).isEqualTo(2L);
+    assertThat(reader.catchUps()).isEqualTo(1L);
+    assertThat(reader.readAfter(at, 10L).checkpoint()).as("the next read looks again")
+        .isPresent();
+    assertThat(reader.catchUps()).isEqualTo(2L);
+  }
+
   /** A log is created only in a stream no one has written to. */
   @Test
   void aLogIsCreatedOnlyInAStreamNoOneWroteTo() {

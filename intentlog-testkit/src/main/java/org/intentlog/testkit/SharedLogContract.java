@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assumptions.assumeThat;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import org.intentlog.Capabilities;
@@ -483,6 +484,55 @@ public abstract class SharedLogContract {
       }
     } catch (TrimmedException expected) {
       // the records after since are gone
+    }
+  }
+
+  /**
+   * A read after a tail, and a read through a write, for a reader that would rather replay a newer
+   * checkpoint than fold any record (a catch-up hint of 0; LOG.md "Catching up"), with a
+   * checkpoint past the tail where the log keeps them apart: the records after the tail, saying
+   * they follow it, or a whole view whose records follow its checkpoint, through the log's last
+   * record and the write's (P3). Either continues the tail.
+   */
+  @Test
+  void aReadThatWouldRatherCatchUpReadsAsAnyReadMay() { // P1, P3
+    assumeAppends();
+    create(checkpoint(0));
+    LogTail since = log.read().tail();
+    byte[] first = record();
+    byte[] second = record();
+    append(first);
+    append(second);
+    LogTail checkpointed = null;
+    if (log.capabilities().separateCheckpoints()) {
+      checkpointed = log.read().tail();
+      log.putCheckpoint(checkpointed, checkpoint(1));
+    }
+    byte[] third = record();
+    append(third);
+    LogView after = log.readAfter(since, 0L);
+    assertThat(after.tail().continues(since)).isTrue();
+    if (after.checkpoint().isEmpty()) {
+      assertThat(after.start()).isEqualTo(since.position());
+      assertThat(after.records()).containsExactly(first, second, third);
+    } else if (checkpointed != null && Arrays.equals(after.checkpoint().get(), checkpoint(1))) {
+      assertThat(after.start()).isEqualTo(checkpointed.position());
+      assertThat(after.records()).containsExactly(third);
+    } else {
+      assertThat(after.records()).endsWith(third);
+    }
+    byte[] mine = record();
+    Receipt receipt = append(mine);
+    LogView through = log.readThrough(receipt, since, 0L, WAIT);
+    assertThat(through.tail().continues(since)).isTrue();
+    if (through.checkpoint().isEmpty()) {
+      assertThat(through.start()).isEqualTo(since.position());
+      assertThat(through.records()).containsExactly(first, second, third, mine);
+    } else if (checkpointed != null && Arrays.equals(through.checkpoint().get(), checkpoint(1))) {
+      assertThat(through.start()).isEqualTo(checkpointed.position());
+      assertThat(through.records()).containsExactly(third, mine);
+    } else {
+      assertThat(through.records()).endsWith(mine);
     }
   }
 

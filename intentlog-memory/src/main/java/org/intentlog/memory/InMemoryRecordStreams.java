@@ -209,7 +209,16 @@ public final class InMemoryRecordStreams implements RecordStreams {
   }
 
   @Override
-  public synchronized Fetched fetch(String name, long from, Duration patience) {
+  public Fetched fetch(String name, long from, Duration patience) {
+    return fetch(name, from, patience, Long.MAX_VALUE);
+  }
+
+  /**
+   * A fetch that knows the high watermark before it takes a record, as Kafka's does from the end
+   * offset it asks: past {@code stopPast} records from {@code from}, it returns none.
+   */
+  @Override
+  public synchronized Fetched fetch(String name, long from, Duration patience, long stopPast) {
     Fault fault = before(Op.FETCH, name);
     Stream s = existing(name);
     if (from < s.start) {
@@ -217,6 +226,9 @@ public final class InMemoryRecordStreams implements RecordStreams {
           s.start);
     }
     long hw = fault == Fault.LAGGING ? Math.max(Math.min(from, s.end), s.end - 1) : s.end;
+    if (hw - from > stopPast) {
+      return new Fetched(List.of(), from, hw);
+    }
     List<Record> took = new ArrayList<>();
     boolean skipped = fault != Fault.GAP;
     for (Record r : s.records) {

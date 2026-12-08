@@ -23,7 +23,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.junit.jupiter.api.Test;
 
-/** {@link CompactionPolicy#share}: a log with checkpoints apart compacting by its records' bytes. */
+/**
+ * {@link CompactionPolicy#share}: a log with checkpoints apart compacting by its records' bytes;
+ * and what each policy says of the records a log grows past a checkpoint.
+ */
 class TestCompactionPolicy {
 
   private static final long MIB = 1L << 20;
@@ -64,6 +67,36 @@ class TestCompactionPolicy {
     assertThat(policy.progress(log(2_000, 100 * MIB, 1_000))).isEqualTo(2.0);
     assertThat(CompactionPolicy.share(1.0, MIB, 16 * MIB, 0).due(log(0, MIB, 0)))
         .as("a count of 0: every commit").isTrue();
+  }
+
+  /**
+   * The records a policy lets a log grow past a checkpoint (LOG.md "Catching up"): the count, or
+   * fewer where the records reach the size bound first at their mean size; through the draws a
+   * writer passes; unbounded for a policy that says only whether the log is due.
+   */
+  @Test
+  void aPolicySaysHowManyRecordsTheLogGrowsPastACheckpoint() {
+    CompactionPolicy limits = CompactionPolicy.limits(1_000, 16 * MIB);
+    assertThat(limits.recordsPerCheckpoint(log(0, MIB, 0))).as("no records to measure")
+        .isEqualTo(1_000L);
+    assertThat(limits.recordsPerCheckpoint(log(100, MIB, 50_000))).as("500-byte records")
+        .isEqualTo(1_000L);
+    assertThat(limits.recordsPerCheckpoint(log(100, MIB, 4 * MIB))).as("40 KiB records: 16 MiB")
+        .isEqualTo(400L);
+    assertThat(limits.withDraws(() -> 0.5).recordsPerCheckpoint(log(100, MIB, 4 * MIB)))
+        .isEqualTo(400L);
+    assertThat(CompactionPolicy.limits(0, 16 * MIB).recordsPerCheckpoint(log(5, MIB, 500)))
+        .as("a count of 0: every commit").isZero();
+    // the object basis counts the checkpoint against the bound: 8 MiB left, 200 records of 40 KiB
+    assertThat(CompactionPolicy.limits(1_000, 16 * MIB, CompactionPolicy.SizeBasis.OBJECT)
+        .recordsPerCheckpoint(log(100, 8 * MIB, 4 * MIB))).isEqualTo(200L);
+    // by a share of a 4 MiB checkpoint, 4 MiB of 40 KiB records
+    assertThat(CompactionPolicy.share(1.0, MIB, 16 * MIB, 10_000)
+        .recordsPerCheckpoint(log(100, 4 * MIB, 4 * MIB))).isEqualTo(100L);
+    assertThat(CompactionPolicy.share(1.0, MIB, 16 * MIB, 10_000)
+        .recordsPerCheckpoint(log(100, 4 * MIB, 50_000))).isEqualTo(8_388L);
+    CompactionPolicy never = log -> false;
+    assertThat(never.recordsPerCheckpoint(log(100, MIB, 50_000))).isEqualTo(Long.MAX_VALUE);
   }
 
   @Test

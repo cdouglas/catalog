@@ -161,11 +161,24 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   private Replayed readAfter(Replica<S> prior, UUID watch, UUID logId) {
     LogView view;
     try {
-      view = viewed(log.readAfter(prior.tail()));
+      view = viewed(log.readAfter(prior.tail(), catchUp(prior)));
     } catch (TrimmedException e) {
       return replay(viewed(log.read()), watch, logId, prior);
     }
     return replayAfter(view, prior, watch, logId);
+  }
+
+  /**
+   * How many records after {@code prior}'s tail its reader folds before it would rather replay a
+   * newer checkpoint (the hint of {@link SharedLog#readAfter(LogTail, long)}): as many as the
+   * compaction policy lets a log like prior's grow past a checkpoint ({@link
+   * CompactionPolicy#recordsPerCheckpoint}), counted as {@link #compactApart} counts them. A
+   * reader further behind can expect a checkpoint past its replica (LOG.md "Catching up").
+   */
+  private long catchUp(Replica<S> prior) {
+    return config.compaction().recordsPerCheckpoint(new CompactionPolicy.Input(
+        prior.recordsSinceGc(), prior.checkpointBytes(),
+        prior.checkpointBytes() + prior.bytesSinceGc(), 0));
   }
 
   /** {@code view}, a read after {@code prior}'s tail, replayed onto prior (as {@link #readAfter}). */
@@ -255,7 +268,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   public Replica<S> refresh(Replica<S> prior) {
     LogView view;
     try {
-      view = log.readAfter(prior.tail());
+      view = log.readAfter(prior.tail(), catchUp(prior));
     } catch (TrimmedException e) {
       return read(prior);
     }
@@ -1948,7 +1961,8 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
      */
     private Replayed readThrough(Receipt receipt) {
       if (!keepsViews() && current != null && current.tail().exists()) {
-        LogView after = log.readThrough(receipt, current.tail(), config.visibilityWait());
+        LogView after =
+            log.readThrough(receipt, current.tail(), catchUp(current), config.visibilityWait());
         Replayed folded = foldAfter(after, current, id, base.logId());
         if (folded != null) {
           return folded;
@@ -2008,7 +2022,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     private LogView fetch() {
       if (config.tailReads() && current != null) {
         try {
-          return log.readAfter(current.tail());
+          return log.readAfter(current.tail(), catchUp(current));
         } catch (TrimmedException e) {
           return log.read();
         }

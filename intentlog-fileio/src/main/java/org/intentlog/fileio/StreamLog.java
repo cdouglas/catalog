@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.intentlog.Capabilities;
@@ -57,6 +58,14 @@ import org.intentlog.wire.RecordStreamRef;
  * bounds what a whole read replays (K13). By default the log deletes no record; given a lag T, a
  * trim deletes records only before the smaller of the newest checkpoint's position and the offset
  * the stream appended at T ago (K7), so that readers in flight still read by position.
+ *
+ * <p>A reader that finds more records after its position than it would rather fold (the runtime's
+ * hint, {@link #readAfter(LogTail, long)}: as many as the compaction policy lets the log grow past
+ * a checkpoint) reads the catalog object, and replays its checkpoint if that is past its position,
+ * instead of folding them all (docs/KAFKA_LOG.md "Catching up"). It learns how far behind it is
+ * from the fetch it sends anyway ({@link RecordStreams#fetch(String, long, Duration, long)}), so a
+ * reader that keeps up sends no request more; one that finds no checkpoint past its position looks
+ * for none again until the stream has grown by another hint's records.
  */
 public final class StreamLog implements SharedLog {
 
@@ -117,6 +126,11 @@ public final class StreamLog implements SharedLog {
   private volatile Cat cached = null;
   // whether this log checked the stream's id against the one the catalog object records (K10)
   private volatile boolean streamChecked = false;
+  // the high watermark from which a reader far behind looks for a checkpoint past it: one that
+  // looked at a lower one found none, so the next is not due until the stream grows further
+  private volatile long lookAgainAt = 0L;
+  private final AtomicLong looks = new AtomicLong();
+  private final AtomicLong jumps = new AtomicLong();
 
   public StreamLog(AtomicFileLog catalog, RecordStreams store, Options options) {
     this.catalog = catalog;
@@ -258,10 +272,19 @@ public final class StreamLog implements SharedLog {
 
   /** A fresh read of the catalog object (a tail read after the one held); null if none exists. */
   private Cat readCat() {
+    return readCat(false);
+  }
+
+  /**
+   * A fresh read of the catalog object: a tail read after the one held, unless {@code whole} (a
+   * reader that expects it replaced: one GET where a tail read would find another incarnation and
+   * read it whole after); null if none exists.
+   */
+  private Cat readCat(boolean whole) {
     Cat held = cached;
     LogView v;
     try {
-      v = held == null ? catalog.read() : catalog.readAfter(held.view().tail());
+      v = held == null || whole ? catalog.read() : catalog.readAfter(held.view().tail());
     } catch (NotFoundException e) {
       return null;
     }
@@ -313,8 +336,17 @@ public final class StreamLog implements SharedLog {
   // Reads
   // ============================================================
 
-  /** Records fetched from an offset: their bytes, where they end, their size. */
-  private record Took(List<byte[]> records, long next, long bytes) {}
+  /**
+   * Records fetched from an offset: their bytes, where they end, their size; and the high
+   * watermark of a fetch that stopped short of it as its reader asked, more records past the
+   * offset than the reader takes ({@link #stopPast}), else -1.
+   */
+  private record Took(List<byte[]> records, long next, long bytes, long behind) {
+    /** None yet, from {@code from}. */
+    static Took from(long from) {
+      return new Took(new ArrayList<>(), from, 0L, -1L);
+    }
+  }
 
   /**
    * The records of {@code c}'s stream from {@code from}: to the high watermark, and if {@code
@@ -324,14 +356,27 @@ public final class StreamLog implements SharedLog {
    * @throws RecordStreams.Trimmed if the stream no longer holds {@code from}
    */
   private Took fetch(Cat c, long from, long through, Duration wait) {
+    return fetch(c, Took.from(from), through, wait, Long.MAX_VALUE);
+  }
+
+  /**
+   * The records of {@code c}'s stream after {@code sofar}'s, as {@link #fetch(Cat, long, long,
+   * Duration)} takes them from {@code sofar.next()}; but if the store finds the stream holds more
+   * than {@code stopPast} records past there, before it took them (a catch-up), the records so far
+   * and that high watermark ({@link Took#behind}).
+   */
+  private Took fetch(Cat c, Took sofar, long through, Duration wait, long stopPast) {
     String name = c.stream().name();
-    List<byte[]> records = new ArrayList<>();
+    List<byte[]> records = new ArrayList<>(sofar.records());
+    long from = sofar.next();
     long next = from;
-    long bytes = 0L;
+    long bytes = sofar.bytes();
     long deadline = System.nanoTime() + wait.toNanos();
     long pause = 1L;
+    boolean first = true;
     while (true) {
-      Fetched f = store.fetch(name, next, options.fetchPatience());
+      Fetched f = store.fetch(name, next, options.fetchPatience(),
+          first ? stopPast : Long.MAX_VALUE);
       if (f.highWatermark() < next) {
         throw new IllegalStateException("The stream " + c.stream() + " of " + this + " ends at "
             + f.highWatermark() + ", before " + next + ", which this log read: it was created"
@@ -353,8 +398,12 @@ public final class StreamLog implements SharedLog {
       }
       next = f.next();
       boolean caughtUp = next >= f.highWatermark();
+      if (first && !caughtUp && f.highWatermark() - from > stopPast) {
+        return new Took(records, next, bytes, f.highWatermark());
+      }
+      first = false;
       if (through < 0 ? caughtUp : next > through && caughtUp) {
-        return new Took(records, next, bytes);
+        return new Took(records, next, bytes, -1L);
       }
       if (caughtUp) {
         // the record read through is not readable yet
@@ -422,17 +471,106 @@ public final class StreamLog implements SharedLog {
 
   @Override
   public LogView readAfter(LogTail since) {
+    return readAfter(since, Long.MAX_VALUE);
+  }
+
+  /**
+   * The records after {@code since}; or, where the stream holds more than {@code catchUp} of them
+   * and the catalog object a checkpoint past {@code since}, that checkpoint and the records after
+   * it (docs/KAFKA_LOG.md "Catching up").
+   */
+  @Override
+  public LogView readAfter(LogTail since, long catchUp) {
     Tail s = tailOf(since);
     Cat c = held();
     if (!s.exists || !Arrays.equals(s.streamId, c.stream().id())) {
       return read();
     }
     try {
-      Took took = fetch(c, s.offset, -1L, Duration.ZERO);
+      Took took = fetch(c, Took.from(s.offset), -1L, Duration.ZERO, stopPast(s.offset, catchUp));
+      if (took.behind() >= 0) {
+        Cat newer = newerCheckpoint(s, took.behind(), catchUp, Long.MAX_VALUE);
+        if (newer != null) {
+          return view(newer, true, newer.through(), newer.checkpoint().length,
+              fetch(newer, newer.through(), -1L, Duration.ZERO));
+        }
+        took = fetch(c, took, -1L, Duration.ZERO, Long.MAX_VALUE);
+      }
       return view(c, false, s.offset, s.bytes, took);
     } catch (RecordStreams.Trimmed e) {
       return read(); // the records after since are gone: a whole view, to replay afresh
     }
+  }
+
+  /**
+   * What a fetch from {@code from} stops past for a reader whose hint is {@code catchUp}: that
+   * many records, or more while the stream has not grown past where a look found no checkpoint
+   * past its reader ({@link #lookAgainAt}); no bound for a reader with none.
+   */
+  private long stopPast(long from, long catchUp) {
+    if (catchUp == Long.MAX_VALUE) {
+      return Long.MAX_VALUE;
+    }
+    return Math.max(Math.max(0L, catchUp), lookAgainAt - 1 - from);
+  }
+
+  /**
+   * A catalog object whose checkpoint covers a position past {@code since}'s and at most {@code
+   * atMost} (a read through a write's: the record at {@code atMost} follows it, P3), for a reader
+   * that found the stream holding records to {@code highWatermark}, more than {@code catchUp} past
+   * its position; else null. The one this log holds, if it leaves the reader no more than {@code
+   * catchUp} records to fold (its own compaction's, say); else the object, read whole (one GET:
+   * it has likely been replaced). If no checkpoint is past since, none is looked for again until
+   * the stream holds {@code catchUp} records past {@code highWatermark}: a log whose compactions
+   * lag or fail costs a reader far behind one read of the object as it grows by that many, not
+   * one a read.
+   */
+  private Cat newerCheckpoint(Tail since, long highWatermark, long catchUp, long atMost) {
+    Cat held = cached;
+    if (held != null && past(held, since, atMost) && highWatermark - held.through() <= catchUp) {
+      jumps.incrementAndGet();
+      return held;
+    }
+    looks.incrementAndGet();
+    Cat c = readCat(true);
+    if (c == null) {
+      throw new IllegalStateException(this + " does not exist");
+    }
+    if (!Arrays.equals(c.stream().id(), since.streamId)) {
+      return null;
+    }
+    if (past(c, since, atMost)) {
+      jumps.incrementAndGet();
+      return c;
+    }
+    if (c.through() <= since.offset) {
+      long again = catchUp > Long.MAX_VALUE - highWatermark ? Long.MAX_VALUE
+          : highWatermark + Math.max(0L, catchUp);
+      lookAgainAt = Math.max(lookAgainAt, again);
+    }
+    return null;
+  }
+
+  /** Whether {@code c}'s checkpoint is of since's stream, past since and at most {@code atMost}. */
+  private static boolean past(Cat c, Tail since, long atMost) {
+    return Arrays.equals(c.stream().id(), since.streamId) && c.through() > since.offset
+        && c.through() <= atMost;
+  }
+
+  /**
+   * How many reads looked for a checkpoint past their reader's position with a read of the catalog
+   * object ({@link #readAfter(LogTail, long)}), since this log was opened.
+   */
+  public long catchUpLooks() {
+    return looks.get();
+  }
+
+  /**
+   * How many reads read from a checkpoint past their reader's position: one they found, or one
+   * this log held that left them few enough records to fold.
+   */
+  public long catchUps() {
+    return jumps.get();
   }
 
   @Override
@@ -458,6 +596,18 @@ public final class StreamLog implements SharedLog {
 
   @Override
   public LogView readThrough(Receipt receipt, LogTail since, Duration wait) {
+    return readThrough(receipt, since, Long.MAX_VALUE, wait);
+  }
+
+  /**
+   * The records after {@code since} through {@code receipt}'s; or, where the stream holds more than
+   * {@code catchUp} of them (the receipt's record among them, which says so with no request) and
+   * the catalog object a checkpoint past {@code since} and not past the receipt's record, that
+   * checkpoint and the records after it, through the receipt's (P3). A checkpoint past the record
+   * cannot say whether it applied: the read takes the records after {@code since} then.
+   */
+  @Override
+  public LogView readThrough(Receipt receipt, LogTail since, long catchUp, Duration wait) {
     long r = offsetOf(receipt);
     Tail s = tailOf(since);
     Cat c = held();
@@ -465,7 +615,18 @@ public final class StreamLog implements SharedLog {
       return readThrough(receipt, wait);
     }
     try {
-      Took took = fetch(c, s.offset, r, wait);
+      long stop = stopPast(s.offset, catchUp);
+      Took took = r + 1 - s.offset > stop
+          ? new Took(new ArrayList<>(), s.offset, 0L, r + 1)
+          : fetch(c, Took.from(s.offset), r, wait, stop);
+      if (took.behind() >= 0) {
+        Cat newer = newerCheckpoint(s, Math.max(took.behind(), r + 1), catchUp, r);
+        if (newer != null) {
+          return view(newer, true, newer.through(), newer.checkpoint().length,
+              fetch(newer, newer.through(), r, wait));
+        }
+        took = fetch(c, took, r, wait, Long.MAX_VALUE);
+      }
       return view(c, false, s.offset, s.bytes, took);
     } catch (RecordStreams.Trimmed e) {
       return readThrough(receipt, wait);

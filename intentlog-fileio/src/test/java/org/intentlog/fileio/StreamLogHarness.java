@@ -64,7 +64,7 @@ final class StreamLogHarness implements LogHarness {
   private final String location;
   private final String pages;
   private final StateMachine<?, ?, ?> machine;
-  private final SharedLog log;
+  private final RoundRobin log;
   private final StreamLog oracle;
   private final Clock clock;
   private Hooks hooks = null;
@@ -181,6 +181,20 @@ final class StreamLogHarness implements LogHarness {
   @Override
   public SharedLog log() {
     return log;
+  }
+
+  /**
+   * How many of the writers' reads looked for a checkpoint past their reader's position, and how
+   * many read from one (docs/KAFKA_LOG.md "Catching up").
+   */
+  long[] catchUps() {
+    long looks = 0L;
+    long jumps = 0L;
+    for (StreamLog l : log.logs) {
+      looks += l.catchUpLooks();
+      jumps += l.catchUps();
+    }
+    return new long[] {looks, jumps};
   }
 
   @Override
@@ -467,8 +481,18 @@ final class StreamLogHarness implements LogHarness {
     }
 
     @Override
+    public LogView readThrough(Receipt receipt, LogTail since, long catchUp, Duration wait) {
+      return next().readThrough(receipt, since, catchUp, wait);
+    }
+
+    @Override
     public LogView readAfter(LogTail since) {
       return next().readAfter(since);
+    }
+
+    @Override
+    public LogView readAfter(LogTail since, long catchUp) {
+      return next().readAfter(since, catchUp);
     }
 
     @Override

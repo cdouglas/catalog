@@ -92,6 +92,19 @@ public interface RecordStreams extends AutoCloseable {
    */
   Fetched fetch(String name, long from, Duration patience);
 
+  /**
+   * As {@link #fetch(String, long, Duration)}, for a reader that would rather not take more than
+   * {@code stopPast} records from {@code from} (docs/KAFKA_LOG.md "Catching up"): a store that
+   * learns, before it has taken them all and from no request of its own (the end offset a fetch
+   * asks first, its own acknowledged appends, a fetch's response), that the stream holds records
+   * more than {@code stopPast} past {@code from} may return then, with the records it took (none if
+   * it learned it first), {@code next} after them, and as the high watermark the offset it learned
+   * the stream holds records up to. By default it takes them all.
+   */
+  default Fetched fetch(String name, long from, Duration patience, long stopPast) {
+    return fetch(name, from, patience);
+  }
+
   /** The first offset the stream {@code name} still holds: records before it were deleted. */
   long startOffset(String name);
 

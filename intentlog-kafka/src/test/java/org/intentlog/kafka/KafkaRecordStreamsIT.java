@@ -165,6 +165,46 @@ class KafkaRecordStreamsIT extends RecordStreamsContract {
     }
   }
 
+  /**
+   * docs/KAFKA_LOG.md "Catching up": a fetch for a reader that takes at most N records, from
+   * further than N behind the end, asks the end alone and returns no record, with the end; within
+   * N it fetches as any fetch; and from before the store's own appends, more than N of them, it
+   * sends no request at all.
+   */
+  @Test
+  void aFetchFarFromTheEndThatMayStopAsksTheEndAlone() {
+    KafkaRecordStreams streams = (KafkaRecordStreams) store;
+    streams.create(name);
+    try (KafkaRecordStreams other = store(kafka.getBootstrapServers())) {
+      for (int i = 0; i < 5; i++) {
+        other.append(name, ("theirs" + i).getBytes(StandardCharsets.UTF_8));
+      }
+      streams.resetRequests();
+      RecordStreams.Fetched f = streams.fetch(name, 0L, PATIENCE, 3L);
+      assertThat(f.records()).isEmpty();
+      assertThat(f.next()).isZero();
+      assertThat(f.highWatermark()).isEqualTo(5L);
+      assertThat(kinds(streams)).isEqualTo(Map.of(KafkaRecordStreams.LIST_OFFSETS, 1L));
+
+      streams.resetRequests();
+      f = streams.fetch(name, 2L, PATIENCE, 3L);
+      assertThat(f.records()).extracting(RecordStreams.Record::offset).containsExactly(2L, 3L, 4L);
+      assertThat(f.next()).isEqualTo(5L).isEqualTo(f.highWatermark());
+      assertThat(kinds(streams))
+          .isEqualTo(Map.of(KafkaRecordStreams.LIST_OFFSETS, 1L, KafkaRecordStreams.FETCH, 1L));
+
+      for (int i = 0; i < 5; i++) {
+        streams.append(name, ("ours" + i).getBytes(StandardCharsets.UTF_8));
+      }
+      streams.resetRequests();
+      f = streams.fetch(name, 5L, PATIENCE, 3L);
+      assertThat(f.records()).isEmpty();
+      assertThat(f.next()).isEqualTo(5L);
+      assertThat(f.highWatermark()).isEqualTo(10L);
+      assertThat(streams.requests()).as("its own appends say so").isEmpty();
+    }
+  }
+
   /** The calling thread's requests by kind, each kind's count. */
   private static Map<String, Long> kinds(KafkaRecordStreams streams) {
     Map<String, Long> n = new TreeMap<>();

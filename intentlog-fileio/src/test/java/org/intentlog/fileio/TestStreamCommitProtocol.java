@@ -68,8 +68,13 @@ class TestStreamCommitProtocol {
           StreamLog.Options.defaults().withTrimLagMs(lag).withClock(clock)));
     }
     StreamLog oracle = logs.remove(instances);
-    CommitProtocol.run(new StreamLogHarness(io, streams, "mem:///log", logs, oracle, clock,
-        random.nextLong(), CommitProtocol.MACHINE), settings, schedule);
+    StreamLogHarness harness = new StreamLogHarness(io, streams, "mem:///log", logs, oracle, clock,
+        random.nextLong(), CommitProtocol.MACHINE);
+    CommitProtocol.run(harness, settings, schedule);
+    // docs/KAFKA_LOG.md "Catching up": readers far behind a checkpoint read from it
+    long[] catchUps = harness.catchUps();
+    Statistics.label("catch-ups").collect(catchUps[1] > 0 ? "read from a newer checkpoint"
+        : catchUps[0] > 0 ? "looked, found none past the reader" : "none");
   }
 
   /** One to three instances sharing the log. */

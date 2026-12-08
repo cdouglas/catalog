@@ -445,17 +445,33 @@ public final class KafkaRecordStreams implements RecordStreams {
    */
   @Override
   public Fetched fetch(String name, long from, Duration patience) {
+    return fetch(name, from, patience, Long.MAX_VALUE);
+  }
+
+  /**
+   * As {@link #fetch(String, long, Duration)}, returning no record where the stream holds more
+   * than {@code stopPast} past {@code from} (docs/KAFKA_LOG.md "Catching up"), as it learns that
+   * with no request of its own: from its own acknowledged appends, where one lies past {@code
+   * from} (it then sends none), or from the end offset it asks first.
+   */
+  @Override
+  public Fetched fetch(String name, long from, Duration patience, long stopPast) {
     TopicPartition tp = partition(name);
     long deadline = System.nanoTime() + patience.toNanos();
     long ours = acked.getOrDefault(name, -1L);
+    if (from < ours && ours - from > stopPast) {
+      // acknowledged with acks=all, so every in-sync replica holds the stream through ours
+      return new Fetched(List.of(), from, ours);
+    }
     KafkaConsumer<byte[], byte[]> consumer = borrow(tp);
     boolean reusable = false;
     try {
       long end = UNKNOWN;
       if (from >= ours) {
         end = endOffset(consumer, name, tp, deadline, patience);
-        if (end <= from) {
-          // at the end; or past the end of a stream created again, whose offsets restarted
+        if (end <= from || end - from > stopPast) {
+          // at the end; or past the end of a stream created again, whose offsets restarted; or
+          // further from the end than the reader takes
           reusable = true;
           return new Fetched(List.of(), from, end);
         }

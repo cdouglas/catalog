@@ -45,6 +45,19 @@ public interface CompactionPolicy {
   }
 
   /**
+   * How many records a log like {@code log} grows past a checkpoint before this policy has it
+   * compacted: its record count, or the records that take it to its size limit at the mean size
+   * of {@code log}'s records after its checkpoint, whichever is fewer (0: every commit). A reader
+   * that many records behind the log's end can expect a checkpoint newer than its replica, and
+   * on a log that keeps its checkpoints apart and reads by position replays that rather than fold
+   * the records (LOG.md "Catching up"). {@link Long#MAX_VALUE} for a policy that cannot say (one
+   * that says only whether the log is due): its readers never look for a newer checkpoint.
+   */
+  default long recordsPerCheckpoint(Input log) {
+    return Long.MAX_VALUE;
+  }
+
+  /**
    * A draw in [0, 1): where past the limits a writer compacts after its commit, as a fraction of
    * the limits. Uniform; a test passes its own draws ({@link #withDraws}).
    */
@@ -86,6 +99,11 @@ public interface CompactionPolicy {
       }
 
       @Override
+      public long recordsPerCheckpoint(Input log) {
+        return policy.recordsPerCheckpoint(log);
+      }
+
+      @Override
       public double draw() {
         return draws.getAsDouble();
       }
@@ -111,6 +129,18 @@ public interface CompactionPolicy {
     /** The bytes after the checkpoint: the records, and the provider's framing of the log. */
     public long tailBytes() {
       return Math.max(0L, logBytes - checkpointBytes);
+    }
+
+    /**
+     * The records a size bound of {@code bytes} leaves room for after the checkpoint, at the mean
+     * size of the records there; {@link Long#MAX_VALUE} if there are none to measure.
+     */
+    long recordsWithin(long bytes) {
+      if (intentionRecords <= 0 || tailBytes() <= 0) {
+        return Long.MAX_VALUE;
+      }
+      double mean = (double) tailBytes() / intentionRecords;
+      return (long) Math.max(0.0, Math.floor(bytes / mean));
     }
   }
 
@@ -162,6 +192,13 @@ public interface CompactionPolicy {
         return basis == SizeBasis.TAIL ? log.tailBytes() : log.logBytes();
       }
 
+      /** The record count, or fewer where the records reach the size limit first. */
+      @Override
+      public long recordsPerCheckpoint(Input log) {
+        long room = basis == SizeBasis.TAIL ? maxBytes : maxBytes - log.checkpointBytes();
+        return Math.min(maxRecords, log.recordsWithin(Math.max(0L, room)));
+      }
+
       @Override
       public String toString() {
         return String.format("limits(%d records, %d bytes of the %s)", maxRecords, maxBytes,
@@ -202,6 +239,12 @@ public interface CompactionPolicy {
       public boolean due(Input log) {
         return log.intentionRecords() >= maxRecords
             || log.tailBytes() + log.recordBytes() >= target(log);
+      }
+
+      /** The record count, or fewer where the records reach the target first. */
+      @Override
+      public long recordsPerCheckpoint(Input log) {
+        return Math.min(maxRecords, log.recordsWithin((long) target(log)));
       }
 
       /** The larger of the record count's and the bytes' fraction of their limits. */

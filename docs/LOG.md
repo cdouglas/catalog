@@ -101,6 +101,9 @@ interface SharedLog {
   default LogView readAfter(LogTail since);           // the records since a tail; by default read()
   default LogView readThrough(Receipt receipt, LogTail since, Duration wait);
                                  // the records after since through receipt's; by default the above
+  default LogView readAfter(LogTail since, long catchUp);  // either, for a reader that would
+  default LogView readThrough(Receipt receipt, LogTail since, long catchUp, Duration wait);
+                                 // rather replay a newer checkpoint than fold more than catchUp
 }
 
 record Capabilities(boolean append, boolean conditionalAppend, boolean fusedReplace,
@@ -144,7 +147,11 @@ throw `TrimmedException`. `readThrough(receipt, since, wait)` is a read through
 a write for a reader that holds the replica read at `since`: the records after
 `since` through the receipt's, as a view without a checkpoint, or a whole view.
 A log whose reads after a tail are the records after it alone says so
-(`Capabilities.positionalReads`: the segmented log).
+(`Capabilities.positionalReads`: the segmented log). Either read with a
+`catchUp` hint says how many records the reader would fold before it would
+rather replay a newer checkpoint ("Catching up", below); the hint changes no
+obligation, since either read may return a whole view, and by default a log
+ignores it.
 
 **Positions** ([TAIL_READS.md](TAIL_READS.md) "Positions", 2026-11-10). A
 read is right only if each record follows the one before it, starting where
@@ -465,6 +472,29 @@ none of the records it replayed; a commit folds the records others appended
 since its replica and its own, so its cost follows those, not the log since
 the checkpoint. A whole view (a checkpoint that covers the replica's tail, a
 fresh read) is replayed afresh.
+
+### Catching up
+
+A reader that folds only what follows its replica never needs a checkpoint,
+so on a log that keeps its checkpoints apart a reader that has fallen far
+behind would fold its whole backlog, however many checkpoints were written
+since. On a saturated client that feeds on itself: each read takes longer, so
+the next starts further behind. The runtime passes each read after a tail
+(`read(floor)`, `refresh`, a commit's reads and its read through its own
+write) a hint: how many records the compaction policy lets a log like the
+replica's grow past a checkpoint (`CompactionPolicy.recordsPerCheckpoint`:
+`limits` gives its record count, or fewer where the records' mean size
+reaches its size bound first; a policy that says only whether the log is due
+gives no bound). A reader further behind than that can expect a checkpoint
+newer than its replica. The log may then return a whole view from a
+checkpoint past the tail (for a read through a write, one not past the
+write's record, P3), which the runtime replays afresh, instead of the records
+since. The segmented log returns one whenever the catalog object it holds or reads
+shows a checkpoint covering the tail, whatever the hint; `StreamLog`
+learns how far behind it is from the fetch it sends anyway and reads its
+catalog object only past the hint ([KAFKA_LOG.md](KAFKA_LOG.md) "Catching
+up"). The threshold follows the policy, so a policy that derives its limits
+from what a writer observes drives it with no other change.
 
 On any other log, a replica the runtime replays from a whole view keeps that
 view. A later whole view that continues it byte for byte (the same checkpoint,
@@ -1097,9 +1127,10 @@ reached a point the writer drew past the limits (`LogRuntime.compactApart`); a
 failure is logged, the commit stands, and the writer's next point is twice as
 far on. The policy counts the records and bytes since the checkpoint or since
 the last GC record after it (`Replica.recordsSinceGc`, `bytesSinceGc`): a
-writer that reads only what follows its own tail never sees another writer's
-checkpoint, but replays the GC record its compaction began with, and counts
-again from there. Counting from the checkpoint each writer last read, every
+writer that reads only what follows its own tail sees another writer's
+checkpoint only once it falls further behind than the policy's records per
+checkpoint ("Catching up"), but replays the GC record its compaction began
+with, and counts again from there. Counting from the checkpoint each writer last read, every
 writer compacted at every threshold (AZURE_LOG.md "When to compact"). A
 background compactor, or a queue's archiver, can call `compact()` (the
 catalog's `CatalogLog.compact()`) as well or instead.
@@ -1163,7 +1194,8 @@ object, an `AtomicFileLog` object in format 5 that only a checkpoint replaces.
 Appends are blind; a read fetches by offset up to the high watermark; a
 checkpoint bounds read time, and the trim deletes nothing unless given a lag
 T, and then only records behind the newest checkpoint and T old, so readers in
-flight still read by position ([KAFKA_LOG.md](KAFKA_LOG.md)).
+flight still read by position; a reader further behind than the runtime's
+catch-up hint replays the newest checkpoint instead ([KAFKA_LOG.md](KAFKA_LOG.md)).
 
 **SQS and ledgers** are mapped on paper only. What each must provide (as
 `StreamLog` does on Kafka):
@@ -1188,7 +1220,8 @@ flight still read by position ([KAFKA_LOG.md](KAFKA_LOG.md)).
 ## Testing a provider
 
 - `SharedLogContract` (intentlog-testkit) holds a provider to P1, P3, P4, P5
-  and I11, to creating a log once, to `readAfter`, and to positions (a tail
+  and I11, to creating a log once, to `readAfter` (with a catch-up hint too:
+  the records since or a whole view, through a write's record), and to positions (a tail
   names where the log ends; a read says where its records start, after the
   position its checkpoint covers; records read after a tail say they follow
   it), as far as its capabilities make them testable. `TestAtomicFileLogContract`,
