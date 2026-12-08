@@ -1153,6 +1153,32 @@ writer compacted at every threshold (AZURE_LOG.md "When to compact"). A
 background compactor, or a queue's archiver, can call `compact()` (the
 catalog's `CatalogLog.compact()`) as well or instead.
 
+How often writers compact, by their drawn points (measured 2026-12-08 at fileio
+aa01948b: the stream log in memory, no latency, 2,001 namespace creates
+through `LogCatalog`s, each writer a client of its own on a thread of its own,
+points drawn as the runtime draws them; GC records counted, each a compaction
+begun, and checkpoints written):
+
+| Writers | Count | Compactions begun | Checkpoints written |
+|---|---|---|---|
+| 1 | 20 | 67 | 68 |
+| 1 | 100 | 12 | 13 |
+| 4 | 20 | 96 | 88 |
+| 4 | 100 | 16 | 16 |
+| 16 | 20 | 144 | 120 |
+| 16 | 100 | 25 | 25 |
+
+The checkpoints written count the log's first, its creation's. One writer
+compacts every 1.5 counts on average, its point uniform in [1, 2) of the count.
+Several writers compact nearer the count, the first to reach its point; and
+those that reach theirs before the first's GC record reaches them begin
+compactions too, each storing its checkpoint if it covers more than the one
+stored by then, and nothing if not: at 16 writers and a count of 20, 144 begun
+where the count alone gives about 100, 25 of which wrote nothing. Writers'
+points sit about count / N records apart, so at counts of 1,000 or more a
+second compaction begins only where a GC record is in flight for count / N
+commits.
+
 A compactor's GC record has no commit of its own to stay below: its watermark
 can pass the id of a record still in flight, which replay then rejects, as a
 short retention does on one object. With a retention longer than any commit,
