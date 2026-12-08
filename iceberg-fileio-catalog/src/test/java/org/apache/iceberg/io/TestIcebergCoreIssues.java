@@ -1423,6 +1423,61 @@ class TestIcebergCoreIssues {
         .containsEntry(org.apache.iceberg.SnapshotSummary.REPLACED_MANIFESTS_COUNT, "1");
   }
 
+  /**
+   * C43: a new partition spec or schema took the highest id the table had plus one, so once an
+   * expiry with metadata cleanup removed the one with the highest id (the table back on an older
+   * one), the next took its id. A writer holding files of the removed spec committed them under
+   * the new spec, which read their partition values with its own transform, so a scan of their
+   * partition missed them; and a REST client whose base named the removed schema passed the
+   * requirement on the current schema id, putting back a column another writer had dropped and
+   * a name it had changed.
+   */
+  @Test
+  void aRemovedSpecOrSchemaIdNeverNamesAnother() {
+    InMemoryCatalog catalog = catalog();
+    Table table = catalog.createTable(ID, SCHEMA);
+    table.updateSpec().addField("id").commit(); // spec 1, identity(id)
+    DataFile idOne = file(table.spec(), "id-1"); // id=1
+    AppendFiles append = table.newFastAppend().appendFile(idOne);
+
+    Table other = catalog.loadTable(ID);
+    other.updateSpec().removeField("id").commit(); // spec 0 again
+    other.expireSnapshots().cleanExpiredMetadata(true).commit();
+    other.updateSpec().addField(Expressions.bucket("id", 8)).commit(); // bucket[8](1) is 4
+    catchThrowable(append::commit);
+
+    Table appended = catalog.loadTable(ID);
+    if (appended.currentSnapshot() != null) {
+      assertThat(appended.newScan().filter(Expressions.equal("id", 1)).planFiles())
+          .as(BACK, "C43")
+          .extracting(task -> task.file().location())
+          .containsExactly(idOne.location());
+    }
+
+    TableIdentifier id = TableIdentifier.of("ns", "schemas");
+    Table schemas =
+        catalog.createTable(
+            id,
+            new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "data", Types.StringType.get())));
+    schemas.updateSchema().addColumn("x", Types.IntegerType.get()).commit(); // schema 1
+    TableMetadata base = ((HasTableOperations) schemas).operations().current();
+    Schema renamed = schemas.updateSchema().renameColumn("x", "y").apply();
+    List<org.apache.iceberg.MetadataUpdate> rename =
+        TableMetadata.buildFrom(base).setCurrentSchema(renamed, base.lastColumnId()).build()
+            .changes();
+
+    Table writer = catalog.loadTable(id);
+    writer.updateSchema().deleteColumn("x").commit(); // schema 0 again
+    writer.expireSnapshots().cleanExpiredMetadata(true).commit();
+    writer.updateSchema().renameColumn("data", "payload").commit(); // no new column
+    Types.StructType expected = writer.schema().asStruct();
+    catchThrowable(() -> applyAsRestServer(catalog, id, base, rename));
+
+    assertThat(catalog.loadTable(id).schema().asStruct()).as(BACK, "C43").isEqualTo(expected);
+  }
+
   /** The tables' in-memory FileIO, counting its instances that are open, loaded by name. */
   public static class CountedFileIO extends org.apache.iceberg.inmemory.InMemoryFileIO {
     static final java.util.concurrent.atomic.AtomicInteger OPEN =

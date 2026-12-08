@@ -55,7 +55,10 @@ unchanged there on `main` at `a6bc1f95e3`. C42, added 2026-12-07, was
 written on 1.12.0 (`core-fixes`) after C2, whose `uncache` in both
 manifest managers it edits, and C36; on `main` (`0cb5041b9c`), which lacks
 them, it conflicts, and the same change takes the count updates out of
-`cleanUncommitted` and `invalidateFilteredCache` instead.
+`cleanUncommitted` and `invalidateFilteredCache` instead. C43, added
+2026-12-08, was written on 1.12.0 (`core-fixes`, on branch `c43`); its
+change and its tests apply on `main` at `a6bc1f95e3` on their own, but
+`TestFastAppend`'s, which sits after C11's tests and needs moving there.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -101,3 +104,4 @@ them, it conflicts, and the same change takes the count updates out of
 | [C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends](C40.md) | [`0372749`](https://github.com/cdouglas/iceberg/commit/0372749c77) | ready: a PR with the tests, on the newest Flink module and ported to the others; reference #15846 and #15913 (C40.md "Before a PR") |
 | [C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs](C41.md) | [`bc5f8aa`](https://github.com/cdouglas/iceberg/commit/bc5f8aaa45) | ready: frame it as consistency with the list the commit keeps (C41.md "Before a PR"); compose with C25's PR #10962 |
 | [C42. A commit retried after a conflict counts the manifests an earlier attempt replaced](C42.md) | [`72c5271`](https://github.com/cdouglas/iceberg/commit/72c5271fbb) | don't file alone: offer PR #19187, which carries the same count, the reproductions without a transaction and the filter manager's case (C42.md "Before a PR") |
+| [C43. A new schema or partition spec takes the id of one an expiry removed](C43.md) | `c43` [`9db0674`](https://github.com/cdouglas/iceberg/commit/9db067463d) | discuss on dev@ first: it revisits #2096's answer on schema ids; offer the no-spec-change rule against a `last-schema-id` field, and comment on #18677 and #19389 (C43.md "Before a PR") |
