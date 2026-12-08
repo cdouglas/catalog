@@ -56,9 +56,12 @@
 #                pooled: its cleanup leaves the files only the manifests it dropped reach (MD1)
 #   mfschemagone a merge pools a manifest whose content's schema the table removed since its writer
 #                read it: no read regenerates it, and it has no file (MI2)
+#   mfdigest     content regenerates from the table's schema of its schema's id whatever its
+#                header's digest: once a later schema takes the id of the removed one it was written
+#                with, a read serves another file than the writer's (MI3)
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MANIFEST_CONTENT=${MANIFEST_CONTENT:-true}
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfcommitforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfcommitforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone mfdigest"
 EQUIVALENT=""
 ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
 
@@ -132,6 +135,10 @@ mutant() { # name main-dir test-dir
     mfschemagone) mutate $M/Landing.java \
       "        if (content != null && table.schema(content.schemaId()) == null) {" \
       "        if (false && content != null && table.schema(content.schemaId()) == null) {" ;;
+    # content regenerates with whatever schema has its schema's id
+    mfdigest) mutate $M/InlineManifests.java \
+      "    if (digest(header, header.length) != content.headerDigest()) {" \
+      "    if (false && digest(header, header.length) != content.headerDigest()) {" ;;
     # replay ignores exports
     mfbudgetkeep) mutate $M/CatalogState.java \
       "        if (entry != null && InlineManifests.contentOf(entry) != null) {" \
