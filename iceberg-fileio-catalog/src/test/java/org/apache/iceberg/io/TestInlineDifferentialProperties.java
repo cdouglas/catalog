@@ -62,6 +62,14 @@ import org.apache.iceberg.catalog.Namespace;
  * with the retry by what the table holds ({@link TableViews#logical}); this comparison is of
  * layouts.
  *
+ * <p>Before each step, each arm's catalog reads the table. An inline catalog serves a handle the
+ * manifest content of the version it loaded only while the catalog's newest read reaches it, where
+ * a pointer catalog's handle meets another writer's cleanup at once, and between the runner's steps
+ * nothing else reads through its catalog. A handle reads its current snapshot's manifest list as
+ * it loads (a stale step's handle) and at the end of each step (the runner's handle): an inline-ML
+ * catalog's handle holds its lists, and a pointer catalog's holds a list once it has read it, as a
+ * handle that scanned does.
+ *
  * <p>A paged catalog reads like one that never pages, the same way ({@link
  * #aPagedCatalogReadsLikeOneThatNeverPages}).
  */
@@ -102,8 +110,10 @@ class TestInlineDifferentialProperties {
         new TableScript.Runner(inline, inlineOther, formatVersion, partitioned, trace);
     compare(pointerIo, inlineIo, POINTER, trace, clockStepped(clock, trace), rejected(p, i));
     for (List<TableScript.Cmd> step : TableScript.steps(schedule)) {
+      readTheTable(pointer);
       RuntimeException pointerRejected = p.run(step);
       clock.stepped();
+      readTheTable(inline);
       RuntimeException inlineRejected = i.run(step);
       if (pointerRejected == null && i.rejectedAsStale(inlineRejected)) {
         // A stale handle's read of a manifest an expiry removed, which the pointer catalog's
@@ -150,6 +160,22 @@ class TestInlineDifferentialProperties {
     // Every catalog file either catalog wrote conforms to catalog.proto and survives a checkpoint.
     CheckpointRoundTrip.assertEveryWrite(pointerIo);
     CheckpointRoundTrip.assertEveryWrite(inlineIo);
+  }
+
+  /**
+   * Has {@code catalog} read the table as it is, as its runner's next step would find it: a load
+   * that no handle keeps. An inline catalog serves its handles the manifest content of the
+   * versions they loaded only while its newest read reaches it (INLINE_MANIFESTS.md MD1), and
+   * nothing reads for the runner's handle between its steps; a pointer catalog's handle finds a
+   * manifest another writer's expiry deleted gone at once. Read first, the inline catalog's content
+   * goes when the file does.
+   */
+  private static void readTheTable(LogCatalog catalog) {
+    try {
+      catalog.loadTable(TableScript.ID);
+    } catch (org.apache.iceberg.exceptions.NoSuchTableException gone) {
+      // nothing to read
+    }
   }
 
   /**
@@ -394,6 +420,24 @@ class TestInlineDifferentialProperties {
     inlineCatalogReadsLikeAPointerCatalog(
         2, false, LocalCatalogMode.COMPACT_ML, 8192, false, LocalCatalogMode.COMPACT_ML, false,
         schedule("FAST_APPEND(0,0,0) STALE(0,0,0) MERGE_APPEND(0,0,0) STALE(0,0,0)"
+            + " EXPIRE_SNAPSHOTS(0,0,2) DELETE_BY_NAME(0,0,0)"));
+  }
+
+  /**
+   * As {@link #theRunnersHandleScansAsAHandleThatScannedDoes}, but a stale handle's delete removed
+   * the appended file before the expiry, which removed its manifest: the runner's scan, on the
+   * list it holds, reads that manifest, which neither catalog serves (the pointer catalog's cleanup
+   * deleted its file; an inline catalog holding its content serves it no longer once it has read
+   * the expiry, Bug 163 (stale handle served expired content)), and both reject the step as a
+   * stale read. Unread since its own last commit, the inline catalog holding content served it
+   * and committed, where the pointer catalog rejected the step: hence each arm's catalog reads the
+   * table before each step ({@code readTheTable}).
+   */
+  @Example
+  void theRunnersHandleReadsNoManifestAnExpiryRemoved() {
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, false, LocalCatalogMode.COMPACT_ML, 8192, false, LocalCatalogMode.COMPACT_ML, false,
+        schedule("FAST_APPEND(0,0,0) STALE(0,0,0) DELETE_FILE(0,0,0) STALE(0,0,0)"
             + " EXPIRE_SNAPSHOTS(0,0,2) DELETE_BY_NAME(0,0,0)"));
   }
 
