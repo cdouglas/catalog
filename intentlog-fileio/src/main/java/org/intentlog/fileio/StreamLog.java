@@ -270,15 +270,15 @@ public final class StreamLog implements SharedLog {
     return was;
   }
 
-  /** A fresh read of the catalog object (a tail read after the one held); null if none exists. */
-  private Cat readCat() {
-    return readCat(false);
-  }
-
   /**
-   * A fresh read of the catalog object: a tail read after the one held, unless {@code whole} (a
-   * reader that expects it replaced: one GET where a tail read would find another incarnation and
-   * read it whole after); null if none exists.
+   * A fresh read of the catalog object; null if none exists. The object is only ever replaced (by
+   * a checkpoint), so a tail read after the one held costs one GET of its last 20 bytes where it
+   * is unchanged, and two where it was replaced: those 20 bytes, which name another incarnation or
+   * none, then the object whole. A read of it whole is one GET either way (where the store's reads
+   * report their version: S3, ADLS; a lookup first elsewhere). So a read that looks for a newer
+   * checkpoint than the one held ({@code whole}: a checkpoint's, a catch-up's, a trim's) reads it
+   * whole, and the log's whole reads, which a client that reads whole sends more often than the
+   * log compacts, read after the one held.
    */
   private Cat readCat(boolean whole) {
     Cat held = cached;
@@ -299,8 +299,17 @@ public final class StreamLog implements SharedLog {
     return adopt(c);
   }
 
+  /** The catalog object as it is now, read after the one held ({@link #readCat}). */
   private Cat existing() {
-    Cat c = readCat();
+    return orFail(readCat(false));
+  }
+
+  /** The catalog object as it is now, read whole: by a read that expects it replaced. */
+  private Cat latest() {
+    return orFail(readCat(true));
+  }
+
+  private Cat orFail(Cat c) {
     if (c == null) {
       throw new IllegalStateException(this + " does not exist");
     }
@@ -532,10 +541,7 @@ public final class StreamLog implements SharedLog {
       return held;
     }
     looks.incrementAndGet();
-    Cat c = readCat(true);
-    if (c == null) {
-      throw new IllegalStateException(this + " does not exist");
-    }
+    Cat c = latest();
     if (!Arrays.equals(c.stream().id(), since.streamId)) {
       return null;
     }
@@ -669,7 +675,8 @@ public final class StreamLog implements SharedLog {
       return;
     }
     for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
-      Cat c = existing();
+      // another writer's compaction has likely replaced the object since this log read it
+      Cat c = latest();
       if (!Arrays.equals(c.stream().id(), t.streamId)) {
         throw new IllegalStateException("A checkpoint of another stream than " + c.stream()
             + "'s, for " + this);
@@ -749,7 +756,7 @@ public final class StreamLog implements SharedLog {
    * checkpoint}, else another writer's ({@link LogConflictException}).
    */
   private void created(byte[] checkpoint, RuntimeException cause) {
-    Cat c = existing();
+    Cat c = latest();
     if (!Arrays.equals(c.checkpoint(), checkpoint)) {
       throw new LogConflictException(this + " was created by another writer", cause);
     }
@@ -760,7 +767,7 @@ public final class StreamLog implements SharedLog {
     Tail t = tailOf(through);
     Cat c = held();
     if (c.through() < t.offset) {
-      c = existing();
+      c = latest();
     }
     if (c.through() < t.offset) {
       throw new IllegalStateException("P5: no checkpoint of " + this + " covers position "

@@ -311,6 +311,43 @@ class TestStreamLog {
     assertThat(reader.catchUps()).isEqualTo(2L);
   }
 
+  /**
+   * A checkpoint over one another writer stored reads the catalog object whole: one GET where the
+   * store's reads report their version (S3, ADLS). A tail read after the object it held would read
+   * the held object's last 20 bytes, find another incarnation there, and read the object whole
+   * after: two. A whole read of the log reads after the object held: one GET of 20 bytes where it
+   * is unchanged.
+   */
+  @Test
+  void aCheckpointOverAnotherWritersReadsTheCatalogObjectOnce() {
+    String check = System.clearProperty(AtomicFileLog.CHECK_TAIL_READS);
+    try {
+      io.setReadsRecordVersion(true);
+      StreamLog first = log();
+      UUID id = UuidV7.newUuidV7();
+      create(first, id);
+      StreamLog second = log();
+      LogTail created = second.read().tail();
+      append(first, 3);
+      checkpointNow(first, id); // replaces the object the second holds
+      append(second, 3);
+      LogTail end = second.readAfter(created).tail();
+      countRequests();
+      second.putCheckpoint(end, checkpoint(id, "second", end));
+      assertThat(objectReads[0]).as("the object, read whole").isEqualTo(1);
+      assertThat(LogEnvelope.checkpointThrough(log().read().checkpoint().orElseThrow()))
+          .isEqualTo(end.position());
+
+      resetRequests();
+      assertThat(second.read().checkpoint()).isPresent();
+      assertThat(objectReads[0]).as("unchanged: its last 20 bytes").isEqualTo(1);
+    } finally {
+      if (check != null) {
+        System.setProperty(AtomicFileLog.CHECK_TAIL_READS, check);
+      }
+    }
+  }
+
   /** A log is created only in a stream no one has written to. */
   @Test
   void aLogIsCreatedOnlyInAStreamNoOneWroteTo() {

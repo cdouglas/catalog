@@ -87,7 +87,8 @@ committed set. The idempotent producer only saves copies from its own retries. A
 for the end, so no writer waits after a lost race on this log: a rejection is replay's verdict on
 the intention.
 
-**A checkpoint** (`putCheckpoint`) reads the catalog object. If its `checkpoint_through` is past
+**A checkpoint** (`putCheckpoint`) reads the catalog object whole ("Reading": another writer's
+checkpoint has likely replaced it since this client read it). If its `checkpoint_through` is past
 the new checkpoint's position, it does nothing: a newer one covers more. At the same position, the
 bytes must be the same (I11), else it fails. Before it, the checkpoint replaces the object
 conditioned on the version read, and reads again after a lost race. The runtime then calls
@@ -112,13 +113,30 @@ rebalances. Consumers are pooled, since one is not thread-safe.
 
 | Read | Requests | What it returns |
 |---|---|---|
-| `read()` | the catalog object (one GET), then fetches from its `checkpoint_through` | the checkpoint and the records after it, to the high watermark |
+| `read()` | the catalog object, read after the one held (one GET of its last 20 bytes if unchanged; two if replaced), then fetches from its `checkpoint_through` | the checkpoint and the records after it, to the high watermark |
 | `readAfter(since)` | fetches from `since` | the records after it; `TrimmedException` if the trim passed it |
 | `readAfter(since, catchUp)` | as `readAfter(since)`; where the first fetch finds more than `catchUp` records after `since` (and the log has not grown by `catchUp` records since a look found no checkpoint past its reader), the catalog object (one GET) unless the one held will do, then fetches from its `checkpoint_through` if that is past `since` | the checkpoint past `since` and the records after it; else the records after `since` ("Catching up") |
 | `readThrough(receipt, since, wait)` | fetches from `since` until the receipt's offset is read | the records after `since`, through the receipt's at least; a whole read if the trim passed `since` |
 | `readThrough(receipt, since, catchUp, wait)` | as `readThrough(receipt, since, wait)`, the receipt's offset saying, with no request, that `since` is at least that far behind; past `catchUp`, the catalog object as above, then fetches from its `checkpoint_through` if that is past `since` and not past the receipt's record | the checkpoint and the records after it through the receipt's; else as `readThrough(receipt, since, wait)` |
 | `readThrough(receipt, wait)` | as `read()`, until the receipt's offset is read | `TrimmedException` if the object's checkpoint is past the receipt's record |
-| `probe()` | a lookup of the catalog object and the partition's end offset | the tail |
+| `probe()` | a lookup of the catalog object, then as `read()` | the tail |
+
+**The catalog object** is read whole by a read that looks for a checkpoint newer than the one the
+client holds: a checkpoint's, a catch-up's ("Catching up"), a trim's that finds its checkpoint not
+held. The log's whole reads (`read()`, `readThrough(receipt, wait)`, `probe()`) read after the one
+held, `AtomicFileLog`'s tail read. The object is only ever replaced, so on S3 Standard and ADLS
+(whose reads report their version; on GCS a lookup comes first) a read after the one held is one
+GET of the object's last 20 bytes where it is unchanged, and two where a checkpoint replaced it:
+those 20 bytes (another incarnation's, or none), then the object whole. A whole read is one GET
+either way, of the whole checkpoint. Among N writers that compact in turn, a checkpoint follows
+another writer's in all but one compaction in N, so a checkpoint reads whole, one GET where a read
+after the object held took two; a writer whose own checkpoint the object holds GETs the checkpoint
+where 20 bytes would do, as many requests and a checkpoint's bytes more, beside the checkpoint it
+PUTs. A client that reads the log whole (tail reads off) reads it more often than the log
+compacts, and finds the object unchanged mostly: 20 bytes. A writer's compaction after another
+client's checkpoint (`TestCompactionAfterACommit`) reads the object once; reading through its GC
+record from the checkpoint, and then the object after the one held for its own, it read it three
+times.
 
 **A fetch** (`KafkaRecordStreams.fetch`, under each read above) takes the records from an offset
 to the partition's high watermark, and must know when it has reached it. A fetch response carries
@@ -374,7 +392,8 @@ kafka-clients 3.9.2.
    and catching up (K16): a reader far behind with a newer checkpoint reads from it (one GET of the
    catalog object, two fetches), one within its hint sends no request more, one that finds no
    checkpoint looks again only after the stream grew by another hint, and a read through a write
-   jumps only to a checkpoint before its record. Through the catalog, `TestKafkaLogCatchUp`: the
+   jumps only to a checkpoint before its record; and a checkpoint over another writer's reads
+   the catalog object once, whole. Through the catalog, `TestKafkaLogCatchUp`: the
    hint follows `max.append.count`, set (20) or not (1,000). On a broker, `KafkaRecordStreamsIT`
    holds a fetch that may stop to its requests (the end offset alone; none from before the
    store's own appends).

@@ -70,9 +70,10 @@ class TestCompactionAfterACommit {
   private static final class World {
     final SharedLog log;
     final Map<String, Integer> requests = new TreeMap<>();
+    final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    InMemoryRecordStreams streams = null;
 
     World(Log kind) {
-      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
       io.setReadsRecordVersion(true); // S3's and ADLS's reads: a GET reports its version
       io.injectReadFaults(location -> {
         count(location.equals(LOCATION) ? "object read" : "page read");
@@ -102,7 +103,7 @@ class TestCompactionAfterACommit {
           log = memory;
           break;
         case STREAM:
-          InMemoryRecordStreams streams = new InMemoryRecordStreams(1L << 20, 3L);
+          streams = new InMemoryRecordStreams(1L << 20, 3L);
           streams.intercept((op, name) -> {
             count("stream " + op);
             return InMemoryRecordStreams.Fault.NONE;
@@ -121,6 +122,12 @@ class TestCompactionAfterACommit {
                   .withRetireTtlMs(0).withClock(() -> 0L));
           break;
       }
+    }
+
+    /** Another client of the stream log: an instance of its own on the same stores. */
+    StreamLog anotherStreamLog() {
+      return new StreamLog(AtomicFileLog.streamed(io, LOCATION, () -> 7L, false), streams,
+          StreamLog.Options.defaults());
     }
 
     synchronized void count(String kind) {
@@ -160,6 +167,55 @@ class TestCompactionAfterACommit {
       LogRuntime<State, EntityVersionsMachine.Builder, Txn> runtime, Replica<State> on,
       String tag) {
     return runtime.commit(on, Txn.on(on.state(), tag, Set.of(), Set.of(tag)));
+  }
+
+  /**
+   * On the stream log, a writer whose compaction follows another client's (whose checkpoint
+   * replaced the catalog object this writer holds) reads the object once: whole, for its
+   * checkpoint's condition. Reading the log whole through its GC record, it read the object after
+   * the one it held (replaced: its last 20 bytes, then the object whole), and again for the
+   * checkpoint (unchanged since: 20 bytes): three GETs; then, reading through its GC record from
+   * its replica, two for the checkpoint's tail read. The two clients commit in turn, so neither
+   * falls behind its catch-up hint and reads the object that way.
+   */
+  @SuppressWarnings("unchecked")
+  @org.junit.jupiter.api.Test
+  void onTheStreamLogACompactionAfterAnotherClientsReadsTheCatalogObjectOnce() {
+    World w = new World(Log.STREAM);
+    AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+    List<LogRuntime<State, EntityVersionsMachine.Builder, Txn>> writers = List.of(
+        runtime(w.log, clock), runtime(w.anotherStreamLog(), clock));
+    writers.get(0).bootstrap(new Txn("init", Map.of(), Set.of()));
+    Replica<State>[] replicas =
+        new Replica[] {writers.get(0).read(), writers.get(1).read()};
+    int lastCompactor = -1;
+    int skips = 0;
+    Map<String, Integer> requests = null;
+    for (int i = 0; requests == null && i < 6 * LIMIT; i++) {
+      int at = (i + skips) % 2;
+      CommitTrace.open();
+      try {
+        CommitTrace.drain();
+        w.take();
+        replicas[at] = commit(writers.get(at), replicas[at], "c" + i);
+        boolean compacted = CommitTrace.drain().stream()
+            .anyMatch(e -> e.kind() == CommitTrace.Kind.COMPACT);
+        Map<String, Integer> taken = w.take();
+        if (compacted) {
+          if (lastCompactor >= 0 && lastCompactor != at) {
+            requests = taken;
+          }
+          lastCompactor = at;
+          skips++; // the other writer's turn comes at the next count's end
+
+        }
+      } finally {
+        CommitTrace.close();
+      }
+    }
+    assertThat(requests).as("a compaction after another client's").isNotNull();
+    assertThat(requests).containsEntry("object read", 1).containsEntry("object write", 1);
+    assertThat(((StreamLog) w.log).catchUpLooks()).isZero();
   }
 
   @ParameterizedTest
