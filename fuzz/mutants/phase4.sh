@@ -69,7 +69,7 @@ mutant() { # name main-dir test-dir
     # Bug 76: the merge lands on a head whose data manifests have no row ids
     nonullrowids) mutate $M/Landing.java "        if (manifest.content() == ManifestContent.DATA && manifest.firstRowId() == null) {" "        if (false) {" ;;
     # Bug 76: a record changes the entry the table's lists share for a manifest's path
-    norestate) mutate $M/Landing.java "        if (held != null && !Objects.equals(held.firstRowId(), manifest.firstRowId())) {" "        if (false) {" ;;
+    norestate) mutate $M/Landing.java "        } else if (held != null && !Objects.equals(held.firstRowId(), manifest.firstRowId())) {" "        } else if (false) {" ;;
     # Bug 76: the row ids a record gave the manifests it kept do not move with its own
     noshiftkept) mutate $M/Landing.java "    if (firstRowId != null && baseNextRowId != null && firstRowId >= baseNextRowId) {" "    if (firstRowId != null && baseNextRowId != null && firstRowId >= baseNextRowId
         && added.contains(manifest.snapshotId())) {" ;;
