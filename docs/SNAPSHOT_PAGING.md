@@ -271,7 +271,13 @@ without reading the page:
   path, so replay would read them without row ids and cannot tell. Its
   writer compares the lists it sends with the lists it brings back, as
   with the pool, and writes a metadata file (Bug 182 (brought-back list
-  drops row ids)).
+  drops row ids)). Two lists it brings back can name one manifest with two
+  entries too, each in its own page: the list from before the upgrade, and
+  the later one that pooled the manifest with row ids once the first had
+  sealed, and then sealed itself. A record that brings both back (two tags
+  in one transaction) would pool one entry and read the other list with
+  it; its writer compares the lists it brings back with each other, and
+  writes a metadata file (Bug 183 (brought-back lists restate each other)).
 - **What the record names.** What it brings back is inline where its delta
   applies: a new snapshot whose parent it brings back (a snapshot staged
   on a branch the record creates at, or rolls main back to, a sealed

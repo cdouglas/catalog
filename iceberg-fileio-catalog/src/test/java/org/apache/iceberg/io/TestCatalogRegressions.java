@@ -9670,6 +9670,77 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Bug 183 (brought-back lists restate each other): two sealed snapshots of a table upgraded to v3
+   * can name one manifest with two entries, one from before the upgrade without row ids and one
+   * after it with them (Bug 130's case: the later list pooled the manifest once the earlier had
+   * sealed, then sealed itself), each in its own page. A record that brings both back (two tags in
+   * one transaction) pooled one entry and then restated it with the other: the replay check fails,
+   * and without it one of the lists read the other's entry. The writer compared each brought-back
+   * list with the pool alone, which held neither. It now compares them with each other too, and
+   * writes a metadata file, which holds each list as it is.
+   */
+  @Nested
+  class TwoBroughtBackListsOfOneManifest {
+    @Test
+    void tagsOnSnapshotsFromBeforeAndAfterAnUpgradeInOneTransaction() throws Exception {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      Map<String, String> paging = Map.of(
+          LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "0");
+      LogCatalog lists = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", paging);
+      lists.createNamespace(Namespace.of("ns"));
+      TableIdentifier id = TableIdentifier.of("ns", "t");
+      Table table = lists.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION, "2")
+          .create();
+      table.newFastAppend().appendFile(dataFile("l0")).commit();
+      long beforeUpgrade = table.currentSnapshot().snapshotId();
+      table.updateProperties().set(org.apache.iceberg.TableProperties.FORMAT_VERSION, "3").commit();
+      // A writer whose lists are files commits, so the snapshot from before the upgrade seals and
+      // its manifest leaves the pool; an inline list after it pools the manifest with row ids
+      LogCatalog files = LocalCatalogMode.APPEND_TM.catalog(io, WAREHOUSE, "c", paging);
+      files.loadTable(id).newFastAppend().appendFile(dataFile("l1")).commit();
+      Table inline = lists.loadTable(id);
+      inline.newFastAppend().appendFile(dataFile("l2")).commit();
+      long afterUpgrade = inline.currentSnapshot().snapshotId();
+      // ... and its snapshot seals too, once no inline list names the manifest
+      inline.newRewrite().deleteFile(dataFile("l0")).addFile(dataFile("l3")).commit();
+      inline.newFastAppend().appendFile(dataFile("l4")).commit();
+      CatalogState state = lists.log().read().state();
+      int tblId = state.tableId(id);
+      assertThat(state.isInlineTable(id)).isTrue();
+      assertThat(state.sealedBlockOf(tblId, beforeUpgrade)).isNotNull();
+      assertThat(state.sealedBlockOf(tblId, afterUpgrade)).isNotNull();
+      Map<String, Long> before = firstRowIds(inline.snapshot(beforeUpgrade), io);
+      Map<String, Long> after = firstRowIds(inline.snapshot(afterUpgrade), io);
+      String shared = before.keySet().iterator().next();
+      assertThat(before.get(shared)).isNull();
+      assertThat(after.get(shared)).isNotNull();
+      assertThat(state.manifestPool(tblId)).doesNotContainKey(shared);
+
+      org.apache.iceberg.Transaction txn = lists.loadTable(id).newTransaction();
+      txn.manageSnapshots().createTag("before", beforeUpgrade).commit();
+      txn.manageSnapshots().createTag("after", afterUpgrade).commit();
+      txn.commitTransaction();
+
+      Table read = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", paging).loadTable(id);
+      assertThat(read.refs().get("before").snapshotId()).isEqualTo(beforeUpgrade);
+      assertThat(read.refs().get("after").snapshotId()).isEqualTo(afterUpgrade);
+      assertThat(firstRowIds(read.snapshot(beforeUpgrade), io)).isEqualTo(before);
+      assertThat(firstRowIds(read.snapshot(afterUpgrade), io)).isEqualTo(after);
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    /** Each data manifest of {@code snapshot}'s list, by path, with its first row id. */
+    private Map<String, Long> firstRowIds(org.apache.iceberg.Snapshot snapshot, FileIO io) {
+      Map<String, Long> ids = new java.util.TreeMap<>();
+      for (ManifestFile manifest : snapshot.dataManifests(io)) {
+        ids.put(manifest.path(), manifest.firstRowId());
+      }
+      return ids;
+    }
+  }
+
+  /**
    * Bug 131 (sealed window misreported as ancestry): manifest-window judges a record on a changed
    * table by the snapshots its branch took since the record's parent, walking back from the head;
    * a branch the record creates lands on main's head, so the walk starts there. On a paged table

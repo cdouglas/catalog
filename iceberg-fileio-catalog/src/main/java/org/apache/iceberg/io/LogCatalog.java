@@ -2927,10 +2927,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     /**
      * Whether the list of a snapshot {@code back} brings inline names a manifest with another entry
-     * than the table's pool holds for it, as {@code proto} holds the table: a list from before the
-     * table's upgrade to v3, whose manifest a later inline list pools with row ids. The pool's
-     * entries never change, so the commit writes a metadata file, as for a list it adds that
-     * would restate one (Bug 130 (bring-back restates pooled manifest); replay refuses the record).
+     * than the table's pool, as {@code proto} holds the table, or the list of a snapshot it brings
+     * back before, holds for it: a list from before the table's upgrade to v3, whose manifest a
+     * later inline list pools with row ids (Bug 130 (bring-back restates pooled manifest); replay
+     * refuses the record), or the two lists, each sealed in its own page (Bug 183 (brought-back
+     * lists restate each other)). The pool's entries never change, so the commit writes a metadata
+     * file, as for a list it adds that would restate one.
      */
     private static boolean restatesThePool(
         CatalogState proto, Integer tblId, List<SnapshotPages.BroughtBack> back) {
@@ -2939,6 +2941,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       String prefix = proto.allManifestPrefixes().getOrDefault(tblId, "");
       Map<String, ManifestFile> pool = proto.manifestPool(tblId);
+      Map<String, ManifestFile> broughtBefore = new HashMap<>();
       for (SnapshotPages.BroughtBack brought : back) {
         SnapshotPages.Leaf leaf = SnapshotPages.decodeLeaf(brought.leaf, prefix);
         if (leaf.manifests == null) {
@@ -2946,6 +2949,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
         for (ManifestFile manifest : leaf.manifests) {
           ManifestFile pooled = pool.get(manifest.path());
+          if (pooled == null) {
+            pooled = broughtBefore.putIfAbsent(manifest.path(), manifest);
+          }
           if (pooled != null && !CatalogState.Builder.samePoolEntry(pooled, manifest)) {
             return true;
           }

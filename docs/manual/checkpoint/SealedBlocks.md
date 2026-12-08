@@ -222,7 +222,8 @@ moves the snapshot inline, takes its id out of the live ids, and applies the rec
 whose proof fails, or whose snapshot has expired since its writer read it, does not apply
 (`sealed: …`), and its writer reads again. One whose leaf's list names a manifest the pool holds
 with another entry does not apply either, since pooled entries never change; its writer, seeing
-that in its read, writes a metadata file instead.
+that in its read, writes a metadata file instead, as it does where a list it would bring back, or
+one it adds, names a manifest with another entry than another list it brings back.
 
 What a record needed may come back inline after it was rejected: a tag on its sealed parent, or on
 the sealed snapshots of its branch's history. A copy of it landing later would then pass every
