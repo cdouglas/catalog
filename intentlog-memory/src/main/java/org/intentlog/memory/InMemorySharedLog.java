@@ -228,6 +228,9 @@ public final class InMemorySharedLog implements SharedLog {
   private final String name;
   private final boolean conditionalAppend;
   private final List<byte[]> records = new ArrayList<>();
+  // ends[i]: the bytes of the first i records, so a read's size is a difference of two however
+  // many records it spans (bytes)
+  private long[] ends = new long[64];
   private final NavigableMap<Long, byte[]> checkpoints = new TreeMap<>();
   private final List<byte[]> delayed = new ArrayList<>();
   private final List<Write> history = new ArrayList<>();
@@ -335,6 +338,10 @@ public final class InMemorySharedLog implements SharedLog {
 
   private long land(byte[] record) {
     records.add(record);
+    if (records.size() >= ends.length) {
+      ends = Arrays.copyOf(ends, 2 * ends.length);
+    }
+    ends[records.size()] = ends[records.size() - 1] + record.length;
     history.add(new Write(Request.APPEND, records.size(), record));
     return records.size();
   }
@@ -533,11 +540,7 @@ public final class InMemorySharedLog implements SharedLog {
 
   /** The size of a read from the checkpoint at {@code from} through position {@code to}. */
   private long bytes(long from, long to) {
-    long bytes = checkpoints.get(from).length;
-    for (int i = (int) from; i < to; i++) {
-      bytes += records.get(i).length;
-    }
-    return bytes;
+    return checkpoints.get(from).length + ends[(int) to] - ends[(int) from];
   }
 
   private void checkExists() {
