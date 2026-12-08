@@ -14,18 +14,17 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C42 on branch `core-fixes`, and
-C43 on branch `c43` off it, each in an upstream-style commit with its
-tests, so the project's tests no longer work around any of them.
+Upstream fixed C1. The fork fixes C2 to C43 on branch `core-fixes`, each
+in an upstream-style commit with its tests, so the project's tests no
+longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
 `InMemoryCatalog` (on `JdbcCatalog` over SQLite for C28, C33 and C34) that
 asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
-`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's and C42's
-canaries are in `TestIcebergCoreIssues`, as is C43's, which passes only against a
-publish of the fork with its fix. Every other canary passes against the fork. A
+`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's, C42's
+and C43's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -129,8 +128,7 @@ since 1.8.0 (specs) and 1.9.0 (schemas), and `TableMetadata.java` is
 unchanged on main since 2026-10-07; upstream has a report of one of its
 three consequences (#18677, open), whose fixes keep the reuse, and a 2021
 maintainer position that schema ids are local to a metadata file, which
-predates removal. The fork fixed it on branch `c43`, not yet on
-`core-fixes`. The Fork column is
+predates removal. The fork fixed it the same day. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -177,7 +175,7 @@ predates removal. The fork fixed it on branch `c43`, not yet on
 | C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends | fixed, `core-fixes` 0372749 | yes (since 1.7.0) | yes | not reported (2026-12-02); [#15846](https://github.com/apache/iceberg/issues/15846) (open) reaches the same replace with unaligned checkpoints, whose fix, PR [#15913](https://github.com/apache/iceberg/pull/15913) (closed by the stale bot), does not reach this case |
 | C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs | fixed, `core-fixes` bc5f8aa | yes | yes | not reported (2026-12-03); [#9383](https://github.com/apache/iceberg/issues/9383) (closed by the stale bot) reports delete files kept by the table-wide minimum, not this |
 | C42. A commit retried after a conflict counts the manifests an earlier attempt replaced | fixed, `core-fixes` 72c5271 | yes (since 1.11.0) | yes | not reported as an issue (2026-12-07); open PR [#19187](https://github.com/apache/iceberg/pull/19187) (for [#19186](https://github.com/apache/iceberg/issues/19186), C36's case) fixes it as a part, by the same rule, which its review endorses |
-| C43. A new schema or partition spec takes the id of one an expiry removed | fixed on branch `c43` (9db0674), not yet on `core-fixes` | yes (specs since 1.8.0, schemas since 1.9.0) | yes | not reported (2026-12-08); [#18677](https://github.com/apache/iceberg/issues/18677) (open) reports reuse within one REST commit, and its fixes (PR #18678, stale-closed; PR [#19389](https://github.com/apache/iceberg/pull/19389), open) keep the reuse; #2096 (2021) declined a `last-assigned-schema-id`, ids being "local to a metadata file", before removal existed |
+| C43. A new schema or partition spec takes the id of one an expiry removed | fixed, `core-fixes` 9db0674 | yes (specs since 1.8.0, schemas since 1.9.0) | yes | not reported (2026-12-08); [#18677](https://github.com/apache/iceberg/issues/18677) (open) reports reuse within one REST commit, and its fixes (PR #18678, stale-closed; PR [#19389](https://github.com/apache/iceberg/pull/19389), open) keep the reuse; #2096 (2021) declined a `last-assigned-schema-id`, ids being "local to a metadata file", before removal existed |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1352,10 +1350,10 @@ with the first schema), and the next new one takes the removed id:
   `removeSchemas` and `removeSpecs` remove the highest when asked.
 - **Found by:** fileio-catalog's Bug 189 (reused schema id regenerates),
   2026-12-08, and a look at what else names schemas and specs by id.
-- **Fork:** fixed on branch `c43`, 9db0674, on `core-fixes` 72c5271: the
-  builder never removes the schema or spec with the highest id, so the
-  highest a table has is the highest it ever assigned. No spec change. Not
-  yet on `core-fixes`, `core-perf` or `atomicio`, nor published.
+- **Fork:** fixed, `core-fixes` 9db0674: the builder never removes the
+  schema or spec with the highest id, so the highest a table has is the
+  highest it ever assigned. No spec change. Published 2026-12-08
+  (`atomicio` 94cbda4d2e).
 - **In fileio-catalog:** Bug 189's digest (branch `mfcontent`) guards
   inline manifest content against the reuse. With the fork's fix, the
   catalog's writers and replay apply removals through the fork's builder,
@@ -1365,8 +1363,7 @@ with the first schema), and the next new one takes the removed id:
   table update that would leave a table's highest schema or spec id lower
   (a removal naming it, a full update whose head lacks it), which no
   writer sends, as for the catalog's own id counters (no wire change).
-- **Canary:** `aRemovedSpecOrSchemaIdNeverNamesAnother`, which fails
-  until the fork is published with the fix.
+- **Canary:** `aRemovedSpecOrSchemaIdNeverNamesAnother`.
 
 ## Backports
 
