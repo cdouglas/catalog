@@ -718,6 +718,31 @@ reference into another catalog cannot be bound.
 **Trigger to revisit:** an engine integration that can supply a view's
 resolved tables, or a claim about view integrity in the paper.
 
+### D50. Writers assign schema and partition spec ids; the catalog only checks them
+
+The catalog assigns its own ids where a record lands: a namespace's, a table's and a view's are
+late-bound, and replay binds them from its counters. A schema's and a partition spec's are not:
+the writer's Iceberg assigns them, past the table's last-assigned ids (`last-schema-id`,
+`last-spec-id`), before its commit is sent, because the files it writes first name them. A
+manifest list's entries name each manifest's spec id, and a manifest's header holds its schema
+(with its id) and its spec id. So replay can only check a writer's choice: it fails the read on
+a new id at or below the table's counter ([SPEC_TM.md](SPEC_TM.md)). This project questions the
+design that lets a client write objects naming an id that a later commit defines, but the files
+it writes leave no other choice.
+
+Inline manifests could leave the id unbound. A manifest whose content the catalog holds
+([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md)) has no file until the catalog writes one, and its
+header is made from the table's state where it is read, and an inline manifest list is the
+catalog's alone. A commit whose new schema or spec is named only by inline manifests and inline
+lists could send it unbound, as a create sends a late-bound table id, and replay would bind it
+past the counter where the record lands, the manifests and lists inheriting it. A commit that
+writes any manifest or list to a file would still bind the id itself. Data files hold field ids,
+not schema ids, so they constrain nothing here.
+
+**Trigger to revisit:** inline manifest content (`fileio.catalog.inline.manifest.content`) on by
+default, or a workload whose commits carry schema or spec changes often enough for their merging
+to matter (a record that adds one lands only on the version its writer read).
+
 ### D49. A view replace carries the whole view, so a racing replace fails once
 
 Every view commit carries the whole `ViewMetadata` and applies only at the view version its writer
