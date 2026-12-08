@@ -707,7 +707,23 @@ retention, or a ref the table has moved to a new snapshot that starts a
 fresh history: a replace).
 Under `concern-vector` a data commit (one that adds snapshots) reads the
 table, schema and specs, and each branch it advances (main, for a
-snapshot it stages); a property change reads properties, a location change
+snapshot it stages). Every encoding that merges also reads main's resets
+for a commit to another branch whose chain lands off the snapshot its
+writer built it on (`TableChange.landsOffItsParent`): the branch absent
+where it lands, whose chain then lands on main's head as Iceberg's retry
+starts a branch the table lacks, or its head there not the chain's parent.
+What the merge reads of main's head there (an inline list, and one for each
+snapshot since the record's base back to its parent, `Landing`;
+`manifest-window`'s window) holds on a later version while main only
+advances, not across a reset of main, from whose new head a copy of a
+record refused on the old one would pass (Bug 188 (absent branch read
+main's head)); and a record does not say whether its branch was there at
+its base, so a branch present but moved since may have been created since
+on main's head, after such a reset. The condition changes over later
+versions only by the branch's own reset, which the commit reads, so a
+rejection stays one (S2). A branch whose head is still the chain's parent
+reads nothing of main; a new branch's first commit past main's advances
+merges onto main's head. A property change reads properties, a location change
 the table, a sort-order change the sort orders and schema. Of snapshot
 removal, a blind data commit (every new snapshot's producer `BLIND`: its
 retry validates nothing), under every encoding that merges or stamps

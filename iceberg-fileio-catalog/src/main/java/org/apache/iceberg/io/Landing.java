@@ -599,7 +599,8 @@ final class Landing {
    * or any removal), and the sealing line passing one {@link SnapshotSealing#crossedSinceBase}
    * refuses. And a list file never becomes inline: a full update alone could make one so, which
    * changes every stamp. So a record refused here stays refused on any later version (S2). For a
-   * branch the table lacks the head is main's, which the record's witness does not read.
+   * branch the table lacks the head is main's, whose resets the record's witness reads ({@link
+   * ConcernVectorEncoding#mainResets}).
    */
   private static boolean inlineSinceBase(
       Long head, Long parent, Long baseLastSequenceNumber, MetadataView table,

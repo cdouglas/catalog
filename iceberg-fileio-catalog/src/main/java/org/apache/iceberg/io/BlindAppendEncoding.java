@@ -38,6 +38,9 @@ import org.apache.iceberg.ManifestFile;
  *   <li>its branch reset (a rollback, a fast-forward, the branch removed or recreated), or, if it
  *       merged manifests, an advance that dropped manifests from the branch's list (a delete, a
  *       rewrite, another merge);
+ *   <li>main reset, where its chain lands off the snapshot it was built on: its branch absent
+ *       where it lands (it lands on main's head), or moved since ({@link
+ *       ConcernVectorEncoding#mainResets});
  *   <li>the removal of its parent, whose list its delta changes, or of a snapshot added since its
  *       base, which may be its own retry's (its snapshot id and manifests, which its producer
  *       keeps across retries): an expiry since that removed only older snapshots it reads
@@ -96,15 +99,18 @@ class BlindAppendEncoding extends ConcernVectorEncoding {
 
   /**
    * What a record that advances one branch with snapshots its producers judged (blind, or
-   * validated) reads, whatever its producers check: its branch not reset, its specs and the table
+   * validated) reads, whatever its producers check: its branch not reset (nor main, where its
+   * chain lands off the snapshot it was built on, {@link #mainResets}), its specs and the table
    * unchanged, and of snapshot removal what {@link #keeps} says (a blind record, its parent and the
    * snapshots added since its base still in the table; a validated one, no removal since).
    */
   static Witness guards(int base, TableChange change, ReplayView landing) {
+    String branch = change.advanced.iterator().next();
     Witness witness = Witness.of(base)
         .concern(TableChange.Concern.TABLE)
         .concern(TableChange.Concern.SPECS)
-        .ref(change.advanced.iterator().next(), ConcernStamps.Ref.RESET);
+        .ref(branch, ConcernStamps.Ref.RESET);
+    mainResets(witness, change, branch, landing);
     return keeps(witness, change, landing);
   }
 

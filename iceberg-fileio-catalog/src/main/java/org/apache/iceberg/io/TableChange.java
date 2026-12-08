@@ -99,6 +99,11 @@ final class TableChange {
   final List<AddSnapshotUpdate> snapshots;
   /** The last sequence number of the table its writer read; null where the delta does not say. */
   final Long baseLastSequenceNumber;
+  /**
+   * The snapshot each branch it advances was at as its writer built on it: the parent of the
+   * first new snapshot of the chain the branch moves to (none for a chain built on none).
+   */
+  final Map<String, Long> chainParents;
 
   private TableChange(
       EnumSet<Concern> concerns,
@@ -114,7 +119,8 @@ final class TableChange {
       boolean validated,
       List<Footprint.Check> checks,
       List<AddSnapshotUpdate> snapshots,
-      Long baseLastSequenceNumber) {
+      Long baseLastSequenceNumber,
+      Map<String, Long> chainParents) {
     this.concerns = concerns;
     this.advanced = advanced;
     this.reset = reset;
@@ -129,6 +135,7 @@ final class TableChange {
     this.checks = checks;
     this.snapshots = snapshots;
     this.baseLastSequenceNumber = baseLastSequenceNumber;
+    this.chainParents = chainParents;
   }
 
   /**
@@ -256,19 +263,23 @@ final class TableChange {
       stages |= !chained.contains(id);
     }
     Set<String> drops = new HashSet<>();
+    Map<String, Long> chainParents = new java.util.HashMap<>();
     heads.forEach(
         (ref, head) -> {
           Set<Long> seen = new HashSet<>();
-          for (Long s = head; s != null && added.contains(s) && seen.add(s); s = parents.get(s)) {
+          Long s = head;
+          for (; s != null && added.contains(s) && seen.add(s); s = parents.get(s)) {
             if (dropping.contains(s)) {
               drops.add(ref);
-              break;
             }
+          }
+          if (s != null && !added.contains(s)) {
+            chainParents.put(ref, s);
           }
         });
     return new TableChange(concerns, advanced, reset, retained, !added.isEmpty(), stages,
         commitOnce, drops, written, blind, validated, checks, action.addedSnapshots(),
-        action.delta().baseLastSequenceNumber);
+        action.delta().baseLastSequenceNumber, chainParents);
   }
 
   /**
@@ -297,7 +308,7 @@ final class TableChange {
     }
     return new TableChange(
         concerns, Set.of(), Set.of(), Set.of(), false, false, false, Set.of(), List.of(), false,
-        false, List.of(), List.of(), null);
+        false, List.of(), List.of(), null, Map.of());
   }
 
   private static com.fasterxml.jackson.databind.node.ObjectNode json(TableMetadata metadata) {
@@ -358,6 +369,17 @@ final class TableChange {
       }
     }
     return parents;
+  }
+
+  /**
+   * Whether the chain of new snapshots it advances {@code ref} to lands, on {@code table}, off the
+   * snapshot its writer built it on: the branch absent there, so the chain lands on main's head
+   * (Landing re-parents it, as Iceberg's retry starts a branch the table lacks), or its head there
+   * not the chain's parent (Landing re-parents it onto that head).
+   */
+  boolean landsOffItsParent(String ref, MetadataView table) {
+    SnapshotRef current = table.ref(ref);
+    return current == null || !Objects.equals(current.snapshotId(), chainParents.get(ref));
   }
 
   /** Whether it changes nothing but properties. */

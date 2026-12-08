@@ -10639,6 +10639,210 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Bug 188 (absent branch read main's head): a record that appends to a branch the table lacks
+   * where it lands is merged onto main's head (Landing re-parents its chain there, as Iceberg's
+   * retry starts the branch from main), so the merge's checks of the head (an inline list, Bug
+   * 187) and manifest-window's window (main's history back to the record's parent) read main's
+   * head; but the record's witness read only its own branch's stamps, and main may be reset, or
+   * the branch created, since, and a copy of a record rejected there must stay rejected (S2). R,
+   * an append to a branch the table lacks by a writer that inlines lists, built on main's head P,
+   * lands just after main is rolled back to Q, P's parent; its writer has no retries, so its
+   * commit fails and its manifest is deleted. Then either main is set back to P, or another writer
+   * appends to the branch, creating it on Q; a copy of R lands at the tail. Q is a list-file
+   * snapshot (an inline-TM writer's), which Landing refused R for, or has an inline list, where
+   * manifest-window's window refused R (its parent is not an ancestor of main's head) and the
+   * other merging encodings merged it onto Q. Before the fix the copy applied in 7 of the 24
+   * cases: main set back to P, under concern-vector, blind-append, partition-vector and
+   * manifest-window (with Q inline, manifest-window alone); the branch created, under blind-append
+   * and partition-vector. Now a record whose chain lands off the snapshot it was built on (its
+   * branch absent, or moved since) reads main's resets (ConcernVectorEncoding.mainResets), so every
+   * merging encoding refuses R where main was reset since its base, and its copies after.
+   */
+  @Nested
+  class ARecordOnABranchTheTableLacks {
+    private final PagedLog log = new PagedLog();
+    private final TableIdentifier id = log.id;
+    private final InMemoryAtomicFileIO io = log.io;
+    private LogCatalog writer;
+    private LogCatalog other;
+    private Map<String, String> properties;
+
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#absentBranchCases")
+    void staysRejectedOnceMainOrItsBranchMoves(
+        String encoding, boolean listFileQ, boolean created) {
+      table(encoding);
+      LogCatalog qWriter = (listFileQ ? LocalCatalogMode.MEMLOG_TM : LocalCatalogMode.MEMLOG_ML)
+          .catalog(io, WAREHOUSE, "c", properties);
+      qWriter.loadTable(id).newFastAppend().appendFile(dataFile("q")).commit();
+      long q = qWriter.loadTable(id).currentSnapshot().snapshotId();
+      writer.loadTable(id).newFastAppend().appendFile(dataFile("p")).commit();
+      long p = writer.loadTable(id).currentSnapshot().snapshotId();
+      String branch = absentBranch();
+
+      // R, kept as it is appended, just after main's rollback to Q
+      byte[] r = log.firstRecord(
+          () -> other.loadTable(id).manageSnapshots().rollbackTo(q).commit(),
+          () -> assertThatThrownBy(() -> writer.loadTable(id).newFastAppend()
+              .appendFile(dataFile("r")).toBranch(branch).commit())
+              .isInstanceOf(CommitFailedException.class));
+      long added = -1L;
+      for (InlineDeltaCodec.DeltaUpdate update : log.delta(r).updates) {
+        if (update instanceof InlineDeltaCodec.AddSnapshotUpdate) {
+          InlineDeltaCodec.AddSnapshotUpdate add = (InlineDeltaCodec.AddSnapshotUpdate) update;
+          assertThat(add.parentSnapshotId).as("R's parent").isEqualTo(p);
+          added = add.snapshotId;
+        }
+      }
+      Replay.Result<CatalogState.Builder> landed = log.replay(LogEnvelope.decodeRecord(r).id());
+      assertThat(landed.outcome()).as("R where it landed").isEqualTo(Replay.Outcome.REJECTED);
+
+      if (created) {
+        // another writer's append to the branch, which creates it on main's head, Q
+        other.loadTable(id).newFastAppend().appendFile(dataFile("s")).toBranch(branch).commit();
+      } else {
+        other.loadTable(id).manageSnapshots().setCurrentSnapshot(p).commit();
+      }
+      String copy = log.copyRejected(r);
+      if (!encoding.equals(LamportEncoding.NAME)
+          && !encoding.equals(LamportMinusPropertiesEncoding.NAME)) {
+        // main's reset since its base, which it reads; under concern-vector, its branch's
+        // creation by another's append may come first
+        assertThat(landed.rejection()).isEqualTo("ref: reset");
+        if (encoding.equals(ConcernVectorEncoding.NAME) && created) {
+          assertThat(copy).isIn("ref: reset", "ref: advanced");
+        } else {
+          assertThat(copy).isEqualTo("ref: reset");
+        }
+      }
+
+      log.log.append(r, null);
+      Table read = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties).loadTable(id);
+      long gone = added;
+      assertThat(Lists.newArrayList(read.snapshots())).noneMatch(s -> s.snapshotId() == gone);
+      if (!created) {
+        assertThat(read.refs()).doesNotContainKey(branch);
+      }
+      CheckpointRoundTrip.assertEveryCheckpoint(log.log);
+    }
+
+    /**
+     * A first append to a branch the table lacks, past an append to main (main advanced, not
+     * reset), merges onto main's head, as Iceberg's retry starts the branch, under every encoding
+     * that merges a record past an advance of another branch.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME,
+        PartitionVectorEncoding.NAME, ManifestWindowEncoding.NAME})
+    void aFirstAppendMergesOntoMainsHeadPastAnAppendToMain(String encoding) {
+      table(encoding);
+      writer.loadTable(id).newFastAppend().appendFile(dataFile("p")).commit();
+      long p = writer.loadTable(id).currentSnapshot().snapshotId();
+      String branch = absentBranch();
+      long[] m = {0L};
+      log.firstRecord(
+          () -> {
+            Table table = other.loadTable(id);
+            table.newFastAppend().appendFile(dataFile("m")).commit();
+            m[0] = table.currentSnapshot().snapshotId();
+          },
+          () -> writer.loadTable(id).newFastAppend().appendFile(dataFile("r")).toBranch(branch)
+              .commit());
+      Table read = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties).loadTable(id);
+      org.apache.iceberg.Snapshot head = read.snapshot(read.refs().get(branch).snapshotId());
+      assertThat(head.parentId()).as("R's snapshot, on main's head").isEqualTo(m[0]);
+      assertThat(read.snapshot(m[0]).parentId()).isEqualTo(p);
+      CheckpointRoundTrip.assertEveryCheckpoint(log.log);
+    }
+
+    /**
+     * Two first appends to one branch the table lacks: the second, landing where the first created
+     * the branch, merges onto the first's snapshot, as Iceberg's retry appends to the branch it
+     * finds, under every encoding that merges a blind append past its branch's advances
+     * (concern-vector reads them).
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME,
+        PartitionVectorEncoding.NAME, ManifestWindowEncoding.NAME})
+    void twoFirstAppendsToOneBranchMerge(String encoding) {
+      table(encoding);
+      writer.loadTable(id).newFastAppend().appendFile(dataFile("p")).commit();
+      String branch = absentBranch();
+      long[] first = {0L};
+      byte[] r = log.firstRecord(
+          () -> {
+            Table table = other.loadTable(id);
+            table.newFastAppend().appendFile(dataFile("s")).toBranch(branch).commit();
+            first[0] = table.refs().get(branch).snapshotId();
+          },
+          () -> {
+            try {
+              writer.loadTable(id).newFastAppend().appendFile(dataFile("r")).toBranch(branch)
+                  .commit();
+            } catch (CommitFailedException e) {
+              // concern-vector: the branch advanced, which it reads
+            }
+          });
+      Replay.Result<CatalogState.Builder> landed = log.replay(LogEnvelope.decodeRecord(r).id());
+      if (encoding.equals(ConcernVectorEncoding.NAME)) {
+        assertThat(landed.rejection()).isEqualTo("ref: advanced");
+        return;
+      }
+      assertThat(landed.outcome()).isEqualTo(Replay.Outcome.APPLIED);
+      Table read = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties).loadTable(id);
+      assertThat(read.snapshot(read.refs().get(branch).snapshotId()).parentId())
+          .as("R's snapshot, on the first's").isEqualTo(first[0]);
+      CheckpointRoundTrip.assertEveryCheckpoint(log.log);
+    }
+
+    /** A v2 table under {@code encoding}, unpaged, whose commits give up at the first rejection. */
+    private void table(String encoding) {
+      properties = new HashMap<>();
+      properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+      properties.put(LogCatalogProperties.SNAPSHOT_BLOCK, "0");
+      // no compaction: the log's records replay from its first checkpoint
+      properties.put(LogCatalogProperties.MAX_APPEND_COUNT, "1000");
+      properties.put(CatalogProperties.TABLE_DEFAULT_PREFIX
+          + org.apache.iceberg.TableProperties.COMMIT_MIN_RETRY_WAIT_MS, "0");
+      writer = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties);
+      writer.createNamespace(id.namespace());
+      writer.createTable(id, SCHEMA, org.apache.iceberg.PartitionSpec.unpartitioned(),
+          Map.of(org.apache.iceberg.TableProperties.FORMAT_VERSION, "2",
+              org.apache.iceberg.TableProperties.COMMIT_NUM_RETRIES, "0"));
+      other = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties);
+    }
+
+    /** A branch name in a ref bucket other than main's. */
+    private String absentBranch() {
+      int buckets = LogCatalogProperties.DEFAULT_CONFLICT_REF_BUCKETS;
+      return java.util.stream.Stream.of("b", "c", "d", "e")
+          .filter(name -> BucketHash.MURMUR3_X86_32.bucket(name, buckets)
+              != BucketHash.MURMUR3_X86_32.bucket(
+                  org.apache.iceberg.SnapshotRef.MAIN_BRANCH, buckets))
+          .findFirst()
+          .orElseThrow();
+    }
+  }
+
+  /**
+   * {@link ARecordOnABranchTheTableLacks}'s cases: each encoding; Q a list-file snapshot or with
+   * an inline list; main set back to P, or the branch created on Q.
+   */
+  static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> absentBranchCases() {
+    List<org.junit.jupiter.params.provider.Arguments> cases = new ArrayList<>();
+    for (String encoding : List.of(LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,
+        ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+        ManifestWindowEncoding.NAME)) {
+      for (boolean listFileQ : List.of(true, false)) {
+        for (boolean created : List.of(false, true)) {
+          cases.add(org.junit.jupiter.params.provider.Arguments.of(encoding, listFileQ, created));
+        }
+      }
+    }
+    return cases.stream();
+  }
+
+  /**
    * A record replay rejected: its bytes, as it first landed; why, at each copy replay judged; and
    * whether one of its copies applied.
    */

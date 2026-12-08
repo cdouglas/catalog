@@ -46,10 +46,11 @@ import org.apache.iceberg.types.Type;
  *
  * <p>It keeps no partition stamps: the window is the table's own state. It reads, beyond the
  * window, the guards that make it stable (S2): its branch not reset (so its parent stays an
- * ancestor of the head), its parent and the snapshots added since its base not removed (so the
- * window's snapshots and manifest lists stay: a removal of older snapshots leaves them; for a
- * validated record, no snapshot removed, as {@link #keeps} says), the specs and the table
- * unchanged, and for a validated record the schema; in v3, no delete
+ * ancestor of the head; nor main, whose head the window starts from for a branch the table lacks,
+ * where its chain lands off its parent: {@link #mainResets}), its parent and the snapshots added
+ * since its base not removed (so the window's snapshots and manifest lists stay: a removal of
+ * older snapshots leaves them; for a validated record, no snapshot removed, as {@link #keeps}
+ * says), the specs and the table unchanged, and for a validated record the schema; in v3, no delete
  * files added in the partitions of the data files it adds or removes; a blind record that
  * merged manifests reads its branch's drops, as blind-append does. A window it cannot see (a
  * snapshot without an inline list, or longer than {@link #MAX_WINDOW}) conflicts. Every commit's

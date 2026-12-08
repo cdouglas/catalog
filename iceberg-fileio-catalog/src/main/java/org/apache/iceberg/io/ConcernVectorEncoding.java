@@ -118,6 +118,7 @@ class ConcernVectorEncoding extends ConcernEncoding {
     Witness witness = Witness.of(base);
     for (String ref : change.advanced) {
       witness.ref(ref, ConcernStamps.Ref.ADVANCE, ConcernStamps.Ref.RESET, ConcernStamps.Ref.DROP);
+      mainResets(witness, change, ref, landing);
     }
     if (change.addsSnapshots) {
       witness
@@ -138,6 +139,35 @@ class ConcernVectorEncoding extends ConcernEncoding {
     }
     if (change.concerns.contains(TableChange.Concern.SORT)) {
       witness.concern(TableChange.Concern.SORT).concern(TableChange.Concern.SCHEMA);
+    }
+    return witness;
+  }
+
+  /**
+   * Reads, for a record that advances {@code ref}, a branch other than main, main's resets too
+   * where its chain lands off the snapshot its writer built it on ({@link
+   * TableChange#landsOffItsParent}): the branch absent where it lands, or its head there not the
+   * chain's parent.
+   *
+   * <p>Where the branch is absent, the chain lands on main's head, as Iceberg's retry starts a
+   * branch the table lacks, and what the merge reads of that head (its inline list and its history
+   * since the record's base, Landing; manifest-window's window back to the record's parent) holds
+   * on a later version only while main's history since the base only grows: a reset of main puts
+   * another head there, from which a copy of a record refused on the first may pass (Bug 188
+   * (absent branch read main's head): main rolled back onto a list-file snapshot, a copy applied
+   * once main was set back). And a record does not say whether its branch was there at its base:
+   * a branch present where it lands, on a head that is not the chain's parent, either advanced
+   * since the base or was created since on main's head, maybe after such a reset, so the record
+   * reads main's resets there too. A branch whose head is the chain's parent is as the record's
+   * writer read it, unless reset onto it since (its own reset, which every merging encoding
+   * reads), and its record reads nothing of main. The condition only grows over later versions
+   * but by the branch's own reset: a branch the table lacks comes to be by an advance, onto a new
+   * snapshot, or by a reset, and a head leaves the chain's parent only to return by a reset; so a
+   * record refused for main's reset stays refused (S2).
+   */
+  static Witness mainResets(Witness witness, TableChange change, String ref, ReplayView landing) {
+    if (!SnapshotRef.MAIN_BRANCH.equals(ref) && change.landsOffItsParent(ref, landing.table())) {
+      witness.ref(SnapshotRef.MAIN_BRANCH, ConcernStamps.Ref.RESET);
     }
     return witness;
   }

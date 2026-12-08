@@ -152,7 +152,10 @@ has three stamps, one per kind of change to a ref in it:
 **What a record reads** (the full list is in [What each record reads](README.md#what-each-record-reads)):
 
 - a data commit reads the table, the schema and the specs, and `ADVANCE`, `RESET` and `DROP` of
-  each branch it advances. Of snapshot removal it reads, if its producers' retries validate
+  each branch it advances; and, for a branch other than main where its chain lands off the
+  snapshot it was built on (the branch absent where it lands, so the chain lands on main's head,
+  or moved since), main's `RESET`: what the merge reads of main's head holds on a later version
+  only while main is not reset. Of snapshot removal it reads, if its producers' retries validate
   nothing (blind), only what it builds on (`kept`): where snapshots were removed since its base,
   its parent and every snapshot added since must still be in the table; a validated commit, whose
   retry validates the history from a snapshot its record does not name, and an opaque one read
@@ -226,7 +229,8 @@ branch, last added delete files there.
 
 **What a record reads:** a blind commit, one whose every new snapshot's producer checks nothing
 on retry (an append), reads no version of its branch. It reads only what would make its retry
-fail or commit something else, its guards: its branch not reset, its parent and the snapshots
+fail or commit something else, its guards: its branch not reset (nor main, where its chain lands
+off the snapshot it was built on, as under `concern-vector`), its parent and the snapshots
 added since its base not removed (an expiry of older snapshots it lands past; one added since may
 be its own retry's, whose snapshot id and files its record names), the specs and the table
 unchanged, and, if it merged manifests, its branch's `DROP`. In a v3 table it also
