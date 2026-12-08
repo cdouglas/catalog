@@ -16,7 +16,7 @@ builder would only read them ([`NativeDelta`][NativeDelta]).
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], diffing the metadata the commit makes against the metadata its writer read |
 | Applies | as the builder applies the update, in the delta's order |
 | On a later version | refs a commit moves to its new snapshots, snapshot removals (an expiry), properties and statistics merge where the encoding admits them; an update that adds, sets or removes a schema, spec or sort order applies only on its base (`merge: …`, [TableMetadataDelta](TableMetadataDelta.md#where-it-cannot-merge)), and writers pin it |
-| Fails the read | an update that does not decode, a sort field whose kind, direction or null order is `UNSPECIFIED`, an update the builder refuses where it lands (no writer sends one: its own builder took it, and replay merges a delta past its base only where it can) |
+| Fails the read | an update that does not decode, a sort field whose kind, direction or null order is `UNSPECIFIED`, an update the builder refuses where it lands (no writer sends one: its own builder took it, and replay merges a delta past its base only where it can), a removal of the table's highest schema or partition spec id (no writer sends one: [below](#schemas)) |
 
 ## Refs and snapshots
 
@@ -130,6 +130,7 @@ apply(a, t)                           a: an AddSchema
 apply(c, t)                           c: a SetCurrentSchema
   t.current_schema := c.schema_id
 apply(x, t)                           x: a RemoveSchemas
+  if x.schema_ids names t's highest schema id:    fail the read       no writer removes it
   remove each schema of x.schema_ids from t       never the current one
 ```
 
@@ -139,6 +140,16 @@ highest) and raises the last column id, so a writer whose commit the builder wou
 otherwise sends it whole. A delta adds, then sets current, then removes, since the builder refuses
 to remove the current schema. `RemoveSchemas` comes from an expiry that cleans up the schemas no
 snapshot reaches (`cleanExpiredMetadata`), or from a replace.
+
+It never names the table's highest schema id, counting the schemas the delta added before it. The
+builder numbers a new schema one past the highest the table has, and the table records no highest
+it ever assigned, so the next schema would take a removed highest one's id, and the id would name
+two schemas in the table's life: [inline manifest content](../../INLINE_MANIFESTS.md) names the
+schema its header was written with by id. A `RemoveSchemas` applies only on the version its writer
+read (`merge: …` past it), and the writers' builder never removes the highest, so one that names it
+fails the read, as does a full update whose head lacks it
+([UpdateTableInline](../records/UpdateTableInline.md#verify);
+[SPEC_TM.md](../../SPEC_TM.md#the-highest-schema-and-spec-ids)).
 
 A column added, `price`, as `updateSchema` commits it:
 
@@ -192,7 +203,8 @@ offset  bytes                      field                                        
 
 As schemas: a spec goes as Iceberg's JSON of it (`PartitionSpecParser`), gzipped; replay ignores
 `spec_id` and `last_partition_id`, and the builder binds each spec it adds to the schema current
-by then, the commit's. A delta adds, then sets the default, then removes.
+by then, the commit's. A delta adds, then sets the default, then removes, and a
+`RemovePartitionSpecs` that names the table's highest spec id fails the read.
 
 ## Sort orders
 

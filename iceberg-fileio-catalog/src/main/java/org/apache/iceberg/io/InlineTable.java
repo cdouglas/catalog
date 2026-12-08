@@ -67,8 +67,17 @@ final class InlineTable {
    * for, so replay decodes it only if a record or a load needs the table.
    */
   static InlineTable ofHeadOnly(InlineTable base, byte[] head, byte codec, long[] removed) {
+    return ofHeadOnly(base, head, codec, removed, null);
+  }
+
+  /**
+   * As {@link #ofHeadOnly(InlineTable, byte[], byte, long[])}, with {@code head}'s highest schema
+   * and spec ids if known ({@link #highestIds}).
+   */
+  static InlineTable ofHeadOnly(
+      InlineTable base, byte[] head, byte codec, long[] removed, HighestIds highest) {
     InlineTable table = new InlineTable(codec, null, null, null);
-    table.pending = new HeadOnly(Objects.requireNonNull(base, "base"), head, removed);
+    table.pending = new HeadOnly(Objects.requireNonNull(base, "base"), head, removed, highest);
     return table;
   }
 
@@ -76,12 +85,46 @@ final class InlineTable {
     private final InlineTable base;
     private final byte[] head;
     private final long[] removed;
+    // The head's highest schema and spec ids, the table's: made when first asked for
+    private volatile HighestIds highest;
 
-    private HeadOnly(InlineTable base, byte[] head, long[] removed) {
+    private HeadOnly(InlineTable base, byte[] head, long[] removed, HighestIds highest) {
       this.base = base;
       this.head = head;
       this.removed = removed;
+      this.highest = highest;
     }
+  }
+
+  /**
+   * The highest schema id and partition spec id the table has ({@link HighestIds}), read without
+   * merging a head-only update it has not merged (its head holds every schema and spec the table
+   * has) and without keeping a decode it makes: replay decodes a table a head-only update leaves
+   * pending only once a record or a load needs it whole (docs/CLIENT_MEMORY.md).
+   */
+  HighestIds highestIds() {
+    TableFields decoded = fields;
+    if (decoded != null) {
+      return HighestIds.of(decoded);
+    }
+    HeadOnly merge = pending;
+    if (merge != null) {
+      HighestIds highest = merge.highest;
+      if (highest == null) {
+        highest = HighestIds.of(InlineMetadataCodecs.byTag(codec).decodeFields(merge.head));
+        merge.highest = highest;
+      }
+      return highest;
+    }
+    decoded = fields; // a merge that cleared pending set it first
+    if (decoded != null) {
+      return HighestIds.of(decoded);
+    }
+    TableMetadata made = metadata;
+    if (made != null) {
+      return HighestIds.of(made);
+    }
+    return HighestIds.of(InlineMetadataCodecs.byTag(codec).decodeFields(bytes));
   }
 
   /** The table as {@code fields}, to encode with codec {@code codec}. */

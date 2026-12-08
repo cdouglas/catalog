@@ -3971,6 +3971,8 @@ public class ProtoCodec {
     List<SnapshotPages.SealedBlock> imported = List.of();
     // The head of a full update with imported blocks, as their check decoded it
     private volatile TableFields importedHead;
+    // The highest schema and spec ids of a full update's head, as its check read them
+    private volatile HighestIds headHighest;
 
     /** This full update of a pointer table, installing {@code blocks} as its sealed blocks. */
     public UpdateTableInlineAction importing(List<SnapshotPages.SealedBlock> blocks) {
@@ -4167,6 +4169,52 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks, for an update the encoding admitted on an inline table, that it leaves the table's
+     * highest schema id and highest partition spec id where they are ({@link HighestIds}): that a
+     * delta removes neither where it applies, and that a full update's head has ids as high. A
+     * removal of schemas or specs, or a full update, applies only on the version its writer read
+     * (the merge refuses a removal past its base, and a full update is pinned), where the table is
+     * as the writer read it, and the fork's builder never removes the highest (C43), so such an
+     * update is one no writer sends: it fails the read, whatever the table holds where a copy of it
+     * lands, rather than being rejected as a state the writer did not expect (Bug 189 (reused
+     * schema id regenerates); errata D47 (no schema id counter)). The writer's staging refuses it
+     * (LogCatalog).
+     *
+     * @throws UndefinedValueException for an update that lowers either highest id
+     */
+    private void checkHighestIds(CatalogState.Builder builder) {
+      InlineTable current = builder.inlineTable(id);
+      if (current == null) {
+        return; // a pointer table, whose ids replay does not hold, or one a record re-inlines
+      }
+      String lowered;
+      if (deltaBytes != null) {
+        List<InlineDeltaCodec.DeltaUpdate> updates = table().delta().updates;
+        if (!HighestIds.removesAny(updates)) {
+          return;
+        }
+        TableFields fields = current.fields();
+        lowered = HighestIds.removed(
+            fields.schemasById.keySet(), fields.specsById.keySet(), updates);
+      } else if (fullMetadata != null) {
+        HighestIds head = headHighest;
+        if (head == null) {
+          TableFields decoded = importedHead;
+          head = HighestIds.of(decoded != null ? decoded
+              : InlineMetadataCodecs.byTag(fullMetadataCodec).decodeFields(fullMetadata));
+          headHighest = head;
+        }
+        lowered = current.highestIds().lowered(head);
+      } else {
+        return;
+      }
+      if (lowered != null) {
+        throw new UndefinedValueException("table: update of table " + id + " removes " + lowered
+            + ", the table's highest, which no writer removes");
+      }
+    }
+
+    /**
      * Why the update does not apply. A sealed snapshot it needed comes first (Bug 129 (sealed
      * rejections misattributed)): where one is, what an encoding's judgment or the merge read
      * of the table lacked it, and its reason (a merge's parent "gone", a window's parent "not an
@@ -4205,6 +4253,7 @@ public class ProtoCodec {
         }
       }
       checkHeadOnly(builder);
+      checkHighestIds(builder);
       if (restatesPooledManifest(builder)) {
         return POOL_RESTATED;
       }
@@ -4376,7 +4425,8 @@ public class ProtoCodec {
           // inline table): replay decodes no table's metadata that it does not need
           TableFields head = importedHead;
           InlineTable after = headOnly && current != null
-              ? InlineTable.ofHeadOnly(current, fullMetadata, fullMetadataCodec, removedSnapshotIds)
+              ? InlineTable.ofHeadOnly(
+                  current, fullMetadata, fullMetadataCodec, removedSnapshotIds, headHighest)
               : head != null && !imported.isEmpty()
                   ? InlineTable.ofDecoded(fullMetadata, fullMetadataCodec, head)
                   : InlineTable.ofBytes(fullMetadata, fullMetadataCodec);

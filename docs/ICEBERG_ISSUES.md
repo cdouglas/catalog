@@ -1352,21 +1352,19 @@ with the first schema), and the next new one takes the removed id:
   `removeSchemas` and `removeSpecs` remove the highest when asked.
 - **Found by:** fileio-catalog's Bug 189 (reused schema id regenerates),
   2026-12-08, and a look at what else names schemas and specs by id.
-- **Fork:** fixed on branch `c43`, 9db0674, on `core-fixes` 72c5271: the
-  builder never removes the schema or spec with the highest id, so the
-  highest a table has is the highest it ever assigned. No spec change. Not
-  yet on `core-fixes`, `core-perf` or `atomicio`, nor published.
-- **In fileio-catalog:** Bug 189's digest (branch `mfcontent`) guards
-  inline manifest content against the reuse. With the fork's fix, the
-  catalog's writers and replay apply removals through the fork's builder,
-  so no id names two schemas or specs; the digest's remaining use is
-  noticing a header that another Iceberg release writes differently.
-  Recommended instead: drop the digest and have replay fail the read on a
-  table update that would leave a table's highest schema or spec id lower
-  (a removal naming it, a full update whose head lacks it), which no
-  writer sends, as for the catalog's own id counters (no wire change).
-- **Canary:** `aRemovedSpecOrSchemaIdNeverNamesAnother`, which fails
-  until the fork is published with the fix.
+- **Fork:** fixed on `core-fixes`, 9db0674 (in `core-perf` 1ac5d2ff5c and
+  `atomicio` 94cbda4d2e): the builder never removes the schema or spec
+  with the highest id, so the highest a table has is the highest it ever
+  assigned. No spec change; the counter it defers is errata D47 (no
+  schema id counter).
+- **In fileio-catalog:** Bug 189 (reused schema id regenerates): replay
+  fails the read on an update of an inline table that lowers its highest
+  schema or spec id (a removal naming it, a full update whose head lacks
+  it), which no writer with the fix sends, and a writer refuses to stage
+  one, so an expiry with `cleanExpiredMetadata` on an Iceberg without the
+  fix fails where it would remove an inline table's highest (SPEC_TM.md
+  "The highest schema and spec ids"). No wire change.
+- **Canary:** `aRemovedSpecOrSchemaIdNeverNamesAnother`.
 
 ## Backports
 

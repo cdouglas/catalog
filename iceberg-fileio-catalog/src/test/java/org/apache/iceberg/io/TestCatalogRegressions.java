@@ -11901,6 +11901,201 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Bug 189 (reused schema id regenerates): an update that removed an inline table's highest
+   * schema id or highest partition spec id applied, and Iceberg numbers the next schema or spec one
+   * past the highest the table has, so the next one took the removed one's id; inline manifest
+   * content, which names its header's schema by id, then regenerated from the other schema.
+   * Iceberg without the fork's C43 fix sends one in an expiry that cleans expired metadata once the
+   * table is back on an older schema or spec (found by soak p62-s-2's contract job, a replace back
+   * to the table's first schema). No writer with the fix sends one: replay now fails the read on a
+   * delta that removes the highest, or a full update whose head lacks it, naming the record, and a
+   * writer refuses to stage one.
+   */
+  @Nested
+  class AnUpdateRemovingTheHighestSchemaOrSpecId {
+    private static final String LOCATION = "s3://bucket/db/t";
+    private final Schema first =
+        new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    private final Schema second = new Schema(
+        Types.NestedField.required(1, "id", Types.LongType.get()),
+        Types.NestedField.optional(2, "x", Types.IntegerType.get()));
+    private final Schema third = new Schema(
+        Types.NestedField.required(1, "id", Types.LongType.get()),
+        Types.NestedField.optional(3, "y", Types.IntegerType.get()));
+    // schema 0 current, one spec (0)
+    private final org.apache.iceberg.TableMetadata created =
+        org.apache.iceberg.TableMetadata.newTableMetadata(
+            first, org.apache.iceberg.PartitionSpec.unpartitioned(), LOCATION, Map.of());
+
+    /** The catalog with db (namespace 1) at version 2 holding inline table t (1), at version 3. */
+    private byte[] holding(org.apache.iceberg.TableMetadata table) {
+      return TestProtoActions.catalog()
+          .ns(1, 0, "db", 2)
+          .inlineTbl(1, 1, "t", 3, InlineMetadataCodecs.STRUCTURAL.encode(table),
+              CatalogTestSupport.inlineTableCodec(), LOCATION + "/metadata/")
+          .build();
+    }
+
+    private byte[] delta(InlineDeltaCodec.DeltaUpdate... updates) {
+      // after the table's last update, whose version replay logs
+      long at = System.currentTimeMillis() + 3_600_000L;
+      return intentionOf(ProtoCodec.UpdateTableInlineAction.delta(
+          1, 3, InlineDeltaCodec.encodeDelta(List.of(updates), at)));
+    }
+
+    /** The read of {@code file} with {@code intention}'s record fails, as removing {@code what}. */
+    private void refused(byte[] file, byte[] intention, String what) {
+      unreadable(file, intention);
+      org.intentlog.LogView view = AtomicFileLog.decode(file);
+      List<byte[]> records = new ArrayList<>(view.records());
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(UuidV7.newUuidV7(), intention));
+      assertThatThrownBy(() -> CatalogTestSupport.replay(
+              AtomicFileLog.encode(view.checkpoint().orElseThrow(), records)))
+          .hasStackTraceContaining("removes " + what + ", the table's highest");
+    }
+
+    private byte[] fullHead(org.apache.iceberg.TableMetadata head) {
+      return intentionOf(new ProtoCodec.UpdateTableInlineAction(1, 3, null,
+          InlineMetadataCodecs.STRUCTURAL.encode(head), CatalogTestSupport.inlineTableCodec(),
+          null, false, true, new long[0]));
+    }
+
+    /** Table t after {@code intention}'s record lands on {@code file}, which it applies to. */
+    private org.apache.iceberg.TableMetadata applied(byte[] file, byte[] intention) {
+      org.intentlog.LogView view = AtomicFileLog.decode(file);
+      List<byte[]> records = new ArrayList<>(view.records());
+      java.util.UUID id = UuidV7.newUuidV7();
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(id, intention));
+      Replay.Result<CatalogState.Builder> result = Replay.replay(
+          CatalogStateMachine.forCatalog(false, Set.of()), view.checkpoint().orElseThrow(),
+          records, id);
+      assertThat(result.outcome()).as("the record").isEqualTo(Replay.Outcome.APPLIED);
+      return result.builder().build().inlineTable(1).fields().toMetadata(LOCATION);
+    }
+
+    /** Specs 0 (default) and 1. */
+    private org.apache.iceberg.TableMetadata twoSpecs() {
+      return org.apache.iceberg.TableMetadata.buildFrom(created)
+          .addPartitionSpec(
+              org.apache.iceberg.PartitionSpec.builderFor(first).bucket("id", 4).build())
+          .build();
+    }
+
+    private org.apache.iceberg.TableMetadata withSchemas(Schema add, boolean current) {
+      org.apache.iceberg.TableMetadata.Builder builder =
+          org.apache.iceberg.TableMetadata.buildFrom(created);
+      if (current) {
+        builder.setCurrentSchema(add, add.highestFieldId());
+      } else {
+        builder.addSchema(add);
+      }
+      return builder.build();
+    }
+
+    /**
+     * {@code table} without schema {@code schemaId}, as a builder without the fork's C43 fix may
+     * make it: the fork's removes no highest, and its builder's removal is not public.
+     */
+    static org.apache.iceberg.TableMetadata withoutSchema(
+        org.apache.iceberg.TableMetadata table, int schemaId) {
+      try {
+        com.fasterxml.jackson.databind.node.ObjectNode json =
+            (com.fasterxml.jackson.databind.node.ObjectNode)
+                org.apache.iceberg.util.JsonUtil.mapper()
+                    .readTree(org.apache.iceberg.TableMetadataParser.toJson(table));
+        com.fasterxml.jackson.databind.node.ArrayNode schemas =
+            (com.fasterxml.jackson.databind.node.ArrayNode) json.get("schemas");
+        for (int i = schemas.size() - 1; i >= 0; i--) {
+          if (schemas.get(i).get("schema-id").asInt() == schemaId) {
+            schemas.remove(i);
+          }
+        }
+        return org.apache.iceberg.TableMetadataParser.fromJson(json.toString());
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+    }
+
+    @Test
+    void aDeltaRemovingTheHighestSchemaFailsTheRead() {
+      // schemas 0 (current) and 1
+      byte[] file = holding(withSchemas(second, false));
+      refused(file, delta(new InlineDeltaCodec.RemoveSchemasUpdate(List.of(1))), "schema 1");
+      refused(file, delta(new InlineDeltaCodec.RemoveSchemasUpdate(List.of(1, 0))), "schema 1");
+    }
+
+    @Test
+    void aDeltaRemovingTheHighestSpecFailsTheRead() {
+      // specs 0 (default) and 1
+      byte[] file = holding(twoSpecs());
+      refused(file, delta(new InlineDeltaCodec.RemovePartitionSpecsUpdate(List.of(1))), "spec 1");
+    }
+
+    @Test
+    void aFullUpdateWhoseHeadLacksTheHighestSchemaFailsTheRead() {
+      refused(holding(withSchemas(second, false)), fullHead(created), "schema 1");
+    }
+
+    @Test
+    void aFullUpdateWhoseHeadLacksTheHighestSpecFailsTheRead() {
+      refused(holding(twoSpecs()), fullHead(created), "spec 1");
+    }
+
+    /**
+     * Removals the fork's builder makes apply: of schemas below the table's highest, counting the
+     * schemas the delta itself adds first.
+     */
+    @Test
+    void anUpdateKeepingTheHighestApplies() {
+      // schemas 0 and 1 (current): 0 goes
+      org.apache.iceberg.TableMetadata secondCurrent = withSchemas(second, true);
+      assertThat(applied(holding(secondCurrent),
+              delta(new InlineDeltaCodec.RemoveSchemasUpdate(List.of(0)))).schemasById())
+          .containsOnlyKeys(1);
+      // schemas 0 (current) and 1: the delta adds 2, then 1 goes, as InlineDeltaCodec orders them
+      org.apache.iceberg.TableMetadata secondAdded = withSchemas(second, false);
+      org.apache.iceberg.TableMetadata thirdAdded = withoutSchema(
+          org.apache.iceberg.TableMetadata.buildFrom(secondAdded).addSchema(third).build(), 1);
+      assertThat(thirdAdded.schemasById()).containsOnlyKeys(0, 2);
+      List<InlineDeltaCodec.DeltaUpdate> updates =
+          InlineDeltaCodec.computeDelta(secondAdded, thirdAdded, "");
+      assertThat(updates).anyMatch(InlineDeltaCodec.RemoveSchemasUpdate.class::isInstance);
+      assertThat(applied(holding(secondAdded),
+              delta(updates.toArray(new InlineDeltaCodec.DeltaUpdate[0]))).schemasById())
+          .containsOnlyKeys(0, 2);
+      // and as a full update, whose head holds 2 and not 1
+      assertThat(applied(holding(secondAdded), fullHead(thirdAdded)).schemasById())
+          .containsOnlyKeys(0, 2);
+    }
+
+    /** A writer refuses to stage the update, and writes nothing. */
+    @Test
+    void aWriterRefusesToStageIt() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of());
+      TableIdentifier id = TableIdentifier.of("db", "t");
+      catalog.createNamespace(id.namespace());
+      Table table = catalog.createTable(id, SCHEMA);
+      table.updateSchema().addColumn("x", Types.IntegerType.get()).commit();
+      table.updateSchema().deleteColumn("x").commit();
+      org.apache.iceberg.TableOperations ops =
+          ((org.apache.iceberg.HasTableOperations) table).operations();
+      org.apache.iceberg.TableMetadata base = ops.refresh();
+      assertThat(base.schemasById()).containsOnlyKeys(0, 1);
+      assertThat(base.currentSchemaId()).isZero();
+      // as a builder without the fork's fix removes it: the metadata without schema 1
+      org.apache.iceberg.TableMetadata lowered = withoutSchema(base, 1);
+      assertThat(lowered.schemasById()).containsOnlyKeys(0);
+      byte[] before = io.bytes(CATALOG);
+
+      assertThatThrownBy(() -> ops.commit(base, lowered))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("schema 1, the table's highest");
+      assertThat(io.bytes(CATALOG)).isEqualTo(before);
+    }
+  }
+
+  /**
    * Bug 154 (unresolved delta on base rejected): a table's delta that names, on the version its
    * writer read, what the table lacks there (manifests by name under another prefix than the
    * table's, the parent whose summary entries a snapshot takes, a manifest of its parent's list by

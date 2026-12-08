@@ -582,7 +582,9 @@ through `Builder.buildFrom(base)` and the loaded table would still expose
 them. The `applyTo` for both routes through
 `MetadataUpdate.RemoveSchemas` / `MetadataUpdate.RemovePartitionSpecs`
 because `TableMetadata.Builder.removeSchemas` / `removeSpecs` are
-package-private.
+package-private. Neither may name the table's highest id, which replay
+checks before any builder sees the update ("The highest schema and spec
+ids").
 
 **Update ordering inside a delta:** `Add → SetCurrent / SetDefault → Remove`
 for both schemas and partition specs. The Builder rejects removing the
@@ -669,6 +671,41 @@ updates in its `ml_delta` payload, with the list of any inline snapshot
 the table holds no inline list for, so the lists land atomically with
 the TM replacement; pointer mode writes them to Avro files (see
 [SPEC_ML.md](SPEC_ML.md) §"Writers in Different Modes").
+
+### The highest schema and spec ids
+
+Iceberg numbers a new schema or partition spec one past the highest id
+the table has, and table metadata records no highest id ever assigned
+([errata D47](errata.md) (no schema id counter)). A table that lost its
+highest schema would give the next one the lost one's id, which would
+then name two schemas in the table's life, and the same for specs; inline
+manifest content names the schema its header was written with by id
+([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md), MD2), and would regenerate
+with the other's header. So no update of an inline table lowers its
+highest schema id or its highest partition spec id. Replay fails the read,
+naming the record, on an `UpdateTableInline` that would
+(`UpdateTableInlineAction.checkHighestIds`, after the conflict encoding
+and the merge admitted it):
+
+- a delta whose `RemoveSchemas` or `RemovePartitionSpecs` names the
+  table's highest id where it applies, counting what the delta added
+  before it, as the builder applies the updates in order: a replace that
+  adds a schema and then removes the one before it keeps the highest;
+- a full update whose head's highest schema or spec id is below the
+  table's.
+
+Each applies only on the version its writer read: the merge refuses a
+delta that removes schemas or specs past its base, and a full update is
+pinned. There the table is as its writer read it, and the fork's builder
+never removes the highest (C43), so such an update is one no writer
+sends: it fails the read rather than being rejected, as values no writer
+sends do ([LOG.md](LOG.md#replay)). A writer refuses to
+stage one (`IllegalArgumentException`, before it writes anything): an
+expiry with `cleanExpiredMetadata` on an Iceberg without the fork's fix,
+once the table's current schema or default spec is a lower one again,
+fails and changes nothing. Replay holds no pointer table's ids, so an
+update of a pointer table is not checked; an eviction drops the table's
+manifest content (MD7), so those ids name no content.
 
 ### Late-bound fields
 
@@ -1096,7 +1133,7 @@ fields it does not know.
 | Action                | Precondition                                              |
 |-----------------------|-----------------------------------------------------------|
 | `CreateTableInline`   | Namespace version matches (skip if late-bound)            |
-| `UpdateTableInline`   | The catalog's conflict encoding admits it (SPEC.md "Conflict Encodings"); under `lamport`, the table version matches |
+| `UpdateTableInline`   | The catalog's conflict encoding admits it (SPEC.md "Conflict Encodings"); under `lamport`, the table version matches; one that lowers the table's highest schema or partition spec id fails the read ("The highest schema and spec ids") |
 
 `UpdateTableInline` subsumes `UpdateTableLocation` for inline tables: a
 version mismatch means a concurrent writer modified the table, and unless

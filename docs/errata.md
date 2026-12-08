@@ -533,7 +533,14 @@ The fork works around it without a spec change: `TableMetadata.Builder.removeSch
 `removeSpecs` never remove the schema or spec with the highest id, so the highest id present is the
 highest ever assigned. The cost is one schema and one spec a table may hold that nothing uses (only
 on a table whose current schema or default spec went back to a lower id), and it holds only where
-the writer's Iceberg has the fix.
+the writer's Iceberg has the fix. The catalog depends on it for inline tables: replay fails the read
+on an update of an inline table that lowers its highest schema or spec id, and a writer refuses to
+stage one ([SPEC_TM.md](SPEC_TM.md#the-highest-schema-and-spec-ids)). A writer on an Iceberg without
+the fix (stock Iceberg 1.9.0 and later for schemas, 1.8.0 for specs) therefore fails an expiry with
+`cleanExpiredMetadata` that would remove the highest (`IllegalArgumentException`, nothing written)
+on an inline table; the same expiry without `cleanExpiredMetadata` commits. A record that lowers
+either, which no writer of this catalog sends, fails every read of the catalog until an operator
+skips it (`fileio.catalog.replay.skip`). A pointer table's ids are not checked.
 
 The fix this defers: a last-assigned schema id and spec id in table metadata, which a new schema or
 spec takes the next of and a removal leaves alone, carried in `metadata.json` and in an inline table's

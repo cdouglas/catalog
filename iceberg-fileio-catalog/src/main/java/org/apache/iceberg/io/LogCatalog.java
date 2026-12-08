@@ -1775,6 +1775,32 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     }
 
     /**
+     * Refuses an update of a table {@code mut}'s read holds inline that would leave its highest
+     * schema id or highest partition spec id lower ({@link HighestIds}), which replay fails the
+     * read on (UpdateTableInlineAction's checkHighestIds): Iceberg would give a later schema or
+     * spec the removed one's id. The fork's builder never removes the highest (C43); one without
+     * the fix does, in an expiry that cleans expired metadata once the table is back on an older
+     * schema or spec (Bug 189 (reused schema id regenerates)).
+     *
+     * @throws IllegalArgumentException for such an update, before anything is written
+     */
+    private void refuseLoweringHighestIds(
+        CatalogMutation mut, TableMetadata base, TableMetadata metadata) {
+      if (base == null || !inline.metadata) {
+        return;
+      }
+      CatalogState read = mut.base().state();
+      Integer tblId = read.tableId(tableId);
+      if (tblId == null || !read.isInlineTable(tblId)) {
+        return;
+      }
+      String lowered = HighestIds.of(base).lowered(HighestIds.of(metadata));
+      Preconditions.checkArgument(lowered == null,
+          "Cannot commit to %s: it removes %s, the table's highest, whose id Iceberg would give a "
+              + "later one", tableId, lowered);
+    }
+
+    /**
      * Writes to its file each manifest whose content {@code base} holds that was written with a
      * schema {@code metadata} removes: its content no longer regenerates from the table once the
      * record lands, so the file serves it (INLINE_MANIFESTS.md MI2). A commit that removes schemas
@@ -2587,6 +2613,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     private boolean stageOn(
         CatalogMutation mut, TableMetadata base, TableMetadata metadata, boolean orFile) {
+      refuseLoweringHighestIds(mut, base, metadata);
       writeManifestsOfRemovedSchemas(base, metadata);
       writeManifestsOfListFiles(SnapshotChange.of(base, metadata));
       if (inline.metadata) {
