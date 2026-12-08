@@ -1,0 +1,40 @@
+{
+  "label": "u4-paging",
+  "max_ingest_s": 21600,
+  "batch": 64,
+  "rate": 1000,
+  "prefill": false,
+  "compact_every": 1000,
+  "generate": {
+    "label": "u4-trace",
+    "entries": 1000000,
+    "max_steps": 100000000,
+    "tables": 16,
+    "partitions": 32,
+    "preload_commits": 0,
+    "writers": 4,
+    "oracle": true,
+    "encoding": "partition-vector",
+    "mode": "ml",
+    "snapshot_block": 256,
+    "snapshot_window": 1024,
+    "mix": {
+      "merge_append": 0.85,
+      "fast_append": 0.05,
+      "validated_overwrite": 0.05,
+      "compaction": 0.05
+    }
+  },
+  "vary": {
+    "+paging": [
+      {
+        "committed": "keep",
+        "snapshot_paging": "off"
+      },
+      {
+        "committed": "page",
+        "snapshot_paging": "log"
+      }
+    ]
+  }
+}
