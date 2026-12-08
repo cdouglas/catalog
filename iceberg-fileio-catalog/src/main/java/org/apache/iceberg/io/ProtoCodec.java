@@ -18,6 +18,7 @@
  */
 package org.apache.iceberg.io;
 
+import static org.intentlog.wire.ProtoWire.readFixed32;
 import static org.intentlog.wire.ProtoWire.readFixed64;
 import static org.intentlog.wire.ProtoWire.readLengthDelimitedBytes;
 import static org.intentlog.wire.ProtoWire.readString;
@@ -25,6 +26,7 @@ import static org.intentlog.wire.ProtoWire.readVarint;
 import static org.intentlog.wire.ProtoWire.readVarint64;
 import static org.intentlog.wire.ProtoWire.skipField;
 import static org.intentlog.wire.ProtoWire.writeBytes;
+import static org.intentlog.wire.ProtoWire.writeFixed32;
 import static org.intentlog.wire.ProtoWire.writeFixed64;
 import static org.intentlog.wire.ProtoWire.writeLengthDelimited;
 import static org.intentlog.wire.ProtoWire.writeString;
@@ -202,6 +204,7 @@ public class ProtoCodec {
   private static final int IM_SCHEMA_ID = 2;
   private static final int IM_AVRO_CODEC = 3;
   private static final int IM_BODY = 4;
+  private static final int IM_HEADER_DIGEST = 5;
 
   // PartitionFieldSummaryEntry field numbers
   private static final int PFS_CONTAINS_NULL = 1;
@@ -2560,6 +2563,7 @@ public class ProtoCodec {
       writeString(out, IM_AVRO_CODEC, content.codec());
     }
     writeBytes(out, IM_BODY, content.body());
+    writeFixed32(out, IM_HEADER_DIGEST, content.headerDigest());
     return out.toByteArray();
   }
 
@@ -2576,6 +2580,7 @@ public class ProtoCodec {
     Integer schemaId = null;
     String codec = null;
     byte[] body = null;
+    Integer headerDigest = null;
     while (in.available() > 0) {
       int tag = readVarint(in);
       switch (tag >>> 3) {
@@ -2590,6 +2595,9 @@ public class ProtoCodec {
           break;
         case IM_BODY:
           body = readLengthDelimitedBytes(in);
+          break;
+        case IM_HEADER_DIGEST:
+          headerDigest = readFixed32(in);
           break;
         default:
           skipField(in, tag & 0x7);
@@ -2606,6 +2614,8 @@ public class ProtoCodec {
       undefined = "codec '" + codec + "'";
     } else if (body == null) {
       undefined = "no body";
+    } else if (headerDigest == null) {
+      undefined = "no header digest";
     } else {
       undefined = InlineManifests.malformedBody(body);
     }
@@ -2613,7 +2623,8 @@ public class ProtoCodec {
       throw new UndefinedValueException("inline manifest: " + undefined + ", which no writer sends");
     }
     return new InlineManifests.Content(
-        formatVersion, schemaId, codec != null ? codec : InlineManifests.DEFLATE, body);
+        formatVersion, schemaId, codec != null ? codec : InlineManifests.DEFLATE, body,
+        headerDigest);
   }
 
   /**

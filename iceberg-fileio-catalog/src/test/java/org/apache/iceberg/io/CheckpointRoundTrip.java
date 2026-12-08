@@ -558,7 +558,8 @@ public final class CheckpointRoundTrip {
    * null if it does not: each content whose schema and spec its table has regenerates to a file of
    * the length its entry records, and to the bytes of the manifest's file where {@code files} has
    * one (written out, or written through); one whose schema or spec its table lacks has its file
-   * (MD9). With {@code files} null, the lengths alone.
+   * (MD9), as has one whose schema's id the table gave another schema since, whose header is not
+   * the writer's. With {@code files} null, the lengths alone.
    */
   static String contentProblem(CatalogState state, Function<String, byte[]> files) {
     List<String> problems = new ArrayList<>();
@@ -592,6 +593,14 @@ public final class CheckpointRoundTrip {
             key -> InlineManifests.header(
                 content.formatVersion(), manifest.content(), spec, schema, content.codec()));
         byte[] regenerated = InlineManifests.regenerate(content, header);
+        if (regenerated == null) {
+          if (files != null && file == null) {
+            problems.add(String.format("table %d holds %s, written with a schema %d its table no "
+                + "longer has (another has its id), and the manifest has no file", id, path,
+                content.schemaId()));
+          }
+          return;
+        }
         if (regenerated.length != manifest.length()) {
           problems.add(String.format("table %d's %s regenerates to %d bytes, its entry says %d",
               id, path, regenerated.length, manifest.length()));

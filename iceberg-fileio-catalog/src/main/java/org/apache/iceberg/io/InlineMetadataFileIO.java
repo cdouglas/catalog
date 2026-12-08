@@ -255,7 +255,9 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
 
     /**
      * The file of {@code held}, regenerated; null if the table no longer has the schema or spec
-     * it was written with, which a commit removing them wrote to its file first.
+     * it was written with, which a commit removing them wrote to its file first. A schema that took
+     * the id of the removed one is another: the header made with it is not the writer's ({@link
+     * InlineManifests#regenerate}).
      */
     byte[] regenerate(Held held) {
       Schema schema = schemas.get(held.content.schemaId());

@@ -108,12 +108,13 @@ whole.
 
 <!-- generated: fields InlineManifest -->
 
-|   # | Field            | Type   | catalog.proto says                              |
-| --: | ---------------- | ------ | ----------------------------------------------- |
-|   1 | `format_version` | uint32 | 1 to 3                                          |
-|   2 | `schema_id`      | int32  | present, 0 included                             |
-|   3 | `avro_codec`     | string | absent: deflate; else null, snappy or zstandard |
-|   4 | `body`           | bytes  |                                                 |
+|   # | Field            | Type    | catalog.proto says                                       |
+| --: | ---------------- | ------- | -------------------------------------------------------- |
+|   1 | `format_version` | uint32  | 1 to 3                                                   |
+|   2 | `schema_id`      | int32   | present, 0 included                                      |
+|   3 | `avro_codec`     | string  | absent: deflate; else null, snappy or zstandard          |
+|   4 | `body`           | bytes   |                                                          |
+|   5 | `header_digest`  | fixed32 | present: the CRC-32 of the header, up to its sync marker |
 
 <!-- end generated -->
 
@@ -127,7 +128,9 @@ v1 manifest's), which an empty list (an unpartitioned spec's) is not. `first_row
 whenever the manifest has one, 0 included. `inline_manifest` is present only where the writer
 holds the manifest in the catalog rather than in a file (`fileio.catalog.inline.manifest.content`,
 off by default): the body of the Avro file its writer wrote, from which a read regenerates that
-file byte for byte ([INLINE_MANIFESTS.md][INLINE_MANIFESTS]).
+file byte for byte, and the digest of its header: a read regenerates only from a header the
+table's schema of `schema_id` makes with that digest, and otherwise reads the manifest's file, as
+where the table no longer has the schema ([INLINE_MANIFESTS.md][INLINE_MANIFESTS]).
 
 ### Apply
 

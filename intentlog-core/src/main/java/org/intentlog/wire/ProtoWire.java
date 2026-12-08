@@ -69,6 +69,15 @@ public final class ProtoWire {
     writeRawVarint64(out, value);
   }
 
+  public static void writeFixed32(OutputStream out, int fieldNumber, int value)
+      throws IOException {
+    writeRawVarint(out, (fieldNumber << 3) | WIRE_32BIT);
+    for (int i = 0; i < 4; i++) {
+      out.write(value & 0xFF);
+      value >>>= 8;
+    }
+  }
+
   public static void writeFixed64(OutputStream out, int fieldNumber, long value)
       throws IOException {
     writeRawVarint(out, (fieldNumber << 3) | WIRE_64BIT);
@@ -161,6 +170,18 @@ public final class ProtoWire {
       result |= (long) (b & 0x7F) << shift;
       shift += 7;
     } while ((b & 0x80) != 0);
+    return result;
+  }
+
+  public static int readFixed32(InputStream in) throws IOException {
+    int result = 0;
+    for (int i = 0; i < 4; i++) {
+      int b = in.read();
+      if (b < 0) {
+        throw new IOException("Unexpected end of stream");
+      }
+      result |= (b & 0xFF) << (i * 8);
+    }
     return result;
   }
 

@@ -1227,7 +1227,8 @@
           {"number": 1, "name": "format_version", "type": "uint32", "repeated": false, "packed": false, "oneof": null, "comment": "1 to 3"},
           {"number": 2, "name": "schema_id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "present, 0 included"},
           {"number": 3, "name": "avro_codec", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": "absent: deflate; else null, snappy or zstandard"},
-          {"number": 4, "name": "body", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": ""}
+          {"number": 4, "name": "body", "type": "bytes", "repeated": false, "packed": false, "oneof": null, "comment": ""},
+          {"number": 5, "name": "header_digest", "type": "fixed32", "repeated": false, "packed": false, "oneof": null, "comment": "present: the CRC-32 of the header, up to its sync marker"}
         ]
       },
       "PartitionFieldSummaryEntry": {

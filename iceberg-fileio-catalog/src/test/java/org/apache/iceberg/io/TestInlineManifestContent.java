@@ -288,6 +288,101 @@ class TestInlineManifestContent {
     assertThat(scanned(read)).hasSize(2);
   }
 
+  /**
+   * Iceberg numbers a new schema one past the highest the table has, so a schema added after an
+   * expiry removed the highest one (the current schema an older one again) takes the removed
+   * one's id. A manifest written with the removed schema still reads as its writer wrote it, not
+   * regenerated with the header of the schema that took the id (Bug 189 (reused schema id
+   * regenerates)): from its file, which the removal wrote. Found by soak p62-s-2's contract job,
+   * a replace transaction back to the table's first schema.
+   */
+  @Test
+  void aManifestOfARemovedSchemaReadsAsWrittenOnceANewSchemaTakesItsId() throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of());
+    table.updateSchema().addColumn("amount", Types.DoubleType.get()).commit();
+    table.newFastAppend().appendFile(stored(file(0))).commit();
+    ManifestFile written = manifests(table).get(0);
+    // back to schema 0, whose next snapshot keeps the manifest written with schema 1
+    table.updateSchema().deleteColumn("amount").commit();
+    table.newFastAppend().appendFile(stored(file(1))).commit();
+    table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+        .cleanExpiredMetadata(true).commit();
+    assertThat(table.schemas()).containsOnlyKeys(0);
+    byte[] file = bytes(io.newInputFile(written.path()));
+    assertThat(file).as("the manifest's file, which the removal wrote").hasSize(
+        (int) written.length());
+
+    table.updateSchema().addColumn("note", Types.StringType.get()).commit();
+    assertThat(table.schema().schemaId()).as("the removed schema's id, taken").isEqualTo(1);
+
+    for (Table read : List.of(table, catalog(Map.of()).loadTable(id))) {
+      FileIO tableIO = ((HasTableOperations) read).operations().io();
+      ManifestFile manifest = manifests(read).stream()
+          .filter(m -> m.path().equals(written.path()))
+          .findFirst()
+          .orElseThrow();
+      assertThat(bytes(tableIO.newInputFile(manifest))).as("by its entry").isEqualTo(file);
+      assertThat(bytes(tableIO.newInputFile(written.path()))).as("by path").isEqualTo(file);
+      assertThat(scanned(read)).hasSize(2);
+    }
+    CheckpointRoundTrip.assertContentServes(io);
+  }
+
+  /**
+   * As {@link #aManifestOfARemovedSchemaReadsAsWrittenOnceANewSchemaTakesItsId}, for a manifest
+   * only a sealed snapshot names: its page, written before the schema's removal and never
+   * changed, holds its content still.
+   */
+  @Test
+  void aSealedManifestOfARemovedSchemaReadsAsWrittenOnceANewSchemaTakesItsId()
+      throws IOException {
+    LogCatalog catalog = catalog(Map.of(
+        LogCatalogProperties.SNAPSHOT_BLOCK, "2", LogCatalogProperties.SNAPSHOT_WINDOW, "1"));
+    // merges take the manifest out of the lists after the second snapshot
+    Table table = table(catalog, Map.of(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2"));
+    table.updateSchema().addColumn("amount", Types.DoubleType.get()).commit();
+    table.newFastAppend().appendFile(stored(file(0))).commit();
+    long first = table.currentSnapshot().snapshotId();
+    ManifestFile written = manifests(table).get(0);
+    table.updateSchema().deleteColumn("amount").commit();
+    table.newFastAppend().appendFile(stored(file(1))).commit();
+    long naming = table.currentSnapshot().snapshotId();
+    for (int i = 2; i < 10; i++) {
+      table.newAppend().appendFile(stored(file(i))).commit();
+    }
+    assertThat(manifests(table)).noneMatch(m -> m.path().equals(written.path()));
+    try {
+      catalog.log().compact(); // puts the pages
+    } catch (UnsupportedOperationException e) {
+      // a log that replaces itself compacted at each commit
+    }
+    CatalogState sealed = catalog.log().read().state();
+    assertThat(sealed.sealedBlocks(sealed.tableId(id))).isNotEmpty();
+    // every snapshot but the first, the only one of schema 1
+    table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(9)
+        .cleanExpiredMetadata(true).commit();
+    assertThat(table.snapshot(first)).isNull();
+    assertThat(table.schemas()).containsOnlyKeys(0);
+    byte[] file = bytes(io.newInputFile(written.path()));
+
+    table.updateSchema().addColumn("note", Types.StringType.get()).commit();
+    assertThat(table.schema().schemaId()).as("the removed schema's id, taken").isEqualTo(1);
+
+    Table read = catalog(Map.of()).loadTable(id);
+    FileIO tableIO = ((HasTableOperations) read).operations().io();
+    ManifestFile manifest = read.snapshot(naming).allManifests(tableIO).stream()
+        .filter(m -> m.path().equals(written.path()))
+        .findFirst()
+        .orElseThrow();
+    assertThat(bytes(tableIO.newInputFile(manifest))).as("by its entry").isEqualTo(file);
+    assertThat(bytes(tableIO.newInputFile(written.path()))).as("by path").isEqualTo(file);
+    try (CloseableIterable<FileScanTask> tasks =
+        read.newScan().useSnapshot(naming).planFiles()) {
+      assertThat(tasks).hasSize(2);
+    }
+  }
+
   @Test
   void aSealedSnapshotsManifestsReadFromItsPage() throws IOException {
     Map<String, String> paged = Map.of(

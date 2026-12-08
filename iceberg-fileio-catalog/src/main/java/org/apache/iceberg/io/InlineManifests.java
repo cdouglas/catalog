@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.zip.CRC32;
 import org.apache.iceberg.ManifestContent;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
@@ -45,7 +46,8 @@ import org.apache.iceberg.util.JsonUtil;
  * compressed by the writer's codec, with its sync marker. Everything else in the file, its header,
  * is a function of the table: the header Iceberg's {@code ManifestWriter} writes for the
  * manifest's format version, content and spec, bound to the schema it was written with, which the
- * content names. So a manifest regenerates byte for byte ({@link #regenerate}), and a writer
+ * content names by id and by its header's digest (Iceberg may give a later schema the id of one an
+ * expiry removed). So a manifest regenerates byte for byte ({@link #regenerate}), and a writer
  * inlines one only where it does ({@link #inlinable}).
  */
 final class InlineManifests {
@@ -69,20 +71,22 @@ final class InlineManifests {
   static final int MAX_FORMAT_VERSION = 3;
 
   /**
-   * A manifest's content: the body of its writer's Avro file, and what its header is made of
-   * beyond the table's spec, which the pool entry names.
+   * A manifest's content: the body of its writer's Avro file, what its header is made of beyond
+   * the table's spec, which the pool entry names, and the header's digest.
    */
   static final class Content implements Serializable {
     private final int formatVersion;
     private final int schemaId;
     private final String codec;
     private final byte[] body;
+    private final int headerDigest;
 
-    Content(int formatVersion, int schemaId, String codec, byte[] body) {
+    Content(int formatVersion, int schemaId, String codec, byte[] body, int headerDigest) {
       this.formatVersion = formatVersion;
       this.schemaId = schemaId;
       this.codec = codec;
       this.body = body;
+      this.headerDigest = headerDigest;
     }
 
     /** The table format version the manifest was written for. */
@@ -105,9 +109,18 @@ final class InlineManifests {
       return body;
     }
 
+    /**
+     * The CRC-32 of its writer's header, up to the sync marker ({@link #digest}): a header made
+     * from the table is that header only if the schema of {@link #schemaId} there is the one it
+     * was written with, which a later schema that took the id of a removed one is not.
+     */
+    int headerDigest() {
+      return headerDigest;
+    }
+
     /** The bytes it adds to a pool entry, about. */
     int size() {
-      return body.length + 8;
+      return body.length + 13;
     }
 
     @Override
@@ -122,12 +135,13 @@ final class InlineManifests {
       return formatVersion == that.formatVersion
           && schemaId == that.schemaId
           && codec.equals(that.codec)
+          && headerDigest == that.headerDigest
           && Arrays.equals(body, that.body);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(formatVersion, schemaId, codec, Arrays.hashCode(body));
+      return Objects.hash(formatVersion, schemaId, codec, headerDigest, Arrays.hashCode(body));
     }
 
     @Override
@@ -529,13 +543,24 @@ final class InlineManifests {
         file, header.length - SYNC, header.length, body, body.length - SYNC, body.length)) {
       return null;
     }
-    return new Content(formatVersion, schemaId, codec != null ? codec : "null", body);
+    return new Content(formatVersion, schemaId, codec != null ? codec : "null", body,
+        digest(file, header.length - SYNC));
+  }
+
+  /** The digest of a header: the CRC-32 of its first {@code length} bytes. */
+  static int digest(byte[] header, int length) {
+    CRC32 crc = new CRC32();
+    crc.update(header, 0, length);
+    return (int) crc.getValue();
   }
 
   /**
    * The manifest file {@code content} is the body of, for a manifest of {@code kind} written with
-   * {@code spec} (the table's, bound to any schema) bound to {@code schema}, the schema the
-   * content names: {@link #header}, the body's last sync marker, then the body.
+   * {@code spec} (the table's, bound to any schema) bound to {@code schema}, the table's schema of
+   * the id the content names: {@link #header}, the body's last sync marker, then the body. Null if
+   * that header is not the one its writer wrote: {@code schema} is not the schema it was written
+   * with, but a later one Iceberg gave the id of one an expiry removed (it numbers a new schema
+   * one past the highest the table has), whose removal wrote the manifest to its file.
    */
   static byte[] regenerate(
       Content content, ManifestContent kind, PartitionSpec spec, Schema schema) {
@@ -544,6 +569,9 @@ final class InlineManifests {
 
   /** {@link #regenerate} with the header for {@code content}, as {@link #header} makes it. */
   static byte[] regenerate(Content content, byte[] header) {
+    if (digest(header, header.length) != content.headerDigest()) {
+      return null;
+    }
     byte[] body = content.body();
     byte[] file = Arrays.copyOf(header, header.length + SYNC + body.length);
     System.arraycopy(body, body.length - SYNC, file, header.length, SYNC);

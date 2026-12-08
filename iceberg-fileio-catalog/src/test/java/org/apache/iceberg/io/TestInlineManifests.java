@@ -123,6 +123,31 @@ class TestInlineManifests {
         .isNull();
   }
 
+  /**
+   * A schema with the id of the one the manifest was written with, but another (Iceberg gives a
+   * new schema the id of one an expiry removed, if it was the highest): the header made with it
+   * is not the writer's, and nothing regenerates (Bug 189 (reused schema id regenerates)).
+   */
+  @Test
+  void aManifestDoesNotRegenerateFromAnotherSchemaOfItsSchemasId() throws IOException {
+    byte[] file = write(2, SPEC.toUnbound().bind(V1), "gzip", 3, ManifestContent.DATA);
+    InlineManifests.Content content = InlineManifests.content(file);
+    // V1's id, but V0's columns and a column V1 lacks: as long as V1's JSON, too
+    Schema other = new Schema(
+        1,
+        List.of(
+            Types.NestedField.required(1, "id", Types.LongType.get()),
+            Types.NestedField.optional(2, "ts", Types.TimestampType.withZone()),
+            Types.NestedField.optional(3, "category", Types.StringType.get()),
+            Types.NestedField.optional(5, "amount", Types.DoubleType.get())));
+
+    assertThat(InlineManifests.regenerate(content, ManifestContent.DATA, SPEC, other)).isNull();
+    assertThat(InlineManifests.inlinable(file, ManifestContent.DATA, SPEC, Map.of(1, other)))
+        .isNull();
+    assertThat(InlineManifests.regenerate(content, ManifestContent.DATA, SPEC, V1))
+        .isEqualTo(file);
+  }
+
   @Test
   void aRegeneratedManifestReadsToItsWritersEntries() throws IOException {
     PartitionSpec spec = SPEC.toUnbound().bind(V1);
@@ -166,7 +191,7 @@ class TestInlineManifests {
     // an entry without content states nothing of it
     assertThat(CatalogState.Builder.samePoolEntry(decoded, manifest)).isTrue();
     InlineManifests.Content other = new InlineManifests.Content(
-        2, 1, InlineManifests.DEFLATE, new byte[] {1, 2, 3});
+        2, 1, InlineManifests.DEFLATE, new byte[] {1, 2, 3}, content.headerDigest());
     assertThat(CatalogState.Builder.samePoolEntry(
             decoded, new InlineManifests.WithContent(manifest, other)))
         .isFalse();
@@ -191,38 +216,45 @@ class TestInlineManifests {
     byte[] dataEntry = dataEntry();
     return Stream.of(
         Arguments.of("no format version", dataEntry,
-            new Proto().varint(2, 1).bytes(4, body)),
+            digested().varint(2, 1).bytes(4, body)),
         Arguments.of("format version 0", dataEntry,
-            new Proto().varint(1, 0).varint(2, 1).bytes(4, body)),
+            digested().varint(1, 0).varint(2, 1).bytes(4, body)),
         Arguments.of("format version 4", dataEntry,
-            new Proto().varint(1, 4).varint(2, 1).bytes(4, body)),
+            digested().varint(1, 4).varint(2, 1).bytes(4, body)),
         Arguments.of("a delete manifest at format version 1", deleteEntry(),
-            new Proto().varint(1, 1).varint(2, 1).bytes(4, body)),
+            digested().varint(1, 1).varint(2, 1).bytes(4, body)),
         Arguments.of("a negative schema id", dataEntry,
-            new Proto().varint(1, 2).varint(2, -1).bytes(4, body)),
+            digested().varint(1, 2).varint(2, -1).bytes(4, body)),
         Arguments.of("deflate, named", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1).string(3, "deflate").bytes(4, body)),
+            digested().varint(1, 2).varint(2, 1).string(3, "deflate").bytes(4, body)),
         Arguments.of("a codec Iceberg does not write", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1).string(3, "bzip2").bytes(4, body)),
+            digested().varint(1, 2).varint(2, 1).string(3, "bzip2").bytes(4, body)),
         Arguments.of("an empty codec", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1).string(3, "").bytes(4, body)),
+            digested().varint(1, 2).varint(2, 1).string(3, "").bytes(4, body)),
         Arguments.of("no body", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1)),
+            digested().varint(1, 2).varint(2, 1)),
+        Arguments.of("no header digest", dataEntry,
+            new Proto().varint(1, 2).varint(2, 1).bytes(4, body)),
         Arguments.of("an empty body", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1).bytes(4, new byte[0])),
+            digested().varint(1, 2).varint(2, 1).bytes(4, new byte[0])),
         Arguments.of("a body cut short", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1)
+            digested().varint(1, 2).varint(2, 1)
                 .bytes(4, Arrays.copyOf(body, body.length - 1))),
         Arguments.of("a body with bytes past its last block", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1)
+            digested().varint(1, 2).varint(2, 1)
                 .bytes(4, Arrays.copyOf(body, body.length + 1))),
         Arguments.of("blocks of two sync markers", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1).bytes(4, concat(body, otherSync))),
+            digested().varint(1, 2).varint(2, 1).bytes(4, concat(body, otherSync))),
         Arguments.of("a block of no entries", dataEntry,
-            new Proto().varint(1, 2).varint(2, 1)
+            digested().varint(1, 2).varint(2, 1)
                 .bytes(4, concat(body, emptyBlock.toByteArray()))),
         Arguments.of("an encrypted manifest's", encryptedEntry(),
-            new Proto().varint(1, 2).varint(2, 1).bytes(4, body)));
+            digested().varint(1, 2).varint(2, 1).bytes(4, body)));
+  }
+
+  /** An InlineManifest's fields with a header digest, which every writer sends. */
+  private static Proto digested() {
+    return new Proto().fixed32(5, 0);
   }
 
   @ParameterizedTest(name = "{0}")
@@ -333,6 +365,7 @@ class TestInlineManifests {
     }
     assertThat(syncs).isGreaterThan(1);
     Proto inline = new Proto().varint(1, 2).varint(2, 1).string(3, "null").bytes(4, body)
+        .fixed32(5, content.headerDigest())
         .varint(9, 7); // a field a later writer may add: skipped
     byte[] bytes = concat(dataEntry(), new Proto().bytes(21, inline.toByteArray()).toByteArray());
 
@@ -383,6 +416,14 @@ class TestInlineManifests {
 
     Proto string(int field, String value) {
       return bytes(field, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    Proto fixed32(int field, int value) {
+      raw(((long) field << 3) | 5);
+      for (int i = 0; i < 4; i++) {
+        out.write((value >>> (8 * i)) & 0xFF);
+      }
+      return this;
     }
 
     byte[] toByteArray() {
