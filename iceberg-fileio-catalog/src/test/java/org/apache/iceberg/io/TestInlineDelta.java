@@ -813,7 +813,7 @@ public class TestInlineDelta {
               /* keyId */ "key-abc-123");
 
       List<InlineDeltaCodec.DeltaUpdate> delta = List.of(orig);
-      byte[] bytes = InlineDeltaCodec.encodeDelta(delta, TestInlineDelta.TEST_TS);
+      byte[] bytes = InlineDeltaCodec.encodeDelta(delta, TestInlineDelta.TEST_TS, baseMetadata());
       List<InlineDeltaCodec.DeltaUpdate> decoded = InlineDeltaCodec.decodeDelta(bytes).updates;
 
       assertThat(decoded).hasSize(1);

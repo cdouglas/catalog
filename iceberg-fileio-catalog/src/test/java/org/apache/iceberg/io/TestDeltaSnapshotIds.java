@@ -46,7 +46,8 @@ class TestDeltaSnapshotIds {
   @Test
   void aDeltaOfOneSnapshotWritesItsIdOnce() {
     List<DeltaUpdate> delta = oneSnapshot();
-    byte[] bytes = InlineDeltaCodec.encodeDelta(delta, TestInlineDelta.TEST_TS);
+    byte[] bytes =
+        InlineDeltaCodec.encodeDelta(delta, TestInlineDelta.TEST_TS, TestInlineDelta.baseMetadata());
     assertThat(occurrences(bytes, SNAPSHOT)).isEqualTo(1);
 
     List<DeltaUpdate> decoded = InlineDeltaCodec.decodeDelta(bytes).updates;
@@ -68,7 +69,8 @@ class TestDeltaSnapshotIds {
     delta.add(1, new AddSnapshotUpdate(second, "", Map.of("operation", "append"), 0L, null, null,
         SNAPSHOT, null, null));
     delta.add(new AddManifestUpdate(second, manifest("e", second), PREFIX, 0));
-    byte[] bytes = InlineDeltaCodec.encodeDelta(delta, TestInlineDelta.TEST_TS);
+    byte[] bytes =
+        InlineDeltaCodec.encodeDelta(delta, TestInlineDelta.TEST_TS, TestInlineDelta.baseMetadata());
 
     List<DeltaUpdate> decoded = InlineDeltaCodec.decodeDelta(bytes).updates;
     assertThat(((SetSnapshotRefUpdate) decoded.get(2)).snapshotId).isEqualTo(SNAPSHOT);

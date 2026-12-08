@@ -99,8 +99,16 @@ it: its ref, its manifest updates and the manifests it wrote (catalog.proto `Add
 Together they took another 26% off every workload (campaign `i10-format`: fast appends 270 to
 201 B, one table 351 to 260 B, transactions on four tables 595 to 441 B). Beyond the many small
 fields of "everything else", the largest parts now are the new manifests' counts and bounds, the
-summary's counts (18 B of them totals, which Iceberg computes from the parent's), and the record's
-own id.
+summary's counts, and the record's own id.
+
+A summary's totals and an inline list's `manifests-created` and `manifests-kept` follow from the
+table where the record lands, and a record states one only where the summary differs from what
+replay derives on its base (SPEC_TM.md "Derived counts"). On the u1 captures (AWS, 2026-12-04;
+210,845 records with a snapshot) no snapshot stated any: 21 B off every record (9.7%, p50 191 to
+170 B). On cap-i1 and the i8-shapes captures, whose records this build no longer replays, their
+fields give 24 B (7.4%) and 18 to 25 B (2.4% for transactions on four tables, 7.7 to 10.1% for
+the others); on generated logs with production-sized totals (1.5 TB a table), 31 to 34 B
+(10 to 12%).
 
 ## What a checkpoint holds
 
@@ -184,8 +192,6 @@ Where an encode's time goes:
 In order of what the measurements say each would save:
 
 - **Records** (the bytes every append and every read of the tail carries):
-  - a summary's totals as its parent's plus what the snapshot adds and removes, as Iceberg
-    computes them (`total-*`, 18 B, 7%), resolved like its inherited entries;
   - refs as the common case: `SetSnapshotRef`'s `ref_type` and `ref_name` are text, `branch`
     and `main` in nearly every record (14 B, 6%);
   - a validated commit's row filter, Iceberg's expression JSON (`FootprintCheck.filter`; 10 B
@@ -209,6 +215,11 @@ In order of what the measurements say each would save:
     delta's one new snapshot's id written once (another 26% of every workload's bytes). Replay is
     within JMH's error of the format before them in every workload (j1-fold). With a compaction
     every 100 records, the three formats ingest within 5% of each other (campaign h1-shapes).
+  - done (2026-12-07): a summary's derived counts (`total-*`, and an inline list's
+    `manifests-created` and `manifests-kept`) left to replay where it derives the same (above:
+    21 B, 9.7%, on the u1 captures). Replay derives them wherever a record lands, from the
+    parent's summary and the size its inline list keeps; its cost in a fold is not yet measured
+    (IngestFoldBench).
 - **Checkpoints:**
   - the committed set paged out ([COMMITTED_PAGING.md](COMMITTED_PAGING.md)): 20 MB to 1-4 MB at
     1,000 records/s;

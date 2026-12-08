@@ -116,7 +116,10 @@ class TestParentReferences {
         new AddSnapshotUpdate(22L, "", summary, 0L, null, null, 11L, null, null);
 
     byte[] stated = InlineDeltaCodec.encodeDelta(List.of(child), TestInlineDelta.TEST_TS, base);
-    byte[] whole = InlineDeltaCodec.encodeDelta(List.of(child), TestInlineDelta.TEST_TS);
+    // the same summary on a parent the base lacks, which it cannot take entries from
+    byte[] whole = InlineDeltaCodec.encodeDelta(
+        List.of(new AddSnapshotUpdate(22L, "", summary, 0L, null, null, 99L, null, null)),
+        TestInlineDelta.TEST_TS, base);
     assertThat(stated.length).isLessThan(whole.length - VERSION.length());
     assertThat(new String(stated, StandardCharsets.ISO_8859_1))
         .doesNotContain("iceberg-version")
@@ -126,9 +129,10 @@ class TestParentReferences {
     assertThat(decoded.inheritsParentExtra).isTrue();
     assertThat(decoded.droppedExtra).containsExactly("engine-name");
     assertThat(decoded.summary).doesNotContainKey("iceberg-version").containsEntry("app-id", "local-2");
-    assertThat(decoded.summary(MetadataView.of(base))).isEqualTo(summary);
+    assertThat(landed(decoded, base)).isEqualTo(summary);
     // without its parent there is nothing to take its entries from
-    assertThat(decoded.summary(MetadataView.of(TestInlineDelta.baseMetadata()))).isNull();
+    assertThat(decoded.summary(MetadataView.of(TestInlineDelta.baseMetadata()), Map.of()))
+        .isNull();
 
     // a parent the base lacks: the summary is stated whole
     AddSnapshotUpdate orphan =
@@ -137,7 +141,7 @@ class TestParentReferences {
                 List.of(new AddSnapshotUpdate(23L, "", summary, 0L, null, null, 99L, null, null)),
                 TestInlineDelta.TEST_TS, base));
     assertThat(orphan.inheritsParentExtra).isFalse();
-    assertThat(orphan.summary).isEqualTo(summary);
+    assertThat(landed(orphan, base)).isEqualTo(summary);
   }
 
   @Test
@@ -152,7 +156,15 @@ class TestParentReferences {
                 List.of(new AddSnapshotUpdate(22L, "", custom, 0L, null, null, 11L, null, null)),
                 TestInlineDelta.TEST_TS, base));
     assertThat(decoded.inheritsParentExtra).isTrue();
-    assertThat(decoded.summary(MetadataView.of(base))).isEqualTo(custom);
+    assertThat(landed(decoded, base)).isEqualTo(custom);
+  }
+
+  /** The summary of {@code add}'s snapshot where a delta adding it alone lands on {@code base}. */
+  private static Map<String, String> landed(AddSnapshotUpdate add, TableMetadata base) {
+    return Landing.of(
+            new InlineDeltaCodec.DecodedDelta(List.of(add), TestInlineDelta.TEST_TS, null, null),
+            MetadataView.of(base), false, null, 0)
+        .summary(add);
   }
 
   /** A writer's records name removals by index and keep their parents' summary entries. */

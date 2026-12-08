@@ -10465,7 +10465,8 @@ public class TestCatalogRegressions {
     /** A delta that adds a snapshot whose footprint is {@code footprint}, {@code from} made {@code to}. */
     private byte[] patched(Footprint footprint, byte[] from, byte[] to) {
       byte[] bytes = InlineDeltaCodec.encodeDelta(List.of(new InlineDeltaCodec.AddSnapshotUpdate(
-          7L, "", Map.of("operation", "overwrite"), 0L, 0, 1L, 6L, null, null, footprint)), 0L);
+          7L, "", Map.of("operation", "overwrite"), 0L, 0, 1L, 6L, null, null, footprint)), 0L,
+          TestInlineDelta.baseMetadata());
       int at = -1;
       for (int i = 0; i + from.length <= bytes.length; i++) {
         if (java.util.Arrays.equals(bytes, i, i + from.length, from, 0, from.length)) {
@@ -12115,6 +12116,374 @@ public class TestCatalogRegressions {
       } while (BucketHash.MURMUR3_X86_32.bucket(name, buckets)
           == BucketHash.MURMUR3_X86_32.bucket(org.apache.iceberg.SnapshotRef.MAIN_BRANCH, buckets));
       catalog.loadTable(id).manageSnapshots().createTag(name, snapshotId).commit();
+    }
+  }
+
+  /**
+   * A snapshot's summary in its record (catalog.proto CompactSummary): the counts replay derives
+   * where the record lands, the totals and, for a snapshot with an inline list, its manifests
+   * created and kept, are sent only where the summary differs from what replay derives on the
+   * record's base, and named absent ({@code absent_counts}) where the summary lacks one replay
+   * would derive (SPEC_TM.md "Derived counts"). Each case commits through the catalog, and a fresh
+   * reader loads every snapshot's summary exactly as its writer committed it.
+   */
+  @Nested
+  class TheDerivedCountsOfASnapshotsSummary {
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+
+    private Table create(LogCatalog catalog) {
+      catalog.createNamespace(id.namespace());
+      return catalog.createTable(id, SCHEMA);
+    }
+
+    /** The new snapshots of the table deltas in the catalog file of {@code io}, in order. */
+    private List<InlineDeltaCodec.DecodedDelta> deltas(InMemoryAtomicFileIO io) throws IOException {
+      byte[] bytes;
+      try (InputStream in = io.newInputFile(CATALOG).newStream()) {
+        bytes = in.readAllBytes();
+      }
+      List<InlineDeltaCodec.DecodedDelta> deltas = new ArrayList<>();
+      for (ProtoCodec.Transaction record : CatalogTestSupport.decodeRecords(bytes)) {
+        for (Object action : record.actions()) {
+          if (action instanceof ProtoCodec.UpdateTableInlineAction
+              && ((ProtoCodec.UpdateTableInlineAction) action).deltaBytes != null) {
+            deltas.add(InlineDeltaCodec.decodeDelta(
+                ((ProtoCodec.UpdateTableInlineAction) action).deltaBytes));
+          }
+        }
+      }
+      return deltas;
+    }
+
+    /** The record's AddSnapshot of {@code snapshotId}, as it decodes. */
+    private InlineDeltaCodec.AddSnapshotUpdate sent(InMemoryAtomicFileIO io, long snapshotId)
+        throws IOException {
+      for (InlineDeltaCodec.DecodedDelta delta : deltas(io)) {
+        for (InlineDeltaCodec.DeltaUpdate update : delta.updates) {
+          if (update instanceof InlineDeltaCodec.AddSnapshotUpdate
+              && ((InlineDeltaCodec.AddSnapshotUpdate) update).snapshotId == snapshotId) {
+            return (InlineDeltaCodec.AddSnapshotUpdate) update;
+          }
+        }
+      }
+      throw new AssertionError("no record adds snapshot " + snapshotId);
+    }
+
+    /** The derived counts {@code add}'s record states. */
+    private Map<String, String> statedCounts(InlineDeltaCodec.AddSnapshotUpdate add) {
+      Map<String, String> stated = new HashMap<>();
+      add.summary.forEach((key, value) -> {
+        if (InlineDeltaCodec.derived(key)) {
+          stated.put(key, value);
+        }
+      });
+      return stated;
+    }
+
+    /** Every snapshot of {@code written} loads with its summary through a fresh reader. */
+    private void assertReadsBack(LocalCatalogMode mode, InMemoryAtomicFileIO io, Table written) {
+      written.refresh();
+      Table read = mode.catalog(io, WAREHOUSE, "c", Map.of()).loadTable(id);
+      List<Long> ids = new ArrayList<>();
+      written.snapshots().forEach(snapshot -> ids.add(snapshot.snapshotId()));
+      assertThat(ids).isNotEmpty();
+      for (long snapshotId : ids) {
+        assertThat(read.snapshot(snapshotId).summary())
+            .as("snapshot %s", snapshotId)
+            .isEqualTo(written.snapshot(snapshotId).summary());
+      }
+    }
+
+    /** The bytes a CompactSummary field of {@code key} with {@code value} takes. */
+    private int fieldBytes(String key, String value) {
+      Map<String, Integer> fields = Map.of(
+          "total-data-files", 5, "total-records", 6, "total-files-size", 7,
+          "total-delete-files", 9, "total-equality-deletes", 10, "total-position-deletes", 11,
+          "manifests-created", 17, "manifests-kept", 19);
+      int bytes = fields.get(key) < 16 ? 1 : 2;
+      for (long v = Long.parseLong(value); ; v >>>= 7) {
+        bytes++;
+        if (v < 128) {
+          return bytes;
+        }
+      }
+    }
+
+    /**
+     * A fast append on a table with history sends none: its totals are its parent's plus what it
+     * adds, and its list is its parent's with the one manifest it wrote. Its record is shorter, by
+     * exactly the bytes of the eight fields, than the same record stating them all.
+     */
+    @Test
+    void aFastAppendSendsNone() throws IOException {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(io, LocalCatalogMode.APPEND_ML);
+      Table table = create(catalog);
+      table.newFastAppend().appendFile(dataFile("f1")).commit();
+      table.newFastAppend().appendFile(dataFile("f2")).commit();
+      org.apache.iceberg.Snapshot head = table.currentSnapshot();
+
+      InlineDeltaCodec.AddSnapshotUpdate add = sent(io, head.snapshotId());
+      assertThat(statedCounts(add)).isEmpty();
+      assertThat(add.absentCounts).isEmpty();
+      assertThat(head.summary())
+          .containsEntry("total-records", "2")
+          .containsEntry("manifests-created", "1")
+          .containsEntry("manifests-kept", "1");
+      assertReadsBack(LocalCatalogMode.APPEND_ML, io, table);
+
+      // the same record with every derived count stated, as the summary has it
+      List<InlineDeltaCodec.DecodedDelta> deltas = deltas(io);
+      InlineDeltaCodec.DecodedDelta delta = deltas.get(deltas.size() - 1);
+      add = (InlineDeltaCodec.AddSnapshotUpdate) delta.updates.get(0);
+      assertThat(add.snapshotId).isEqualTo(head.snapshotId());
+      Map<String, String> whole = new java.util.LinkedHashMap<>(add.summary);
+      int elided = 0;
+      for (String key : InlineDeltaCodec.DERIVED_ORDER) {
+        whole.put(key, head.summary().get(key));
+        elided += fieldBytes(key, head.summary().get(key));
+      }
+      List<InlineDeltaCodec.DeltaUpdate> stated = new ArrayList<>(delta.updates);
+      stated.set(stated.indexOf(add), new InlineDeltaCodec.AddSnapshotUpdate(
+          add.snapshotId, add.manifestListSuffix, whole, true, List.of(),
+          add.inheritsParentExtra, add.droppedExtra, add.timestampDeltaMs, add.schemaId,
+          add.addedRows, add.parentSnapshotId, add.firstRowId, add.keyId, add.footprint));
+      byte[] sent = InlineDeltaCodec.encodeDelta(delta.updates, delta.lastUpdatedMillis);
+      byte[] all = InlineDeltaCodec.encodeDelta(stated, delta.lastUpdatedMillis);
+      assertThat(elided).as("six totals and two manifest counts, all small").isEqualTo(18);
+      assertThat(all.length - sent.length).isEqualTo(elided);
+    }
+
+    /**
+     * A snapshot staged on a branch the table lacks counts its totals from 0 (Iceberg's {@code
+     * SnapshotProducer.summary}: the branch has no head), on main's head as its parent. Its record
+     * moves no branch, and replay would count them from the parent: it states those that differ.
+     */
+    @Test
+    void aSnapshotStagedOnABranchTheTableLacksStatesItsTotals() throws IOException {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(io, LocalCatalogMode.APPEND_ML);
+      Table table = create(catalog);
+      table.newFastAppend().appendFile(dataFile("f1")).commit();
+      table.newFastAppend().appendFile(dataFile("f2")).commit();
+      long main = table.currentSnapshot().snapshotId();
+      table.newAppend().appendFile(dataFile("f3")).toBranch("audit").stageOnly().commit();
+      table.refresh();
+      org.apache.iceberg.Snapshot staged = null;
+      for (org.apache.iceberg.Snapshot snapshot : table.snapshots()) {
+        staged = snapshot;
+      }
+      assertThat(staged.parentId()).isEqualTo(main);
+      assertThat(table.refs()).doesNotContainKey("audit");
+      assertThat(staged.summary()).containsEntry("total-records", "1");
+
+      InlineDeltaCodec.AddSnapshotUpdate add = sent(io, staged.snapshotId());
+      assertThat(statedCounts(add))
+          .as("the totals that differ from main's head's plus what it adds")
+          .isEqualTo(Map.of(
+              "total-records", "1", "total-data-files", "1", "total-files-size", "10"));
+      assertThat(add.absentCounts).isEmpty();
+      assertReadsBack(LocalCatalogMode.APPEND_ML, io, table);
+    }
+
+    /**
+     * A snapshot whose parent's summary has no totals has none (Iceberg's {@code updateTotal}
+     * counts from the parent's), and replay derives none: its record says nothing of them. One that
+     * lacks totals and manifest counts its parent has them for names each absent. Both by snapshots
+     * no producer made: a summary of its operation alone.
+     */
+    @Test
+    void aSummaryWithoutTotals() throws IOException {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(io, LocalCatalogMode.APPEND_ML);
+      Table table = create(catalog);
+      table.newFastAppend().appendFile(dataFile("f1")).commit();
+      commitSnapshot(table, bare(table, 101L));
+
+      InlineDeltaCodec.AddSnapshotUpdate add = sent(io, 101L);
+      assertThat(statedCounts(add)).isEmpty();
+      assertThat(add.absentCounts)
+          .as("each count its parent's summary and its list would give it")
+          .isEqualTo(InlineDeltaCodec.DERIVED_ORDER);
+
+      // a producer's append on it: its parent has no totals, so neither has it
+      table.newFastAppend().appendFile(dataFile("f2")).commit();
+      org.apache.iceberg.Snapshot child = table.currentSnapshot();
+      assertThat(child.summary()).doesNotContainKey("total-records")
+          .containsEntry("manifests-created", "1").containsEntry("manifests-kept", "1");
+      InlineDeltaCodec.AddSnapshotUpdate sentChild = sent(io, child.snapshotId());
+      assertThat(statedCounts(sentChild)).isEmpty();
+      assertThat(sentChild.absentCounts).isEmpty();
+
+      assertReadsBack(LocalCatalogMode.APPEND_ML, io, table);
+      for (String key : InlineDeltaCodec.DERIVED_ORDER) {
+        assertThat(mode(io).loadTable(id).snapshot(101L).summary()).doesNotContainKey(key);
+      }
+    }
+
+    private LogCatalog mode(InMemoryAtomicFileIO io) {
+      return LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of());
+    }
+
+    /**
+     * A snapshot whose list is a file has its manifest counts stated, as any count: replay derives
+     * them only from an inline list. Its totals it leaves to replay.
+     */
+    @Test
+    void aSnapshotWithAListFileStatesItsManifestCounts() throws IOException {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(io, LocalCatalogMode.APPEND_TM);
+      Table table = create(catalog);
+      table.newFastAppend().appendFile(dataFile("f1")).commit();
+      table.newFastAppend().appendFile(dataFile("f2")).commit();
+      org.apache.iceberg.Snapshot head = table.currentSnapshot();
+      assertThat(head.manifestListLocation()).doesNotStartWith("inline:");
+
+      InlineDeltaCodec.AddSnapshotUpdate add = sent(io, head.snapshotId());
+      assertThat(add.manifestListSuffix).isNotEmpty();
+      assertThat(statedCounts(add))
+          .isEqualTo(Map.of("manifests-created", "1", "manifests-kept", "1"));
+      assertThat(add.absentCounts).isEmpty();
+      assertReadsBack(LocalCatalogMode.APPEND_TM, io, table);
+    }
+
+    /**
+     * A record admitted on a table changed since its writer read it leaves out the counts replay
+     * derives on its base, and replay counts them where it lands: its totals from the branch's head
+     * there, its manifest counts on the list it lands with, as Iceberg's retry would.
+     */
+    @Test
+    void aMergedRecordCountsThemWhereItLands() throws IOException {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      Map<String, String> properties = Map.of(LogCatalogProperties.COMMIT_REFRESH, "never");
+      LogCatalog w0 = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", properties);
+      Table t0 = create(w0);
+      t0.newFastAppend().appendFile(dataFile("f1")).commit();
+      LogCatalog w1 = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", properties);
+      Table t1 = w1.loadTable(id);
+      t1.newFastAppend().appendFile(dataFile("f2")).commit();
+      t1.newFastAppend().appendFile(dataFile("f3")).commit();
+      long head = t1.currentSnapshot().snapshotId();
+
+      t0.newFastAppend().appendFile(dataFile("f4")).commit();
+
+      assertThat(w0.log().counts().conflicts()).as("w0's record was merged").isZero();
+      org.apache.iceberg.Snapshot merged = mode(io).loadTable(id).currentSnapshot();
+      assertThat(merged.parentId()).isEqualTo(head);
+      InlineDeltaCodec.AddSnapshotUpdate add = sent(io, merged.snapshotId());
+      assertThat(add.parentSnapshotId).as("its writer's parent").isNotEqualTo(head);
+      assertThat(statedCounts(add)).isEmpty();
+      assertThat(add.absentCounts).isEmpty();
+      assertThat(merged.summary())
+          .containsEntry("total-records", "4")
+          .containsEntry("total-data-files", "4")
+          .containsEntry("total-files-size", "40")
+          .containsEntry("total-delete-files", "0")
+          .containsEntry("manifests-created", "1")
+          .containsEntry("manifests-kept", "3");
+      assertReadsBack(LocalCatalogMode.APPEND_ML, io, t1);
+    }
+
+    /** Commits {@code add} by hand as table {@code id}'s next snapshot on main, from its head. */
+    private void commitByHand(InMemoryAtomicFileIO io, org.apache.iceberg.TableMetadata base,
+        InlineDeltaCodec.AddSnapshotUpdate add) {
+      CatalogLog log = CatalogTestSupport.log(io, CATALOG);
+      Replica<CatalogState> read = log.read();
+      byte[] delta = InlineDeltaCodec.encodeDelta(
+          List.of(add, new InlineDeltaCodec.SetSnapshotRefUpdate("main", add.snapshotId, "branch",
+              0, 0L, 0L)),
+          base.lastUpdatedMillis() + 1, base);
+      new CatalogMutation(read).updateTableInlineDelta(id, delta).commit(log);
+    }
+
+    /** Commits {@code bare}, a snapshot no producer made, as main's next on {@code table}. */
+    private void commitSnapshot(Table table, org.apache.iceberg.Snapshot bare) {
+      org.apache.iceberg.TableOperations ops =
+          ((org.apache.iceberg.HasTableOperations) table).operations();
+      org.apache.iceberg.TableMetadata current = ops.current();
+      ops.commit(current,
+          org.apache.iceberg.TableMetadata.buildFrom(current).setBranchSnapshot(bare, "main")
+              .build());
+      table.refresh();
+    }
+
+    /** A snapshot on main's head of {@code table}: a summary of its operation, the head's list. */
+    private org.apache.iceberg.Snapshot bare(Table table, long snapshotId) {
+      org.apache.iceberg.TableMetadata current =
+          ((org.apache.iceberg.HasTableOperations) table).operations().current();
+      org.apache.iceberg.Snapshot head = current.currentSnapshot();
+      return new org.apache.iceberg.InlineSnapshot(
+          current.lastSequenceNumber() + 1, snapshotId, head.snapshotId(),
+          head.timestampMillis() + 1, "append", Map.of("operation", "append"),
+          current.currentSchemaId(), null, null, null, head.allManifests(table.io()));
+    }
+
+    /**
+     * {@code summary}, of a snapshot {@code 33} by hand on main's head, naming {@code absent},
+     * committed as a record no writer sends: its outcome is unknown, and every read of the catalog
+     * fails on the record, saying {@code why}.
+     */
+    private void unreadable(InMemoryAtomicFileIO io, Table table, Map<String, String> summary,
+        List<String> absent, String why) {
+      org.apache.iceberg.TableMetadata base =
+          ((org.apache.iceberg.HasTableOperations) table).operations().current();
+      InlineDeltaCodec.AddSnapshotUpdate add = new InlineDeltaCodec.AddSnapshotUpdate(
+          33L, "", summary, true, absent, false, List.of(), 0L, null, null,
+          base.currentSnapshot().snapshotId(), null, null, null);
+      assertThatThrownBy(() -> commitByHand(io, base, add))
+          .isInstanceOf(CommitStateUnknownException.class)
+          .hasRootCauseInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasStackTraceContaining(why);
+      assertThatThrownBy(() -> mode(io).loadTable(id))
+          .hasRootCauseInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasStackTraceContaining(why);
+    }
+
+    /** A record stating a count as replay derives it on the record's base fails the read. */
+    @Test
+    void aCountStatedAsReplayDerivesItFailsTheRead() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      Table table = create(catalog(io, LocalCatalogMode.APPEND_ML));
+      table.newFastAppend().appendFile(dataFile("f1")).commit();
+      // the head's total, for a snapshot that adds and removes nothing
+      unreadable(io, table, Map.of("operation", "append", "total-records", "1"), List.of(),
+          "states total-records 1, which replay derives on its base");
+    }
+
+    /** A record naming absent a total replay derives none of on its base fails the read. */
+    @Test
+    void aTotalNamedAbsentThatReplayDerivesNoneOfFailsTheRead() {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      Table table = create(catalog(io, LocalCatalogMode.APPEND_ML));
+      table.newFastAppend().appendFile(dataFile("f1")).commit();
+      commitSnapshot(table, bare(table, 32L));
+      unreadable(io, table, Map.of("operation", "append"), List.of("total-records"),
+          "names total-records absent, which replay derives none of on its base");
+    }
+
+    /** {@code absent_counts} no writer sends fails the read as the record decodes. */
+    @Test
+    void absentCountsNoWriterSendsFailTheRead() {
+      Map<String, String> append = Map.of("operation", "append");
+      Map<String, String> withTotal = Map.of("operation", "append", "total-records", "3");
+      Object[][] cases = {
+        {"", append, List.of("added-data-files"), "which is no count replay derives"},
+        {"", append, List.of("total-records", "total-data-files"), "twice or out of order"},
+        {"", append, List.of("total-records", "total-records"), "twice or out of order"},
+        {"", withTotal, List.of("total-records"), "which the summary states"},
+        {"snap-1.avro", append, List.of("manifests-kept"), "whose list is a file"},
+      };
+      for (Object[] c : cases) {
+        @SuppressWarnings("unchecked")
+        InlineDeltaCodec.AddSnapshotUpdate add = new InlineDeltaCodec.AddSnapshotUpdate(
+            33L, (String) c[0], (Map<String, String>) c[1], true, (List<String>) c[2], false,
+            List.of(), 0L, null, null, null, null, null, null);
+        byte[] bytes = InlineDeltaCodec.encodeDelta(List.of(add), 1L);
+        assertThatThrownBy(() -> InlineDeltaCodec.decodeDelta(bytes))
+            .as("%s", c[2])
+            .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+            .hasMessageContaining((String) c[3]);
+      }
     }
   }
 }

@@ -604,7 +604,8 @@ fields are written only when present: the envelope's `committed` (omitted by
 fields SPEC_TM and SPEC_ML describe. Some fields are omitted at their default:
 `Checkpoint.next_view_id` while it is 1 (no view was ever created),
 `conflict_state` while every stamp is 0, `CompactSummary.operation` for an
-append, `PartitionFieldSummaryEntry.contains_null` and `contains_nan` when
+append and its derived counts where replay derives them as the summary has them
+([SPEC_TM.md](SPEC_TM.md) §"Derived counts"), `PartitionFieldSummaryEntry.contains_null` and `contains_nan` when
 false, and the zero scalars of the envelope's `PageOut`, `InstallSegment`,
 `RetiredSegment` and `CommittedPage` (log.proto). `ManifestFileEntry` omits zero or null
 counts, a zero spec id or sequence number, and the content of a data manifest. A decoder takes an

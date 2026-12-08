@@ -101,7 +101,7 @@ class TestFootprints {
       InlineDeltaCodec.AddSnapshotUpdate add =
           new InlineDeltaCodec.AddSnapshotUpdate(
               7L, "", Map.of("operation", "overwrite"), 0L, 0, 1L, 6L, null, null, footprint);
-      byte[] bytes = InlineDeltaCodec.encodeDelta(List.of(add), 0L);
+      byte[] bytes = InlineDeltaCodec.encodeDelta(List.of(add), 0L, TestInlineDelta.baseMetadata());
       InlineDeltaCodec.AddSnapshotUpdate decoded =
           (InlineDeltaCodec.AddSnapshotUpdate) InlineDeltaCodec.decodeDelta(bytes).updates.get(0);
       assertThat(decoded.footprint).as("%s", footprint).isEqualTo(footprint);

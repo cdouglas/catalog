@@ -349,6 +349,8 @@ delta's k-th new snapshot (k = 1, 2, ...):
 | `timestamp_ms`       | `delta.last_updated_ms + timestamp_delta_ms`      |
 | `manifest_list`      | `manifest_list`; `inline://<snapshotId>` if it is empty |
 | `schema_id`          | `base.currentSchemaId` (if field 5 absent)        |
+| summary `total-*`    | the previous summary's plus what it adds, less what it removes (§"Derived counts"), unless stated or named absent |
+| summary `manifests-created`, `manifests-kept` | of an inline list, its manifests by the ids they carry (§"Derived counts"), unless stated or named absent |
 
 `base` is the table where the delta lands: the metadata the delta was
 computed against, unless a conflict encoding admitted it on a later
@@ -369,8 +371,9 @@ included; `key_id` only for encrypted tables.
 
 Iceberg puts `iceberg-version` in every summary, and engines add their own
 entries; a snapshot keeps those of its parent's that are the same rather
-than sending them (§"Summaries"). For a snapshot with a manifest list file,
-the record carries that file's path.
+than sending them (§"Summaries"), and leaves to replay the counts it derives
+(§"Derived counts"). For a snapshot with a manifest list file, the record
+carries that file's path.
 
 ### CompactSummary
 
@@ -384,6 +387,7 @@ message CompactSummary {
   OperationType      operation             = 1;
   int64              added_data_files      = 2;   // and Iceberg's other counts,
   // ...                                          //   fields 3-14 and 16-31
+  repeated uint32    absent_counts         = 34;  // §"Derived counts"
   map<string,string> extra                 = 15;
   bool               inherits_parent_extra = 32;  // §"Summaries"
   repeated string    dropped_extra         = 33;
@@ -393,12 +397,13 @@ message CompactSummary {
 catalog.proto lists the counts: the `added-*`, `total-*`, `deleted-*` and
 `removed-*` counts of files, records, sizes, delete files, deletes and DVs,
 `changed-partition-count`, and the `manifests-*` and `entries-processed` counts
-of manifest merges. A count is present whenever the summary has it, 0
-included: an absent count is one the summary lacks, which readers take as
-unknown. `operation` is omitted for `APPEND`, the default. The `extra` map
-captures the other entries engines add, and any entry the typed fields cannot
-hold exactly (an operation not in `OperationType`, a count not written as a
-plain decimal number).
+of manifest merges. A count is present whenever the summary states it, 0
+included; the counts replay derives are stated only where the summary differs
+from what replay derives (§"Derived counts"). Any other absent count is one the
+summary lacks, which readers take as unknown. `operation` is omitted for
+`APPEND`, the default. The `extra` map captures the other entries engines add,
+and any entry the typed fields cannot hold exactly (an operation not in
+`OperationType`, a count not written as a plain decimal number).
 
 ### Summaries
 
@@ -407,9 +412,10 @@ A snapshot's summary repeats most of its parent's extra entries: Iceberg's
 delta from a base that holds the snapshot's parent (the snapshot its
 `AddSnapshot` names, not one the delta adds) sends only the extra entries that
 differ from the parent's, with `inherits_parent_extra`: the summary is the
-entries the record states, and the parent's extra entries (those its typed
-fields would not hold) less `dropped_extra` and those the record states. The
-operation is always stated. A writer inherits where that is shorter.
+entries the record states, its derived counts, and the parent's extra entries
+(those its typed fields would not hold, but derived counts) less
+`dropped_extra` and those the record states. The operation is always stated. A
+writer inherits where that is shorter.
 
 Replay takes the parent's entries where the record lands, in key order, so
 every replica builds the same map. A snapshot's summary never changes, so the
@@ -424,6 +430,58 @@ base the writer's parent is there (sealing keeps a table's version, so the
 table there is as its writer read it), so a writer's record always resolves:
 one on its base that names a parent the table lacks is one no writer sends,
 and fails the read (`UpdateTableInlineAction.checkResolved`).
+
+### Derived counts
+
+Eight counts of a summary follow from the table where the record lands, and
+replay derives them there: the six `total-*` counts (data files, records, file
+size, delete files, equality deletes, position deletes), and, for a snapshot
+with an inline list, `manifests-created` and `manifests-kept`. A record states
+one only where the summary differs from what replay derives on the record's
+base, and names it in `absent_counts` where the summary lacks one replay
+derives there; for an append that is none of them (18 of the 32 bytes of a
+small append's summary). `manifests-replaced`, the manifests the commit itself
+rewrote or folded, is the writer's alone and always stated, as are a snapshot's
+manifest counts where its list is a file.
+
+- **Totals**, as `SnapshotProducer.summary` and `updateTotal` count them: each
+  is the previous summary's, if it has one that parses, plus what the
+  snapshot's own summary adds and less what it removes (`added-records` and
+  `deleted-records`, and so on), present only if the result is 0 or more. The
+  previous summary is none, every total 0, for a snapshot with no parent, and
+  for the first new snapshot of a chain whose one branch the record moves
+  (`SetSnapshotRef`) and the table lacks; the summary of its parent where the
+  record lands for any other snapshot whose parent the table holds (empty, no
+  totals, if it has none); and that parent's as replay derived it for a
+  snapshot whose parent the same delta adds.
+- **Manifest counts**, as `SnapshotProducer.buildManifestCountSummary` counts
+  a list: `manifests-created` the manifests of the snapshot's inline list
+  carrying its id, `manifests-kept` those carrying another. Replay counts them
+  from the size of the parent's inline list where the record lands (0 if it
+  has none), less the manifests the delta removes, with those it adds, by the
+  ids the added ones carry: every manifest a list keeps from its parent was
+  written by an earlier snapshot.
+
+A writer derives each count on its base as replay would (`Landing.elide`, the
+same derivation as `Landing.of`'s), and compares. A snapshot staged on a
+branch the table lacks counts its totals from 0 on main's head as its parent,
+where its record names no branch and replay counts from the parent: its record
+states them. So does a record whose summary no `SnapshotProducer` made.
+
+On the base, a stated derived count equal to what replay derives, or one named
+absent where replay derives none, is one no writer sends: it fails the read
+(`ProtoCodec.UndefinedValueException`), found as replay derives the counts,
+when the record applies. `absent_counts` naming a field that is no derived
+count, one twice or out of order, one the summary states, or a manifest count
+of a snapshot with a list file, fails the read as the record decodes. A derived
+count is never one a summary takes from its parent's extra entries
+(§"Summaries"). Past its base, a record's derived counts are counted where it
+lands, stated or not ("Late-bound fields").
+
+The checkpoint is unchanged: an inline table's snapshots keep their whole
+summaries (the inline-TM codecs encode them apart from `CompactSummary`),
+because summaries are read without lists (history, the `snapshots` metadata
+table, `Snapshot.summary()`), and a list is made only when read.
 
 ### Other Updates
 
@@ -636,16 +694,19 @@ computes them there (`SnapshotProducer.apply` and `summary`), with
   chain a `SetSnapshotRef` moves a branch to takes the branch's head as its
   parent (main's, for a branch the table lacks, as
   `SnapshotUtil.latestSnapshot` picks it), and its summary's `total-*`
-  counts are recounted from the branch's head's summary (from 0 if the
-  branch is new), as `SnapshotProducer.summary` counts them. The
-  `manifests-created` and `manifests-kept` of a new snapshot with an inline
-  list, where its writer's summary has them, count the list it lands with
-  (its parent's inline list there, less the manifests the delta removes,
-  with those it adds), as `SnapshotProducer.buildManifestCountSummary`
+  counts are counted from the branch's head's summary (from 0 if the
+  branch is new), as `SnapshotProducer.summary` counts them, whatever the
+  record states or names absent. The `manifests-created` and
+  `manifests-kept` of a new snapshot with an inline list, where its
+  writer's summary has them (stated, or left to replay), count the list it
+  lands with (its parent's inline list there, less the manifests the delta
+  removes, with those it adds), as `SnapshotProducer.buildManifestCountSummary`
   counts a list: those carrying the snapshot's id, and those carrying
-  another. `manifests-replaced` counts the manifests the delta itself
-  rewrote or folded, and stays the writer's. A snapshot with no parent (a
-  replace's, or a table's first) moved onto a ref the table has where it
+  another. It is the derivation of §"Derived counts" on the table where the
+  record lands, the one replay makes on its base. `manifests-replaced`
+  counts the manifests the delta itself rewrote or folded, and stays the
+  writer's. A snapshot with no parent (a replace's, or a table's first)
+  moved onto a ref the table has where it
   lands starts a fresh history there, which `TableChange` reads as a reset
   (commit once: Bug 73 (replace merged as append)); one moved onto a branch
   the table lacks, a table's first commit to it, takes main's head, as

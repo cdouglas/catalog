@@ -506,10 +506,10 @@ bytes in each field a witness reads, or the table does not generate:
 
 | Record            | Action                   | Bytes | `version` | `pinned` | Footprints                 | `refs`    |
 | ----------------- | ------------------------ | ----: | --------: | -------: | -------------------------- | --------- |
-| `append`          | UpdateTableInline `ns.t` |   163 |         2 |          | 4: `BLIND`                 |           |
-| `overwrite`       | UpdateTableInline `ns.t` |   398 |         2 |          | 164: `VALIDATED`, 3 checks |           |
-| `range-overwrite` | UpdateTableInline `ns.t` |   397 |         2 |          | 161: `VALIDATED`, 3 checks |           |
-| `rewrite`         | UpdateTableInline `ns.t` |   326 |         2 |          | 36: `VALIDATED`, 1 check   |           |
+| `append`          | UpdateTableInline `ns.t` |   145 |         2 |          | 4: `BLIND`                 |           |
+| `overwrite`       | UpdateTableInline `ns.t` |   380 |         2 |          | 164: `VALIDATED`, 3 checks |           |
+| `range-overwrite` | UpdateTableInline `ns.t` |   379 |         2 |          | 161: `VALIDATED`, 3 checks |           |
+| `rewrite`         | UpdateTableInline `ns.t` |   308 |         2 |          | 36: `VALIDATED`, 1 check   |           |
 | `property-delta`  | UpdateTableInline `ns.t` |    36 |         2 |          |                            |           |
 | `read-witness`    | ReadTable `ns.t`         |    12 |         2 |          |                            | 6: `main` |
 | `read-pin`        | ReadTable `ns.t`         |     6 |         2 |          |                            |           |
@@ -547,7 +547,7 @@ offset  bytes                      field                              value
    115  12 2f 7b 22 74 79 70 65 …      filter = 2                     "{"type":"eq","term":"category","value":"books"}"
 ```
 
-164 bytes of the record's 398.
+164 bytes of the record's 380.
 
 <!-- end generated -->
 
@@ -576,7 +576,7 @@ This transaction scans `ns.s` (a second table, created after `ns.t`'s setup with
 | Record        | Action                   | Bytes | `version` | `pinned` | Footprints | `refs`    |
 | ------------- | ------------------------ | ----: | --------: | -------: | ---------- | --------- |
 | `transaction` | ReadTable `ns.s`         |    12 |         2 |          |            | 6: `main` |
-| `transaction` | UpdateTableInline `ns.t` |   163 |         2 |          | 4: `BLIND` |           |
+| `transaction` | UpdateTableInline `ns.t` |   145 |         2 |          | 4: `BLIND` |           |
 
 <!-- end generated -->
 

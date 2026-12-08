@@ -28,6 +28,7 @@ import java.util.Objects;
 import java.util.Set;
 import org.apache.iceberg.ManifestContent;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.io.InlineDeltaCodec.AddManifestUpdate;
@@ -36,6 +37,7 @@ import org.apache.iceberg.io.InlineDeltaCodec.DecodedDelta;
 import org.apache.iceberg.io.InlineDeltaCodec.DeltaUpdate;
 import org.apache.iceberg.io.InlineDeltaCodec.RemoveManifestUpdate;
 import org.apache.iceberg.io.InlineDeltaCodec.SetSnapshotRefUpdate;
+import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 
 /**
@@ -45,9 +47,12 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  * <p>A writer computes a delta on the table as it read it, its base, and its record names the
  * base's version. Replay applies the delta to the table where the record lands: on its base when
  * the version still holds, and, when a conflict encoding admits it there, on a table that has
- * changed since (a stale record). On its base every field is the writer's. On a changed table the
- * fields that depend on the base are finalized as Iceberg's retry of the operation computes them
- * there ({@code SnapshotProducer.apply} and {@code summary}):
+ * changed since (a stale record). Wherever it lands, a new snapshot's summary takes the counts
+ * replay derives there (its totals and an inline list's manifest counts, {@link
+ * InlineDeltaCodec#DERIVED_COUNTS}) where its record leaves them out: its writer stated only those
+ * that differ from what replay derives on the base ({@link #elide}), so on its base every field is
+ * the writer's. On a changed table the fields that depend on the base are finalized as Iceberg's
+ * retry of the operation computes them there ({@code SnapshotProducer.apply} and {@code summary}):
  *
  * <ul>
  *   <li>the delta's new snapshots are numbered after the table's last sequence number, as on the
@@ -57,11 +62,12 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  *       or gave row ids to (ones written before the table's upgrade to v3), move with them;
  *   <li>the first new snapshot of a branch takes the branch's head as its parent (main's, for a
  *       branch the table lacks), and its summary's totals start from the branch's head's (from 0
- *       if it has none);
+ *       if it has none), whatever its record states;
  *   <li>the manifest counts of an inline-list snapshot's summary, {@code manifests-created} and
- *       {@code manifests-kept}, count the list it has there, its parent's less the manifests the
- *       delta removes, with those it adds; {@code manifests-replaced} counts the manifests the
- *       delta itself rewrote or folded, the same on any version;
+ *       {@code manifests-kept}, where its summary has them, count the list it has there, its
+ *       parent's less the manifests the delta removes, with those it adds; {@code
+ *       manifests-replaced} counts the manifests the delta itself rewrote or folded, the same on
+ *       any version;
  *   <li>their timestamps and the table's last-updated-ms are no earlier than the table's
  *       last-updated-ms;
  *   <li>a branch they advance keeps its retention.
@@ -76,33 +82,37 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  */
 final class Landing {
 
-  /** The total-* properties of a snapshot summary, each with the properties that move it. */
-  private static final List<List<String>> TOTALS =
-      List.of(
-          List.of(
-              SnapshotSummary.TOTAL_RECORDS_PROP,
-              SnapshotSummary.ADDED_RECORDS_PROP,
-              SnapshotSummary.DELETED_RECORDS_PROP),
-          List.of(
-              SnapshotSummary.TOTAL_FILE_SIZE_PROP,
-              SnapshotSummary.ADDED_FILE_SIZE_PROP,
-              SnapshotSummary.REMOVED_FILE_SIZE_PROP),
-          List.of(
+  /**
+   * The total-* properties of a snapshot summary in CompactSummary's field order ({@link
+   * InlineDeltaCodec#DERIVED_TOTALS}), each with the properties that move it: what it adds and
+   * what it removes.
+   */
+  private static final Map<String, List<String>> TOTALS =
+      ImmutableMap.<String, List<String>>builder()
+          .put(
               SnapshotSummary.TOTAL_DATA_FILES_PROP,
-              SnapshotSummary.ADDED_FILES_PROP,
-              SnapshotSummary.DELETED_FILES_PROP),
-          List.of(
+              List.of(SnapshotSummary.ADDED_FILES_PROP, SnapshotSummary.DELETED_FILES_PROP))
+          .put(
+              SnapshotSummary.TOTAL_RECORDS_PROP,
+              List.of(SnapshotSummary.ADDED_RECORDS_PROP, SnapshotSummary.DELETED_RECORDS_PROP))
+          .put(
+              SnapshotSummary.TOTAL_FILE_SIZE_PROP,
+              List.of(SnapshotSummary.ADDED_FILE_SIZE_PROP, SnapshotSummary.REMOVED_FILE_SIZE_PROP))
+          .put(
               SnapshotSummary.TOTAL_DELETE_FILES_PROP,
-              SnapshotSummary.ADDED_DELETE_FILES_PROP,
-              SnapshotSummary.REMOVED_DELETE_FILES_PROP),
-          List.of(
-              SnapshotSummary.TOTAL_POS_DELETES_PROP,
-              SnapshotSummary.ADDED_POS_DELETES_PROP,
-              SnapshotSummary.REMOVED_POS_DELETES_PROP),
-          List.of(
+              List.of(
+                  SnapshotSummary.ADDED_DELETE_FILES_PROP,
+                  SnapshotSummary.REMOVED_DELETE_FILES_PROP))
+          .put(
               SnapshotSummary.TOTAL_EQ_DELETES_PROP,
-              SnapshotSummary.ADDED_EQ_DELETES_PROP,
-              SnapshotSummary.REMOVED_EQ_DELETES_PROP));
+              List.of(
+                  SnapshotSummary.ADDED_EQ_DELETES_PROP, SnapshotSummary.REMOVED_EQ_DELETES_PROP))
+          .put(
+              SnapshotSummary.TOTAL_POS_DELETES_PROP,
+              List.of(
+                  SnapshotSummary.ADDED_POS_DELETES_PROP,
+                  SnapshotSummary.REMOVED_POS_DELETES_PROP))
+          .build();
 
   private final MetadataView table;
   private final boolean stale;
@@ -113,9 +123,9 @@ final class Landing {
   private final long rowShift;
   // The first new snapshot of each branch whose head moved, by id: its parent there (null: none).
   private final Map<Long, Long> parents;
-  // Each new snapshot's summary where it lands: with its parent's extra entries, if it takes them,
-  // and its totals and manifest counts counted there if the table moved; none if it is the one its
-  // update states.
+  // Each new snapshot's summary where it lands: its stated entries, its derived counts counted
+  // there (on its base, those its record leaves out; on a changed table, every one its retry
+  // counts), and its parent's extra entries, if it takes them.
   private final Map<Long, Map<String, String>> summaries;
 
   private Landing(
@@ -160,47 +170,71 @@ final class Landing {
             : 0L;
     Map<Long, Long> parents = new HashMap<>();
     Map<Long, Map<String, String>> summaries = new HashMap<>();
-    Map<Long, Map<String, String>> own = new HashMap<>();
-    for (AddSnapshotUpdate add : adds.values()) {
-      Map<String, String> summary = add.summary(table);
-      own.put(add.snapshotId, summary);
-      if (add.inheritsParentExtra && summary != null) {
-        summaries.put(add.snapshotId, summary);
-      }
-    }
+    // Where the table moved, the branch each chain lands on, by its first new snapshot
     Map<Long, String> branches = stale ? branches(delta, adds, table) : null;
-    if (branches != null) {
-      // The size of each new inline list where it lands, for its children's
-      Map<Long, Integer> listSizes = new HashMap<>();
-      for (AddSnapshotUpdate add : adds.values()) {
-        Map<String, String> summary = own.get(add.snapshotId);
-        if (summary == null) {
-          continue; // its parent is gone, so it cannot land here (unresolved)
-        }
+    Map<Long, String> chainBranches = chainBranches(delta.updates, adds);
+    // The size of each new inline list where it lands, for its children's
+    Map<Long, Integer> listSizes = new HashMap<>();
+    for (AddSnapshotUpdate add : adds.values()) {
+      Long parent = add.parentSnapshotId;
+      boolean inDelta = parent != null && adds.containsKey(parent);
+      long first = first(add.snapshotId, adds);
+      if (branches != null && !inDelta) {
         // SnapshotProducer: the parent is the branch's latest snapshot (main's for a branch the
-        // table lacks), and the totals count from the branch's head (from 0 if it has none).
-        Map<String, String> previous;
-        Long parent;
-        if (adds.containsKey(add.parentSnapshotId)) {
-          previous = summaries.get(add.parentSnapshotId);
-          parent = add.parentSnapshotId;
+        // table lacks)
+        Long head = latest(table, branches.getOrDefault(first, SnapshotRef.MAIN_BRANCH));
+        if (!Objects.equals(head, parent)) {
+          parents.put(add.snapshotId, head);
+        }
+        parent = head;
+      }
+      Map<String, String> previous =
+          inDelta
+              ? summaries.get(parent)
+              : previous(chainBranches.get(first), parent, table);
+      // The summary with its parent's extra entries, whose counts the totals move by
+      Map<String, String> own =
+          add.inheritsParentExtra ? add.summary(table, Map.of()) : add.summary;
+      if (previous == null || own == null) {
+        continue; // its parent's summary is gone, so it cannot land here (unresolved)
+      }
+      Map<String, String> counts = new HashMap<>();
+      for (Map.Entry<String, List<String>> total : TOTALS.entrySet()) {
+        String key = total.getKey();
+        String value = total(
+            previous.get(key), own.get(total.getValue().get(0)), own.get(total.getValue().get(1)));
+        if (stale) {
+          counts.put(key, value); // as Iceberg's retry counts it there, null for none
+        } else if (add.stated) {
+          derive(add, key, value, counts);
+        }
+      }
+      if (add.manifestListSuffix.isEmpty()) {
+        int parentSize;
+        if (parent == null) {
+          parentSize = 0;
+        } else if (adds.containsKey(parent)) {
+          parentSize = listSizes.getOrDefault(parent, 0);
         } else {
-          String branch = branches.getOrDefault(first(add.snapshotId, adds), SnapshotRef.MAIN_BRANCH);
-          Long head = latest(table, branch);
-          if (!Objects.equals(head, add.parentSnapshotId)) {
-            parents.put(add.snapshotId, head);
-          }
-          SnapshotRef ref = table.ref(branch);
-          previous = ref == null ? zeros() : summaryOrEmpty(table, ref.snapshotId());
-          parent = head;
+          parentSize = builder != null ? builder.snapshotManifestPaths(tableId, parent).size() : 0;
         }
-        if (previous != null) {
-          Map<String, String> counted = withTotals(summary, previous);
-          if (add.manifestListSuffix.isEmpty()) {
-            withManifestCounts(counted, add, parent, delta, adds, builder, tableId, listSizes);
+        int[] manifests = manifestCounts(parentSize, add.snapshotId, delta.updates);
+        listSizes.put(add.snapshotId, manifests[2]);
+        for (int i = 0; i < 2; i++) {
+          String key = InlineDeltaCodec.DERIVED_MANIFEST_COUNTS.get(i);
+          String value = String.valueOf(manifests[i]);
+          if (stale) {
+            if (has(add, key)) {
+              counts.put(key, value); // where the writer's summary has it
+            }
+          } else if (add.stated) {
+            derive(add, key, value, counts);
           }
-          summaries.put(add.snapshotId, counted);
         }
+      }
+      Map<String, String> landed = add.summary(table, counts);
+      if (landed != null) {
+        summaries.put(add.snapshotId, landed);
       }
     }
     return new Landing(
@@ -583,13 +617,15 @@ final class Landing {
   }
 
   /**
-   * The summary of {@code add}'s snapshot: the writer's, with its totals counted from its branch's
-   * head where it lands, as {@code SnapshotProducer.summary} counts them, and its manifest counts
-   * counted on its list there, if the table moved.
+   * The summary of {@code add}'s snapshot where it lands: its stated entries, its parent's extra
+   * entries if it takes them, and its derived counts: on its base each one its record leaves out,
+   * as its writer had it; on a changed table its totals counted from its branch's head there, as
+   * {@code SnapshotProducer.summary} counts them, and its manifest counts counted on its list
+   * there.
    */
   Map<String, String> summary(AddSnapshotUpdate add) {
     Map<String, String> summary = summaries.get(add.snapshotId);
-    if (summary == null && add.inheritsParentExtra) {
+    if (summary == null && (add.inheritsParentExtra || add.stated)) {
       // an admitted delta resolves where it lands (unresolved)
       throw new IllegalStateException(
           "Snapshot " + add.snapshotId + " takes the summary of a parent the table lacks");
@@ -597,91 +633,193 @@ final class Landing {
     return summary != null ? summary : add.summary;
   }
 
-  /** {@code summary} with its totals counted from {@code previous}, a parent's summary. */
-  private static Map<String, String> withTotals(
-      Map<String, String> summary, Map<String, String> previous) {
-    // Each total keeps its place in the writer's summary, as SnapshotProducer.summary places it
-    Map<String, String> counted = new LinkedHashMap<>(summary);
-    for (List<String> total : TOTALS) {
-      String value =
-          total(previous.get(total.get(0)), summary.get(total.get(1)), summary.get(total.get(2)));
-      if (value != null) {
-        counted.put(total.get(0), value);
-      } else {
-        counted.remove(total.get(0));
-      }
+  /**
+   * The summary the totals of a new snapshot whose parent is not one its delta adds count from
+   * ({@code SnapshotProducer.summary}): none (every total from 0) for a snapshot with no parent or
+   * one that starts its chain's branch, {@code branch}, which {@code table} lacks; else its
+   * parent's summary there, {@code parent} ({@link #parent}), empty if it has none.
+   */
+  private static Map<String, String> previous(String branch, Long parent, MetadataView table) {
+    if (parent == null || (branch != null && table.ref(branch) == null)) {
+      return zeros();
     }
-    return counted;
+    Snapshot snapshot = table.snapshot(parent);
+    Map<String, String> summary = snapshot != null ? snapshot.summary() : null;
+    return summary != null ? summary : ImmutableMap.of();
   }
 
   /**
-   * Counts in {@code summary}, {@code add}'s with its totals counted, the manifests of the inline
-   * list its snapshot has where it lands on {@code parent} ({@code SnapshotProducer
-   * .buildManifestCountSummary}): {@code manifests-created}, those carrying its snapshot's id, and
-   * {@code manifests-kept}, those carrying another, each where the writer's summary has it. The
-   * list is {@code parent}'s inline list there (none if it has none), less the manifests the delta
-   * removes from it, with those it adds ({@code NewSnapshotManifests}), and {@code listSizes} has
-   * its size for a child of the delta to count from. Counted from the parent list's size and the
-   * delta's manifest updates, not from the list: the parent's may be a change of its own parent's
-   * that no read has made yet ({@link ManifestLists#changed}), and each manifest it holds carries an
-   * earlier snapshot's id (a producer's count reads the id of every manifest of the list it
-   * commits). What the delta removed, rewrote or folded is its own, and so is {@code
-   * manifests-replaced}.
+   * Puts in {@code counts} the derived count {@code key} of {@code add}'s snapshot on its base,
+   * {@code value} (null: replay derives none), unless the record states it or names it absent.
+   *
+   * @throws ProtoCodec.UndefinedValueException for a count no writer sends: one stated as replay
+   *     derives it, or named absent where replay derives none
    */
-  private static void withManifestCounts(
-      Map<String, String> summary, AddSnapshotUpdate add, Long parent, DecodedDelta delta,
-      Map<Long, AddSnapshotUpdate> adds, CatalogState.Builder builder, int tableId,
-      Map<Long, Integer> listSizes) {
-    int size;
-    if (parent == null) {
-      size = 0;
-    } else if (adds.containsKey(parent)) {
-      size = listSizes.getOrDefault(parent, 0);
-    } else {
-      size = builder.snapshotManifestPaths(tableId, parent).size();
+  private static void derive(
+      AddSnapshotUpdate add, String key, String value, Map<String, String> counts) {
+    String stated = add.summary.get(key);
+    if (stated != null) {
+      if (stated.equals(value)) {
+        throw new ProtoCodec.UndefinedValueException(
+            "delta: snapshot " + add.snapshotId + " states " + key + " " + stated
+                + ", which replay derives on its base");
+      }
+    } else if (add.absentCounts.contains(key)) {
+      if (value == null) {
+        throw new ProtoCodec.UndefinedValueException(
+            "delta: snapshot " + add.snapshotId + " names " + key
+                + " absent, which replay derives none of on its base");
+      }
+    } else if (value != null) {
+      counts.put(key, value);
     }
+  }
+
+  /** Whether {@code add}'s summary has derived count {@code key}: stated, or left to replay. */
+  private static boolean has(AddSnapshotUpdate add, String key) {
+    return add.stated ? !add.absentCounts.contains(key) : add.summary.containsKey(key);
+  }
+
+  /**
+   * The manifests of the inline list of new snapshot {@code snapshotId} where it lands ({@code
+   * SnapshotProducer.buildManifestCountSummary}): those carrying its id, created; those carrying
+   * another, kept; and the list's size, for a child of the delta to count from. The list is its
+   * parent's inline list there, of {@code parentSize} (0 for none), less the manifests the delta
+   * removes from it, with those it adds ({@code NewSnapshotManifests}). Counted from the parent
+   * list's size and the delta's manifest updates, not from the list: the parent's may be a change
+   * of its own parent's that no read has made yet ({@link ManifestLists#changed}), and each
+   * manifest it holds carries an earlier snapshot's id. What the delta removed, rewrote or folded
+   * is its own, and so is {@code manifests-replaced}.
+   */
+  static int[] manifestCounts(int parentSize, long snapshotId, List<DeltaUpdate> updates) {
+    int size = parentSize;
     int created = 0;
-    int kept = size;
-    for (DeltaUpdate update : delta.updates) {
+    int kept = parentSize;
+    for (DeltaUpdate update : updates) {
       if (update instanceof RemoveManifestUpdate
-          && ((RemoveManifestUpdate) update).snapshotId == add.snapshotId) {
+          && ((RemoveManifestUpdate) update).snapshotId == snapshotId) {
         RemoveManifestUpdate remove = (RemoveManifestUpdate) update;
         int removed = (remove.manifestPathSuffix != null ? 1 : 0)
             + (remove.parentIndices != null ? remove.parentIndices.length : 0);
         size -= removed;
         kept -= removed;
       } else if (update instanceof AddManifestUpdate
-          && ((AddManifestUpdate) update).snapshotId == add.snapshotId) {
+          && ((AddManifestUpdate) update).snapshotId == snapshotId) {
         Long writtenBy = ((AddManifestUpdate) update).manifest.snapshotId();
         size += 1;
-        if (writtenBy != null && writtenBy == add.snapshotId) {
+        if (writtenBy != null && writtenBy == snapshotId) {
           created += 1;
         } else if (writtenBy != null) {
           kept += 1;
         }
       }
     }
-    listSizes.put(add.snapshotId, size);
-    if (summary.containsKey(SnapshotSummary.CREATED_MANIFESTS_COUNT)) {
-      summary.put(SnapshotSummary.CREATED_MANIFESTS_COUNT, String.valueOf(created));
+    return new int[] {created, kept, size};
+  }
+
+  /** A writer's summary of a new snapshot as its record states it ({@link #elide}). */
+  static final class Elided {
+    /** The summary less the derived counts replay derives on the base as it has them. */
+    final Map<String, String> summary;
+    /** The derived counts it lacks where replay derives one on the base, in field order. */
+    final List<String> absent;
+
+    private Elided(Map<String, String> summary, List<String> absent) {
+      this.summary = summary;
+      this.absent = absent;
     }
-    if (summary.containsKey(SnapshotSummary.KEPT_MANIFESTS_COUNT)) {
-      summary.put(SnapshotSummary.KEPT_MANIFESTS_COUNT, String.valueOf(kept));
+  }
+
+  /**
+   * Each new snapshot's summary in {@code updates}, a delta its writer computed on {@code base}, as
+   * its record states it: each derived count ({@link InlineDeltaCodec#DERIVED_COUNTS}) that replay
+   * derives on the base as the summary has it is left out, and each one the summary lacks where
+   * replay derives one is named absent. Replay's derivation on the base ({@link #of}), from the
+   * same inputs: the summaries the totals count from (a parent the delta adds has its writer's
+   * whole summary), and the inline lists of the base's snapshots, of {@code listSizes} each (0 for
+   * a snapshot with a list file). A snapshot whose update is already stated is not among them.
+   *
+   * @throws IllegalArgumentException for a snapshot whose parent is the base's, encoded without
+   *     the base or its lists' sizes
+   */
+  static Map<Long, Elided> elide(
+      List<DeltaUpdate> updates, MetadataView base,
+      java.util.function.LongToIntFunction listSizes) {
+    Map<Long, AddSnapshotUpdate> adds = adds(updates);
+    Map<Long, String> chainBranches = chainBranches(updates, adds);
+    Map<Long, Map<String, String>> whole = new HashMap<>();
+    Map<Long, Integer> sizes = new HashMap<>();
+    Map<Long, Elided> elided = new HashMap<>();
+    for (AddSnapshotUpdate add : adds.values()) {
+      if (add.stated) {
+        continue;
+      }
+      Map<String, String> summary = add.summary;
+      Long parent = add.parentSnapshotId;
+      boolean inDelta = parent != null && adds.containsKey(parent);
+      Map<String, String> previous;
+      if (inDelta) {
+        previous = whole.get(parent);
+        Preconditions.checkArgument(previous != null,
+            "Snapshot %s has a parent whose update is stated: %s", add.snapshotId, parent);
+      } else {
+        Preconditions.checkArgument(parent == null || base != null,
+            "Snapshot %s is encoded without the base that holds its parent %s",
+            add.snapshotId, parent);
+        previous = previous(chainBranches.get(first(add.snapshotId, adds)), parent, base);
+      }
+      Map<String, String> derived = new HashMap<>();
+      for (Map.Entry<String, List<String>> total : TOTALS.entrySet()) {
+        derived.put(total.getKey(), total(previous.get(total.getKey()),
+            summary.get(total.getValue().get(0)), summary.get(total.getValue().get(1))));
+      }
+      if (add.manifestListSuffix.isEmpty()) {
+        int parentSize;
+        if (parent == null) {
+          parentSize = 0;
+        } else if (inDelta) {
+          parentSize = sizes.getOrDefault(parent, 0);
+        } else {
+          Preconditions.checkArgument(listSizes != null,
+              "Snapshot %s is encoded without the size of its parent's list", add.snapshotId);
+          parentSize = listSizes.applyAsInt(parent);
+        }
+        int[] manifests = manifestCounts(parentSize, add.snapshotId, updates);
+        sizes.put(add.snapshotId, manifests[2]);
+        for (int i = 0; i < 2; i++) {
+          derived.put(
+              InlineDeltaCodec.DERIVED_MANIFEST_COUNTS.get(i), String.valueOf(manifests[i]));
+        }
+      }
+      Map<String, String> stated = new LinkedHashMap<>(summary);
+      List<String> absent = new ArrayList<>();
+      for (String key : InlineDeltaCodec.DERIVED_ORDER) {
+        if (!derived.containsKey(key)) {
+          continue; // a list file's manifest counts: stated, as any count
+        }
+        String value = summary.get(key);
+        String count = derived.get(key);
+        if (value == null) {
+          if (count != null) {
+            absent.add(key);
+          }
+        } else if (value.equals(count)) {
+          stated.remove(key);
+        }
+      }
+      whole.put(add.snapshotId, summary);
+      elided.put(add.snapshotId, new Elided(stated, List.copyOf(absent)));
     }
+    return elided;
   }
 
   /** The totals a branch with no head starts from. */
   private static Map<String, String> zeros() {
     Map<String, String> zeros = new HashMap<>();
-    for (List<String> total : TOTALS) {
-      zeros.put(total.get(0), "0");
+    for (String total : TOTALS.keySet()) {
+      zeros.put(total, "0");
     }
     return zeros;
-  }
-
-  private static Map<String, String> summaryOrEmpty(MetadataView table, long snapshotId) {
-    Map<String, String> summary = table.snapshot(snapshotId).summary();
-    return summary != null ? summary : ImmutableMap.of();
   }
 
   /** {@code SnapshotProducer.updateTotal}: a total moved by what a snapshot added and removed. */
@@ -759,8 +897,13 @@ final class Landing {
 
   /** The delta's new snapshots by id, in its order. */
   private static Map<Long, AddSnapshotUpdate> adds(DecodedDelta delta) {
+    return adds(delta.updates);
+  }
+
+  /** The new snapshots of {@code updates} by id, in their order. */
+  private static Map<Long, AddSnapshotUpdate> adds(List<DeltaUpdate> updates) {
     Map<Long, AddSnapshotUpdate> adds = new LinkedHashMap<>();
-    for (DeltaUpdate update : delta.updates) {
+    for (DeltaUpdate update : updates) {
       if (update instanceof AddSnapshotUpdate) {
         adds.put(((AddSnapshotUpdate) update).snapshotId, (AddSnapshotUpdate) update);
       }
@@ -790,6 +933,37 @@ final class Landing {
       String other = branches.put(first, ref.refName);
       if (other != null && !other.equals(ref.refName)) {
         return null;
+      }
+    }
+    return branches;
+  }
+
+  /**
+   * The branch each chain of new snapshots the delta moves a branch to is on, by the chain's first
+   * new snapshot: the one branch the delta moves to the chain's snapshots; none for a chain it
+   * moves no branch to (a staged snapshot's) or several. Tags do not count: a chain a tag names is
+   * a branch's or staged, and on a changed table refused ({@link #unmergeable}).
+   */
+  private static Map<Long, String> chainBranches(
+      List<DeltaUpdate> updates, Map<Long, AddSnapshotUpdate> adds) {
+    Map<Long, String> branches = new HashMap<>();
+    Set<Long> several = new HashSet<>();
+    for (DeltaUpdate update : updates) {
+      if (!(update instanceof SetSnapshotRefUpdate)) {
+        continue;
+      }
+      SetSnapshotRefUpdate ref = (SetSnapshotRefUpdate) update;
+      if (!"branch".equals(ref.refType) || !adds.containsKey(ref.snapshotId)) {
+        continue;
+      }
+      long first = first(ref.snapshotId, adds);
+      if (several.contains(first)) {
+        continue;
+      }
+      String other = branches.putIfAbsent(first, ref.refName);
+      if (other != null && !other.equals(ref.refName)) {
+        branches.remove(first);
+        several.add(first);
       }
     }
     return branches;

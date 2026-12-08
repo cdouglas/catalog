@@ -277,6 +277,7 @@ public class InlineDeltaCodec {
   private static final int CS_REMOVED_DVS = 31;
   private static final int CS_INHERITS_PARENT_EXTRA = 32;
   private static final int CS_DROPPED_EXTRA = 33;
+  private static final int CS_ABSENT_COUNTS = 34; // packed varints
 
   // ============================================================
   // Public API
@@ -887,17 +888,31 @@ public class InlineDeltaCodec {
    * just-built {@code metadata.lastUpdatedMillis()}.
    */
   public static byte[] encodeDelta(List<DeltaUpdate> updates, long lastUpdatedMillis) {
-    return encodeDelta(updates, lastUpdatedMillis, null);
+    return encodeDelta(updates, lastUpdatedMillis, null, null);
   }
 
   /**
    * Encodes {@code updates}, the delta of a commit from {@code base} with {@code
    * lastUpdatedMillis}, with the base's last sequence number and (v3) next row id, which replay
    * moves the sequence numbers and row ids the commit assigned from ({@link Landing}). A null base
-   * writes neither: a delta of manifest updates only, which lands with full metadata.
+   * writes neither: a delta of manifest updates only, which lands with full metadata. The inline
+   * lists of {@code base}'s snapshots, which a new snapshot's manifest counts derive from, are its
+   * {@link org.apache.iceberg.InlineSnapshot}s' ({@link #listSizes}).
    */
   public static byte[] encodeDelta(
       List<DeltaUpdate> updates, long lastUpdatedMillis, TableMetadata base) {
+    return encodeDelta(updates, lastUpdatedMillis, base, base != null ? listSizes(base) : null);
+  }
+
+  /**
+   * As {@link #encodeDelta(List, long, TableMetadata)}, with the size of the inline list replay
+   * holds for each snapshot of {@code base} ({@code listSizes}, 0 for one with none): a new
+   * snapshot's summary leaves out each derived count that replay derives on {@code base} as its
+   * summary has it ({@link Landing#elide}).
+   */
+  static byte[] encodeDelta(
+      List<DeltaUpdate> updates, long lastUpdatedMillis, TableMetadata base,
+      java.util.function.LongToIntFunction listSizes) {
     try {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
       writeVarint64(out, DELTA_LAST_UPDATED_MS, lastUpdatedMillis);
@@ -914,8 +929,12 @@ public class InlineDeltaCodec {
           adds.add(((AddSnapshotUpdate) update).snapshotId);
         }
       }
+      Map<Long, Landing.Elided> elided =
+          adds.isEmpty()
+              ? Map.of()
+              : Landing.elide(updates, base != null ? MetadataView.of(base) : null, listSizes);
       for (DeltaUpdate update : updates) {
-        byte[] updateBytes = encodeUpdate(update, base, only, adds);
+        byte[] updateBytes = encodeUpdate(update, base, only, adds, elided);
         writeLengthDelimited(out, DELTA_UPDATES, updateBytes);
       }
       String prefix = namesUnder(updates);
@@ -926,6 +945,28 @@ public class InlineDeltaCodec {
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  /**
+   * The size of the inline list of each snapshot of {@code base}, as its {@link
+   * org.apache.iceberg.InlineSnapshot} holds it; 0 for a snapshot with a list file.
+   *
+   * @throws IllegalArgumentException for a snapshot whose inline list {@code base} does not hold
+   *     (one named by its {@code inline://} sentinel), whose size only the catalog knows
+   */
+  static java.util.function.LongToIntFunction listSizes(TableMetadata base) {
+    return snapshotId -> {
+      Snapshot snapshot = base.snapshot(snapshotId);
+      if (snapshot instanceof org.apache.iceberg.InlineSnapshot) {
+        return snapshot.allManifests(null).size();
+      }
+      String location = snapshot != null ? snapshot.manifestListLocation() : null;
+      if (location != null && location.startsWith("inline://")) {
+        throw new IllegalArgumentException(
+            "Snapshot " + snapshotId + " has an inline list its metadata does not hold");
+      }
+      return 0;
+    };
   }
 
   /**
@@ -1939,17 +1980,24 @@ public class InlineDeltaCodec {
     public final long snapshotId;
     public final String manifestListSuffix;
     /**
-     * The summary's entries the update states. With {@link #inheritsParentExtra}, the summary also
-     * has its parent's extra entries, less {@link #droppedExtra} ({@link #summary(MetadataView)}).
+     * The summary's entries the update states: a writer's whole summary, or, as a record holds it
+     * ({@link #stated}), without the derived counts it leaves to replay. With {@link
+     * #inheritsParentExtra}, the summary also has its parent's extra entries, less {@link
+     * #droppedExtra} ({@link #summary(MetadataView, Map)}).
      */
     public final Map<String, String> summary;
+    /**
+     * Whether {@link #summary} is as a record states it: a derived count ({@link #DERIVED_COUNTS})
+     * it leaves out is replay's to derive where the delta lands, unless {@link #absentCounts} names
+     * it. False for a writer's update, whose summary is whole.
+     */
+    public final boolean stated;
+    /** The derived counts the summary lacks, of a stated summary, in field order. */
+    public final List<String> absentCounts;
     /** Whether the summary has its parent's extra entries too (CompactSummary). */
     public final boolean inheritsParentExtra;
     /** The parent's extra entries the summary does not have. */
     public final List<String> droppedExtra;
-    // The summary with its parent's extra entries, made once: a snapshot's summary never changes,
-    // so it is the same on every version of the table that has the parent
-    private volatile Map<String, String> withParentExtra;
     public final long timestampDeltaMs;
     // Optional fields. Absent values:
     //   schemaId == null          -> base.currentSchemaId() (schema 0 included when present)
@@ -1993,19 +2041,39 @@ public class InlineDeltaCodec {
         long snapshotId, String manifestListSuffix, Map<String, String> summary,
         long timestampDeltaMs, Integer schemaId, Long addedRows,
         Long parentSnapshotId, Long firstRowId, String keyId, Footprint footprint) {
-      this(snapshotId, manifestListSuffix, summary, false, List.of(), timestampDeltaMs, schemaId,
-          addedRows, parentSnapshotId, firstRowId, keyId, footprint);
+      this(snapshotId, manifestListSuffix, summary, false, List.of(), false, List.of(),
+          timestampDeltaMs, schemaId, addedRows, parentSnapshotId, firstRowId, keyId, footprint);
     }
 
-    /** As decoded: a summary that may have its parent's extra entries too. */
+    /**
+     * As a record states it, naming no derived count absent: replay derives each one {@code
+     * summary} leaves out. For records made by hand.
+     */
     AddSnapshotUpdate(
         long snapshotId, String manifestListSuffix, Map<String, String> summary,
+        boolean inheritsParentExtra, List<String> droppedExtra,
+        long timestampDeltaMs, Integer schemaId, Long addedRows,
+        Long parentSnapshotId, Long firstRowId, String keyId, Footprint footprint) {
+      this(snapshotId, manifestListSuffix, summary, true, List.of(), inheritsParentExtra,
+          droppedExtra, timestampDeltaMs, schemaId, addedRows, parentSnapshotId, firstRowId, keyId,
+          footprint);
+    }
+
+    /**
+     * As decoded ({@code stated}): a summary whose derived counts replay derives unless it states
+     * them or names them {@code absentCounts}, and that may have its parent's extra entries too.
+     */
+    AddSnapshotUpdate(
+        long snapshotId, String manifestListSuffix, Map<String, String> summary,
+        boolean stated, List<String> absentCounts,
         boolean inheritsParentExtra, List<String> droppedExtra,
         long timestampDeltaMs, Integer schemaId, Long addedRows,
         Long parentSnapshotId, Long firstRowId, String keyId, Footprint footprint) {
       this.snapshotId = snapshotId;
       this.manifestListSuffix = manifestListSuffix;
       this.summary = summary;
+      this.stated = stated;
+      this.absentCounts = absentCounts;
       this.inheritsParentExtra = inheritsParentExtra;
       this.droppedExtra = droppedExtra;
       this.timestampDeltaMs = timestampDeltaMs;
@@ -2036,10 +2104,10 @@ public class InlineDeltaCodec {
       // v1 tables don't carry sequence numbers; TableMetadata's constructor rejects
       // any non-zero value. Synthesize seqNum only for v2+.
       long seqNum = base.formatVersion() >= 2 ? base.lastSequenceNumber() + 1 : 0;
-      Map<String, String> resolvedSummary = summary(MetadataView.of(base));
-      Preconditions.checkState(
-          resolvedSummary != null, "Snapshot %s inherits the summary of a snapshot %s lacks",
-          snapshotId, base.metadataFileLocation());
+      // On its own, as a delta that adds only it lands on its base ({@link Landing})
+      Map<String, String> resolvedSummary =
+          Landing.of(new DecodedDelta(List.of(this), deltaUpdatedMillis, null, null),
+              MetadataView.of(base), false, null, 0).summary(this);
       Snapshot snapshot =
           snapshot(
               seqNum, base.currentSchemaId(), manifestListPrefix, deltaUpdatedMillis,
@@ -2056,32 +2124,31 @@ public class InlineDeltaCodec {
 
     /**
      * The snapshot's summary on {@code table}, the table its delta lands on: the entries the update
-     * states, and, if it inherits them, its parent's extra entries there, less those it drops and
-     * those it states. Null if it inherits them and {@code table} lacks its parent.
+     * states with {@code counts} in place of its derived counts ({@link #assemble}: a count they
+     * name takes its value there, null for none), and, if it inherits them, its parent's extra
+     * entries there, less those it drops and those it states. Null if it inherits them and {@code
+     * table} lacks its parent.
      */
-    Map<String, String> summary(MetadataView table) {
+    Map<String, String> summary(MetadataView table, Map<String, String> counts) {
+      Map<String, String> assembled = assemble(summary, counts);
       if (!inheritsParentExtra) {
-        return summary;
+        return assembled;
       }
       Snapshot parent = parentSnapshotId != null ? table.snapshot(parentSnapshotId) : null;
       if (parent == null) {
         return null;
       }
-      Map<String, String> resolved = withParentExtra;
-      if (resolved == null) {
-        resolved = new HashMap<>(summary);
-        Map<String, String> parentSummary = parent.summary() != null ? parent.summary() : Map.of();
-        // In key order, so every replica builds the same map whatever order its parent's has
-        String[] keys = parentSummary.keySet().toArray(new String[0]);
-        Arrays.sort(keys);
-        for (String key : keys) {
-          String value = parentSummary.get(key);
-          if (inheritable(key, value) && !droppedExtra.contains(key)
-              && !resolved.containsKey(key)) {
-            resolved.put(key, value);
-          }
+      Map<String, String> resolved = new HashMap<>(assembled);
+      Map<String, String> parentSummary = parent.summary() != null ? parent.summary() : Map.of();
+      // In key order, so every replica builds the same map whatever order its parent's has
+      String[] keys = parentSummary.keySet().toArray(new String[0]);
+      Arrays.sort(keys);
+      for (String key : keys) {
+        String value = parentSummary.get(key);
+        if (inheritable(key, value) && !droppedExtra.contains(key)
+            && !resolved.containsKey(key)) {
+          resolved.put(key, value);
         }
-        withParentExtra = resolved;
       }
       return resolved;
     }
@@ -2406,7 +2473,8 @@ public class InlineDeltaCodec {
    * snapshots the delta adds, which {@code base} lacks.
    */
   private static byte[] encodeUpdate(
-      DeltaUpdate update, TableMetadata base, Long only, Set<Long> adds) throws IOException {
+      DeltaUpdate update, TableMetadata base, Long only, Set<Long> adds,
+      Map<Long, Landing.Elided> elided) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     if (update instanceof SetPropertiesUpdate) {
@@ -2545,10 +2613,15 @@ public class InlineDeltaCodec {
       ByteArrayOutputStream inner = new ByteArrayOutputStream();
       writeFixed64(inner, SNAP_ID, u.snapshotId);
       writeString(inner, SNAP_MANIFEST_LIST, u.manifestListSuffix);
+      // A stated summary as its record has it; a writer's without the derived counts replay
+      // derives on its base as it has them, then without the parent's entries it takes
+      Landing.Elided counts = elided.get(u.snapshotId);
       DecodedSummary summary =
-          u.inheritsParentExtra
-              ? new DecodedSummary(u.summary, true, u.droppedExtra)
-              : stated(u.summary, parentSummary(base, u.parentSnapshotId, adds));
+          u.stated
+              ? new DecodedSummary(
+                  u.summary, u.absentCounts, u.inheritsParentExtra, u.droppedExtra)
+              : stated(counts.summary, counts.absent,
+                  parentSummary(base, u.parentSnapshotId, adds));
       writeLengthDelimited(inner, SNAP_SUMMARY, encodeCompactSummary(summary));
       writeSVarint64(inner, SNAP_TIMESTAMP_DELTA, u.timestampDeltaMs);
       if (u.schemaId != null) {
@@ -3096,7 +3169,7 @@ public class InlineDeltaCodec {
     long snapId = 0, timestampDelta = 0;
     Long addedRows = null;
     String manifestSuffix = "";
-    DecodedSummary summary = new DecodedSummary(new HashMap<>(), false, List.of());
+    DecodedSummary summary = new DecodedSummary(new LinkedHashMap<>(), List.of(), false, List.of());
     Integer schemaId = null;
     Long parentId = null;
     Long firstRowId = null;
@@ -3122,7 +3195,17 @@ public class InlineDeltaCodec {
         default: skipField(in, tag & 0x7);
       }
     }
-    return new AddSnapshotUpdate(snapId, manifestSuffix, summary.entries,
+    // The manifest counts derive from an inline list: a list file's are stated or absent
+    if (!manifestSuffix.isEmpty()) {
+      for (String key : summary.absent) {
+        if (DERIVED_MANIFEST_COUNTS.contains(key)) {
+          throw new ProtoCodec.UndefinedValueException(
+              "summary: absent_counts names " + key + " of snapshot " + snapId
+                  + ", whose list is a file");
+        }
+      }
+    }
+    return new AddSnapshotUpdate(snapId, manifestSuffix, summary.entries, true, summary.absent,
         summary.inheritsParentExtra, summary.droppedExtra, timestampDelta,
         schemaId, addedRows, parentId, firstRowId, keyId, footprint);
   }
@@ -3324,15 +3407,47 @@ public class InlineDeltaCodec {
     SUMMARY_COUNTS.forEach((key, field) -> SUMMARY_COUNT_KEYS[field] = key);
   }
 
-  /** A summary as CompactSummary holds it: its stated entries, and what it takes of its parent's. */
+  /**
+   * The counts replay derives where a snapshot's delta lands, by field number: the totals, from
+   * the summary its producer counted them from and the snapshot's own added and removed counts,
+   * and, for a snapshot with an inline list, the manifests it created and kept, from that list
+   * ({@link Landing}). A record sends one only where its summary differs from what replay derives
+   * on the record's base, and says which of them its summary lacks ({@code absent_counts}).
+   */
+  static final List<String> DERIVED_TOTALS = List.of(
+      "total-data-files", "total-records", "total-files-size", "total-delete-files",
+      "total-equality-deletes", "total-position-deletes");
+  /** The manifest counts replay derives for a snapshot with an inline list, created then kept. */
+  static final List<String> DERIVED_MANIFEST_COUNTS =
+      List.of("manifests-created", "manifests-kept");
+  /** Every count replay derives, in field order: the totals, then the manifest counts. */
+  static final List<String> DERIVED_ORDER = List.of(
+      "total-data-files", "total-records", "total-files-size", "total-delete-files",
+      "total-equality-deletes", "total-position-deletes", "manifests-created", "manifests-kept");
+  /** Every count replay derives ({@link #DERIVED_TOTALS}, {@link #DERIVED_MANIFEST_COUNTS}). */
+  static final Set<String> DERIVED_COUNTS = Set.copyOf(DERIVED_ORDER);
+
+  /** Whether {@code key} is a count replay derives ({@link #DERIVED_COUNTS}). */
+  static boolean derived(String key) {
+    return DERIVED_COUNTS.contains(key);
+  }
+
+  /**
+   * A summary as CompactSummary holds it: its stated entries (the operation first, then the counts
+   * in field order, then the other entries, as they decode), the derived counts it lacks, and what
+   * it takes of its parent's.
+   */
   private static final class DecodedSummary {
     private final Map<String, String> entries;
+    private final List<String> absent;
     private final boolean inheritsParentExtra;
     private final List<String> droppedExtra;
 
     private DecodedSummary(
-        Map<String, String> entries, boolean inheritsParentExtra, List<String> droppedExtra) {
+        Map<String, String> entries, List<String> absent, boolean inheritsParentExtra,
+        List<String> droppedExtra) {
       this.entries = entries;
+      this.absent = absent;
       this.inheritsParentExtra = inheritsParentExtra;
       this.droppedExtra = droppedExtra;
     }
@@ -3348,10 +3463,11 @@ public class InlineDeltaCodec {
 
   /**
    * Whether a child's summary can take {@code key} with {@code value} from its parent's: an extra
-   * entry, but the operation, which a summary always states (the decoder's default is "append").
+   * entry, but the operation, which a summary always states (the decoder's default is "append"),
+   * and a count replay derives, which a summary states, derives or lacks ({@link #DERIVED_COUNTS}).
    */
   static boolean inheritable(String key, String value) {
-    return !"operation".equals(key) && !typed(key, value);
+    return !"operation".equals(key) && !typed(key, value) && !derived(key);
   }
 
   /** {@code value} as a number if it is one written plainly ("7", not "07" or "+7"); else null. */
@@ -3390,12 +3506,14 @@ public class InlineDeltaCodec {
 
   /**
    * The summary {@code summary} of a snapshot whose parent's summary is {@code parent} (null: none
-   * to inherit from), as a delta states it: whether it takes its parent's extra entries, if that
-   * saves bytes, and then the entries it states and the parent's it drops.
+   * to inherit from), less the derived counts its record leaves to replay, as a delta states it:
+   * whether it takes its parent's extra entries, if that saves bytes, and then the entries it
+   * states and the parent's it drops. {@code absent} are the derived counts it lacks.
    */
-  private static DecodedSummary stated(Map<String, String> summary, Map<String, String> parent) {
+  private static DecodedSummary stated(
+      Map<String, String> summary, List<String> absent, Map<String, String> parent) {
     if (parent == null) {
-      return new DecodedSummary(summary, false, List.of());
+      return new DecodedSummary(summary, absent, false, List.of());
     }
     Map<String, String> stated = new LinkedHashMap<>(summary);
     List<String> dropped = new ArrayList<>();
@@ -3415,10 +3533,10 @@ public class InlineDeltaCodec {
       }
     }
     if (saved <= cost) {
-      return new DecodedSummary(summary, false, List.of());
+      return new DecodedSummary(summary, absent, false, List.of());
     }
     java.util.Collections.sort(dropped);
-    return new DecodedSummary(stated, true, dropped);
+    return new DecodedSummary(stated, absent, true, dropped);
   }
 
   /**
@@ -3439,11 +3557,49 @@ public class InlineDeltaCodec {
   }
 
   /**
+   * The summary of a snapshot whose update states {@code stated} (its entries as they decode, or a
+   * writer's whole summary), with {@code counts} in place of its derived counts: a count it names
+   * takes its value there (null: the summary lacks it), whatever {@code stated} says of it. Built
+   * in one order, the order a record's entries decode in (the operation, the counts in field
+   * order, the other entries as they come), so every replica builds the same map, and a count
+   * replay derives sits where a stated one would.
+   */
+  static Map<String, String> assemble(Map<String, String> stated, Map<String, String> counts) {
+    Map<String, String> out = new HashMap<>();
+    String operation = stated.get("operation");
+    if (operation != null) {
+      out.put("operation", operation);
+    }
+    for (String key : SUMMARY_COUNTS.keySet()) {
+      String value;
+      if (counts.containsKey(key)) {
+        value = counts.get(key);
+      } else {
+        value = stated.get(key);
+        if (value != null && plainNumber(value) == null) {
+          value = null; // an extra entry, which comes with the others
+        }
+      }
+      if (value != null) {
+        out.put(key, value);
+      }
+    }
+    for (Map.Entry<String, String> entry : stated.entrySet()) {
+      String key = entry.getKey();
+      if (!out.containsKey(key) && !counts.containsKey(key)) {
+        out.put(key, entry.getValue());
+      }
+    }
+    return out;
+  }
+
+  /**
    * Encodes a snapshot summary: the operation and the standard counts as typed fields, every other
    * entry as an extra. An entry a typed field cannot hold exactly -- an operation not in {@link
    * #OPERATION_NAMES}, a count not written as a plain number -- is an extra too. A count is written
-   * whenever the summary has it, 0 included: an absent count is unknown, not zero. With {@code
-   * inheritsParentExtra}, the summary also has its parent's extra entries, less {@code dropped}.
+   * whenever the summary states it, 0 included: a derived count it leaves out is replay's, and
+   * {@code absent} names those the summary lacks. With {@code inheritsParentExtra}, the summary
+   * also has its parent's extra entries, less {@code dropped}.
    */
   private static byte[] encodeCompactSummary(DecodedSummary summary) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -3459,6 +3615,13 @@ public class InlineDeltaCodec {
         writeVarint64(out, count.getValue(), value);
       }
     }
+    if (!summary.absent.isEmpty()) {
+      ByteArrayOutputStream packed = new ByteArrayOutputStream();
+      for (String key : summary.absent) {
+        writeRawVarint(packed, SUMMARY_COUNTS.get(key));
+      }
+      writeLengthDelimited(out, CS_ABSENT_COUNTS, packed.toByteArray());
+    }
     for (Map.Entry<String, String> e : entries.entrySet()) {
       if (!typed(e.getKey(), e.getValue())) {
         out.write(encodeMapEntry(CS_EXTRA, e.getKey(), e.getValue()));
@@ -3473,12 +3636,20 @@ public class InlineDeltaCodec {
     return out.toByteArray();
   }
 
+  /**
+   * Decodes a CompactSummary.
+   *
+   * @throws ProtoCodec.UndefinedValueException for {@code absent_counts} no writer sends: a field
+   *     that is no derived count, one named twice or out of order, or one the summary states
+   */
   private static DecodedSummary decodeCompactSummary(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    Map<String, String> summary = new HashMap<>();
+    // In decode order, which assemble() keeps
+    Map<String, String> summary = new LinkedHashMap<>();
     summary.put("operation", "append"); // default
     boolean inherits = false;
     List<String> dropped = new ArrayList<>();
+    List<Integer> absent = new ArrayList<>();
 
     while (in.available() > 0) {
       int tag = readVarint(in);
@@ -3497,6 +3668,16 @@ public class InlineDeltaCodec {
           break;
         case CS_EXTRA:
           decodeMapEntry(readLengthDelimitedBytes(in), summary); break;
+        case CS_ABSENT_COUNTS:
+          if ((tag & 0x7) == WIRE_LENGTH_DELIMITED) {
+            ByteArrayInputStream packed = new ByteArrayInputStream(readLengthDelimitedBytes(in));
+            while (packed.available() > 0) {
+              absent.add(readVarint(packed));
+            }
+          } else {
+            absent.add(readVarint(in));
+          }
+          break;
         case CS_INHERITS_PARENT_EXTRA:
           inherits = readVarint(in) != 0; break;
         case CS_DROPPED_EXTRA:
@@ -3504,7 +3685,40 @@ public class InlineDeltaCodec {
         default: skipField(in, tag & 0x7);
       }
     }
-    return new DecodedSummary(summary, inherits, dropped);
+    return new DecodedSummary(summary, absentCounts(absent, summary), inherits, dropped);
+  }
+
+  /**
+   * The keys of the derived counts {@code fields} names, by field number.
+   *
+   * @throws ProtoCodec.UndefinedValueException for a list no writer sends: one naming a field that
+   *     is no derived count, a field twice or out of order, or a count {@code summary} states
+   */
+  private static List<String> absentCounts(List<Integer> fields, Map<String, String> summary) {
+    if (fields.isEmpty()) {
+      return List.of();
+    }
+    List<String> keys = new ArrayList<>(fields.size());
+    int last = 0;
+    for (int field : fields) {
+      String key =
+          field > 0 && field < SUMMARY_COUNT_KEYS.length ? SUMMARY_COUNT_KEYS[field] : null;
+      if (key == null || !derived(key)) {
+        throw new ProtoCodec.UndefinedValueException(
+            "summary: absent_counts names field " + field + ", which is no count replay derives");
+      }
+      if (field <= last) {
+        throw new ProtoCodec.UndefinedValueException(
+            "summary: absent_counts names field " + field + " twice or out of order");
+      }
+      if (summary.containsKey(key)) {
+        throw new ProtoCodec.UndefinedValueException(
+            "summary: absent_counts names " + key + ", which the summary states");
+      }
+      last = field;
+      keys.add(key);
+    }
+    return List.copyOf(keys);
   }
 
   // ============================================================

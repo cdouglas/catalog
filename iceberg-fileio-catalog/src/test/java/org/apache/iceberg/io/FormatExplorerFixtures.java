@@ -788,7 +788,8 @@ public class FormatExplorerFixtures {
             + "its parent's, less the removed, with the added at their positions, [m3, m2]. "
             + "S2's summary keeps S1's extra entries (inherits_parent_extra: iceberg-version "
             + "and the engine's, the same in every snapshot a writer makes) and states its "
-            + "counts. S2's id is written once, in AddSnapshot: the ref, the removal and the "
+            + "counts but the totals and manifest counts, which replay derives from S1's summary "
+            + "and S2's list. S2's id is written once, in AddSnapshot: the ref, the removal and the "
             + "manifest it wrote leave it out, as the delta's only new snapshot's. m3 is named "
             + "under the prefix, whose CRC-32 the delta states (manifest_prefix_digest). Each "
             + "new snapshot carries its producer's footprint: S1's BLIND (an "
@@ -834,9 +835,7 @@ public class FormatExplorerFixtures {
     summary.put("engine-version", "3.5.4");
     summary.put("app-id", "local-1761300000000");
     summary.put("changed-partition-count", "1");
-    return new InlineDeltaCodec.AddSnapshotUpdate(
-        add.snapshotId, add.manifestListSuffix, summary, add.timestampDeltaMs, add.schemaId,
-        add.addedRows, add.parentSnapshotId, add.firstRowId, add.keyId, add.footprint);
+    return with(add, summary, add.footprint);
   }
 
   /**
@@ -848,12 +847,14 @@ public class FormatExplorerFixtures {
     byte[] second = race.append(race.s2b, race.afterS1, race.m3);
     race.log.append(race.afterS1, txn(106), mut -> mut.updateTableInlineDelta(race.clicks, second),
         "Writer B's append, from the same version as A's: S2B on S1, adding m3, as B read the "
-            + "table (sequence number 2, total-data-files 2). It lands on the version A's record "
-            + "made. Under manifest-window an append that validates nothing (its footprint, "
-            + "BLIND) and finds its branch not reset and nothing it builds on removed merges: "
-            + "replay finalizes it as Iceberg's retry would commit it, S2B's parent S2A, its "
-            + "sequence number and m3's 3, total-data-files 3, its list built on S2A's, "
-            + "[m3, m2, m1]. Nothing is retried or rewritten: the record is the same bytes "
+            + "table (sequence number 2, total-data-files 2, manifests-kept 1, which its record "
+            + "leaves to replay, as on that version they follow from S1's). It lands on the "
+            + "version A's record made. Under manifest-window an append that validates nothing "
+            + "(its footprint, BLIND) and finds its branch not reset and nothing it builds on "
+            + "removed merges: replay finalizes it as Iceberg's retry would commit it, S2B's "
+            + "parent S2A, its sequence number and m3's 3, its list built on S2A's, [m3, m2, m1], "
+            + "and its totals and manifest counts counted there, total-data-files 3, "
+            + "manifests-kept 2. Nothing is retried or rewritten: the record is the same bytes "
             + "whichever version it lands on.");
     return race.log.scenario(
         "concurrent-appends-merged",
@@ -871,6 +872,8 @@ public class FormatExplorerFixtures {
           expect(table.snapshot(race.s2b).sequenceNumber(), 3L, "S2B's sequence number");
           expect(table.snapshot(race.s2b).summary().get("total-data-files"), "3",
               "S2B's total-data-files");
+          expect(table.snapshot(race.s2b).summary().get("manifests-kept"), "2",
+              "S2B's manifests-kept");
           expect(paths(read.state().inlineManifests(read.state().tableId(race.clicks), race.s2b)),
               List.of(race.m3.path(), race.m2.path(), race.m1.path()), "S2B's list");
         });
@@ -981,12 +984,21 @@ public class FormatExplorerFixtures {
     byte[] append(long snapshotId, Replica<CatalogState> read, ManifestFile manifest, Long parent,
         int total) {
       TableMetadata base = inlineMetadata(read.state(), clicks);
+      // The summary FastAppend makes: its totals its parent's with what it adds, its list its
+      // parent's with the manifest it wrote. Its record leaves both to replay.
       Map<String, String> summary = new LinkedHashMap<>();
       summary.put("operation", "append");
       summary.put("added-data-files", "1");
       summary.put("added-records", "1024");
       summary.put("total-data-files", String.valueOf(total));
       summary.put("total-records", String.valueOf(1024 * total));
+      summary.put("total-files-size", "0");
+      summary.put("total-delete-files", "0");
+      summary.put("total-position-deletes", "0");
+      summary.put("total-equality-deletes", "0");
+      summary.put("manifests-created", "1");
+      summary.put("manifests-kept", String.valueOf(total - 1));
+      summary.put("manifests-replaced", "0");
       InlineDeltaCodec.AddSnapshotUpdate add =
           new InlineDeltaCodec.AddSnapshotUpdate(
               snapshotId, "", summary, 0L, null, null, parent, null, null, Footprint.BLIND);
@@ -994,7 +1006,7 @@ public class FormatExplorerFixtures {
       return InlineDeltaCodec.encodeDelta(
           List.of(withEngine(add), main(snapshotId),
               new InlineDeltaCodec.AddManifestUpdate(snapshotId, written, prefix, 0)),
-          base.lastUpdatedMillis() + 60_000L, base);
+          base.lastUpdatedMillis() + 60_000L, base, listSizes(read, clicks));
     }
   }
 
@@ -1126,6 +1138,11 @@ public class FormatExplorerFixtures {
       summary.put("total-delete-files", "0");
       summary.put("total-position-deletes", "0");
       summary.put("total-equality-deletes", "0");
+      boolean folds = list.size() + 1 >= MIN_COUNT_TO_MERGE;
+      // MergeAppend's: the manifest it wrote, and the table's it kept or folded into it
+      summary.put("manifests-created", "1");
+      summary.put("manifests-kept", String.valueOf(folds ? 0 : list.size()));
+      summary.put("manifests-replaced", String.valueOf(folds ? list.size() : 0));
       Long parent = base.currentSnapshot() == null ? null : base.currentSnapshot().snapshotId();
       List<InlineDeltaCodec.DeltaUpdate> updates = new ArrayList<>();
       updates.add(withEngine(new InlineDeltaCodec.AddSnapshotUpdate(
@@ -1150,7 +1167,7 @@ public class FormatExplorerFixtures {
         list = next;
       }
       updates.add(new InlineDeltaCodec.AddManifestUpdate(snapshotId, written, prefix, 0));
-      byte[] delta = InlineDeltaCodec.encodeDelta(updates, at(i), base);
+      byte[] delta = InlineDeltaCodec.encodeDelta(updates, at(i), base, listSizes(state, events));
       int before = log.file.length;
       log.append(state, txnAt(at(i), i), mut -> mut.updateTableInlineDelta(events, delta), note);
       int bytes = log.file.length - before;
@@ -1568,7 +1585,8 @@ public class FormatExplorerFixtures {
    */
   private static byte[] writerDelta(Replica<CatalogState> snapshot, TableIdentifier table,
       List<InlineDeltaCodec.DeltaUpdate> updates, long lastUpdatedMillis) {
-    byte[] intended = InlineDeltaCodec.encodeDelta(updates, lastUpdatedMillis);
+    byte[] intended = InlineDeltaCodec.encodeDelta(updates, lastUpdatedMillis,
+        inlineMetadata(snapshot.state(), table), listSizes(snapshot, table));
     TableMetadata after =
         inlineMetadata(
             Log.of(snapshot).append(txn(9999), mut -> mut.updateTableInlineDelta(table, intended),
@@ -1589,7 +1607,8 @@ public class FormatExplorerFixtures {
     if (delta == null) {
       throw new AssertionError("computeDelta sends " + table + "'s commit in full mode");
     }
-    byte[] bytes = InlineDeltaCodec.encodeDelta(delta, after.lastUpdatedMillis(), before);
+    byte[] bytes = InlineDeltaCodec.encodeDelta(
+        delta, after.lastUpdatedMillis(), before, listSizes(snapshot, table));
     TableMetadata replayed =
         inlineMetadata(
             Log.of(snapshot).append(txn(9999), mut -> mut.updateTableInlineDelta(table, bytes),
@@ -1601,6 +1620,17 @@ public class FormatExplorerFixtures {
           + "\n" + delta);
     }
     return bytes;
+  }
+
+  /** The size of the inline list {@code snapshot} holds for each snapshot of {@code table}. */
+  private static java.util.function.LongToIntFunction listSizes(
+      Replica<CatalogState> snapshot, TableIdentifier table) {
+    CatalogState state = snapshot.state();
+    Integer tblId = state.tableId(table);
+    return id -> {
+      List<String> list = tblId != null ? state.snapshotManifests(tblId).get(id) : null;
+      return list != null ? list.size() : 0;
+    };
   }
 
   /** An append moving main to it, {@code timestampDeltaMs} after the commit's last update. */
@@ -1616,10 +1646,24 @@ public class FormatExplorerFixtures {
     summary.put("operation", "append");
     summary.put("added-data-files", "1");
     summary.put("added-records", "1024");
-    summary.put("total-data-files", "1");
-    summary.put("total-records", "1024");
+    // As its record states it: the totals and manifest counts replay derives where it lands,
+    // as an append's are, are left out
     return new InlineDeltaCodec.AddSnapshotUpdate(
-        snapshotId, manifestList, summary, timestampDeltaMs, null, null, parentId, null, null);
+        snapshotId, manifestList, summary, false, List.of(), timestampDeltaMs, null, null,
+        parentId, null, null, null);
+  }
+
+  /** {@code add} with {@code summary} and {@code footprint}, stated as it is. */
+  private static InlineDeltaCodec.AddSnapshotUpdate with(
+      InlineDeltaCodec.AddSnapshotUpdate add, Map<String, String> summary, Footprint footprint) {
+    return add.stated
+        ? new InlineDeltaCodec.AddSnapshotUpdate(
+            add.snapshotId, add.manifestListSuffix, summary, true, add.absentCounts,
+            add.inheritsParentExtra, add.droppedExtra, add.timestampDeltaMs, add.schemaId,
+            add.addedRows, add.parentSnapshotId, add.firstRowId, add.keyId, footprint)
+        : new InlineDeltaCodec.AddSnapshotUpdate(
+            add.snapshotId, add.manifestListSuffix, summary, add.timestampDeltaMs, add.schemaId,
+            add.addedRows, add.parentSnapshotId, add.firstRowId, add.keyId, footprint);
   }
 
   /** {@code add} as an {@code operation}, with its producer's footprint. */
@@ -1627,9 +1671,7 @@ public class FormatExplorerFixtures {
       InlineDeltaCodec.AddSnapshotUpdate add, String operation, Footprint footprint) {
     Map<String, String> summary = new LinkedHashMap<>(add.summary);
     summary.put("operation", operation);
-    return new InlineDeltaCodec.AddSnapshotUpdate(
-        add.snapshotId, add.manifestListSuffix, summary, add.timestampDeltaMs, add.schemaId,
-        add.addedRows, add.parentSnapshotId, add.firstRowId, add.keyId, footprint);
+    return with(add, summary, footprint);
   }
 
   /** A compaction's footprint: no delete files added in day {@code day} of the demo spec. */

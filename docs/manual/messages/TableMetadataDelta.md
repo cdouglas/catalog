@@ -115,7 +115,8 @@ apply(d, t, next)                     d: the delta, t: the table where its recor
 A pass applies its updates to the table's fields as the builder applies them to the whole table
 ([`NativeDelta`][NativeDelta]: the snapshots, refs, properties, logs and statistics natively, the
 head updates through the builder on the table's head). A new snapshot's time, sequence number
-and schema come from the delta and the base ([AddSnapshot](AddSnapshot.md#derived-fields)).
+and schema come from the delta and the base, and so do the totals and manifest counts its summary
+leaves out ([AddSnapshot](AddSnapshot.md#derived-fields)).
 
 ### Example
 
@@ -129,51 +130,43 @@ prefix:
 offset  bytes                      field                                             value
      0  10 80 d0 ea b6 b7 33       TableMetadataDelta.last_updated_ms = 2            1767225600000
      7  18 02                      TableMetadataDelta.base_last_sequence_number = 3  2
-     9  0a 3e                      TableMetadataDelta.updates = 1                    TableMetadataUpdate, 62 bytes
-    11  0a 3c                        add_snapshot = 1                                AddSnapshot, 60 bytes
+     9  0a 2c                      TableMetadataDelta.updates = 1                    TableMetadataUpdate, 44 bytes
+    11  0a 2a                        add_snapshot = 1                                AddSnapshot, 42 bytes
     13  09 58 4b 8b b4 45 ac c9 …      snapshot_id = 1                               993514608193653592
     22  12 00                          manifest_list = 2                             ""
-    24  1a 20                          summary = 3                                   CompactSummary, 32 bytes
+    24  1a 0e                          summary = 3                                   CompactSummary, 14 bytes
     26  10 01                            added_data_files = 2                        1
     28  18 01                            added_records = 3                           1
     30  20 0a                            added_files_size = 4                        10
-    32  28 03                            total_data_files = 5                        3
-    34  30 03                            total_records = 6                           3
-    36  38 1e                            total_files_size = 7                        30
-    38  48 00                            total_delete_files = 9                      0
-    40  50 00                            total_equality_deletes = 10                 0
-    42  58 00                            total_position_deletes = 11                 0
-    44  60 01                            changed_partition_count = 12                1
-    46  88 01 01                         manifests_created = 17                      1
-    49  90 01 00                         manifests_replaced = 18                     0
-    52  98 01 02                         manifests_kept = 19                         2
-    55  80 02 01                         inherits_parent_extra = 32                  true
-    58  20 00                          timestamp_delta_ms = 4                        0
-    60  39 9e 0e 69 bf f0 bc b7 …      parent_snapshot_id = 7                        4014885335013592734
-    69  52 02                          footprint = 10                                CommitFootprint, 2 bytes
-    71  08 01                            kind = 1                                    BLIND
-    73  0a 10                      TableMetadataDelta.updates = 1                    TableMetadataUpdate, 16 bytes
-    75  12 0e                        set_snapshot_ref = 2                            SetSnapshotRef, 14 bytes
-    77  0a 04 6d 61 69 6e              ref_name = 1                                  "main"
-    83  1a 06 62 72 61 6e 63 68        ref_type = 3                                  "branch"
-    91  0a 37                      TableMetadataDelta.updates = 1                    TableMetadataUpdate, 55 bytes
-    93  62 35                        add_manifest = 12                               AddManifestDelta, 53 bytes
-    95  12 31                          manifest = 2                                  ManifestFileEntry, 49 bytes
-    97  9a 01 10 0a 1b 2c 3d 4e …        manifest_uuid = 19                          16 bytes
-   116  a0 01 00                         manifest_number = 20                        0
-   119  10 dc 37                         manifest_length = 2                         7132
-   122  28 03                            sequence_number = 5                         3
-   124  30 03                            min_sequence_number = 6                     3
-   126  40 01                            added_files_count = 8                       1
-   128  58 01                            added_rows_count = 11                       1
-   130  72 0e                            partitions = 14                             PartitionFieldSummaryEntry, 14 bytes
-   132  1a 05 62 6f 6f 6b 73               lower_bound = 3                           5 bytes
-   139  22 05 62 6f 6f 6b 73               upper_bound = 4                           5 bytes
-   146  18 00                          position = 3                                  0
-   148  2d 94 78 78 06             TableMetadataDelta.manifest_prefix_digest = 5     fixed32
+    32  60 01                            changed_partition_count = 12                1
+    34  90 01 00                         manifests_replaced = 18                     0
+    37  80 02 01                         inherits_parent_extra = 32                  true
+    40  20 00                          timestamp_delta_ms = 4                        0
+    42  39 9e 0e 69 bf f0 bc b7 …      parent_snapshot_id = 7                        4014885335013592734
+    51  52 02                          footprint = 10                                CommitFootprint, 2 bytes
+    53  08 01                            kind = 1                                    BLIND
+    55  0a 10                      TableMetadataDelta.updates = 1                    TableMetadataUpdate, 16 bytes
+    57  12 0e                        set_snapshot_ref = 2                            SetSnapshotRef, 14 bytes
+    59  0a 04 6d 61 69 6e              ref_name = 1                                  "main"
+    65  1a 06 62 72 61 6e 63 68        ref_type = 3                                  "branch"
+    73  0a 37                      TableMetadataDelta.updates = 1                    TableMetadataUpdate, 55 bytes
+    75  62 35                        add_manifest = 12                               AddManifestDelta, 53 bytes
+    77  12 31                          manifest = 2                                  ManifestFileEntry, 49 bytes
+    79  9a 01 10 0a 1b 2c 3d 4e …        manifest_uuid = 19                          16 bytes
+    98  a0 01 00                         manifest_number = 20                        0
+   101  10 dc 37                         manifest_length = 2                         7132
+   104  28 03                            sequence_number = 5                         3
+   106  30 03                            min_sequence_number = 6                     3
+   108  40 01                            added_files_count = 8                       1
+   110  58 01                            added_rows_count = 11                       1
+   112  72 0e                            partitions = 14                             PartitionFieldSummaryEntry, 14 bytes
+   114  1a 05 62 6f 6f 6b 73               lower_bound = 3                           5 bytes
+   121  22 05 62 6f 6f 6b 73               upper_bound = 4                           5 bytes
+   128  18 00                          position = 3                                  0
+   130  2d 94 78 78 06             TableMetadataDelta.manifest_prefix_digest = 5     fixed32
 ```
 
-153 bytes. [Open in the explorer](../../format-explorer/index.html#build=TableMetadataDelta:1080d0eab6b73318020a3e0a3c09584b8bb445acc90d12001a2010011801200a28033003381e48005000580060018801019001009801028002012000399e0e69bff0bcb737520208010a10120e0a046d61696e1a066272616e63680a37623512319a01100a1b2c3d4e5f4a6b8c7d8e9fa0b1c2d3a0010010dc372803300340015801720e1a05626f6f6b732205626f6f6b7318002d94787806)
+135 bytes. [Open in the explorer](../../format-explorer/index.html#build=TableMetadataDelta:1080d0eab6b73318020a2c0a2a09584b8bb445acc90d12001a0e10011801200a60019001008002012000399e0e69bff0bcb737520208010a10120e0a046d61696e1a066272616e63680a37623512319a01100a1b2c3d4e5f4a6b8c7d8e9fa0b1c2d3a0010010dc372803300340015801720e1a05626f6f6b732205626f6f6b7318002d94787806)
 
 <!-- end generated -->
 
@@ -219,7 +212,7 @@ finalizes there what depends on the base, as Iceberg's retry of the operation co
 |---|---|
 | Sequence numbers | the new snapshots numbered after the table's last sequence number, and a manifest they wrote moved by as much (one numbered above `base_last_sequence_number`) |
 | Row ids (v3) | a snapshot's `first_row_id`, and a data manifest's at or above `base_next_row_id`, moved by how far the table's next row id is past the base's |
-| Parent, totals and manifest counts | the first new snapshot of a chain a ref moves takes the branch's head as its parent, and its summary's `total-*` counts are recounted from that head's; a new snapshot's `manifests-created` and `manifests-kept`, where its summary has them, count the inline list it lands with (`manifests-replaced`, what the delta itself rewrote, stays the writer's) |
+| Parent, totals and manifest counts | the first new snapshot of a chain a ref moves takes the branch's head as its parent, and its summary's `total-*` counts are counted from that head's, stated or not; a new snapshot's `manifests-created` and `manifests-kept`, where its summary has them (stated, or left to replay), count the inline list it lands with: the [derivation](AddSnapshot.md#derived-counts) replay makes on the base, made where the record lands (`manifests-replaced`, what the delta itself rewrote, stays the writer's) |
 | Times | the snapshots' times and the table's last-updated time no earlier than the table's |
 | Retention | a branch the delta advances keeps its retention |
 

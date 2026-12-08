@@ -2615,11 +2615,22 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             if (export != null) {
               delta.add(export);
             }
+            // A new snapshot's manifest counts derive from its parent's inline list where its
+            // record lands, which on its base is the list in proto, or the one it brings back
+            java.util.function.LongToIntFunction listSizes = parentId -> {
+              List<String> paths = proto.snapshotManifests(tblId).get(parentId);
+              if (paths != null) {
+                return paths.size();
+              }
+              List<ManifestFile> list = parentList(proto, base, metadata, parentId, false, change);
+              return list != null ? list.size() : 0;
+            };
             byte[] deltaBytes =
-                InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
+                InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base, listSizes);
             while (deltaBytes.length > inline.maxUpdateSize
                 && dropLargestContent(delta, InlineManifests.Counts.SHED)) {
-              deltaBytes = InlineDeltaCodec.encodeDelta(delta, metadata.lastUpdatedMillis(), base);
+              deltaBytes = InlineDeltaCodec.encodeDelta(
+                  delta, metadata.lastUpdatedMillis(), base, listSizes);
             }
             if (deltaBytes.length <= inline.maxUpdateSize) {
               List<SnapshotPages.BroughtBack> back =
@@ -2631,7 +2642,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
               mut.bringingBack(tableId, back);
               mut.holdingContent(tableId, contentBytes(delta), shedding(delta,
                   updates -> InlineDeltaCodec.encodeDelta(
-                      updates, metadata.lastUpdatedMillis(), base)));
+                      updates, metadata.lastUpdatedMillis(), base, listSizes)));
               evictable(mut, metadata, orFile);
               return true;
             }

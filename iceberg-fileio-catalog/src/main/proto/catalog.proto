@@ -833,8 +833,23 @@ enum OperationType {
   REPLACE   = 3;
 }
 
-// A count is present whenever the summary has it, 0 included. An entry the
+// A count is present whenever the summary states it, 0 included. An entry the
 // typed fields cannot hold exactly goes in extra.
+//
+// The derived counts, the totals (fields 5-7 and 9-11) and, for a snapshot
+// with an inline list (AddSnapshot.manifest_list empty), manifests_created
+// and manifests_kept, replay derives where the record lands: from the summary
+// the snapshot's producer counted from (none, every total from 0, for a
+// snapshot with no parent or the first of a chain whose one branch the record
+// moves and the table lacks; else its parent's), and from the list it lands
+// with (SPEC_TM.md "Derived counts"). A writer states one only where the
+// summary differs from what replay derives on the record's base, and names it
+// in absent_counts where the summary lacks one replay derives there. On the
+// base, a stated count equal to what replay derives, or one named absent where
+// replay derives none, fails the read. On a later version the totals are
+// counted there, and so are the manifest counts the summary has, stated or
+// not. A snapshot with a manifest list file has its manifest counts stated,
+// as any count. A derived count is never a parent's extra entry.
 message CompactSummary {
   OperationType      operation                     = 1;
   int64              added_data_files              = 2;
@@ -866,11 +881,16 @@ message CompactSummary {
   int64              removed_equality_delete_files = 29;
   int64              added_dvs                     = 30;
   int64              removed_dvs                   = 31;
+  // The derived counts the summary lacks where replay derives one on the
+  // record's base, by field number, ascending. Any other field, one named
+  // twice or out of order, one the summary states, or a manifest count of a
+  // snapshot with a manifest list file, fails the read.
+  repeated uint32    absent_counts                 = 34;
   map<string,string> extra                         = 15;
   // In an AddSnapshot of a delta (TableMetadataDelta): the summary also has
   // the extra entries of its parent's summary (the entries of it these
-  // typed fields would not hold), less those named in dropped_extra and
-  // those extra sets. Its parent is the snapshot AddSnapshot names, which
+  // typed fields would not hold, but derived counts), less those named in
+  // dropped_extra and those extra sets. Its parent is the snapshot AddSnapshot names, which
   // the writer read: replay takes them from the parent where the record
   // lands, and a record whose parent the table no longer has does not apply
   // there (SPEC_TM.md "Summaries"). Iceberg's iceberg-version and the

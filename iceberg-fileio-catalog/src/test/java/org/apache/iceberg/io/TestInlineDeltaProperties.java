@@ -111,7 +111,7 @@ class TestInlineDeltaProperties {
       return;
     }
     Statistics.label("commit").collect("delta");
-    byte[] deltaBytes = InlineDeltaCodec.encodeDelta(delta, next.lastUpdatedMillis());
+    byte[] deltaBytes = InlineDeltaCodec.encodeDelta(delta, next.lastUpdatedMillis(), stored);
     CatalogState.Builder builder =
         CatalogState.builder()
             .addInlineTable(1, 0, "t", 1, codec.encode(stored), codec.tag(), "");
