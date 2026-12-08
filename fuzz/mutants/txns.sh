@@ -34,13 +34,21 @@
 # race fuzzer's racers run at its writes, after its commit staged, so it never refuses there:
 # norestagerefusal and restageupdates are the fault fuzzer's alone.
 #
+# norestagestale (Bug 180 (txn staged on deleted metadata)) leaves a table whose metadata file the
+# catalog's newest read names, deleted since by another writer's commits, failing the commit's
+# staging there, unstaged again on a fresh read: the code before the fix. The regressions catch
+# it in ATransactionStagedOnAReadWhoseMetadataFileIsGone (16 of its 16 cases). The fault fuzzer
+# reaches it too rarely for this set's tries to count on: in soak p60-s-1,
+# faultyStorageNeverMisreportsACommit's progress rule at tries 2,524, 11,138 and 12,719 of three
+# of its six shards of 15,000 (none in round p60-r0's 90,000).
+#
 # Not reached at 1,000 tries of each (and the race fuzzer's 1,000/200), so not in the set:
 # keptunknown (a transaction's kept versions deleted when its outcome is unknown too: it needs a
 # non-purge drop in a transaction whose commit is unknown yet landed, which the registerable check
 # would catch), and renamereplaced (a transaction's rename applied to a table replaced since it was
 # loaded: it needs a drop and a create of the name between the load and the commit).
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
-MUTANTS="nsdropfirst txnpurgeafter norestage norestagerefusal restageupdates"
+MUTANTS="nsdropfirst txnpurgeafter norestage norestagerefusal restageupdates norestagestale"
 # The plan's "a staged rename applied before the uuid check": a failed check throws before the
 # mutation commits, and the mutation keys a table's updates by the name the transaction read, so
 # the order of staging changes nothing (it passed 1,000 tries of each, after)
@@ -69,6 +77,13 @@ mutant() { # name main-dir test-dir
     norestagerefusal) mutate $M/LogCatalog.java "      if (!restages || !(refusal(e) || e instanceof ChangedSinceReadException)) {
         throw e;
       }" "      if (true) {
+        throw e;
+      }" ;;
+    # a table whose metadata file the catalog's newest read names is gone fails the commit's
+    # staging there, unstaged again on a fresh read (a refusal still is)
+    norestagestale) mutate $M/LogCatalog.java "      if (!restages || !(refusal(e) || e instanceof ChangedSinceReadException)) {
+        throw e;
+      }" "      if (!restages || !refusal(e)) {
         throw e;
       }" ;;
     # staged again on a fresh read after a refusal, a pinned table update applies to the table as
