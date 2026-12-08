@@ -6,6 +6,13 @@ kernelspec:
 title: Ingest across workload shapes
 ---
 
+:::{note}
+Measured in late October 2026, on fileio-catalog as it was then: before tail reads, the
+committed set's and old snapshots' paging, and compaction after the commit. The numbers describe
+that code and are kept as a record; the paper's measurements are catalog-bench's and
+[u1](../u1.md).
+:::
+
 ```{code-cell} ipython3
 :tags: [remove-cell]
 

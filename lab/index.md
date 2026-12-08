@@ -12,21 +12,15 @@ title: fileio-catalog results
 from labbook import q, table, meta, data_version
 ```
 
-Every run labbook found, newest first. Superseded and excluded runs are listed here but left out
-of the other pages, which read `canonical_runs`.
+This lab holds fileio-catalog's own measurements: the contention bench (N writers on one catalog
+object, `contention`), the ingest benchmark (a captured or generated log replayed with no
+storage, `ingest`), and the paper's u1 (replay by stage as the catalog grows,
+[its page](pages/u1.md)). The paper's other experiments are catalog-bench's lab.
 
-```{code-cell} ipython3
-:label: run-catalog
-:tags: [remove-input]
-:class: col-page-right
-
-promoted = "".join(f', "{c}"' for c in meta()["promoted"])
-table(q(f"""
-    SELECT run_id, status, coalesce(mark, '') AS mark, campaigns, tags,
-           strftime(started_at, '%Y-%m-%d %H:%M') AS started,
-           left(git_sha, 10) || CASE WHEN git_dirty THEN '*' ELSE '' END AS git{promoted}
-    FROM runs ORDER BY started_at DESC NULLS LAST"""))
-```
+Most of these campaigns ran in late October 2026 on the code of the time, before tail reads, the
+committed set's and old snapshots' paging, and compaction after the commit; their pages are
+under "October 2026", kept as a record. Raw results are retired to the lab's bucket
+(`lab restore -r RUN_ID`); every run's rows are in the database.
 
 ```{code-cell} ipython3
 :label: campaigns
@@ -34,12 +28,21 @@ table(q(f"""
 :class: col-page-right
 
 table(q("""
-    SELECT c.campaign, c.title, count(r.run_id) AS runs,
-           count(r.run_id) FILTER (WHERE r.status = 'finished') AS finished
+    SELECT c.campaign, coalesce(t.root, c.campaign) AS "group",
+           CASE WHEN min(r.started_at)::DATE = max(r.started_at)::DATE
+                THEN strftime(min(r.started_at), '%Y-%m-%d')
+                ELSE strftime(min(r.started_at), '%Y-%m-%d') || ' to '
+                     || strftime(max(r.started_at), '%m-%d') END AS ran,
+           count(r.run_id) AS runs,
+           count(r.run_id) FILTER (WHERE r.mark IS NOT NULL) AS marked,
+           coalesce(c.finding, c.title) AS "what it measured, or found"
     FROM campaigns c
+    LEFT JOIN campaign_tree t USING (campaign)
     LEFT JOIN campaign_runs cr USING (campaign)
     LEFT JOIN runs r USING (run_id)
-    GROUP BY ALL ORDER BY c.campaign"""), caption="Campaigns")
+    GROUP BY ALL HAVING count(r.run_id) > 0
+    ORDER BY max(r.started_at) DESC, c.campaign"""),
+      caption="Campaigns, newest first (`lab campaigns` shows them as a tree)")
 ```
 
 ```{code-cell} ipython3
