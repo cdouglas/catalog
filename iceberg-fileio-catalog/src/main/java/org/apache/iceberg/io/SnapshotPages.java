@@ -619,7 +619,10 @@ final class SnapshotPages {
    * brings back before it, as the two lists do once each has sealed in its own page (Bug 184
    * (replay kept restated brought-back entry)). The brought-back lists join the pool in their
    * record's order, before the lists it sends, and a pooled path's entry never changes, so such a
-   * record does not apply; its writer writes a metadata file instead. {@code earlier} holds the
+   * record does not apply; its writer writes a metadata file instead. The pool holds a path only
+   * while an inline list names it, so a later version may say otherwise of the same leaf: a record
+   * that brings snapshots back applies only on its base (Landing's unmergeable; Bug 185 (late
+   * copy passed pool check)), where the table is as its writer read it. {@code earlier} holds the
    * entries of the lists brought back before, by path, with their snapshots' ids; this list's are
    * added.
    */

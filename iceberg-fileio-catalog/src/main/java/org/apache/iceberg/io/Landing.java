@@ -336,6 +336,27 @@ final class Landing {
    * base, or null if it can. {@code builder} holds the table's manifest lists ({@code tableId}).
    * These are what the finalization needs, not what makes the merge correct: a conflict encoding
    * judges that, and must make each of them stable where it admits.
+   *
+   * <p>Two keep stable (S2) the verify of a record that names manifests other snapshots' lists
+   * hold: one that brings sealed snapshots back ({@code back}), or whose list adds a manifest
+   * another snapshot wrote that its parent's inline list does not name, applies only on its base.
+   * Verify judges such an entry against the table's pool, whose entry for a path is every inline
+   * list's (SnapshotPages.restatedByLeaf; ProtoCodec's restatesPooledManifest), and the pool holds
+   * a path only while an inline list names it: the snapshots whose lists named it expire, or seal,
+   * and a later version holds it no more, or holds another entry, which came back with another
+   * list. A record rejected for restating the pool's entry would pass where a copy of it lands then
+   * (Bug 185 (late copy passed pool check)). On its base the table is as its writer read it, and a
+   * table's state at a version never changes. A manifest its parent's inline list names (one it
+   * keeps, in another place in its list) has that list's entry in the pool wherever that list is
+   * inline, and the delta does not resolve elsewhere ({@link #unresolved}, or "its parent has no
+   * inline manifest list"; a parent inline at the record's base whose list leaves inline storage
+   * comes back inline only with its block, which the sealing line crossed since that base and
+   * {@link SnapshotSealing#crossedSinceBase} refuses). No writer's merged record is refused: a
+   * writer brings back a sealed snapshot only for a ref it resets onto one, which Iceberg commits
+   * once, for a staged snapshot's parent, or for the parent of a snapshot it adds to a branch,
+   * which a merge replaces with the branch's head ("its parent has no inline manifest list"); and
+   * of the manifests other snapshots wrote, its lists add those its parent's list keeps, and a list
+   * whose parent's is not inline, sent whole, which no merge builds on.
    */
   static String unmergeable(
       DecodedDelta delta, MetadataView table, CatalogState.Builder builder, int tableId,
@@ -359,8 +380,14 @@ final class Landing {
     if (!adds.isEmpty() && table.formatVersion() >= 3 && delta.baseNextRowId == null) {
       return "its base had no row lineage";
     }
+    if (!back.isEmpty()) {
+      // whose lists verify judged against the pool where it lands, which may have lost a path
+      // its base held
+      return "it brings back sealed snapshots";
+    }
     Map<String, ManifestFile> pool = builder.manifestPool(tableId);
     String prefix = Objects.requireNonNullElse(builder.manifestListPrefix(tableId), "");
+    ParentLists parentLists = new ParentLists(adds, builder, tableId);
     for (DeltaUpdate update : delta.updates) {
       if (update instanceof InlineDeltaCodec.AddSchemaUpdate
           || update instanceof InlineDeltaCodec.AddPartitionSpecUpdate
@@ -402,10 +429,15 @@ final class Landing {
           return "a manifest's schema is gone";
         }
         ManifestFile held = pool.get(manifest.path());
-        if (held != null && adds.containsKey(manifest.snapshotId())) {
-          return "a manifest it wrote is in the table already";
-        }
-        if (held != null && !Objects.equals(held.firstRowId(), manifest.firstRowId())) {
+        if (adds.containsKey(manifest.snapshotId())) {
+          if (held != null) {
+            return "a manifest it wrote is in the table already";
+          }
+        } else if (!parentLists.keeps((AddManifestUpdate) update, manifest.path())) {
+          // verify judges its entry against the pool where it lands, which may have lost the path
+          // its base held, or hold another entry for it since
+          return "it adds another snapshot's manifest its parent's list does not name";
+        } else if (held != null && !Objects.equals(held.firstRowId(), manifest.firstRowId())) {
           // its snapshot gave row ids to a manifest it kept, which the table's lists hold with
           // others: they share one entry per path (design.md I3a)
           return "it gives row ids to a manifest the table's lists hold with others";
@@ -487,6 +519,50 @@ final class Landing {
       return retryChanges(list, add, table);
     }
     return null;
+  }
+
+  /**
+   * The inline lists the delta's new snapshots build on, as the table holds them before the delta:
+   * which of the manifests other snapshots wrote a new snapshot's list keeps from there ({@link
+   * #unmergeable}).
+   */
+  private static final class ParentLists {
+    private final Map<Long, AddSnapshotUpdate> adds;
+    private final CatalogState.Builder builder;
+    private final int tableId;
+    // each parent's paths, made as first asked
+    private final Map<Long, Set<String>> paths = new HashMap<>();
+
+    ParentLists(Map<Long, AddSnapshotUpdate> adds, CatalogState.Builder builder, int tableId) {
+      this.adds = adds;
+      this.builder = builder;
+      this.tableId = tableId;
+    }
+
+    /**
+     * Whether the inline list of the first ancestor the delta does not add of the snapshot {@code
+     * update} adds a manifest to (its parent, or its chain of new snapshots' first one's) names
+     * {@code path}: a manifest the snapshot keeps from there, in another place in its list (its
+     * writer sends a list whose kept manifests moved whole). The table's pool holds such a path
+     * with that list's entry on every version where the list is inline, so verify's check of the
+     * entry the delta gives it (restatesPooledManifest) says the same on each. False where that
+     * ancestor has no inline list, or there is none.
+     */
+    boolean keeps(AddManifestUpdate update, String path) {
+      AddSnapshotUpdate add = adds.get(update.snapshotId);
+      Long parent = add != null ? add.parentSnapshotId : null;
+      Set<Long> seen = new HashSet<>();
+      while (parent != null && adds.containsKey(parent) && seen.add(parent)) {
+        parent = adds.get(parent).parentSnapshotId;
+      }
+      if (parent == null || adds.containsKey(parent)
+          || !builder.hasSnapshotManifests(tableId, parent)) {
+        return false;
+      }
+      return paths
+          .computeIfAbsent(parent, p -> new HashSet<>(builder.snapshotManifestPaths(tableId, p)))
+          .contains(path);
+    }
   }
 
   /**

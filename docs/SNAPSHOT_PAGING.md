@@ -288,7 +288,22 @@ without reading the page:
   (`pool: restates a pooled manifest`), as one restating the pool does
   not (Bug 184 (replay kept restated brought-back entry)). Both depend on
   the record alone once its leaves are proven, so either rejection holds
-  wherever the record lands.
+  wherever the record lands. A check against the pool does not: the pool
+  holds a path only while an inline list names it, and once the snapshots
+  whose lists named it expire or seal, a later version holds it no more,
+  or holds another entry, which came back with another list. A copy of a
+  record rejected for restating the pool, landing there, would apply: a
+  blind append that brings back a sealed snapshot it does not need,
+  merged past an expiry or past the commit that sealed the pooling list
+  (Bug 185 (late copy passed pool check)). So a record that brings
+  snapshots back applies only on the version it read, where the table is
+  as its writer read it, whatever the encoding (`merge: it brings back
+  sealed snapshots`). No writer's merged record is refused: a writer
+  brings a snapshot back for a ref it resets onto it, which Iceberg
+  commits once, or for the parent of a snapshot it adds, which a merge
+  replaces with its branch's head (`merge: its parent has no inline
+  manifest list`). The manifests a record's own lists add are held to
+  the same (SPEC_ML.md, AddManifestDelta).
 - **What the record names.** What it brings back is inline where its delta
   applies: a new snapshot whose parent it brings back (a snapshot staged
   on a branch the record creates at, or rolls main back to, a sealed

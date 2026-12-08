@@ -228,7 +228,15 @@ brings back before it, does not apply either (`sealed: snapshot <id> restates po
 own lists add a manifest with another entry than a list it brings back names (`pool: restates a
 pooled manifest`, [ManifestUpdates](../messages/ManifestUpdates.md#the-pool)). The last two
 depend on the record alone once its proofs hold, so they are rejections wherever the record lands.
-A writer, seeing any of these in its read, writes a metadata file instead.
+The first does not: the pool holds a path only while an inline list names it, and once the
+snapshots whose lists named it expire or seal, a later version holds it no more, or holds another
+entry. So a record that brings snapshots back applies only on the version its writer read, whatever
+the encoding (`merge: it brings back sealed snapshots`,
+[TableMetadataDelta](../messages/TableMetadataDelta.md#where-it-cannot-merge)), where a rejection
+for restating the pool is one for good. A writer brings a snapshot back for a ref it resets onto
+it, which commits once, or for the parent of a snapshot it adds, which no merge takes either (it
+would build the snapshot on its branch's head): none of its records merges less. A writer, seeing
+any of these in its read, writes a metadata file instead.
 
 What a record needed may come back inline after it was rejected: a tag on its sealed parent, or on
 the sealed snapshots of its branch's history. A copy of it landing later would then pass every

@@ -724,7 +724,12 @@ table that has moved (a later snapshot's manifest files name the earlier
 ones' sequence numbers and row ids), numbers a new schema, spec or sort
 order, removes snapshots, schemas or specs, sets a ref to a snapshot the
 table no longer has, names a schema or spec it no longer has, adds a
-snapshot whose id or a manifest whose path is in the table already, has a
+snapshot whose id, or a manifest it wrote whose path, is in the table
+already, brings sealed snapshots back, or adds a manifest another snapshot
+wrote that its parent's inline list does not name (verify judges both
+against the table's pool where the record lands, which holds a path only
+while an inline list names it: SPEC_ML.md, AddManifestDelta; Bug 185
+(late copy passed pool check)), has a
 snapshot whose manifest list is a file and moves, advances a branch that
 is gone or is a tag, re-parents a snapshot whose parent or new parent has
 no inline list or which removes a manifest the new parent does not list,

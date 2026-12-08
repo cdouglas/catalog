@@ -9953,6 +9953,423 @@ public class TestCatalogRegressions {
     }
   }
 
+  /** How the pool loses a manifest, after a record that restated it was rejected. */
+  enum PoolLoss {
+    /** The snapshot whose list pooled it expires. */
+    EXPIRY,
+    /** It seals, an append to main moving the sealing line past it. */
+    SEALED_BY_MAIN,
+    /** It seals, an append to another branch moving the sealing line past it. */
+    SEALED_BY_BRANCH
+  }
+
+  /** What of a record restates the pool. */
+  enum PoolRestating {
+    /** A list it brings back from a sealed block (SnapshotPages.restatedByLeaf). */
+    A_LIST_IT_BRINGS_BACK,
+    /** A manifest its new snapshot's list adds (restatesPooledManifest). */
+    A_MANIFEST_IT_ADDS
+  }
+
+  /** Every encoding, every way the pool loses the manifest, and both restatements. */
+  static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> poolRestatements() {
+    List<org.junit.jupiter.params.provider.Arguments> cases = new ArrayList<>();
+    for (String encoding : List.of(LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,
+        ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+        ManifestWindowEncoding.NAME)) {
+      for (PoolLoss loss : PoolLoss.values()) {
+        for (PoolRestating restating : PoolRestating.values()) {
+          cases.add(org.junit.jupiter.params.provider.Arguments.of(encoding, loss, restating));
+        }
+      }
+    }
+    return cases.stream();
+  }
+
+  /**
+   * Bug 185 (late copy passed pool check): a record replay rejects because a list it brings back,
+   * or a list it sends, names a manifest with another entry than the table's pool holds must stay
+   * rejected wherever a copy of it lands later (S2), the copy keeping its id: the committed set
+   * holds only the ids of records that applied, so replay judges each copy of a rejected one again.
+   * The pool holds a path only while an inline list names it, so a later state may hold none: the
+   * snapshot whose list pooled it expired, or sealed. A merging encoding admits a delta on a
+   * version past the one its writer read, where the pool had lost it, and the copy applied: every
+   * merging encoding past an expiry or the commit to another branch that sealed the pooling list,
+   * and all but concern-vector past one to main, on paged tables and, for a manifest the record's
+   * list adds, past an expiry on unpaged ones. A merge now refuses a record that brings sealed
+   * snapshots back, or whose list adds another snapshot's manifest that its parent's inline list
+   * does not name, so these checks judge it only on its base (Landing). Writers send no such
+   * record (they write a metadata file), so the records are made by hand: blind appends on main's
+   * head, as Iceberg's fast append commits one. The control, a list that moves the manifests it
+   * keeps, as its writer sends it, merges as before.
+   */
+  @Nested
+  class ARecordRejectedForRestatingThePool {
+    private static final long NEW = 33L;
+    private static final String ANOTHER_SNAPSHOTS_MANIFEST =
+        "merge: it adds another snapshot's manifest its parent's list does not name";
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+    private LogCatalog lists;
+    private long beforeUpgrade; // sealed: its list names the shared manifest without row ids
+    private long pooling; // inline: its list pools the shared manifest, with row ids
+    private String shared;
+    private String branch;
+    private CatalogLog log;
+    private Replica<CatalogState> read;
+    private org.apache.iceberg.TableMetadata base;
+    private int tblId;
+    private String prefix;
+
+    /**
+     * On Bug 130's table, paged: the record brings back the sealed snapshot from before the
+     * upgrade, which it does not need, or its list names the shared manifest with row ids other
+     * than the pool's.
+     */
+    @ParameterizedTest(name = "{0}, {1}, {2}")
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#poolRestatements")
+    void staysRejectedOnceThePoolLosesTheManifest(
+        String encoding, PoolLoss loss, PoolRestating restating) {
+      tableWhoseInlineListPoolsASealedListsManifest(encoding);
+      SnapshotPages.BroughtBack back = bringBack(beforeUpgrade);
+      ManifestFile pooled = read.state().manifestPool(tblId).get(shared);
+      assertThat(entryOf(back).firstRowId()).isNull();
+      assertThat(pooled.firstRowId()).isNotNull();
+      byte[] record;
+      String merge;
+      if (restating == PoolRestating.A_LIST_IT_BRINGS_BACK) {
+        record = rejected(append(null),
+            "sealed: snapshot " + beforeUpgrade + " restates pooled manifest " + shared, back);
+        merge = "merge: it brings back sealed snapshots";
+      } else {
+        record = rejected(append(withOtherRowIds(pooled)), ProtoCodec.POOL_RESTATED);
+        merge = ANOTHER_SNAPSHOTS_MANIFEST;
+      }
+
+      losePooledManifest(loss);
+      assertThat(CatalogTestSupport.log(io, CATALOG).read().state().sealedBlockOf(
+          tblId, beforeUpgrade)).isNotNull();
+
+      // Where the encoding admits the copy (an append on main's head, past an expiry or another
+      // branch's commit; under all but concern-vector, past main's), only its merge refuses it
+      landACopy(record, mergesPast(encoding, loss) ? merge : null);
+      assertThat(CatalogTestSupport.log(io, CATALOG).read().state().sealedBlockOf(
+          tblId, beforeUpgrade)).isNotNull();
+    }
+
+    /**
+     * An unpaged table's pool loses a manifest too, once the snapshots whose lists name it expire:
+     * a record whose list names it with another entry than the pool's, rejected while the pool
+     * holds it, stays rejected after.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,
+        ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+        ManifestWindowEncoding.NAME})
+    void aManifestItAddsStaysRejectedOnceItsSnapshotExpiresUnpaged(String encoding) {
+      lists = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of(
+          LogCatalogProperties.SNAPSHOT_BLOCK, "0",
+          LogCatalogProperties.CONFLICT_ENCODING, encoding));
+      lists.createNamespace(Namespace.of("ns"));
+      Table table = lists.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION, "3")
+          .create();
+      table.newFastAppend().appendFile(dataFile("q0")).commit();
+      pooling = table.currentSnapshot().snapshotId();
+      table.newRewrite().deleteFile(dataFile("q0")).addFile(dataFile("q1")).commit();
+      long head = table.currentSnapshot().snapshotId();
+      log = CatalogTestSupport.log(io, CATALOG);
+      reread();
+      CatalogState state = read.state();
+      tblId = state.tableId(id);
+      prefix = state.allManifestPrefixes().getOrDefault(tblId, "");
+      assertThat(state.conflictEncodingName()).isEqualTo(encoding);
+      assertThat(state.sealedBlocks(tblId)).isEmpty();
+      assertThat(state.snapshotManifests(tblId).get(pooling)).hasSize(1);
+      shared = state.snapshotManifests(tblId).get(pooling).get(0);
+      assertThat(state.snapshotManifests(tblId).get(head)).doesNotContain(shared);
+      assertThat(base.currentSnapshot().snapshotId()).isEqualTo(head);
+
+      byte[] record = rejected(append(withOtherRowIds(state.manifestPool(tblId).get(shared))),
+          ProtoCodec.POOL_RESTATED);
+
+      losePooledManifest(PoolLoss.EXPIRY);
+      landACopy(record, mergesPast(encoding, PoolLoss.EXPIRY) ? ANOTHER_SNAPSHOTS_MANIFEST : null);
+    }
+
+    /**
+     * A list that keeps its parent's manifests in another order, which its writer sends whole
+     * (LogCatalog's manifestUpdates), merges past its base: the pool holds each manifest its
+     * parent's inline list names with that list's entry on every version where it is inline.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+        ManifestWindowEncoding.NAME})
+    void aListThatMovesTheManifestsItKeepsMergesPastItsBase(String encoding) {
+      lists = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of(
+          LogCatalogProperties.SNAPSHOT_BLOCK, "0",
+          LogCatalogProperties.CONFLICT_ENCODING, encoding));
+      lists.createNamespace(Namespace.of("ns"));
+      Table table = lists.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION, "3")
+          .create();
+      table.newFastAppend().appendFile(dataFile("m0")).commit();
+      table.newFastAppend().appendFile(dataFile("m1")).commit();
+      long head = table.currentSnapshot().snapshotId();
+      log = CatalogTestSupport.log(io, CATALOG);
+      reread();
+      CatalogState state = read.state();
+      tblId = state.tableId(id);
+      prefix = state.allManifestPrefixes().getOrDefault(tblId, "");
+      List<String> kept = state.snapshotManifests(tblId).get(head);
+      assertThat(kept).hasSize(2);
+      shared = kept.get(0);
+      // its list: the parent's two manifests, the other way round
+      List<InlineDeltaCodec.DeltaUpdate> updates = new ArrayList<>(append(null));
+      updates.add(new InlineDeltaCodec.RemoveManifestUpdate(NEW, new int[] {0, 1}));
+      updates.add(new InlineDeltaCodec.AddManifestUpdate(
+          NEW, state.manifestPool(tblId).get(kept.get(1)), prefix, 0));
+      updates.add(new InlineDeltaCodec.AddManifestUpdate(
+          NEW, state.manifestPool(tblId).get(kept.get(0)), prefix, 1));
+      table.newFastAppend().appendFile(dataFile("m2")).commit();
+      long moved = table.currentSnapshot().snapshotId();
+
+      CatalogState landed = commit(updates).state();
+
+      assertThat(judged()).isEmpty();
+      List<String> list = landed.snapshotManifests(tblId).get(NEW);
+      assertThat(list).hasSize(3);
+      assertThat(list.subList(0, 2)).containsExactly(kept.get(1), kept.get(0));
+      Table read = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of()).loadTable(id);
+      assertThat(read.currentSnapshot().snapshotId()).isEqualTo(NEW);
+      assertThat(read.currentSnapshot().parentId()).isEqualTo(moved);
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    /**
+     * Whether {@code encoding} admits a blind append on main's head where its table changed since
+     * by {@code loss}: every encoding but the Lamport clocks, and concern-vector past an append to
+     * main.
+     */
+    private boolean mergesPast(String encoding, PoolLoss loss) {
+      return !encoding.equals(LamportEncoding.NAME)
+          && !encoding.equals(LamportMinusPropertiesEncoding.NAME)
+          && !(encoding.equals(ConcernVectorEncoding.NAME) && loss == PoolLoss.SEALED_BY_MAIN);
+    }
+
+    /**
+     * Bug 130's table, paged in blocks of one sequence number behind a window of one: a snapshot
+     * from before the table's upgrade to v3, sealed, whose list names a manifest without row ids;
+     * a later inline list that pools it with them, inline still; and main's head, a rewrite that
+     * dropped the manifest from its list. Also a branch on main's head, whose name another bucket
+     * than main's holds.
+     */
+    private void tableWhoseInlineListPoolsASealedListsManifest(String encoding) {
+      Map<String, String> properties = Map.of(
+          LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "1",
+          LogCatalogProperties.CONFLICT_ENCODING, encoding);
+      lists = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", properties);
+      lists.createNamespace(Namespace.of("ns"));
+      Table table = lists.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION, "2")
+          .create();
+      table.newFastAppend().appendFile(dataFile("p0")).commit();
+      beforeUpgrade = table.currentSnapshot().snapshotId();
+      table.updateProperties().set(org.apache.iceberg.TableProperties.FORMAT_VERSION, "3").commit();
+      // A writer whose lists are files commits until the snapshot from before the upgrade seals
+      // and its manifest leaves the pool
+      LogCatalog files = LocalCatalogMode.APPEND_TM.catalog(io, WAREHOUSE, "c", properties);
+      files.loadTable(id).newFastAppend().appendFile(dataFile("p1")).commit();
+      files.loadTable(id).newFastAppend().appendFile(dataFile("p2")).commit();
+      // An inline list after the upgrade pools the manifest with row ids; main's next list drops it
+      Table inline = lists.loadTable(id);
+      inline.newFastAppend().appendFile(dataFile("p3")).commit();
+      pooling = inline.currentSnapshot().snapshotId();
+      inline.newRewrite().deleteFile(dataFile("p0")).addFile(dataFile("p4")).commit();
+      long head = inline.currentSnapshot().snapshotId();
+      branch = java.util.stream.Stream.of("b", "c", "d", "e", "f", "g")
+          .filter(name -> BucketHash.MURMUR3_X86_32.bucket(name,
+                  LogCatalogProperties.DEFAULT_CONFLICT_REF_BUCKETS)
+              != BucketHash.MURMUR3_X86_32.bucket("main",
+                  LogCatalogProperties.DEFAULT_CONFLICT_REF_BUCKETS))
+          .findFirst()
+          .orElseThrow();
+      inline.manageSnapshots().createBranch(branch, head).commit();
+
+      log = CatalogTestSupport.log(io, CATALOG);
+      reread();
+      CatalogState state = read.state();
+      tblId = state.tableId(id);
+      prefix = state.allManifestPrefixes().getOrDefault(tblId, "");
+      assertThat(state.conflictEncodingName()).isEqualTo(encoding);
+      assertThat(state.sealedBlockOf(tblId, beforeUpgrade)).isNotNull();
+      assertThat(state.sealedBlockOf(tblId, pooling)).isNull();
+      List<ManifestFile> old = SnapshotPages.decodeLeaf(bringBack(beforeUpgrade).leaf, prefix)
+          .manifests;
+      assertThat(old).hasSize(1);
+      shared = old.get(0).path();
+      assertThat(state.snapshotManifests(tblId).get(pooling)).contains(shared);
+      assertThat(state.snapshotManifests(tblId).get(head)).doesNotContain(shared);
+      assertThat(base.currentSnapshot().snapshotId()).isEqualTo(head);
+    }
+
+    /** Takes the shared manifest out of the pool, by {@code loss}. */
+    private void losePooledManifest(PoolLoss loss) {
+      Table table = lists.loadTable(id);
+      switch (loss) {
+        case EXPIRY:
+          table.expireSnapshots().expireSnapshotId(pooling).cleanExpiredFiles(false).commit();
+          break;
+        case SEALED_BY_MAIN:
+          table.newFastAppend().appendFile(dataFile("p5")).commit();
+          break;
+        case SEALED_BY_BRANCH:
+          table.newFastAppend().appendFile(dataFile("p5")).toBranch(branch).commit();
+          break;
+        default:
+          throw new IllegalArgumentException("Unknown loss: " + loss);
+      }
+      assertThat(CatalogTestSupport.log(io, CATALOG).read().state().manifestPool(tblId))
+          .doesNotContainKey(shared);
+    }
+
+    /**
+     * Commits a record of {@code updates} bringing {@code back} back, which replay must reject as
+     * {@code reason}, alone of the log's records; returns its bytes.
+     */
+    private byte[] rejected(List<InlineDeltaCodec.DeltaUpdate> updates, String reason,
+        SnapshotPages.BroughtBack... back) {
+      assertThatThrownBy(() -> commit(updates, back)).isInstanceOf(CommitFailedException.class);
+      Map<java.util.UUID, Judged> rejected = judged();
+      assertThat(rejected).hasSize(1);
+      Judged judged = rejected.values().iterator().next();
+      assertThat(judged.reasons()).containsExactly(reason);
+      return judged.record();
+    }
+
+    /**
+     * Lands a copy of {@code record}, rejected where it landed, at the log's tail: replay must
+     * reject it there too, as {@code reason} if not null, and the table must not change.
+     */
+    private void landACopy(byte[] record, String reason) {
+      java.util.UUID recordId = LogEnvelope.decodeRecord(record).id();
+      String first = judged().get(recordId).reasons().get(0);
+      AtomicFileLog file = new AtomicFileLog(io, CATALOG);
+      file.append(record, file.read().tail());
+
+      Judged copies = judged().get(recordId);
+      assertThat(copies.applied()).as("a copy of a record rejected as '%s' applied", first)
+          .isFalse();
+      assertThat(copies.reasons()).hasSize(2);
+      if (reason != null) {
+        assertThat(copies.reasons().get(1)).isEqualTo(reason);
+      }
+      CatalogState state = CatalogTestSupport.log(io, CATALOG).read().state();
+      assertThat(state.snapshotManifests(tblId)).doesNotContainKey(NEW);
+      assertThat(state.manifestPool(tblId)).doesNotContainKey(shared);
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    /** {@code pooled} with the first row id a v3 writer gives a manifest on {@link #base}. */
+    private ManifestFile withOtherRowIds(ManifestFile pooled) {
+      assertThat(pooled.firstRowId()).isNotEqualTo(base.nextRowId());
+      return InlineDeltaCodec.manifestFile(pooled, pooled.path(), pooled.sequenceNumber(),
+          pooled.minSequenceNumber(), base.nextRowId());
+    }
+
+    /** The catalog and the table as they are now. */
+    private void reread() {
+      read = log.read();
+      base = ((org.apache.iceberg.HasTableOperations)
+              LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of()).loadTable(id))
+          .operations().current();
+    }
+
+    /** Sealed snapshot {@code snapshotId} with its proof, from its block's page. */
+    private SnapshotPages.BroughtBack bringBack(long snapshotId) {
+      SnapshotPages.SealedBlock block = read.state().sealedBlockOf(tblId, snapshotId);
+      return SnapshotPages.bringBack(
+          SnapshotPages.read(log.pages(), tblId, block, prefix), snapshotId, prefix);
+    }
+
+    /** The shared manifest's entry in the list {@code back} brings back. */
+    private ManifestFile entryOf(SnapshotPages.BroughtBack back) {
+      return SnapshotPages.decodeLeaf(back.leaf, prefix).manifests.stream()
+          .filter(manifest -> manifest.path().equals(shared))
+          .findFirst()
+          .orElseThrow();
+    }
+
+    /**
+     * A new snapshot {@link #NEW}, main's head, on the current one, blind, whose list is its
+     * parent's, with {@code entry} if not null.
+     */
+    private List<InlineDeltaCodec.DeltaUpdate> append(ManifestFile entry) {
+      List<InlineDeltaCodec.DeltaUpdate> updates = new ArrayList<>();
+      updates.add(new InlineDeltaCodec.AddSnapshotUpdate(
+          NEW, "", Map.of("operation", "append"), false, List.of(), 0L, null,
+          entry != null ? entry.addedRowsCount() + entry.existingRowsCount() : 0L,
+          base.currentSnapshot().snapshotId(), base.nextRowId(), null, Footprint.BLIND));
+      updates.add(new InlineDeltaCodec.SetSnapshotRefUpdate("main", NEW, "branch", 0, 0L, 0L));
+      if (entry != null) {
+        updates.add(new InlineDeltaCodec.AddManifestUpdate(NEW, entry, prefix, 0));
+      }
+      return updates;
+    }
+
+    private Replica<CatalogState> commit(
+        List<InlineDeltaCodec.DeltaUpdate> updates, SnapshotPages.BroughtBack... back) {
+      byte[] delta = InlineDeltaCodec.encodeDelta(updates, base.lastUpdatedMillis() + 1, base);
+      return new CatalogMutation(read)
+          .updateTableInlineDelta(id, delta)
+          .bringingBack(id, List.of(back))
+          .commit(log);
+    }
+
+    /** What replay of the catalog's object did with each record it rejected anywhere in it. */
+    private Map<java.util.UUID, Judged> judged() {
+      org.intentlog.LogView view;
+      try (InputStream in = io.newInputFile(CATALOG).newStream()) {
+        view = AtomicFileLog.decode(in.readAllBytes());
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      byte[][] judging = {null};
+      List<byte[]> records = view.records();
+      Iterable<byte[]> each = () -> new Iterator<>() {
+        private int next = 0;
+
+        @Override
+        public boolean hasNext() {
+          return next < records.size();
+        }
+
+        @Override
+        public byte[] next() {
+          judging[0] = records.get(next++);
+          return judging[0];
+        }
+      };
+      Map<java.util.UUID, List<String>> reasons = new HashMap<>();
+      Map<java.util.UUID, byte[]> bytes = new HashMap<>();
+      Replay.Result<CatalogState.Builder> replayed = Replay.replay(CatalogStateMachine.INSTANCE,
+          view.checkpoint().orElse(null), each, null, (rejected, reason) -> {
+            reasons.computeIfAbsent(rejected, k -> new ArrayList<>()).add(reason);
+            bytes.putIfAbsent(rejected, judging[0]);
+          });
+      Map<java.util.UUID, Judged> judged = new HashMap<>();
+      reasons.forEach((rejected, why) -> judged.put(rejected,
+          new Judged(bytes.get(rejected), why, !replayed.committed().mayApply(rejected))));
+      return judged;
+    }
+  }
+
+  /**
+   * A record replay rejected: its bytes, as it first landed; why, at each copy replay judged; and
+   * whether one of its copies applied.
+   */
+  record Judged(byte[] record, List<String> reasons, boolean applied) {}
+
   /**
    * Bug 131 (sealed window misreported as ancestry): manifest-window judges a record on a changed
    * table by the snapshots its branch took since the record's parent, walking back from the head;

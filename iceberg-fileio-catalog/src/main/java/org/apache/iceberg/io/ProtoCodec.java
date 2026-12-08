@@ -4074,7 +4074,8 @@ public class ProtoCodec {
         // pooled manifest)): a list from before a v3 upgrade, whose manifest a later inline list
         // pools with row ids; so do the lists brought back before it, which may name its
         // manifests with other entries, each list sealed in its own page (Bug 184 (replay kept
-        // restated brought-back entry))
+        // restated brought-back entry)). A later version's pool may have lost a path, so only
+        // the record's base admits it (Landing.unmergeable; Bug 185 (late copy passed pool check))
         String restated = SnapshotPages.restatedByLeaf(builder, id, back, prefix, earlier);
         if (restated != null) {
           return "sealed: snapshot " + back.snapshotId + " restates " + restated;
@@ -4209,11 +4210,17 @@ public class ProtoCodec {
      * different sequence numbers; Bug 184 (replay kept restated brought-back entry): a list giving
      * row ids to a manifest a list from before a v3 upgrade names without them, its snapshot
      * sealed and the manifest out of the pool): it does not apply. Writers never send one (an
-     * update that would change a pooled entry evicts the table: LogCatalog's restatesAManifest). A
-     * delta admitted on a later version adds no pooled path ({@link Landing#unmergeable}), and
-     * brings back only snapshots its base held ({@link SnapshotSealing#crossedSinceBase}), whose
-     * entries' sequence numbers and row ids are below those its finalizing moves: the check
-     * compares entries as their writer sent them.
+     * update that would change a pooled entry evicts the table: LogCatalog's restatesAManifest).
+     *
+     * <p>The pool holds a path only while an inline list names it, so the check reads what a later
+     * version may say otherwise of. A delta admitted on a version past its base brings nothing back
+     * and adds, of the manifests other snapshots wrote, only those its parent's inline list names,
+     * which the pool holds with that list's entry wherever it lands ({@link Landing#unmergeable});
+     * so the check says of a record what it said of an earlier copy (S2; Bug 185 (late copy passed
+     * pool check)). A manifest the delta's own snapshots wrote is new to the table, on its writer's
+     * word (Iceberg names each by a fresh UUID), and Landing refuses one the pool holds. The
+     * check compares entries as their writer sent them: finalizing moves only sequence numbers and
+     * row ids past its base's, which no pooled entry has.
      */
     private boolean restatesPooledManifest(CatalogState.Builder builder) {
       InlineDeltaCodec.DecodedDelta manifests;

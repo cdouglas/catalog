@@ -237,7 +237,14 @@ adds a path with another entry, or one path twice with two entries, does not app
 restates a pooled manifest`). Writers never send one: a commit whose lists would give a pooled
 or brought-back manifest another entry (a first row id, which the first v3 commit gives a kept
 manifest) moves the table to a metadata file instead
-([UpdateTableLocation](../records/UpdateTableLocation.md)).
+([UpdateTableLocation](../records/UpdateTableLocation.md)). The pool holds a path only while an
+inline list names it, so this check can say of one update otherwise on a later version, once the
+lists that named the path expired or sealed. A delta merged past its base therefore adds no path
+the table holds that its own snapshots wrote, and, of the manifests other snapshots wrote, only
+those its parent's inline list names, whose entry the pool holds while that list is inline
+([TableMetadataDelta](TableMetadataDelta.md#where-it-cannot-merge)): a rejection here stays one
+wherever a copy of the record lands. A manifest a delta's snapshot wrote is new to the table, on
+its writer's word.
 
 ### Exporting content
 

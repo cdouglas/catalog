@@ -233,6 +233,8 @@ not what makes a merge correct, which is the encoding's to judge:
 | `a ref it moves to a new snapshot is a tag, or two branches it moves share a chain` | its new snapshots' parents would be ambiguous |
 | `it stages a snapshot, whose branch it does not name` | a staged snapshot's parent is its producer's branch, which the record does not name |
 | `its snapshot id is in the table already`, `a manifest it wrote is in the table already` | |
+| `it brings back sealed snapshots` | verify judges the lists it brings back against the table's pool, which holds a path only while an inline list names it: a version past its base may no longer hold one its base held, and a copy of a record rejected for restating the pool would apply there |
+| `it adds another snapshot's manifest its parent's list does not name` | the same, for the entry its list gives the manifest; one its parent's inline list names (a list that keeps it in another place) has that list's entry wherever that list is inline |
 | `its manifest list is a file, written for its base` | a list file cannot be finalized |
 | `its parent has no inline manifest list`, `… where it lands`, `the head of its branch has no inline manifest list` | replay builds a new snapshot's list on its parent's |
 | `a manifest it removes is not in its branch's head` | |

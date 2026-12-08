@@ -174,9 +174,21 @@ inline list (empty for none). On apply:
   commit whose lists give a path another entry than the pool's, or than
   a sealed snapshot's list it brings back (SNAPSHOT_PAGING.md), or two
   entries, in any field (a first row id the first v3 commit gives a
-  kept manifest), evicts the table instead (the restate rule below),
-  and a delta merged on a later version adds no path the table holds
-  (SPEC_TM.md §"Late-bound fields").
+  kept manifest), evicts the table instead (the restate rule below).
+  The pool holds a path only while an inline list names it, so one update
+  can restate the pool on a version and not on a later one, where the
+  lists that named the path expired or sealed, and a copy of a rejected
+  record would apply there (Bug 185 (late copy passed pool check)). So a
+  delta merged on a later version (SPEC_TM.md §"Late-bound fields") adds
+  no path the table holds that one of its own snapshots wrote, which is
+  new to the table on its writer's word (Iceberg names each manifest by a
+  fresh UUID), and, of the manifests other snapshots wrote, only those
+  its parent's inline list names (for a snapshot on another of the
+  delta's, the list their chain builds on): a list that keeps them in
+  another order, which its writer sends whole. Their pool entry is that
+  list's on every version where the list is inline. It brings no sealed
+  snapshot back (SNAPSHOT_PAGING.md). On its base the table is as its
+  writer read it.
 - `RemoveManifestDelta` removes the path from the snapshot's reference
   list, or the paths at `parent_indices` in its parent's list: the list of
   the snapshot its `AddSnapshot` names as parent, which the writer read
