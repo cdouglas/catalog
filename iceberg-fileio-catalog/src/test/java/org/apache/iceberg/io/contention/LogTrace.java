@@ -534,9 +534,18 @@ final class LogTrace {
       entriesAtRead = scheduler.entries();
     }
 
+    /**
+     * The shared log's, reading by position: its reads after a tail are the records after it
+     * alone, saying where they start, and so are its reads through a write (below). The runtime
+     * then folds them onto the replica it holds, where with the log's own capabilities a replica
+     * a read after its tail made keeps no view, and the next read through a write, a view of the
+     * whole log, replays the trace from its checkpoint: every commit's work grew with the trace.
+     */
     @Override
     public Capabilities capabilities() {
-      return log.capabilities();
+      Capabilities log = LogTrace.this.log.capabilities();
+      return new Capabilities(log.append(), log.conditionalAppend(), log.fusedReplace(),
+          log.separateCheckpoints(), log.maxRecordBytes(), true);
     }
 
     @Override
@@ -554,6 +563,16 @@ final class LogTrace {
     @Override
     public LogView readThrough(Receipt receipt, Duration wait) {
       return log.readThrough(receipt, wait);
+    }
+
+    /**
+     * The records after {@code since}, by position: they end with {@code receipt}'s, since an
+     * append lands at once and no other writer takes a turn before its read through. Replay is a
+     * deterministic fold, so the trace is what a replay of the whole log would make it.
+     */
+    @Override
+    public LogView readThrough(Receipt receipt, LogTail since, Duration wait) {
+      return log.readAfter(since);
     }
 
     @Override
