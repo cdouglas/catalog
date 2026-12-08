@@ -147,15 +147,16 @@ class TestInlineDifferentialProperties {
     if (LocalCatalogMode.MANIFEST_CONTENT && mode.inlineML) {
       // Floors at about a third of what runs reach (2026-12-04, round p45-im-r0's diff shards, of
       // the runs that hold content: inlined 77%, the pool 27-34%, pointer tables 11-12%, removed
-      // schemas 15-19%, list files 7%; the dropped pools: an expiry's cleanup, which the files
-      // held compare)
+      // schemas 15-19%, list files 7%; the dropped pools, an expiry's cleanup, which the files
+      // held compare: 4.1% of soak p62-s-2's 2,144 runs, 2.0 to 5.9% a shard of about 350, so a
+      // floor of 2% failed one shard in 50)
       InlineManifestReach.collect(List.of(inline, inlineOther), Map.of(
           InlineManifests.Counts.EXPORTED_SCHEMA, 3.0,
           InlineManifests.Counts.INLINED, 25.0,
           InlineManifests.Counts.SERVED_POOL, 12.0,
           InlineManifests.Counts.EXPORTED_POINTER, 4.0,
           InlineManifests.Counts.EXPORTED_LIST_FILE, 2.0,
-          InlineManifests.Counts.SERVED_DROPPED, 2.0));
+          InlineManifests.Counts.SERVED_DROPPED, 1.4));
     }
     // Every catalog file either catalog wrote conforms to catalog.proto and survives a checkpoint.
     CheckpointRoundTrip.assertEveryWrite(pointerIo);
