@@ -10485,6 +10485,160 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Bug 187 (late copy passed head check): a record admitted on a table changed since its base
+   * builds its snapshot's list on its branch's head where it lands, which must have an inline list
+   * (replay never reads a list file), and a copy of a record rejected for one without must stay
+   * rejected (S2). The check read the head alone, and the head moves: once another writer that
+   * inlines lists appended on the list-file head, sending its whole list, the head had an inline
+   * list, and a copy of the record applied, its snapshot merged onto the new head. R, a fast
+   * append by a writer that inlines lists, lands just after H1, an append to main by a writer that
+   * writes list files; its writer has no retries, so its commit fails, and its manifest is
+   * deleted. H2, an append to main by a writer that inlines lists, lands on H1; a copy of R lands
+   * at the tail. Before the fix it applied under blind-append and partition-vector, and, for R's
+   * append to a branch the table lacks (which lands on main's head, as Iceberg's retry does),
+   * under concern-vector too, which reads only that branch's stamps; manifest-window's window
+   * refused it (a snapshot without an inline list), and lamport and lamport-minus-properties judge
+   * by the version. Now the merge needs, besides the head, each snapshot its branch added since the
+   * record's base back to its parent to have an inline list (Landing.inlineSinceBase): that history
+   * only grows while the record's witness holds (an advance adds a snapshot on the head; a reset
+   * its witness reads), its snapshots stay (their removal or sealing the witness and the sealing
+   * line refuse), and a list file never becomes inline.
+   */
+  @Nested
+  class ARecordRejectedForAHeadWithoutAnInlineList {
+    private final PagedLog log = new PagedLog();
+    private final TableIdentifier id = log.id;
+    private final InMemoryAtomicFileIO io = log.io;
+
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#headCases")
+    void staysRejectedOnceItsBranchsHeadHasAnInlineList(String encoding, String branch) {
+      Map<String, String> properties = properties(encoding);
+      LogCatalog writer = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties);
+      writer.createNamespace(id.namespace());
+      writer.createTable(id, SCHEMA, org.apache.iceberg.PartitionSpec.unpartitioned(),
+          Map.of(org.apache.iceberg.TableProperties.FORMAT_VERSION, "2",
+              // its writer gives up at the first rejection
+              org.apache.iceberg.TableProperties.COMMIT_NUM_RETRIES, "0"));
+      writer.loadTable(id).newFastAppend().appendFile(dataFile("a")).commit();
+      long parent = writer.loadTable(id).currentSnapshot().snapshotId();
+      LogCatalog listFiles = LocalCatalogMode.MEMLOG_TM.catalog(io, WAREHOUSE, "c", properties);
+      LogCatalog other = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties);
+
+      // R, kept as it is appended, just after H1
+      long[] h1 = {0L};
+      byte[] r = log.firstRecord(
+          () -> {
+            Table table = listFiles.loadTable(id);
+            table.newFastAppend().appendFile(dataFile("h1")).commit();
+            h1[0] = table.currentSnapshot().snapshotId();
+          },
+          () -> assertThatThrownBy(() -> {
+            org.apache.iceberg.AppendFiles append =
+                writer.loadTable(id).newFastAppend().appendFile(dataFile("r"));
+            if (!branch.equals(org.apache.iceberg.SnapshotRef.MAIN_BRANCH)) {
+              append.toBranch(branch);
+            }
+            append.commit();
+          }).isInstanceOf(CommitFailedException.class));
+      InlineDeltaCodec.DecodedDelta delta = log.delta(r);
+      long snapshot = -1L;
+      for (InlineDeltaCodec.DeltaUpdate update : delta.updates) {
+        if (update instanceof InlineDeltaCodec.AddSnapshotUpdate) {
+          InlineDeltaCodec.AddSnapshotUpdate add = (InlineDeltaCodec.AddSnapshotUpdate) update;
+          assertThat(add.parentSnapshotId).as("R's parent").isEqualTo(parent);
+          assertThat(add.manifestListSuffix).as("R's list, inline").isEmpty();
+          snapshot = add.snapshotId;
+        }
+      }
+      Replay.Result<CatalogState.Builder> landed = log.replay(LogEnvelope.decodeRecord(r).id());
+      assertThat(landed.outcome()).as("R where it landed").isEqualTo(Replay.Outcome.REJECTED);
+      Map<String, String> reasons = new java.util.LinkedHashMap<>();
+      reasons.put("R where it landed", landed.rejection());
+
+      // H2, on H1, with an inline list: H1's list is a file, so its writer sends its whole list
+      Table table = other.loadTable(id);
+      table.newFastAppend().appendFile(dataFile("h2")).commit();
+      long h2 = table.currentSnapshot().snapshotId();
+      assertThat(table.currentSnapshot().parentId()).isEqualTo(h1[0]);
+      Map<Long, List<String>> lists = log.state().snapshotManifests(log.tableId());
+      assertThat(lists).as("H1's list inline").doesNotContainKey(h1[0]);
+      assertThat(lists).as("H2's list inline").containsKey(h2);
+      reasons.put("a copy past H2", log.copyRejected(r));
+
+      boolean lamport = encoding.equals(LamportEncoding.NAME)
+          || encoding.equals(LamportMinusPropertiesEncoding.NAME);
+      boolean window = encoding.equals(ManifestWindowEncoding.NAME);
+      boolean onMain = branch.equals(org.apache.iceberg.SnapshotRef.MAIN_BRANCH);
+      if (lamport) {
+        assertThat(reasons.values()).as("judged by the version").doesNotContainNull()
+            .noneMatch(why -> why.startsWith("merge:"));
+      } else if (window) {
+        assertThat(reasons.values()).containsOnly("window: a snapshot without an inline list");
+      } else if (onMain && encoding.equals(ConcernVectorEncoding.NAME)) {
+        // main's advance, which its witness reads
+        assertThat(reasons.values()).containsOnly("ref: advanced");
+      } else {
+        assertThat(reasons).containsExactly(
+            Map.entry("R where it landed",
+                "merge: the head of its branch has no inline manifest list"),
+            Map.entry("a copy past H2",
+                "merge: its branch's history back to its parent has a snapshot without an inline"
+                    + " manifest list"));
+      }
+
+      // The copy lands, and changes nothing
+      log.log.append(r, null);
+      Table read = LocalCatalogMode.MEMLOG_ML.catalog(io, WAREHOUSE, "c", properties).loadTable(id);
+      long added = snapshot;
+      assertThat(Lists.newArrayList(read.snapshots()))
+          .noneMatch(s -> s.snapshotId() == added);
+      if (!onMain) {
+        assertThat(read.refs()).doesNotContainKey(branch);
+      }
+      assertThat(read.currentSnapshot().snapshotId()).isEqualTo(h2);
+      assertThat(dataFiles(read)).containsExactly(
+          "mem:///data/a.parquet", "mem:///data/h1.parquet", "mem:///data/h2.parquet");
+      CheckpointRoundTrip.assertEveryCheckpoint(log.log);
+    }
+
+    /** A catalog's properties: {@code encoding}, no paging, no compaction. */
+    private Map<String, String> properties(String encoding) {
+      Map<String, String> properties = new HashMap<>();
+      properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+      properties.put(LogCatalogProperties.SNAPSHOT_BLOCK, "0");
+      // no compaction: the log's records replay from its first checkpoint
+      properties.put(LogCatalogProperties.MAX_APPEND_COUNT, "1000");
+      properties.put(CatalogProperties.TABLE_DEFAULT_PREFIX
+          + org.apache.iceberg.TableProperties.COMMIT_MIN_RETRY_WAIT_MS, "0");
+      return properties;
+    }
+  }
+
+  /**
+   * {@link ARecordRejectedForAHeadWithoutAnInlineList}'s cases: each encoding, with an append to
+   * main and to a branch the table lacks, in a ref bucket other than main's.
+   */
+  static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> headCases() {
+    int buckets = LogCatalogProperties.DEFAULT_CONFLICT_REF_BUCKETS;
+    String branch = java.util.stream.Stream.of("b", "c", "d", "e")
+        .filter(name -> BucketHash.MURMUR3_X86_32.bucket(name, buckets)
+            != BucketHash.MURMUR3_X86_32.bucket(
+                org.apache.iceberg.SnapshotRef.MAIN_BRANCH, buckets))
+        .findFirst()
+        .orElseThrow();
+    List<org.junit.jupiter.params.provider.Arguments> cases = new ArrayList<>();
+    for (String encoding : List.of(LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,
+        ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+        ManifestWindowEncoding.NAME)) {
+      for (String ref : List.of(org.apache.iceberg.SnapshotRef.MAIN_BRANCH, branch)) {
+        cases.add(org.junit.jupiter.params.provider.Arguments.of(encoding, ref));
+      }
+    }
+    return cases.stream();
+  }
+
+  /**
    * A record replay rejected: its bytes, as it first landed; why, at each copy replay judged; and
    * whether one of its copies applied.
    */

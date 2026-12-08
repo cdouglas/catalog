@@ -78,7 +78,7 @@ once old snapshots are paged:
 | a ref's target | it exists (rollback, set ref, tag, fast-forward cherry-pick) | any snapshot | a ref's target is always inline; a record that moves a ref onto a sealed snapshot carries it ([Bringing a sealed snapshot back](#bringing-a-sealed-snapshot-back)) |
 | the parent's list | a new snapshot's list is its parent's, changed | the writer's parent | inline, within W or held by a ref (a branch's head); a sealed parent conflicts |
 | the parent's summary | `inherits_parent_extra` | the writer's parent | as above |
-| the head, its list and pool entries | a merge onto a changed table (Landing) | the branch's head | inline: a ref holds it |
+| the head, its list and pool entries; whether the snapshots since the base have inline lists | a merge onto a changed table (Landing) | the branch's head, and its commits since the writer's base | the head inline: a ref holds it; one since the base the sealing line passed conflicts |
 | the window | manifest-window: the snapshots from the head back to the record's parent, at most 1,000 | the commits on the branch since the writer's base | inline within W; a window that reaches a sealed snapshot conflicts, as one that reaches a missing snapshot does today |
 | the pool, by path | the dedup (decision 3) and `pool: restates a pooled manifest` | every pooled path | the root's pool covers the inline lists; a block keeps its own |
 | the whole snapshot log | the log rebuilt when one delta moves main through several snapshots | all | the log stays inline, whole |

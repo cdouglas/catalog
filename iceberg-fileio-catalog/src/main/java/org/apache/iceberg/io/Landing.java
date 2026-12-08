@@ -357,6 +357,11 @@ final class Landing {
    * which a merge replaces with the branch's head ("its parent has no inline manifest list"); and
    * of the manifests other snapshots wrote, its lists add those its parent's list keeps, and a list
    * whose parent's is not inline, sent whole, which no merge builds on.
+   *
+   * <p>A chain re-parented onto its branch's head builds on the head's inline list, and needs one
+   * of each snapshot its branch added since the record's base back to its parent too ({@link
+   * #inlineSinceBase}): the head moves, and the history since the base holds every head an earlier
+   * copy of the record met.
    */
   static String unmergeable(
       DecodedDelta delta, MetadataView table, CatalogState.Builder builder, int tableId,
@@ -477,6 +482,13 @@ final class Landing {
       if (head.getValue() != null && !builder.hasSnapshotManifests(tableId, head.getValue())) {
         return "the head of its branch has no inline manifest list";
       }
+      if (!inlineSinceBase(head.getValue(), parent, delta.baseLastSequenceNumber, table, builder,
+          tableId)) {
+        // the head a copy of it landing earlier met may be among them (Bug 187 (late copy
+        // passed head check))
+        return "its branch's history back to its parent has a snapshot without an inline"
+            + " manifest list";
+      }
       if (parent != null && !builder.hasSnapshotManifests(tableId, parent)) {
         // its delta's manifests are relative to the parent's inline list; without one it sent
         // its whole list
@@ -563,6 +575,48 @@ final class Landing {
           .computeIfAbsent(parent, p -> new HashSet<>(builder.snapshotManifestPaths(tableId, p)))
           .contains(path);
     }
+  }
+
+  /**
+   * Whether each snapshot of a branch's history from its head {@code head} back to the record's
+   * parent {@code parent} that the table numbered after the record's base's last sequence number
+   * has an inline manifest list where the record lands: those its branch's advances since its base
+   * added ({@link #unmergeable}, which checks the head too). The walk ends at the parent, at a
+   * snapshot numbered at or below {@code baseLastSequenceNumber} (one the table held at the base,
+   * which only a reset puts on the branch's history), or at one the table does not hold inline; on
+   * a table without sequence numbers (v1), or for a delta that does not say its base's, only at the
+   * parent or such a snapshot.
+   *
+   * <p>A merge builds its snapshot's list on the head's inline list (replay never reads a list
+   * file), and the head moves: a record refused because its branch's head had a list file (one a
+   * writer that does not inline lists committed) would pass once a writer that does appended on
+   * that head, sending its whole list, and a copy of it landing then would apply (Bug 187 (late
+   * copy passed head check)). Its branch's history since its base only grows while the record's
+   * witness holds: an advance adds a snapshot on the head (a writer's builds on it, as Landing
+   * re-parents a merged one), and a reset of the branch every merging encoding reads, so the head
+   * an earlier copy met stays on it. Its snapshots stay in the table: a removal of one numbered
+   * after the base, which may be the record's own retry's, its witness reads (ConcernEncoding.Kept,
+   * or any removal), and the sealing line passing one {@link SnapshotSealing#crossedSinceBase}
+   * refuses. And a list file never becomes inline: a full update alone could make one so, which
+   * changes every stamp. So a record refused here stays refused on any later version (S2). For a
+   * branch the table lacks the head is main's, which the record's witness does not read.
+   */
+  private static boolean inlineSinceBase(
+      Long head, Long parent, Long baseLastSequenceNumber, MetadataView table,
+      CatalogState.Builder builder, int tableId) {
+    boolean numbered = table.formatVersion() >= 2 && baseLastSequenceNumber != null;
+    Set<Long> seen = new HashSet<>();
+    for (Long at = head; at != null && !at.equals(parent) && seen.add(at); ) {
+      Snapshot snapshot = table.snapshot(at);
+      if (snapshot == null || (numbered && snapshot.sequenceNumber() <= baseLastSequenceNumber)) {
+        return true; // sealed or removed: the sealing line's and the witness's; or before its base
+      }
+      if (!builder.hasSnapshotManifests(tableId, at)) {
+        return false;
+      }
+      at = snapshot.parentId();
+    }
+    return true;
   }
 
   /**

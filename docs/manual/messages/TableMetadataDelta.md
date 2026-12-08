@@ -237,6 +237,7 @@ not what makes a merge correct, which is the encoding's to judge:
 | `it adds another snapshot's manifest its parent's list does not name` | the same, for the entry its list gives the manifest; one its parent's inline list names (a list that keeps it in another place) has that list's entry wherever that list is inline |
 | `its manifest list is a file, written for its base` | a list file cannot be finalized |
 | `its parent has no inline manifest list`, `… where it lands`, `the head of its branch has no inline manifest list` | replay builds a new snapshot's list on its parent's |
+| `its branch's history back to its parent has a snapshot without an inline manifest list` | a snapshot its branch added since the delta's base, on the way from the head back to the delta's parent, has a list file: a head that had one may since have a child with an inline list, and a copy of a record refused on the first head would apply on the second |
 | `a manifest it removes is not in its branch's head` | |
 | `its snapshot's list names a manifest the table lacks` | |
 | `its list keeps data manifests without row ids, which its retry would give ids` | v3: the list it would keep is not the retry's |

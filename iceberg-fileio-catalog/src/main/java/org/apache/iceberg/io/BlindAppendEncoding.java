@@ -46,9 +46,10 @@ import org.apache.iceberg.ManifestFile;
  *   <li>in a v3 table, delete files added in the partitions of the files it adds.
  * </ul>
  *
- * Where its branch's head has no inline list, a snapshot it adds has a manifest list file, or
- * it adds more than one snapshot to a moved table, it cannot be finalized and conflicts. Any other
- * record is judged as {@link ConcernVectorEncoding} judges it.
+ * Where its branch's head, or a snapshot its branch added since its base, has no inline list, a
+ * snapshot it adds has a manifest list file, or it adds more than one snapshot to a moved table, it
+ * cannot be finalized and conflicts. Any other record is judged as {@link ConcernVectorEncoding}
+ * judges it.
  */
 class BlindAppendEncoding extends ConcernVectorEncoding {
 

@@ -732,7 +732,12 @@ while an inline list names it: SPEC_ML.md, AddManifestDelta; Bug 185
 (late copy passed pool check)), has a
 snapshot whose manifest list is a file and moves, advances a branch that
 is gone or is a tag, re-parents a snapshot whose parent or new parent has
-no inline list or which removes a manifest the new parent does not list,
+no inline list, or onto a branch whose history back to its parent holds a
+snapshot numbered after its base's last sequence number without one (the
+head an earlier copy of the record met, whose list file refused it, stays
+on that history while its witness holds, where the head may have moved on
+to a snapshot with an inline list: Bug 187 (late copy passed head check)),
+or which removes a manifest the new parent does not list,
 adds a snapshot whose parent has no inline list where it lands (replay
 builds its list on that one, and the delta's manifests are relative to the
 list its writer read, which an eviction since wrote to a file and dropped:
