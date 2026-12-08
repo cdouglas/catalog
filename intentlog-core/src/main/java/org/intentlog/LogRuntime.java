@@ -296,25 +296,46 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * is safe to repeat or to abandon: a GC record that lands twice drops nothing new, a PageOut that
    * lands twice (or after its block changed) changes nothing, a checkpoint is the replay of the log
    * through its position whoever writes it (I11), and the trim follows a durable checkpoint (P5).
-   * Returns the replica it checkpointed.
+   * Returns the replica it checkpointed. With no replica to start from, it reads the log whole
+   * through its GC record, and replays the checkpoint and every record after it: a background
+   * compactor's.
    */
   public Replica<S> compact() {
+    return compact(null);
+  }
+
+  /**
+   * As {@link #compact()}, from {@code from}, a replica of this log (the one a commit landed in,
+   * {@link #compactApart}): it reads through its GC record what follows from's tail (by position,
+   * or a whole view that continues from's), and folds only those records onto it, decoding no
+   * checkpoint (LOG.md "Compaction"). A log that trimmed them is read whole.
+   */
+  private Replica<S> compact(Replica<S> from) {
     if (!log.capabilities().separateCheckpoints()) {
       throw new UnsupportedOperationException(
           "A log that replaces itself compacts as it commits: " + log);
     }
     long now = config.clockMs().getAsLong();
     long watermark = watermark(now, Long.MAX_VALUE);
+    boolean after = from != null && from.tail().exists();
     LogView view;
     if (watermark > 0L) {
-      view = appendThrough(LogEnvelope.encodeAdvanceHorizon(watermark));
+      view = appendThrough(LogEnvelope.encodeAdvanceHorizon(watermark),
+          after ? from.tail() : null);
+    } else if (after) {
+      try {
+        view = log.readAfter(from.tail());
+      } catch (TrimmedException e) {
+        view = log.read();
+        after = false;
+      }
     } else {
       view = log.read();
     }
     // The pages the GC records this compactor folds drop, its own among them: whether the
     // checkpoint names them or a PageOut after it does, they leave the set there for good
     Set<PageRef> dropped = new LinkedHashSet<>();
-    Replayed replayed = replay(view, null);
+    Replayed replayed = after ? foldAfter(view, from, null, from.logId()) : replay(view, null);
     dropped.addAll(replayed.result.committed().droppedPages());
     Replica<S> through = replayed.replica();
     List<CommittedSet.Seal> seals =
@@ -947,7 +968,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     CommitTrace.event(CommitTrace.Kind.COMPACT, landed.recordsSinceGc(), input.logBytes());
     boolean compacted = false;
     try {
-      compact();
+      compact(landed);
       compacted = true;
     } catch (RuntimeException e) {
       LOG.log(System.Logger.Level.WARNING, "Compaction after a commit failed: " + log, e);

@@ -1,0 +1,216 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.intentlog.fileio;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
+import org.apache.iceberg.io.InMemoryAtomicFileIO;
+import org.intentlog.CommitTrace;
+import org.intentlog.CompactionPolicy;
+import org.intentlog.LogRuntime;
+import org.intentlog.LogView;
+import org.intentlog.Replica;
+import org.intentlog.RuntimeConfig;
+import org.intentlog.SharedLog;
+import org.intentlog.memory.InMemoryRecordStreams;
+import org.intentlog.memory.InMemorySegmentStore;
+import org.intentlog.memory.InMemorySharedLog;
+import org.intentlog.testkit.EntityVersionsMachine;
+import org.intentlog.testkit.EntityVersionsMachine.State;
+import org.intentlog.testkit.EntityVersionsMachine.Txn;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+/**
+ * A compaction after a commit on a log that keeps its checkpoints apart (LOG.md "Compaction"):
+ * the writer reads through its GC record from the replica its commit landed in, and folds only
+ * what follows that replica (its GC record, and any record that landed between), decoding no
+ * checkpoint; and the checkpoint it stores is the log through its position, as a fresh reader
+ * replays it. On every such log: in memory, on a stream (Kafka's), on Append Blob segments.
+ */
+class TestCompactionAfterACommit {
+
+  private static final EntityVersionsMachine MACHINE = EntityVersionsMachine.INSTANCE;
+  private static final String LOCATION = "mem:///warehouse/catalog";
+  // the records past its checkpoint at which the log compacts after a commit
+  private static final int LIMIT = 10;
+
+  /** The logs that keep their checkpoints apart. */
+  enum Log {
+    MEMORY,
+    STREAM,
+    SEGMENTED
+  }
+
+  /** A log and the requests made of its stores, by kind. */
+  private static final class World {
+    final SharedLog log;
+    final Map<String, Integer> requests = new TreeMap<>();
+
+    World(Log kind) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      io.setReadsRecordVersion(true); // S3's and ADLS's reads: a GET reports its version
+      io.injectReadFaults(location -> {
+        count(location.equals(LOCATION) ? "object read" : "page read");
+        return InMemoryAtomicFileIO.ReadFault.NONE;
+      });
+      io.injectFaults((location, strategy) -> {
+        count(location.equals(LOCATION) ? "object write" : "page write");
+        return InMemoryAtomicFileIO.Fault.NONE;
+      });
+      switch (kind) {
+        case MEMORY:
+          InMemorySharedLog memory = new InMemorySharedLog("log");
+          memory.intercept(new InMemorySharedLog.Interceptor() {
+            @Override
+            public InMemorySharedLog.WriteFault beforeWrite(
+                InMemorySharedLog.Request request, byte[] payload) {
+              count(request.name());
+              return InMemorySharedLog.WriteFault.NONE;
+            }
+
+            @Override
+            public InMemorySharedLog.ReadShape beforeRead(InMemorySharedLog.Request request) {
+              count(request.name());
+              return InMemorySharedLog.ReadShape.NORMAL;
+            }
+          });
+          log = memory;
+          break;
+        case STREAM:
+          InMemoryRecordStreams streams = new InMemoryRecordStreams(1L << 20, 3L);
+          streams.intercept((op, name) -> {
+            count("stream " + op);
+            return InMemoryRecordStreams.Fault.NONE;
+          });
+          log = new StreamLog(AtomicFileLog.streamed(io, LOCATION, () -> 7L, false), streams,
+              StreamLog.Options.defaults());
+          break;
+        default:
+          InMemorySegmentStore segments = new InMemorySegmentStore(1_000, 1 << 16, 1 << 24);
+          segments.intercept((op, name) -> {
+            count("segment " + op);
+            return InMemorySegmentStore.Fault.NONE;
+          });
+          log = new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false),
+              segments, "segs", SegmentedLog.Options.defaults().withLimit(500)
+                  .withRetireTtlMs(0).withClock(() -> 0L));
+          break;
+      }
+    }
+
+    synchronized void count(String kind) {
+      requests.merge(kind, 1, Integer::sum);
+    }
+
+    synchronized Map<String, Integer> take() {
+      Map<String, Integer> taken = new TreeMap<>(requests);
+      requests.clear();
+      return taken;
+    }
+  }
+
+  private String tailCheck;
+
+  /** Requests as a deployment sends them: without the suites' check of each tail read. */
+  @BeforeEach
+  void noTailReadCheck() {
+    tailCheck = System.clearProperty(AtomicFileLog.CHECK_TAIL_READS);
+  }
+
+  @AfterEach
+  void restoreTailReadCheck() {
+    if (tailCheck != null) {
+      System.setProperty(AtomicFileLog.CHECK_TAIL_READS, tailCheck);
+    }
+  }
+
+  private static LogRuntime<State, EntityVersionsMachine.Builder, Txn> runtime(SharedLog log,
+      AtomicLong clock) {
+    return new LogRuntime<>(log, MACHINE, new RuntimeConfig(4, 3, 0L, 0L, 60_000L,
+        CompactionPolicy.limits(LIMIT, 1L << 30).withDraws(() -> 0.0), Duration.ZERO,
+        clock::get));
+  }
+
+  private static Replica<State> commit(
+      LogRuntime<State, EntityVersionsMachine.Builder, Txn> runtime, Replica<State> on,
+      String tag) {
+    return runtime.commit(on, Txn.on(on.state(), tag, Set.of(), Set.of(tag)));
+  }
+
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void aCompactionAfterACommitFoldsOnlyWhatFollowsTheReplicaItLandedIn(Log kind) {
+    World w = new World(kind);
+    AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+    LogRuntime<State, EntityVersionsMachine.Builder, Txn> writer = runtime(w.log, clock);
+    LogRuntime<State, EntityVersionsMachine.Builder, Txn> other = runtime(w.log, clock);
+    writer.bootstrap(new Txn("init", Map.of(), Set.of()));
+    Replica<State> r = writer.read();
+    // another writer's record, which the writer's next commit reads with its own
+    Replica<State> theirs = other.read();
+    commit(other, theirs, "theirs");
+    // the writer commits until a commit takes the log to the limit, and it compacts after it
+    List<CommitTrace.Event> events = List.of();
+    Map<String, Integer> requests = Map.of();
+    int compact = -1;
+    CommitTrace.open();
+    try {
+      for (int i = 0; compact < 0 && i < 2 * LIMIT; i++) {
+        CommitTrace.drain();
+        w.take();
+        r = commit(writer, r, "t" + i);
+        events = CommitTrace.drain();
+        requests = w.take();
+        for (int e = 0; e < events.size(); e++) {
+          if (events.get(e).kind() == CommitTrace.Kind.COMPACT) {
+            compact = e;
+          }
+        }
+      }
+    } finally {
+      CommitTrace.close();
+    }
+    assertThat(compact).as("a commit at the limit compacts after it").isNotNegative();
+    List<CommitTrace.Event> replays = events.subList(compact, events.size()).stream()
+        .filter(e -> e.kind() == CommitTrace.Kind.REPLAYED).toList();
+    long decoded = replays.stream().filter(e -> e.a() == 0).count();
+    long folded = replays.stream().mapToLong(CommitTrace.Event::b).sum();
+    System.out.printf("COMPACTION-AFTER-COMMIT %s: requests %s; checkpoints decoded %d, records"
+        + " replayed %d%n", kind, requests, decoded, folded);
+    assertThat(decoded).as("checkpoints the compaction decoded").isZero();
+    assertThat(folded).as("records it folded: its GC record").isEqualTo(1L);
+
+    // the checkpoint it stored is the log through its position, as a fresh reader replays it
+    LogView fresh = w.log.read();
+    assertThat(fresh.records()).as("the checkpoint covers the GC record").isEmpty();
+    Replica<State> read = runtime(w.log, clock).read();
+    assertThat(read.state()).isEqualTo(r.state());
+    assertThat(read.state().history()).contains("theirs", "t0");
+    assertThat(read.committed().bytes()).isEqualTo(writer.read().committed().bytes());
+  }
+}

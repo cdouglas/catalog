@@ -1105,7 +1105,10 @@ it with its record.
 
 1. append a GC record at `watermark(∞)`, sent again while the log throttles it
    (none when GC is off);
-2. `readThrough` it, and replay the view;
+2. `readThrough` it, and replay the view: a compaction after a commit reads
+   through it what follows the replica the commit landed in and folds only
+   that onto the replica (below); a background compactor reads the log whole
+   and replays the checkpoint and every record after it;
 3. if the log keeps pages, seal the oldest blocks older than the admission
    window while the inline set exceeds the threshold: put each page, append
    its `PageOut`, and `readThrough` the last ([COMMITTED_PAGING.md](COMMITTED_PAGING.md));
@@ -1125,7 +1128,22 @@ a durable checkpoint (P5). A writer whose commit landed compacts, best
 effort, when the policy says the log it landed in is due and its progress has
 reached a point the writer drew past the limits (`LogRuntime.compactApart`); a
 failure is logged, the commit stands, and the writer's next point is twice as
-far on. The policy counts the records and bytes since the checkpoint or since
+far on. It compacts from the replica its commit landed in: its read through
+the GC record is of what follows that replica (`readThrough(receipt, since)`
+by position, or, on a log whose replicas keep their views, a whole view that
+continues the replica's), and it folds only those records, its GC record and
+any that landed between, so it decodes no checkpoint and refolds none of the
+records since (`TestCompactionAfterACommit`: on the in-memory, stream and
+segmented logs, a compaction at 10 records replays 1 record; one that reads
+the log whole, as a background compactor does, decodes the checkpoint and
+replays 11, and reads the stream log's catalog object once more and the
+segmented log's segment). A compaction of one object after its commit reads
+nothing before its replace, which it conditions on the version the commit
+landed in and which carries its GC record; a log that keeps its checkpoints
+apart must land the GC record first, and read through it to learn where the
+checkpoint ends.
+
+The policy counts the records and bytes since the checkpoint or since
 the last GC record after it (`Replica.recordsSinceGc`, `bytesSinceGc`): a
 writer that reads only what follows its own tail sees another writer's
 checkpoint only once it falls further behind than the policy's records per
