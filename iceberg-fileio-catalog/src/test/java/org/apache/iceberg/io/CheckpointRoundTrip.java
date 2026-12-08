@@ -289,6 +289,36 @@ public final class CheckpointRoundTrip {
    */
   public static void assertEveryStreamCheckpoint(InMemoryAtomicFileIO io, String location,
       org.intentlog.memory.InMemoryRecordStreams streams) {
+    StreamHistory history = streamHistory(io, location, streams);
+    if (history.checkpoints().isEmpty()) {
+      return;
+    }
+    Map<String, byte[]> pages = new java.util.TreeMap<>();
+    String prefix = location + ".committed/";
+    for (FileInfo f : io.listPrefix(prefix)) {
+      byte[] page = io.bytes(f.location());
+      if (page != null) {
+        pages.put(f.location().substring(prefix.length()), page);
+      }
+    }
+    assertEveryCheckpoint("the stream log at " + location, new ArrayList<>(),
+        history.records(), history.checkpoints(), pages);
+  }
+
+  /**
+   * A stream log as its stores hold it: the checkpoint of every version of its catalog object, by
+   * the offset it covers (the count of the stream's records before it), and its stream's records,
+   * from offset 0.
+   */
+  record StreamHistory(Map<Integer, byte[]> checkpoints, List<byte[]> records) {}
+
+  /**
+   * The history of the stream log whose catalog object is at {@code location} in {@code io} and
+   * whose records are in {@code streams}; no checkpoints and no records if it has no catalog
+   * object yet.
+   */
+  static StreamHistory streamHistory(InMemoryAtomicFileIO io, String location,
+      org.intentlog.memory.InMemoryRecordStreams streams) {
     Map<Integer, byte[]> byCount = new java.util.TreeMap<>();
     String stream = null;
     for (InMemoryAtomicFileIO.Write w : io.history()) {
@@ -302,7 +332,7 @@ public final class CheckpointRoundTrip {
           object.checkpoint().orElseThrow());
     }
     if (byCount.isEmpty()) {
-      return;
+      return new StreamHistory(byCount, List.of());
     }
     java.util.TreeMap<Long, byte[]> byOffset = new java.util.TreeMap<>();
     for (org.intentlog.memory.InMemoryRecordStreams.Landed l : streams.landed()) {
@@ -310,16 +340,7 @@ public final class CheckpointRoundTrip {
         byOffset.put(l.offset(), l.value());
       }
     }
-    Map<String, byte[]> pages = new java.util.TreeMap<>();
-    String prefix = location + ".committed/";
-    for (FileInfo f : io.listPrefix(prefix)) {
-      byte[] page = io.bytes(f.location());
-      if (page != null) {
-        pages.put(f.location().substring(prefix.length()), page);
-      }
-    }
-    assertEveryCheckpoint("the stream log at " + location, new ArrayList<>(),
-        new ArrayList<>(byOffset.values()), byCount, pages);
+    return new StreamHistory(byCount, new ArrayList<>(byOffset.values()));
   }
 
   /**

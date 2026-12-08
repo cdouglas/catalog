@@ -77,13 +77,21 @@ import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.InMemoryAtomicFileIO.Fault;
 import org.apache.iceberg.io.InMemoryAtomicFileIO.ReadFault;
 import org.apache.iceberg.types.Types;
+import org.intentlog.CommittedSet;
+import org.intentlog.LogView;
+import org.intentlog.LogVoidException;
+import org.intentlog.Replay;
 import org.intentlog.Replica;
+import org.intentlog.SharedLog;
+import org.intentlog.UnreadableRecordException;
 import org.intentlog.fileio.SegmentedLogHistory;
+import org.intentlog.segments.SegmentPosition;
 import org.intentlog.azure.InMemoryAppendBlobStore;
 import org.intentlog.memory.InMemoryRecordStreams;
 import org.intentlog.fileio.AtomicFileLog;
 import org.intentlog.memory.InMemorySharedLog;
 import org.intentlog.wire.LogEnvelope;
+import org.intentlog.wire.UuidV7;
 
 /**
  * Multi-writer fuzzer for {@link FileIOCatalog} (or a {@link LogCatalog} on a shared log, which a
@@ -106,7 +114,8 @@ import org.intentlog.wire.LogEnvelope;
  * creates, replaces, property changes, renames and drops) and commit are separate commands, so
  * other writers' operations run in between; some schedules splice in a transaction whose commit
  * stages on a read older than the catalog, and stages again (a stale commit: {@link
- * #staleCommit}). A
+ * #staleCommit}), and some a create a racing create rejects and a late copy of its record once
+ * the name is free again ({@link #lateCopies}). A
  * command may also preempt the one before it: it runs to completion just before one of that
  * operation's reads of the catalog or its first conditional write, so the two race, or at a
  * request of any kind after that write, which reaches what an operation does once its record
@@ -167,6 +176,14 @@ import org.intentlog.wire.LogEnvelope;
  *       the newest version references exists, as its reference says: the committed set's, and the
  *       sealed snapshot blocks' its root names. A sweep runs too at the first conditional write
  *       after a command put a page, before the root or record that names it lands.
+ *   <li>Stability (S2: a record replay rejected once is rejected on every later state; its id is
+ *       not in the committed set, so a copy of it landing later is judged afresh): no record whose
+ *       id replay rejected earlier in the catalog's log applies later in it; a late copy of a
+ *       rejected record ({@link Kind#LATE_COPY}), which the checks keep from the log's history
+ *       before any compaction folds it, is rejected where it lands and changes nothing, as a
+ *       rejected operation must; and at the drain, a copy of each record replay rejected in the
+ *       run, at the tail of the log the schedule left, is rejected there (or is at or below the
+ *       committed set's floor, where replay judges nothing).
  *   <li>The drain, after the schedule, on storage that no longer fails: a compaction lands (its
  *       root's pages put first, however earlier puts of them failed), a sweep from a fresh read
  *       leaves every page the newest root names, and with every table dropped, a compaction and a
@@ -251,6 +268,13 @@ class TestCatalogFaultProperties {
    * {@code preempt - LATE} after that command's first conditional write (the review's A7).
    */
   private static final int LATE = 100;
+
+  /**
+   * A command's preemption point just before the first conditional write of the command it
+   * preempts, however many reads that sends first: a late copy's splice races a create there
+   * ({@link #lateCopies}), so that the create's record is staged on a read the racer's lacks.
+   */
+  private static final int FIRST_WRITE = LATE - 1;
 
   // Retry commits, throttled writes and lost races without sleeping; merge manifests early, so
   // merge appends read them; keep two previous metadata files, so pointer-mode commits delete
@@ -493,6 +517,7 @@ class TestCatalogFaultProperties {
             Tuple.of(1, Kind.REWRITE_MANIFESTS),
             Tuple.of(1, Kind.REINLINE),
             Tuple.of(2, Kind.SWEEP),
+            Tuple.of(3, Kind.LATE_COPY),
             Tuple.of(1, Kind.CREATE_NAMESPACE),
             Tuple.of(1, Kind.DROP_NAMESPACE),
             Tuple.of(2, Kind.SET_NAMESPACE_PROPERTY),
@@ -557,8 +582,8 @@ class TestCatalogFaultProperties {
         .ofMaxSize(40)
         .withSizeDistribution(RandomDistribution.uniform());
     // A quarter of the schedules with a table's turnover spliced in, each of its commands with
-    // the faults and preemption drawn for it (turnover); of the rest, half with a stale commit
-    // spliced in, each of its commands with the faults drawn for it (staleCommit)
+    // the faults and preemption drawn for it (turnover); of the rest, two in five with a stale
+    // commit spliced in, each of its commands with the faults drawn for it (staleCommit)
     Arbitrary<List<Cmd>> stale = Combinators.combine(
             plain, command.list().ofSize(STALE_COMMIT), Arbitraries.integers().between(0, 40),
             Arbitraries.integers().between(0, 35))
@@ -567,8 +592,18 @@ class TestCatalogFaultProperties {
           spliced.addAll(Math.min(at, schedule.size()), staleCommit(drawn, shape));
           return spliced;
         });
+    // and one in five with a rejected record's late copy spliced in (lateCopies); the turnover
+    // keeps its quarter, which the floors of the paths only it reaches judge (InlineManifestReach)
+    Arbitrary<List<Cmd>> copied = Combinators.combine(
+            plain, command.list().ofSize(LATE_COPIES), Arbitraries.integers().between(0, 40))
+        .as((schedule, drawn, at) -> {
+          List<Cmd> spliced = new ArrayList<>(schedule);
+          spliced.addAll(Math.min(at, schedule.size()), lateCopies(drawn));
+          return spliced;
+        });
     return Arbitraries.frequencyOf(
-        Tuple.of(3, Arbitraries.frequencyOf(Tuple.of(1, plain), Tuple.of(1, stale))),
+        Tuple.of(3, Arbitraries.frequencyOf(
+            Tuple.of(2, plain), Tuple.of(2, stale), Tuple.of(1, copied))),
         Tuple.of(1, Combinators.combine(
                 plain, command.list().ofSize(TURNOVER.size()), Arbitraries.integers().between(0, 40),
                 Arbitraries.of(1, 3))
@@ -694,6 +729,40 @@ class TestCatalogFaultProperties {
     return splice;
   }
 
+  /** The commands a late copy's splice draws ({@link #lateCopies}). */
+  private static final int LATE_COPIES = 4;
+
+  /**
+   * A record replay rejects and a late copy of it ({@link Kind#LATE_COPY}) once what rejected it
+   * changed, which few schedules hold by chance (2026-12-07, 300 tries of each property without
+   * this splice: 7-14% of the tries had a record rejected at all, and a drawn late copy of one
+   * landed in 1 to 10 of them; and fuzz/mutants/stability.sh's absentonly, a create by name that
+   * holds once its name is free again, passed 1,000 tries of each). Writer w (the first command's) creates a table at a name no table or view
+   * holds; another writer, the one after it, creates one there too, preempting w's create just
+   * before its first conditional write ({@link #FIRST_WRITE}), so that w's record, staged on a read
+   * without the other table, is rejected where it lands on a log of blind appends (on one object,
+   * a writer that reads only what follows its replica refuses it unsent after the lost race, and
+   * one that reads whole sends it again); the other writer drops its table, freeing the name; and
+   * a late copy of the record rejected last lands ({@link Aim#LATEST}), which a create by name
+   * holds by its namespace's removals, and one by version by the namespace's version. Each
+   * command keeps the faults drawn for it.
+   */
+  private static List<Cmd> lateCopies(List<Cmd> drawn) {
+    int w = drawn.get(0).writer;
+    int other = w + 1; // another writer, of two or three
+    List<Cmd> splice = new ArrayList<>();
+    Cmd create = drawn.get(0);
+    splice.add(aimed(create, Kind.CREATE_TABLE, w, create.a, create.b, Aim.MARK_NAME));
+    Cmd racer = drawn.get(1);
+    splice.add(new Cmd(Kind.CREATE_TABLE, other, racer.a, racer.b, racer.c, true, FIRST_WRITE,
+        racer.writeFaults, racer.readFault, racer.plainFault, racer.pageFault, Aim.AT_NAME));
+    Cmd drop = drawn.get(2);
+    splice.add(aimed(drop, Kind.DROP_TABLE, other, drop.a, drop.b, Aim.AT_NAME));
+    Cmd copy = drawn.get(3);
+    splice.add(aimed(copy, Kind.LATE_COPY, w, copy.a, copy.b, Aim.LATEST));
+    return splice;
+  }
+
   /**
    * {@code drawn} as a command of a stale commit's splice: of {@code kind}, writer, operands {@code
    * a} and {@code b} and aim given, through a fresh handle, preempting none; {@code c}, the faults
@@ -763,6 +832,7 @@ class TestCatalogFaultProperties {
       case REPLACE_TABLE:
       case REINLINE:
       case SWEEP:
+      case LATE_COPY:
       case CREATE_NAMESPACE:
       case DROP_NAMESPACE:
       case SET_NAMESPACE_PROPERTY:
@@ -880,6 +950,18 @@ class TestCatalogFaultProperties {
      * before the records that sealed a page must spare it.
      */
     SWEEP,
+    /**
+     * Lands a copy of a record replay rejected where it landed earlier in the run ({@link
+     * Run#rejected}), through the log's own append, as a resend that lands late would (on a log of
+     * blind appends; on one object, a test device that tests replay, not the transport): {@code a}
+     * picks one of the reasons the run's rejected records have, and {@code b} one of the records
+     * rejected for it. The copy must be rejected where it lands (S2: a record rejected once is
+     * rejected on every later state; a copy at or below the committed set's floor is never judged,
+     * which holds it too), and change nothing a check reads, as a rejected operation must; it is no
+     * operation, so the progress rule does not apply to it. It meets no faults, nothing preempts
+     * it, and with no record rejected yet it does nothing.
+     */
+    LATE_COPY,
     /** Creates ns or ns2, as {@code b} picks, with a property when {@code b} is odd. */
     CREATE_NAMESPACE,
     /** Drops ns or ns2, as {@code b} picks, which fails unless it is empty. */
@@ -963,12 +1045,17 @@ class TestCatalogFaultProperties {
      * is not 0 (a transaction's update of it applies only on the version it read), else as drawn.
      */
     MARK_TABLE,
-    /** Marks the name a transaction's rename or create binds. */
+    /**
+     * Marks the name a transaction's rename or create binds, or a table's create (a name no table
+     * or view holds, in a namespace that exists).
+     */
     MARK_NAME,
     /** Takes the table marked last. */
     AT_TABLE,
-    /** Takes the name marked last: a view's create or drop there. */
+    /** Takes the name marked last: a view's or a table's create or drop there. */
     AT_NAME,
+    /** A late copy of the record replay rejected last ({@link Kind#LATE_COPY}). */
+    LATEST,
     /** A view's create at a name no table or view holds in namespace {@code c % 2}. */
     IN_NAMESPACE,
     /** The splice's commit, whose stagings are collected. */
@@ -1090,7 +1177,8 @@ class TestCatalogFaultProperties {
       return String.format(
           "w%d:%s(%d,%d,%d%s)%s%s%s",
           writer, kind, a, b, c, fresh ? ",fresh" : "",
-          preempt >= LATE ? "@late" + (preempt - LATE) : preempt >= 0 ? "@" + preempt : "",
+          preempt >= LATE ? "@late" + (preempt - LATE) : preempt == FIRST_WRITE ? "@write"
+              : preempt >= 0 ? "@" + preempt : "",
           writeFaults != 0 || readFault != 0 || plainFault != 0 || pageFault != 0
               ? "!" + writeFaults + "/" + readFault + "/" + plainFault + "/" + pageFault : "",
           aim == Aim.NONE ? "" : "~" + aim);
@@ -1843,6 +1931,20 @@ class TestCatalogFaultProperties {
     private final int[] plainRequests = new int[PlainClass.values().length];
     // The catalog as the last check read it: where the sealing line is, for statistics
     private CatalogState lastState = null;
+    // The cap on the writes the one catalog object holds (0: none), which a late copy passes
+    private final int objectSegmentLimit;
+    /**
+     * Every record replay rejected where it landed in the catalog's log, by id, as the checks found
+     * them in its history (S2: each must stay rejected on every later state), in the order found.
+     */
+    private final Map<java.util.UUID, Rejected> rejected = new LinkedHashMap<>();
+    // The log's history as the capture last folded it: the checkpoint it began at, the records
+    // after it, and their replay
+    private byte[] foldedCheckpoint = null;
+    private List<byte[]> foldedRecords = List.of();
+    private Replay.Result<CatalogState.Builder> folded = null;
+    // Whether the checks still capture rejected records: not past the drain's own check of them
+    private boolean capturing = true;
 
     /**
      * Writer {@code i} writes inline metadata with the gzip codec if bit {@code i} of {@code
@@ -1890,6 +1992,7 @@ class TestCatalogFaultProperties {
         // the one object's appends (Bug 66); a segmented log's segments take the limit instead
         io.limitSegments(segmentLimit);
       }
+      this.objectSegmentLimit = modes.get(0).azureLog ? 0 : segmentLimit;
       Statistics.label("segment limit").collect(segmentLimit);
       long inliningWriters = java.util.stream.IntStream.range(0, modes.size())
           .filter(i -> modes.get(i).inlineML && (contentWriters >> i & 1) == 1).count();
@@ -2233,13 +2336,16 @@ class TestCatalogFaultProperties {
 
     /**
      * The drain (the 2026-11-17 review's A4, oracles 2 and 3 of docs/SNAPSHOT_PAGING.md "Testing"),
-     * on storage that no longer fails: a compaction lands, its root's pages put first, as it must
-     * whatever puts of them failed or lost their replies before (a put that finds its page
-     * succeeds: Bug 116); a sweep from a fresh read leaves every page the newest root names; and
-     * once every table is dropped, a compaction and a sweep leave no snapshot page in the log's
-     * page store: every page the run put was garbage by then, and found.
+     * on storage that no longer fails, after its check that the records replay rejected stay
+     * rejected at the log's tail ({@link #checkRejectedStayRejected}): a compaction lands, its
+     * root's pages put first, as it must whatever puts of them failed or lost their replies before
+     * (a put that finds its page succeeds: Bug 116); a sweep from a fresh read leaves every page
+     * the newest root names; and once every table is dropped, a compaction and a sweep leave no
+     * snapshot page in the log's page store: every page the run put was garbage by then, and
+     * found.
      */
     private void drain() {
+      checkRejectedStayRejected();
       Map<String, String> properties = new HashMap<>(readerProperties);
       // On one object every commit replaces it with a checkpoint
       properties.put(LogCatalogProperties.MAX_APPEND_COUNT, "0");
@@ -2359,6 +2465,9 @@ class TestCatalogFaultProperties {
       }
       sweepAfterPagePut();
       if (!wrote) {
+        if (pending != null && pending.preempt == FIRST_WRITE) {
+          runPending("at its first write");
+        }
         preemptAt(requests++);
         wrote = true;
       } else {
@@ -2871,10 +2980,10 @@ class TestCatalogFaultProperties {
           // Mostly a table that does not exist; else any, to race or collide.
           List<TableIdentifier> missing = new ArrayList<>(TABLES);
           missing.removeAll(model.keySet());
-          TableIdentifier created =
+          TableIdentifier created = aimedName(cmd,
               cmd.a >= 8 || missing.isEmpty()
                   ? TABLES.get(cmd.a % TABLES.size())
-                  : missing.get(cmd.a % missing.size());
+                  : missing.get(cmd.a % missing.size()));
           int version = 2 + cmd.b % 2;
           return new Op(
               "createTable(" + created + ", v" + version + ")",
@@ -3662,6 +3771,21 @@ class TestCatalogFaultProperties {
               // It changes no table: a page it deleted that any catalog from its read on names,
               // the next check's loads and its round trip of the newest root find gone
               (m, actual) -> { });
+        case LATE_COPY:
+          Rejected copied = cmd.aim == Aim.LATEST
+              ? rejected.values().stream().reduce((first, second) -> second).orElse(null)
+              : aimedRejected(cmd.a, cmd.b);
+          if (cmd.aim == Aim.LATEST) {
+            Statistics.label("a late copy's splice").collect(
+                copied == null ? "no record rejected" : "a copy of " + copied.kind());
+          }
+          if (copied == null) {
+            Statistics.label("late copy").collect("no record rejected yet");
+            return null;
+          }
+          // It changes nothing: rejected (LateCopyRejected), it leaves every table's metadata as
+          // it was, as a rejected operation must
+          return new Op("lateCopy(" + copied + ")", () -> landCopy(copied), (m, actual) -> { });
         case CREATE_NAMESPACE:
         case DROP_NAMESPACE:
         case SET_NAMESPACE_PROPERTY:
@@ -4027,8 +4151,8 @@ class TestCatalogFaultProperties {
 
     /**
      * {@code picked}, the table {@code cmd} picks as drawn, or what its aim makes of it ({@link
-     * Aim}): the table marked last, for one aimed at it; a pointer table, mostly, for one that
-     * marks it, which it marks.
+     * Aim}): the table marked last, for one aimed at it, or the name marked last, for one aimed at
+     * that; a pointer table, mostly, for one that marks it, which it marks.
      */
     private TableIdentifier aimedTable(Cmd cmd, TableIdentifier picked) {
       switch (cmd.aim) {
@@ -4045,6 +4169,8 @@ class TestCatalogFaultProperties {
           return aimedTable;
         case AT_TABLE:
           return aimedTable != null ? aimedTable : picked;
+        case AT_NAME:
+          return aimedName != null ? aimedName : picked;
         default:
           return picked;
       }
@@ -4746,6 +4872,11 @@ class TestCatalogFaultProperties {
             || e instanceof org.apache.iceberg.exceptions.ServiceUnavailableException
             || cmd.kind == Kind.TXN_COMMIT && !(e instanceof ValidationException)
                 && !(e instanceof CommitRefusedException);
+      } catch (LateCopyRejected e) {
+        // A late copy rejected where it landed, as it must be: no operation, so no conflict that
+        // the progress rule judges
+        outcome = Outcome.REJECTED;
+        reason = e.getMessage();
       } catch (NoSuchViewException e) {
         outcome = Outcome.REJECTED; // a view that is not there, or not any more
         reason = e.getClass().getSimpleName() + ": " + firstLine(e);
@@ -5271,16 +5402,31 @@ class TestCatalogFaultProperties {
      */
     private void checkCheckpoints() {
       if (sharedLog != null || azure != null || streams != null) {
+        SegmentedLogHistory segmented = azure != null ? azureHistory() : null;
         try {
           if (sharedLog != null) {
             CheckpointRoundTrip.assertEveryCheckpoint(sharedLog);
           } else if (streams != null) {
             CheckpointRoundTrip.assertEveryStreamCheckpoint(io, CATALOG_LOCATION, streams);
           } else {
-            CheckpointRoundTrip.assertEveryCheckpoint(azureHistory(), "the Azure log");
+            CheckpointRoundTrip.assertEveryCheckpoint(segmented, "the Azure log");
           }
         } catch (AssertionError e) {
           throw fail("%s", e.getMessage());
+        }
+        if (!capturing) {
+          return;
+        }
+        // The log's records from its first checkpoint on, trimmed ones included
+        if (sharedLog != null) {
+          capture(sharedLog.checkpoints().get(0L), sharedLog.records());
+        } else if (segmented != null) {
+          capture(segmented.checkpoints().get(SegmentPosition.START), segmented.records().stream()
+              .map(SegmentedLogHistory.Landed::record).toList());
+        } else {
+          CheckpointRoundTrip.StreamHistory stream =
+              CheckpointRoundTrip.streamHistory(io, CATALOG_LOCATION, streams);
+          capture(stream.checkpoints().get(0), stream.records());
         }
         return;
       }
@@ -5300,6 +5446,12 @@ class TestCatalogFaultProperties {
           check(difference == null,
               "a checkpoint of catalog write #%d (%s) differs from it: %s",
               checkedWrites, write.strategy(), difference);
+          if (capturing && write.after() != null) {
+            // every version the object had, so a record a compaction folded into a checkpoint
+            // since was captured from the versions before it
+            LogView version = AtomicFileLog.decode(write.after());
+            capture(version.checkpoint().orElse(null), version.records());
+          }
         }
       }
       try {
@@ -5307,6 +5459,228 @@ class TestCatalogFaultProperties {
       } catch (AssertionError e) {
         throw fail("%s", e.getMessage());
       }
+    }
+
+    // ---------------- stability (S2): rejected records, late copies of them ----------------
+
+    /**
+     * Folds the catalog's log, as its stores hold it ({@code checkpoint}, its first, or on one
+     * object a version's, and {@code records}, every record after it), into the capture, keeping
+     * each record replay rejects with its reason and the log it was in ({@link #rejected}): a
+     * history that continues the one folded last folds only its new records (a log's appends; one
+     * object's appends to a version), and any other replays whole (one object's replaces). A
+     * record that replay applies whose id it rejected earlier in the log fails the run (S2), a
+     * late copy of the run's own ({@link Kind#LATE_COPY}), or a writer's (the segmented log's
+     * copy of a record near its segment's end in the next one, D11), or a resend.
+     */
+    private void capture(byte[] checkpoint, List<byte[]> records) {
+      int from = 0;
+      if (folded != null && java.util.Arrays.equals(checkpoint, foldedCheckpoint)
+          && startsWith(records, foldedRecords)) {
+        from = foldedRecords.size();
+        if (from == records.size()) {
+          return;
+        }
+      } else {
+        folded = null;
+      }
+      java.util.UUID logId =
+          checkpoint == null ? null : LogEnvelope.decodeCheckpoint(checkpoint).logId();
+      List<byte[]> fresh = records.subList(from, records.size());
+      // the record replay is judging, as it tells of a rejection: it iterates them in order
+      byte[][] judging = {null};
+      Iterable<byte[]> each = () -> new java.util.Iterator<>() {
+        private int next = 0;
+
+        @Override
+        public boolean hasNext() {
+          return next < fresh.size();
+        }
+
+        @Override
+        public byte[] next() {
+          judging[0] = fresh.get(next++);
+          return judging[0];
+        }
+      };
+      Replay.Rejections found = (id, why) ->
+          rejected.computeIfAbsent(id, k -> new Rejected(id, judging[0], why, logId));
+      folded = folded == null
+          ? Replay.replay(CatalogStateMachine.INSTANCE, checkpoint, each, null, found)
+          : Replay.replayOnto(CatalogStateMachine.INSTANCE, folded.builder(), folded.committed(),
+              folded.logId(), folded.intentionRecords(), folded.recordsSinceGc(),
+              folded.bytesSinceGc(), each, null, found);
+      foldedCheckpoint = checkpoint;
+      foldedRecords = records;
+      for (Rejected r : rejected.values()) {
+        check(!applied(folded.committed(), r.id), "S2: record %s, rejected where it landed in"
+            + " log %s (%s), applied later in it", r.id, r.logId, r.reason);
+      }
+    }
+
+    private static boolean startsWith(List<byte[]> records, List<byte[]> prefix) {
+      if (records.size() < prefix.size()) {
+        return false;
+      }
+      for (int i = 0; i < prefix.size(); i++) {
+        if (!java.util.Arrays.equals(records.get(i), prefix.get(i))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /** Whether the committed set {@code committed} holds {@code id}: its record applied. */
+    private static boolean applied(CommittedSet.Builder committed, java.util.UUID id) {
+      return !committed.mayApply(id) && !belowFloor(committed, id);
+    }
+
+    /** Whether {@code id} is at or below {@code committed}'s floor, where replay judges nothing. */
+    private static boolean belowFloor(CommittedSet.Builder committed, java.util.UUID id) {
+      return committed.floor() != 0L && UuidV7.timestampMs(id) <= committed.floor();
+    }
+
+    /** A new instance of the catalog's log, whichever the run drew, for a late copy's append. */
+    private SharedLog openLog() {
+      if (sharedLog != null) {
+        return sharedLog;
+      }
+      if (azure != null) {
+        return AzureLogs.open(io, CATALOG_LOCATION, azure, CATALOG_LOCATION, readerProperties);
+      }
+      if (streams != null) {
+        return LocalCatalogMode.streamLog(io, CATALOG_LOCATION, readerProperties);
+      }
+      return new AtomicFileLog(io, CATALOG_LOCATION);
+    }
+
+    /** A replay of {@code view}, a fresh read of the catalog's log. */
+    private static Replay.Result<CatalogState.Builder> replay(LogView view) {
+      return Replay.replay(
+          CatalogStateMachine.INSTANCE, view.checkpoint().orElse(null), view.records(), null);
+    }
+
+    /**
+     * Why a copy of {@code r}'s record landing at the end of {@code tail} (a replay of the
+     * catalog's log, which a copy that applied would change) is rejected there, or {@link
+     * #BELOW_THE_FLOOR} if its id is at or below the committed set's floor, where replay judges
+     * nothing; fails the run if the copy would apply, or fail the read, or if its id applied since
+     * (S2). {@code where} names the tail.
+     */
+    private String judge(Rejected r, Replay.Result<CatalogState.Builder> tail, String where) {
+      CommittedSet.Builder committed = tail.committed();
+      if (!committed.mayApply(r.id)) {
+        check(belowFloor(committed, r.id), "S2: record %s, rejected where it landed (%s), applied"
+            + " since, as %s holds it", r.id, r.reason, where);
+        return BELOW_THE_FLOOR;
+      }
+      Replay.Result<CatalogState.Builder> copy;
+      try {
+        copy = Replay.replayOnto(CatalogStateMachine.INSTANCE, tail.builder(), committed,
+            tail.logId(), tail.intentionRecords(), List.of(r.record), r.id);
+      } catch (UnreadableRecordException e) {
+        AssertionError error = fail("a copy of record %s, rejected where it landed (%s), fails the"
+            + " read at %s: %s", r.id, r.reason, where, e);
+        error.initCause(e);
+        throw error;
+      }
+      check(copy.outcome() == Replay.Outcome.REJECTED, "S2: a copy of record %s, rejected where it"
+          + " landed (%s), is %s at %s", r.id, r.reason, copy.outcome(), where);
+      return copy.rejection() == null ? "(no reason)" : copy.rejection();
+    }
+
+    /** What {@link #judge} says of a copy whose id is at or below the floor. */
+    private static final String BELOW_THE_FLOOR = "below the committed set's floor";
+
+    /**
+     * A rejected record for a late copy ({@link Kind#LATE_COPY}): of the reasons the run's rejected
+     * records have (their numbers left out), the one {@code a} picks, and of the records rejected
+     * for it, the one {@code b} picks; null if none was rejected. Of those above the committed
+     * set's floor as the last check found it, if any are: replay judges no copy at or below it
+     * (most of a run's records once a writer compacts with a retention of 0).
+     */
+    private Rejected aimedRejected(int a, int b) {
+      Map<String, List<Rejected>> byReason = new TreeMap<>();
+      for (Rejected r : rejected.values()) {
+        if (folded == null || !belowFloor(folded.committed(), r.id)) {
+          byReason.computeIfAbsent(r.kind(), k -> new ArrayList<>()).add(r);
+        }
+      }
+      if (byReason.isEmpty()) {
+        for (Rejected r : rejected.values()) {
+          byReason.computeIfAbsent(r.kind(), k -> new ArrayList<>()).add(r);
+        }
+      }
+      if (byReason.isEmpty()) {
+        return null;
+      }
+      List<List<Rejected>> reasons = new ArrayList<>(byReason.values());
+      List<Rejected> records = reasons.get(a % reasons.size());
+      return records.get(b % records.size());
+    }
+
+    /**
+     * Lands a copy of {@code r}'s record at the tail of the catalog's log, through the log's own
+     * append, judged first on a fresh read of the log ({@link #judge}). On one object, the append
+     * is at the tail the read found, past any cap on the object's writes: a test device, which
+     * tests replay, not the transport. Throws {@link LateCopyRejected}: the copy is no operation,
+     * and changed nothing.
+     */
+    private void landCopy(Rejected r) {
+      armed = false; // no faults, and nothing preempts it
+      SharedLog log = openLog();
+      LogView view = log.read();
+      String why = judge(r, replay(view), "the log's tail");
+      boolean landed = true;
+      if (sharedLog != null || azure != null || streams != null) {
+        try {
+          log.append(r.record, null);
+        } catch (LogVoidException e) {
+          landed = false; // past its segment's end: in no log
+        }
+      } else {
+        io.limitSegments(0);
+        try {
+          log.append(r.record, view.tail());
+        } finally {
+          if (objectSegmentLimit > 0) {
+            io.limitSegments(objectSegmentLimit);
+          }
+        }
+      }
+      r.copies += 1;
+      Statistics.label("late copy").collect(!landed ? "void, past its segment's end"
+          : why.equals(BELOW_THE_FLOOR) ? "landed below the floor" : "landed and rejected");
+      if (landed) {
+        Statistics.label("late copies' reasons, where they first landed").collect(r.kind());
+        Statistics.label("late copies' reasons, where the copy landed").collect(normalized(why));
+      }
+      throw new LateCopyRejected(why + (landed ? "" : ", and void"));
+    }
+
+    /**
+     * The drain's check of stability (S2), on the log as the schedule left it: a copy of every
+     * record replay rejected in the run, landing at its tail, is rejected there too (or is at or
+     * below the committed set's floor, where replay judges nothing). Nothing lands.
+     */
+    private void checkRejectedStayRejected() {
+      capturing = false;
+      int n = rejected.size();
+      Statistics.label("records replay rejected in the run").collect(
+          n == 0 ? "none" : n < 3 ? "1-2" : n < 10 ? "3-9" : "10 or more");
+      if (n == 0) {
+        return;
+      }
+      Replay.Result<CatalogState.Builder> tail = replay(openLog().read());
+      int below = 0;
+      for (Rejected r : rejected.values()) {
+        Statistics.label("rejected records' reasons").collect(r.kind());
+        if (judge(r, tail, "the log's tail at the drain").equals(BELOW_THE_FLOOR)) {
+          below += 1;
+        }
+      }
+      trace.append(String.format("drain: %d records replay rejected in the run stay rejected at"
+          + " the log's tail (%d below the floor)%n", n, below));
     }
 
     /**
@@ -5751,6 +6125,53 @@ class TestCatalogFaultProperties {
   private static final class IsolationViolation extends IllegalStateException {
     IsolationViolation(String message) {
       super(message);
+    }
+  }
+
+  /**
+   * A record replay rejected where it landed in the catalog's log, as the checks found it in the
+   * log's history: S2, a record rejected once is rejected on every later state, holds it rejected
+   * wherever a copy of it lands later (its id is not in the committed set, so a copy is judged
+   * afresh).
+   */
+  private static final class Rejected {
+    final java.util.UUID id;
+    final byte[] record;
+    // Why, where it first landed (its intention's explanation), or null if it cannot say
+    final String reason;
+    // The log it was in, by the id its checkpoint names
+    final java.util.UUID logId;
+    // The late copies of it landed
+    int copies = 0;
+
+    Rejected(java.util.UUID id, byte[] record, String reason, java.util.UUID logId) {
+      this.id = id;
+      this.record = record;
+      this.reason = reason;
+      this.logId = logId;
+    }
+
+    /** Its reason, as statistics and late copies group the run's rejected records. */
+    String kind() {
+      return normalized(reason);
+    }
+
+    @Override
+    public String toString() {
+      return id + " (" + reason + ")" + (copies == 0 ? "" : ", copied " + copies + " times");
+    }
+  }
+
+  /** A rejection's reason with its numbers and paths left out; for grouping. */
+  private static String normalized(String reason) {
+    return reason == null ? "(no reason)"
+        : reason.replaceAll("\\S*/\\S*", "P").replaceAll("-?\\d+", "N");
+  }
+
+  /** A late copy ({@link Kind#LATE_COPY}) rejected where it landed, as it must be. */
+  private static final class LateCopyRejected extends RuntimeException {
+    LateCopyRejected(String reason) {
+      super(reason);
     }
   }
 
