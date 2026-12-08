@@ -55,7 +55,7 @@ mutant() { # name main-dir test-dir
     # a merged ref keeps its writer's retention
     retention) mutate $M/Landing.java "    if (!stale || !added.contains(update.snapshotId)) {" "    if (true) {" ;;
     # a blind or validated record does not read its branch's resets
-    blindnoreset) mutate $M/BlindAppendEncoding.java "        .ref(change.advanced.iterator().next(), ConcernStamps.Ref.RESET);" "        ;" ;;
+    blindnoreset) mutate $M/BlindAppendEncoding.java "        .ref(branch, ConcernStamps.Ref.RESET);" "        ;" ;;
     # a blind or validated record does not read a removal of snapshots since its base (a blind
     # one, of its parent or the snapshots added since; a validated one, any); locally, 2026-12-07,
     # the merging contracts' aRecordWhoseParentWasRemovedIsRejected (by its reason) and
