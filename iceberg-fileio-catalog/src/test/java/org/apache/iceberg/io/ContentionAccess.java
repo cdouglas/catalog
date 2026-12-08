@@ -29,6 +29,7 @@ import org.intentlog.LogView;
 import org.intentlog.Replica;
 import org.intentlog.StateMachine;
 import org.intentlog.fileio.AtomicFileLog;
+import org.intentlog.wire.LogEnvelope;
 import org.intentlog.wire.ProtoWire;
 
 /** What the contention driver (org.apache.iceberg.io.contention) reads of a catalog. */
@@ -107,6 +108,27 @@ public final class ContentionAccess {
   public static StateMachine<CatalogState, CatalogState.Builder, ? extends Intention<CatalogState.Builder>>
       machine() {
     return CatalogStateMachine.INSTANCE;
+  }
+
+  /**
+   * The catalog checkpoint {@code checkpoint} (the log's envelope) with snapshot paging off: block
+   * 0, its window kept, as a catalog created without paging holds it, so a replay of the records
+   * after it seals no snapshot (docs/SNAPSHOT_PAGING.md). For the ingest benchmark, which replays
+   * one log with its paging and without (IngestRun's snapshot_paging). Refused for a checkpoint
+   * whose tables have sealed a block: their history is in pages, not in the state.
+   */
+  public static byte[] withoutSnapshotPaging(byte[] checkpoint) {
+    LogEnvelope.Checkpoint envelope = LogEnvelope.decodeCheckpoint(checkpoint);
+    CatalogState state =
+        CatalogStateMachine.INSTANCE.decodeCheckpoint(envelope.state()).build();
+    if (state.allSealedBlocks().values().stream().anyMatch(blocks -> !blocks.isEmpty())) {
+      throw new IllegalArgumentException(
+          "A checkpoint whose tables have sealed snapshot blocks cannot turn paging off");
+    }
+    CatalogState.Builder unpaged = CatalogStateMachine.INSTANCE.toBuilder(state)
+        .setSnapshotPaging(0, state.snapshotWindow());
+    return LogEnvelope.encodeCheckpoint(envelope.logId(), envelope.committed(),
+        CatalogStateMachine.INSTANCE.encodeCheckpoint(unpaged.build()), envelope.through());
   }
 
   // catalog.proto InlineTable.sealed_blocks (ProtoCodec's INLINE_TBL_SEALED_BLOCKS)
