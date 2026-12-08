@@ -1478,6 +1478,96 @@ class TestIcebergCoreIssues {
     assertThat(catalog.loadTable(id).schema().asStruct()).as(BACK, "C43").isEqualTo(expected);
   }
 
+  /**
+   * C44: a new view version took the highest version id the view had plus one, and with {@code
+   * version.history.num-entries} at 1 and an earlier version current (a replace with an earlier
+   * definition makes its version current again), the builder's expiry dropped the version with the
+   * highest id, whose id the next new version then took. A REST client's revert to a version it
+   * read sends that version's id, with no requirement but the view's UUID, and a server set
+   * whatever definition held the id by then current.
+   */
+  @Test
+  void aViewVersionIdNeverNamesAnotherDefinition() {
+    InMemoryCatalog catalog = catalog();
+    TableIdentifier id = TableIdentifier.of("ns", "v");
+    org.apache.iceberg.view.View view = createView(catalog, id, "select 'a'");
+    replaceView(view, "select 'b'"); // version 2
+    replaceView(view, "select 'a'"); // version 1 again
+    view.updateProperties()
+        .set(org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "1")
+        .commit();
+    replaceView(view, "select 'c'");
+
+    assertThat(catalog.loadView(id).currentVersion().versionId())
+        .as(BACK + " (select 'c' took the id of select 'b')", "C44")
+        .isGreaterThan(2);
+
+    // a REST client reverting to 'b', version 2 of the view it read, after another writer went
+    // back to 'a' keeping one version and on to 'd' and 'e'
+    TableIdentifier staleId = TableIdentifier.of("ns", "stale");
+    org.apache.iceberg.view.View stale = createView(catalog, staleId, "select 'a'");
+    replaceView(stale, "select 'b'");
+    replaceView(stale, "select 'c'");
+    org.apache.iceberg.view.ViewMetadata base =
+        ((org.apache.iceberg.view.BaseView) stale).operations().current();
+    org.apache.iceberg.view.ViewVersion b = base.version(2);
+    List<org.apache.iceberg.MetadataUpdate> revert =
+        org.apache.iceberg.view.ViewMetadata.buildFrom(base)
+            .setCurrentVersion(
+                org.apache.iceberg.view.ImmutableViewVersion.builder()
+                    .from(b)
+                    .versionId(base.currentVersionId() + 1)
+                    .timestampMillis(System.currentTimeMillis())
+                    .build(),
+                base.schemasById().get(b.schemaId()))
+            .build()
+            .changes();
+
+    org.apache.iceberg.view.View writer = catalog.loadView(staleId);
+    replaceView(writer, "select 'a'");
+    writer
+        .updateProperties()
+        .set(org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "1")
+        .commit();
+    replaceView(writer, "select 'd'");
+    writer
+        .updateProperties()
+        .set(org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "10")
+        .commit();
+    replaceView(writer, "select 'e'");
+    catchThrowable(
+        () ->
+            org.apache.iceberg.rest.CatalogHandlers.updateView(
+                catalog,
+                staleId,
+                org.apache.iceberg.rest.requests.UpdateTableRequest.create(
+                    null,
+                    org.apache.iceberg.UpdateRequirements.forReplaceView(base, revert),
+                    revert)));
+
+    assertThat(catalog.loadView(staleId).sqlFor("spark").sql())
+        .as(BACK + " (the revert to select 'b' made select 'd' current)", "C44")
+        .isIn("select 'b'", "select 'e'");
+  }
+
+  private static org.apache.iceberg.view.View createView(
+      InMemoryCatalog catalog, TableIdentifier id, String sql) {
+    return catalog
+        .buildView(id)
+        .withSchema(SCHEMA)
+        .withDefaultNamespace(id.namespace())
+        .withQuery("spark", sql)
+        .create();
+  }
+
+  private static void replaceView(org.apache.iceberg.view.View view, String sql) {
+    view.replaceVersion()
+        .withSchema(SCHEMA)
+        .withDefaultNamespace(Namespace.of("ns"))
+        .withQuery("spark", sql)
+        .commit();
+  }
+
   /** The tables' in-memory FileIO, counting its instances that are open, loaded by name. */
   public static class CountedFileIO extends org.apache.iceberg.inmemory.InMemoryFileIO {
     static final java.util.concurrent.atomic.AtomicInteger OPEN =

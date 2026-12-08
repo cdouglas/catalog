@@ -59,6 +59,10 @@ them, it conflicts, and the same change takes the count updates out of
 2026-12-08, was written on 1.12.0 (`core-fixes`); its
 change and its tests apply on `main` at `a6bc1f95e3` on their own, but
 `TestFastAppend`'s, which sits after C11's tests and needs moving there.
+C44, added the same day, was written on 1.12.0 (`core-fixes`, on branch
+`c44`, after C43); `ViewMetadata.java` and `TestViewMetadata.java` are
+unchanged on `main` at `c1ad33fa69` since 1.12.0, `ViewCatalogTests.java`
+gained tests elsewhere (#18691), and the commit applies there on its own.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -105,3 +109,4 @@ change and its tests apply on `main` at `a6bc1f95e3` on their own, but
 | [C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs](C41.md) | [`bc5f8aa`](https://github.com/cdouglas/iceberg/commit/bc5f8aaa45) | ready: frame it as consistency with the list the commit keeps (C41.md "Before a PR"); compose with C25's PR #10962 |
 | [C42. A commit retried after a conflict counts the manifests an earlier attempt replaced](C42.md) | [`72c5271`](https://github.com/cdouglas/iceberg/commit/72c5271fbb) | don't file alone: offer PR #19187, which carries the same count, the reproductions without a transaction and the filter manager's case (C42.md "Before a PR") |
 | [C43. A new schema or partition spec takes the id of one an expiry removed](C43.md) | [`9db0674`](https://github.com/cdouglas/iceberg/commit/9db067463d) | discuss on dev@ first: it revisits #2096's answer on schema ids; offer the no-spec-change rule against a `last-schema-id` field, and comment on #18677 and #19389 (C43.md "Before a PR") |
+| [C44. A new view version takes the id of one the view's expiry dropped](C44.md) | `c44` [`c14f501`](https://github.com/cdouglas/iceberg/commit/c14f5014c7) | ask #12067's author and #12051's reporter first: it changes #12067's test; present the REST revert with the materialized view specs' freshness by id, and comment on #11041, #9830 and #19370 (C44.md "Before a PR") |
