@@ -230,3 +230,7 @@ path = "bench/archive"    # relative to the project root, beside bench/results; 
 extras = ["bench/results/jmh", "bench/results/builds/*", "bench/results/captures/*",
           "bench/results/traces/*", "bench/results/endive/configs",
           "bench/results/endive/endive-version.txt", "bench/results/endive/run.log"]
+# lab backup --retire deletes these too once the bucket holds them unchanged (none changed in
+# 24 h or since --before); lab restore -e GLOB brings one back. Captures and traces are
+# benchmarks' inputs: a run whose capture is gone captures it anew.
+retire_extras = true
