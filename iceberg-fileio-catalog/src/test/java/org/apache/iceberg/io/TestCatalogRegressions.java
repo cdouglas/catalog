@@ -11729,6 +11729,164 @@ public class TestCatalogRegressions {
     }
   }
 
+  /**
+   * Bug 180 (txn staged on deleted metadata), from havoc soak p60-s-1's faultB1.2, faultB2.3 and
+   * faultB2.4: a catalog transaction's commit stages on the newest read its catalog has, which
+   * may be older than the catalog, and loads there each table it changes, the ones it only drops
+   * too. A pointer table another writer committed to since, past its {@code
+   * write.metadata.previous-versions-max} with {@code write.metadata.delete-after-commit.enabled},
+   * no longer has the metadata file that read names: the staging failed there ("table ... changed
+   * since it was read", a CommitFailedException), and the commit with it, though the drop reads
+   * nothing and binds to the read it stages on. It now stages again on a fresh read, as after a
+   * refusal there; what the transaction read stays bound to the transaction's read.
+   */
+  @Nested
+  class ATransactionStagedOnAReadWhoseMetadataFileIsGone {
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier t = TableIdentifier.of(ns, "t");
+    private final TableIdentifier u = TableIdentifier.of(ns, "u");
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+
+    /** A catalog whose pointer commits delete the metadata files older than the one before. */
+    private LogCatalog writer(LocalCatalogMode mode) {
+      return mode.catalog(io, WAREHOUSE, "c", Map.of(
+          CatalogProperties.TABLE_DEFAULT_PREFIX
+              + org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+          CatalogProperties.TABLE_DEFAULT_PREFIX
+              + org.apache.iceberg.TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"));
+    }
+
+    private void append(LogCatalog writer, TableIdentifier table, String file) {
+      writer.loadTable(table).newFastAppend().appendFile(dataFile(file)).commit();
+    }
+
+    /** A transaction of catalog {@code w0}, staged on a read whose metadata file of t is gone. */
+    private record Raced(LogCatalog w0, CatalogTransaction txn) {}
+
+    /**
+     * w0, of {@code mode}, creates ns.t and ns.u; another writer, which keeps tables in metadata
+     * files, commits to t once (leaving it a pointer table); w0's transaction stages what {@code
+     * stage} stages; the other writer appends to t twice, the second commit deleting the metadata
+     * file of t the transaction's read names, which is w0's newest read.
+     */
+    private Raced raced(LocalCatalogMode mode,
+        java.util.function.Consumer<CatalogTransaction> stage,
+        CatalogTransaction.IsolationLevel level) {
+      LogCatalog w0 = writer(mode);
+      w0.createNamespace(ns);
+      w0.createTable(t, SCHEMA);
+      w0.createTable(u, SCHEMA);
+      LogCatalog other = writer(mode.sharedLog ? LocalCatalogMode.MEMLOG
+          : mode.azureLog ? LocalCatalogMode.AZLOG
+          : mode.streamLog ? LocalCatalogMode.KAFLOG
+          : LocalCatalogMode.APPEND);
+      append(other, t, "f0");
+      CatalogTransaction txn = w0.createTransaction(level);
+      stage.accept(txn);
+      String read = w0.log().newest().state().location(t);
+      assertThat(read).as("t's metadata file on the transaction's read").isNotNull();
+      append(other, t, "f1");
+      append(other, t, "f2");
+      assertThat(io.newInputFile(read).exists()).as(read).isFalse();
+      return new Raced(w0, txn);
+    }
+
+    /** The three traces: drops of a pointer table, by writers of each kind. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG", "CAS_ML", "AZLOG_TM"})
+    void aDropLands(LocalCatalogMode mode) {
+      Raced raced = raced(mode, txn -> {
+        assertThat(txn.asCatalog().dropTable(t, false)).isTrue();
+        txn.asCatalog().loadTable(u).newFastAppend().appendFile(dataFile("g0")).commit();
+      }, CatalogTransaction.IsolationLevel.SERIALIZABLE);
+      String kept = writer(mode).log().read().state().location(t);
+
+      raced.txn().commitTransaction();
+
+      assertThat(raced.w0().log().counts().restaged()).isEqualTo(1);
+      LogCatalog reader = writer(mode);
+      assertThat(reader.listTables(ns)).containsExactly(u);
+      assertThat(dataFiles(reader.loadTable(u))).containsExactly("mem:///data/g0.parquet");
+      // the version the drop removed, the one the fresh read had, registers
+      TableIdentifier back = TableIdentifier.of(ns, "back");
+      assertThat(dataFiles(reader.registerTable(back, kept))).containsExactlyInAnyOrder(
+          "mem:///data/f0.parquet", "mem:///data/f1.parquet", "mem:///data/f2.parquet");
+    }
+
+    /** A purge staged again purges the version the fresh read has, with every file it reaches. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "CAS_ML"})
+    void aPurgeLandsAndDeletesTheVersionItDrops(LocalCatalogMode mode) {
+      Raced raced = raced(mode, txn ->
+          assertThat(txn.asCatalog().dropTable(t, true)).isTrue(),
+          CatalogTransaction.IsolationLevel.SNAPSHOT);
+      Table now = writer(mode).loadTable(t);
+      Set<String> files = new java.util.TreeSet<>(dataFiles(now));
+      for (org.apache.iceberg.Snapshot snapshot : now.snapshots()) {
+        files.add(snapshot.manifestListLocation());
+        snapshot.allManifests(now.io()).forEach(m -> files.add(m.path()));
+      }
+      files.add(writer(mode).log().read().state().location(t));
+
+      raced.txn().commitTransaction();
+
+      assertThat(raced.w0().log().counts().restaged()).isEqualTo(1);
+      assertThat(writer(mode).tableExists(t)).isFalse();
+      // three data files, three lists, three manifests and the metadata file
+      assertThat(files).hasSize(10);
+      for (String file : files) {
+        assertThat(io.newInputFile(file).exists()).as(file).isFalse();
+      }
+    }
+
+    /**
+     * What the transaction read stays bound to its read: a scan of the table it drops, appended to
+     * since, fails on the fresh read as a read changed, and the drop with it.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "MEMLOG"})
+    void aDropOfATableItScannedFailsOnTheScan(LocalCatalogMode mode) {
+      Raced raced = raced(mode, txn -> {
+        try (CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+            txn.asCatalog().loadTable(t).newScan().planFiles()) {
+          assertThat(tasks).hasSize(1);
+        } catch (java.io.IOException e) {
+          throw new java.io.UncheckedIOException(e);
+        }
+        assertThat(txn.asCatalog().dropTable(t, false)).isTrue();
+      }, CatalogTransaction.IsolationLevel.SERIALIZABLE);
+
+      assertThatThrownBy(raced.txn()::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("changed since the transaction read it")
+          .hasMessageContaining("read: advanced by append");
+      assertThat(raced.w0().log().counts().restaged()).isEqualTo(1);
+      assertThat(dataFiles(writer(mode).loadTable(t))).hasSize(3);
+    }
+
+    /**
+     * As a read: an update of a table that was a pointer table when the transaction loaded it
+     * applies only on that version, which the fresh read no longer has, and the drop beside it
+     * fails with it.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "MEMLOG", "CAS_ML"})
+    void anUpdateOfTheTableStaysBoundToTheTransactionsRead(LocalCatalogMode mode) {
+      Raced raced = raced(mode, txn -> {
+        txn.asCatalog().loadTable(t).updateProperties().set("k", "txn").commit();
+        assertThat(txn.asCatalog().dropTable(u, false)).isTrue();
+      }, CatalogTransaction.IsolationLevel.SNAPSHOT);
+
+      assertThatThrownBy(raced.txn()::commitTransaction)
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("table ns.t changed since the transaction read it");
+      assertThat(raced.w0().log().counts().restaged()).isEqualTo(1);
+      LogCatalog reader = writer(mode);
+      assertThat(reader.tableExists(u)).isTrue();
+      assertThat(reader.loadTable(t).properties()).doesNotContainKey("k");
+    }
+  }
+
   /** The inline-ML modes and merging encodings of Bug 178's merges. */
   static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments>
       mergedCountWriters() {

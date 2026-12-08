@@ -859,8 +859,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * read}. If the metadata file {@code read}'s pointer names is gone, deleted by a drop with purge
    * or a commit that deletes old metadata files landing since {@code read} (Bug 87), the table has
    * changed since the read, as a conflict of the operation's record would say:
-   * NoSuchTableException if a fresh read finds it dropped, else CommitFailedException. Throws the
-   * NotFoundException if the fresh read names the same file, which is lost.
+   * NoSuchTableException if a fresh read finds it dropped, else {@link ChangedSinceReadException}.
+   * Throws the NotFoundException if the fresh read names the same file, which is lost.
    */
   private FileIOTableOperations tableOpsAsRead(
       TableIdentifier identifier, Replica<CatalogState> read) {
@@ -879,8 +879,19 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (file.equals(now.location(identifier))) {
         throw missing;
       }
-      throw new CommitFailedException(
-          "Cannot commit: table %s changed since it was read", identifier);
+      throw new ChangedSinceReadException(missing, identifier);
+    }
+  }
+
+  /**
+   * A table changed since a read of the catalog, whose metadata file that read names is gone
+   * ({@link #tableOpsAsRead}): an operation staged on that read conflicts, as its record would
+   * where it lands. Not a change of anything the operation read: one staged on a newer read than
+   * {@code read} may find the table as it is now.
+   */
+  static final class ChangedSinceReadException extends CommitFailedException {
+    ChangedSinceReadException(Throwable cause, TableIdentifier identifier) {
+      super(cause, "Cannot commit: table %s changed since it was read", identifier);
     }
   }
 
@@ -4294,7 +4305,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * versions of the inline tables it drops keeping their files. A transaction of this catalog
    * ({@link #createTransaction}) stages its commit on the newest read the catalog has instead,
    * unless it has no changes, and again, once, on a newer read where that one may be what fails it
-   * (a change refused there, a record rejected only on its writes that read nothing).
+   * (a change refused there, a table there whose metadata file is gone, a record rejected only on
+   * its writes that read nothing).
    */
   @Override
   public void commitTransaction(CatalogCommit commit) {
@@ -4312,7 +4324,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * <ul>
    *   <li>a refusal of a change as it stages there ({@link #refusal}) is not the commit's answer:
    *       it stages again on a fresh read, and refuses only if that refuses too, as the
-   *       transaction asked the catalog again before any refusal of its own;
+   *       transaction asked the catalog again before any refusal of its own. Nor is a table there
+   *       whose metadata file is gone ({@link ChangedSinceReadException}: one another writer's
+   *       commits since deleted), which the commit loads to stage what it changes, a drop too:
+   *       the fresh read has the table as it is now, which its writes that read nothing bind to,
+   *       and which its updates and reads must find as the transaction read it;
    *   <li>a record rejected as a conflict only on conditions of its writes that read nothing
    *       ({@link CatalogMutation#failsOnBlindWritesAlone}: a drop's or a rename's table version,
    *       a namespace's version, properties version or removals, a name's binding) is staged again
@@ -4341,7 +4357,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     try {
       staged = stageTransaction(commit, current);
     } catch (RuntimeException e) {
-      if (!restages || !refusal(e)) {
+      if (!restages || !(refusal(e) || e instanceof ChangedSinceReadException)) {
         throw e;
       }
       log.restaged(true);
@@ -4902,10 +4918,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * for a table that read lacks: one another writer created since loads in the transaction, as any
    * other. Its commit stages on the newest read the catalog has, which is that read unless the
    * transaction or another operation of this catalog read since, and checks every name where it
-   * lands; a change refused there is staged again on a fresh read, and refused only if it is there
-   * too, and a record rejected only on its writes that read nothing is staged again on the read it
-   * was rejected on ({@link #commitTransactionOn}). A commit with no changes checks its reads on a
-   * fresh read.
+   * lands; a change refused there, or a table there whose metadata file is gone, is staged again
+   * on a fresh read, and refused only if it is there too, and a record rejected only on its writes
+   * that read nothing is staged again on the read it was rejected on ({@link
+   * #commitTransactionOn}). A commit with no changes checks its reads on a fresh read.
    */
   @Override
   public CatalogTransaction createTransaction(CatalogTransaction.IsolationLevel isolationLevel) {

@@ -202,11 +202,16 @@ also be older than the catalog, which may have freed a name it holds (a view thi
 there, which another writer dropped since): a change the commit refuses as it stages there (a name
 taken, a table, view or namespace absent, a namespace not empty) is not the commit's answer. It
 stages again on a fresh read, and refuses only if that refuses too, as the transaction asks the
-catalog again before any refusal of its own (Bug 177 (txn rename refused on stale newest)). A
-staging is the commit's whole record: the transaction's writes that read nothing (drops, renames,
-namespace drops and property changes, the names it binds) take effect at the commit and bind to
-the versions of the read it stages on; its table updates, view changes and reads stay bound to the
-transaction's read, which that read must still hold as it does (`TableRead.unchangedIn`). So a
+catalog again before any refusal of its own (Bug 177 (txn rename refused on stale newest)). So does
+a table there whose metadata file is gone, which the commit loads to stage what it changes, a table
+it only drops too: a pointer table another writer committed to since, past its
+`write.metadata.previous-versions-max` with `write.metadata.delete-after-commit.enabled`, which
+deleted the file the newest read names (`LogCatalog.ChangedSinceReadException`; Bug 180 (txn staged
+on deleted metadata)). A staging is the commit's whole record: the transaction's writes that read
+nothing (drops, renames, namespace drops and property changes, the names it binds) take effect at
+the commit and bind to the versions of the read it stages on; its table updates, view changes and
+reads stay bound to the transaction's read, which that read must still hold as it does
+(`TableRead.unchangedIn`). So a
 record the log rejects as a conflict only on the conditions of those writes (a drop's or rename's
 table version, a namespace's version, properties version or removals, a name's binding:
 `CatalogIntention.failsOnBlindWritesAlone`, which asks each failing action), where a newer read
@@ -217,12 +222,13 @@ once: a rejected record never applies, since an action's verify, once false, sta
 later record (S2, checked as N1), copies of it landing late included. Each happens once: a commit
 staged on a fresh read already (after a refusal), or rejected again, fails as a conflict, as does
 one that fails a table update's or a read's condition, which no newer read changes
-(`CommitCounts.restaged` counts each staging again: `restagedOnRefusal` after a refusal,
-`restagedOnRejection` after a rejection). A non-purge drop of an inline table staged
-again writes the version it was staged on to its metadata directory, and the version the rejected
-record wrote is deleted once the record staged again landed or definitely failed (not while it may
-have landed); a purge staged again purges the version it was staged on, with its history. A commit
-with no changes, only reads (a read-only serializable transaction), still checks them on a fresh
+(`CommitCounts.restaged` counts each staging again: `restagedOnRefusal` after a refusal or a table
+whose metadata file is gone, `restagedOnRejection` after a rejection). A non-purge drop of an inline
+table staged again writes the version it was staged on to its metadata directory, and the version
+the rejected record wrote is deleted once the record staged again landed or definitely failed (not
+while it may have landed); a purge staged again purges the version it was staged on, with its
+history. A commit with no changes, only reads (a read-only serializable transaction), still checks
+them on a fresh
 read, with nothing written: they must hold where it commits, not only where it read. The trade: a
 transaction whose tables another writer changed since its read, where no read of this catalog has
 seen it, sends its record and is rejected where it lands (its write, and the metadata files of its

@@ -2306,8 +2306,9 @@ class TestCatalogFaultProperties {
       Statistics.label("records sent again under a new id").collect(
           renewed == 0 ? "none" : renewed < 3 ? "1-2" : "3 or more");
       // Catalog transactions' commits staged again on a newer read than their catalog's newest
-      // (Bug 177): after a refusal there, on a fresh read; after a rejection on their writes that
-      // read nothing alone, on the read it was rejected on
+      // (Bug 177): after a refusal there, or a table there whose metadata file is gone (Bug 180),
+      // on a fresh read; after a rejection on their writes that read nothing alone, on the read it
+      // was rejected on
       long refusals = 0;
       long rejections = 0;
       for (Writer w : writers) {

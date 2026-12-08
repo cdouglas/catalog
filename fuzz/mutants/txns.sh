@@ -64,8 +64,9 @@ mutant() { # name main-dir test-dir
         }" "        if (true) {
           throw e;
         }" ;;
-    # a change the commit refuses on its catalog's newest read is not staged again on a fresh read
-    norestagerefusal) mutate $M/LogCatalog.java "      if (!restages || !refusal(e)) {
+    # a change the commit refuses on its catalog's newest read, or a table there whose metadata
+    # file is gone, is not staged again on a fresh read
+    norestagerefusal) mutate $M/LogCatalog.java "      if (!restages || !(refusal(e) || e instanceof ChangedSinceReadException)) {
         throw e;
       }" "      if (true) {
         throw e;
