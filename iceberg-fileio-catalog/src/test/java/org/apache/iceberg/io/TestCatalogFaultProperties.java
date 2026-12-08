@@ -215,7 +215,8 @@ import org.intentlog.wire.UuidV7;
  *       again on the read it was rejected on (LogCatalog.commitTransactionOn); nor, before it
  *       sends its record, one of a writer that inlines that only appends to tables inline then
  *       and now, whose updates the conflict encoding judges where the record lands (errata D12),
- *       not the client.
+ *       not the client; unless a read its commit staged on holds such a table as a pointer table
+ *       after the load: a delta from before that is rejected wherever it lands.
  *   <li>Attribution: a catalog transaction's record rejected and staged again on the read it was
  *       rejected on, with a namespace's counter named as the reason, conditions on that counter
  *       of a namespace, which moved between the read its commit first staged it on and that one.
@@ -5165,6 +5166,19 @@ class TestCatalogFaultProperties {
           boolean upgradedSince = at.metadata.formatVersion() < 3 && now.formatVersion >= 3;
           judged &= !at.updated || then != null && since != null && then[0] == since[0]
               && !(w.inlineLists && (givesRowIds(at.metadata) || upgradedSince));
+          // Nor if a read the commit staged on holds it as a pointer table at a version after the
+          // one the transaction loaded: the table left inline storage since (another writer's
+          // metadata file), however it is stored now (an inline writer may have brought it back),
+          // and every conflict encoding stamps every concern on a record that takes a table out
+          // of inline storage or brings it back (ConcernEncoding.observe; lamport's version), so a
+          // delta from the version loaded is rejected wherever it lands. On that read the update
+          // is no delta (LogCatalog.stageJudged): checked by its requirements and pinned to the
+          // version read, it fails before its record is sent
+          if (judged && at.updated && leftInline(op.stagings, then[0], then[1])) {
+            Statistics.label("a transaction's update of a table that left inline storage")
+                .collect(true);
+            judged = false;
+          }
           judged &= at.updated || !at.changed && at.scans.isEmpty() && !at.declared
               || Objects.equals(now.metadataLocation, at.metadataLocation);
           // A read of it (a scan, or a declared read), updated or not, is checked at the commit's
@@ -5200,6 +5214,16 @@ class TestCatalogFaultProperties {
         return "nothing raced it, and it read the table fresh";
       }
       return null;
+    }
+
+    /**
+     * Whether a read the commit of {@code stagings} staged on holds table {@code tblId} as a
+     * pointer table at a version after {@code version}, the inline one its transaction loaded: the
+     * table left inline storage after the load.
+     */
+    private static boolean leftInline(CommitStagings stagings, int tblId, int version) {
+      return stagings != null && stagings.on.stream()
+          .anyMatch(read -> read.tableVersion(tblId) > version && !read.isInlineTable(tblId));
     }
 
     /**

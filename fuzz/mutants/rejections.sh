@@ -10,7 +10,11 @@
 # the version it read, never judged by the conflict encoding (errata D12): an append-only
 # transaction of a writer that inlines, on an inline table another writer committed to since,
 # fails before it sends a record (the fault fuzzer's progress rule, at tries 128 and 494 of
-# 1,500; it passed 1,500 of each before).
+# 1,500; it passed 1,500 of each before). The rule excuses such a failure where a read the commit
+# staged on holds the table as a pointer table since the load (rounds p60-s-1 and p60b-s-2: a
+# delta from before a table left inline storage is rejected wherever it lands); stagepinned still
+# fails catalogMatchesModel at try 90 (2026-12-07, local, 1,500 tries of each; the excuse never
+# applied in either property's run, and faultyStorageNeverMisreportsACommit passed 1,500).
 #
 # Not in the set until the fuzzer reaches it (the gap plan's 2.1): the review's third mutant, a
 # handle whose refresh keeps its stale base after a conflict for a sealed snapshot. Iceberg's

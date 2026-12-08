@@ -13101,4 +13101,111 @@ public class TestCatalogRegressions {
       }
     }
   }
+
+  /**
+   * A catalog transaction's append to an inline table that left inline storage (a pointer writer's
+   * commit, or an inline writer's update over its inline limit: a metadata file) and came back (an
+   * inline writer's commit, full metadata) since the transaction loaded it. Every conflict encoding
+   * stamps every concern on a record that takes a table out of inline storage or brings it back
+   * (under {@code lamport}, the version), so the transaction's delta from the version it loaded is
+   * rejected wherever it lands. Its commit stages on its catalog's newest read: where that read
+   * holds the table as the pointer table (its catalog loaded the table in between, or moved it out
+   * itself), the update is no delta there (LogCatalog.stageJudged), and fails, checked by its
+   * requirements and pinned to the version it read, before it sends a record; where it holds the
+   * version the transaction loaded, the record is sent and rejected. The fault fuzzer's progress
+   * rule took the first for a delta the catalog refused unsent, judging the table by its inline
+   * versions at the load and after the commit alone (rounds p60-s-1, faultA1.2: a pointer writer's
+   * commits; p60b-s-2, faultA1.1: the transaction's own catalog's upgrade, over its limit). Without
+   * the eviction (the same property changes by inline writers), the append lands under every
+   * encoding but {@code lamport}.
+   */
+  @Nested
+  class ATransactionAppendToATableThatLeftInlineStorage {
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier t = TableIdentifier.of(ns, "t");
+
+    /** Who changes the table first, after the transaction loaded it. */
+    private enum First {
+      /** An inline writer, which keeps it inline. */
+      INLINE,
+      /** A pointer writer, which takes it out of inline storage. */
+      POINTER,
+      /** The transaction's own catalog, with an update over its inline limit: a metadata file. */
+      OWN_OVERSIZED
+    }
+
+    /**
+     * The transaction's outcome, and whether it sent a record: its append, after {@code first}
+     * set a property and an inline writer set another; {@code readBetween}: the transaction's
+     * catalog loads the table between the two.
+     */
+    private String outcome(String encoding, First first, boolean readBetween) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      Map<String, String> props = Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+      LogCatalog w0 = LocalCatalogMode.CAS_TM.catalog(io, WAREHOUSE, "c",
+          Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding,
+              FileIOCatalog.INLINE_MAX_UPDATE_SIZE, "2048"));
+      w0.createNamespace(ns);
+      w0.createTable(t, SCHEMA).newFastAppend().appendFile(dataFile("f0")).commit();
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().loadTable(t).newFastAppend().appendFile(dataFile("f1")).commit();
+
+      if (first == First.OWN_OVERSIZED) {
+        w0.loadTable(t).updateProperties().set("p", bigValue(4096)).commit();
+      } else {
+        (first == First.POINTER ? LocalCatalogMode.APPEND : LocalCatalogMode.CAS_TM)
+            .catalog(io, WAREHOUSE, "c", props)
+            .loadTable(t).updateProperties().set("p", "v").commit();
+      }
+      LogCatalog reader = LocalCatalogMode.CAS_TM.catalog(io, WAREHOUSE, "c", props);
+      assertThat(LogCatalog.inlineVersion(location(reader)) == null)
+          .isEqualTo(first != First.INLINE);
+      if (readBetween) {
+        w0.loadTable(t);
+      }
+      LogCatalog second = LocalCatalogMode.CAS_TM.catalog(io, WAREHOUSE, "c", props);
+      second.loadTable(t).updateProperties().set("q", "v").commit();
+      assertThat(LogCatalog.inlineVersion(location(second))).isNotNull();
+
+      CatalogLog.CommitCounts counts = w0.log().counts();
+      long sentBefore = counts.committed() + counts.conflicts();
+      String outcome;
+      try {
+        txn.commitTransaction();
+        outcome = "committed";
+      } catch (CommitFailedException e) {
+        outcome = "rejected";
+      }
+      long sent = counts.committed() + counts.conflicts() - sentBefore;
+      List<String> files = dataFiles(LocalCatalogMode.CAS_TM.catalog(io, WAREHOUSE, "c", props)
+          .loadTable(t));
+      assertThat(files).as("%s: its append", outcome)
+          .isEqualTo(outcome.equals("committed")
+              ? List.of("mem:///data/f0.parquet", "mem:///data/f1.parquet")
+              : List.of("mem:///data/f0.parquet"));
+      return outcome + ", sent " + sent;
+    }
+
+    private String location(LogCatalog catalog) {
+      return ((org.apache.iceberg.HasTableOperations) catalog.loadTable(t)).operations().current()
+          .metadataFileLocation();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"lamport", "lamport-minus-properties", "concern-vector",
+        "blind-append", "partition-vector", "manifest-window"})
+    void isRejectedWhereverItLands(String encoding) {
+      assertThat(outcome(encoding, First.POINTER, true)).as("staged on the pointer table")
+          .isEqualTo("rejected, sent 0");
+      assertThat(outcome(encoding, First.OWN_OVERSIZED, false))
+          .as("staged on the pointer table its own catalog committed")
+          .isEqualTo("rejected, sent 0");
+      assertThat(outcome(encoding, First.POINTER, false)).as("staged on the version it loaded")
+          .isEqualTo("rejected, sent 1");
+      // the control: the same property changes by inline writers, which every encoding but
+      // lamport lets an append pass
+      assertThat(outcome(encoding, First.INLINE, true)).as("no eviction")
+          .isEqualTo(encoding.equals("lamport") ? "rejected, sent 1" : "committed, sent 1");
+    }
+  }
 }

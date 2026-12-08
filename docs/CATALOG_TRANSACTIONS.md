@@ -235,9 +235,16 @@ seen it, sends its record and is rejected where it lands (its write, and the met
 updates that do not go inline, which the cleanup deletes), where a read of the commit's own found
 the change and wrote nothing. The outcome is the same `CommitFailedException`; its reason is the
 encoding's or the condition's (`whole: ...`, `concern: ...`) rather than the read check's (`read:
-...`). One rejected only on its writes that read nothing costs a second append, staged on the read
-it was rejected on; a namespace drop that another writer's create made impossible then fails as
-`NamespaceNotEmptyException`, as it stages there. On a log that
+...`). Likewise for a table the transaction loaded inline that another writer moved to a metadata
+file since: its update goes as a delta only where the read it stages on holds the table inline
+(`LogCatalog.stageJudged`). Where that read holds the pointer table, the update is checked by its
+requirements and pinned to the version read, and fails before its record is sent; where it holds
+the table inline (before the move, or again once another writer brought it back), the delta is
+sent, and rejected wherever it lands, since every encoding stamps every concern on a record that
+takes a table out of inline storage or brings it back. One rejected only on its writes that read
+nothing costs a second append, staged on the read it was rejected on; a namespace drop that
+another writer's create made impossible then fails as `NamespaceNotEmptyException`, as it stages
+there. On a log that
 bounds its records, a delta whose table changed unseen is not moved last among the evictions
 (SPEC_TM.md "Size Budget"). The requests
 (`TestSegmentedCommitRequests`, on the segmented log and on one object): a transaction of two
