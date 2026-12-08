@@ -29,7 +29,16 @@
 # Without it TestConflictMatrix's first append to main racing another's merges too (as its retry
 # would commit it, but the matrix says it conflicts). Locally (2026-11-30): ReplaceIsNotAnAppend
 # fails under each of its five encodings, and the matrix's row.
-MUTANTS="moresnapshots listfile stagedmoved removednothead freshadvance"
+#
+# headonly undoes Bug 187's fix (late copy passed head check): a chain re-parented onto its
+# branch's head needs an inline list of the head alone, not of each snapshot its branch added since
+# the record's base back to its parent. A record refused because the head had a list file (an
+# inline-TM writer's commit) then has a copy apply once an inline-ML writer appended on that head,
+# sending its whole list (soak p62-s, the fault fuzzer's S2 oracle, faultB1.2 at try 10,926 under
+# partition-vector). TestCatalogRegressions$ARecordRejectedForAHeadWithoutAnInlineList fails 5 of
+# its 12 cases by S2 (a copy applies): blind-append and partition-vector, on main and on a branch
+# the table lacks, and concern-vector on that branch.
+MUTANTS="moresnapshots listfile stagedmoved removednothead freshadvance headonly"
 EQUIVALENT=""
 ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestConcernVectorEncoding,TestConflictMatrix,TestCatalogRegressions
 
@@ -54,5 +63,8 @@ mutant() { # name main-dir test-dir
     removednothead) mutate $M/Landing.java "            if (headList.stream().noneMatch(path -> path.endsWith(suffix))) {" "            if (false) {" ;;
     # a ref the table has, moved to a snapshot that starts a fresh history, is an advance
     freshadvance) mutate $M/TableChange.java "        boolean fresh = current != null && startsAfresh(ref.snapshotId, added, parents);" "        boolean fresh = false;" ;;
+    # a merge needs an inline list of its branch's head alone, not of its history since its base
+    headonly) mutate $M/Landing.java "      if (!inlineSinceBase(head.getValue(), parent, delta.baseLastSequenceNumber, table, builder,
+          tableId)) {" "      if (false) {" ;;
   esac
 }
