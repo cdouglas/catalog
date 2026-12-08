@@ -10,7 +10,7 @@
 #                             each capture's run directory (ContentionBench's, with its labbook
 #                             block and log.bin), named apart from another host's capture of the
 #                             same configuration; captures/.staging/ holds one being made
-#   runs/<u1-t100|u1-t1k|u1-t10k>/<UTC stamp>-<hex>/
+#   runs/<campaign>-<t100|t1k|t10k>/<UTC stamp>-<hex>/ (u1-t100, u1pv-t1k, ...)
 #                             each lab run's (labbook's manifest, jmh.json, stdout.log, stderr.log,
 #                             interference.jsonl, config/: the capture's manifest.json and its
 #                             capture-check.json)
@@ -52,12 +52,13 @@ die() { log "FAILED: $*"; exit 1; }
 json() {
   python3 -c 'import json, sys; j = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
 }
+# a count's lab run label, after the campaign: u1-t100, u1pv-t1k, ...
 label() {
   case $1 in
-    100) echo u1-t100 ;;
-    1000) echo u1-t1k ;;
-    10000) echo u1-t10k ;;
-    *) echo "u1-t$1" ;;
+    100) echo "$campaign-t100" ;;
+    1000) echo "$campaign-t1k" ;;
+    10000) echo "$campaign-t10k" ;;
+    *) echo "$campaign-t$1" ;;
   esac
 }
 

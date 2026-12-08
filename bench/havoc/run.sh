@@ -12,7 +12,7 @@
 #                                         (results: JSON in $OUT/<name>/)
 #   run.sh u1 [tables...]                 paper u1, one container, detached: per table count
 #                                         (default 100 1000 10000), in turn, a capture of
-#                                         configs/u1-capture-w4.json's run, its check, and
+#                                         CONFIG's run (default u1-capture-w4.json), its check, and
 #                                         ReplayBench's stage benchmarks on it as a lab run
 #                                         (results: $OUT/u1/; README.md); again, it goes on where
 #                                         it stopped
@@ -34,7 +34,10 @@
 # SITE (default aws: in each capture's directory name, apart from another host's capture of the
 # same configuration), HEAP (the capture's, default 10g), JMH_HEAP (each JMH fork's, default 12g),
 # MEM (default the larger heap + 8g), CPUS (default 16: a c7a.4xlarge's), JMH_ARGS (JMH arguments
-# after the benchmark's own, e.g. "-f 1 -wi 1 -i 1 -w 1s -r 1s" for a functional check).
+# after the benchmark's own, e.g. "-f 1 -wi 1 -i 1 -w 1s -r 1s" for a functional check), CONFIG (a
+# file of configs/, default u1-capture-w4.json: the capture's configuration; the paper's u1 runs
+# u1-capture-w4.json, manifest-window, as campaign u1mw, and u1-capture-w4-pv.json,
+# partition-vector, as campaign u1pv).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT=${OUT:-$HERE/out}
@@ -157,8 +160,8 @@ case $cmd in
     name=${CAMPAIGN:-u1}
     container=ce-bench-$name-0
     for t in "$@"; do [[ $t =~ ^[0-9]+$ ]] || usage; done
-    [ -f "$HERE/configs/u1-capture-w4.json" ] \
-      || { echo "run.sh: no configs/u1-capture-w4.json" >&2; exit 2; }
+    config=${CONFIG:-u1-capture-w4.json}
+    [ -f "$HERE/configs/$config" ] || { echo "run.sh: no configs/$config" >&2; exit 2; }
     if [ -n "$(docker ps -q --filter "name=^$container\$")" ]; then
       echo "run.sh: $container is running: run.sh logs $name 0, or run.sh stop $name" >&2
       exit 2
@@ -168,10 +171,10 @@ case $cmd in
     warn_linger
     mkdir -p "$OUT/$name"
     MOUNTS=(-v "$OUT/$name:/results/$name" -v "$HERE/configs:/configs:ro")
-    run_one "$container" "$name" MAIN=u1 SITE="${SITE:-aws}" JMH_HEAP="$JMH_HEAP" \
+    run_one "$container" "$name" MAIN=u1 SITE="${SITE:-aws}" JMH_HEAP="$JMH_HEAP" CONFIG="/configs/$config" \
       ${JMH_ARGS:+"JMH_ARGS=$JMH_ARGS"} -- "$@"
     check_limit "$container"
-    echo "started u1 in $container, tables ${*:-100 1000 10000} (memory $MEM, $CPUS CPUs, heap" \
+    echo "started u1 in $container, $config, tables ${*:-100 1000 10000} (memory $MEM, $CPUS CPUs, heap" \
       "$HEAP, fork heap $JMH_HEAP): run.sh logs $name 0; results in $OUT/$name" ;;
   status)
     filter=ce-bench-${1:-}

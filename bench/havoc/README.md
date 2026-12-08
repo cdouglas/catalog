@@ -77,19 +77,20 @@ build replays an older one's (a format change here only adds fields).
 ## Paper u1 on a cloud VM
 
 `run.sh u1 [tables...]` runs paper u1 (ReplayBench's stage benchmarks: a record's decode, witness,
-check and apply, on captured logs of inline manifest lists under manifest-window) in one container,
+check and apply, on captured logs of inline manifest lists under the capture's encoding) in one container,
 detached, on whatever host has Docker: a c7a.4xlarge (16 vCPUs, 32 GiB) is the sizing below. For
 each table count (default 100, 1,000 and 10,000), in turn and never two steps at once, the
 container's `u1` script
 
-1. captures `configs/u1-capture-w4.json`'s run at that count (ContentionBench, store `none`, 4
+1. captures `CONFIG`'s run at that count (a file of `configs/`: `u1-capture-w4.json` by default,
+   under manifest-window, or `u1-capture-w4-pv.json`, under partition-vector; ContentionBench, store `none`, 4
    writers: at 16 a compaction rarely lands and a capture stalls; the configuration's runs hash as
    the dev box's cap6 captures did);
 2. checks the capture (`CaptureCheck`): its run finished, `log.bin` holds the records its manifest
    counts and reached `max_records`, no intention repeats an earlier one's id, and this build made
    it (the code hash);
-3. runs ReplayBench's stage benchmarks on it as one `lab run` (labbook): labels `u1-t100`,
-   `u1-t1k` and `u1-t10k`, campaign `u1`, the code hash the capture's (the class path's digest,
+3. runs ReplayBench's stage benchmarks on it as one `lab run` (labbook): labels `<campaign>-t100`,
+   `<campaign>-t1k` and `<campaign>-t10k` (`u1-t100` in campaign `u1`), the campaign, the code hash the capture's (the class path's digest,
    `classpath-sha256`), the package's checkout of the build's commit as repo `fileio`, and as its
    config files the capture's `manifest.json` (so the run names the capture it replayed) and its
    `capture-check.json` (with the log's SHA-256). JMH runs as the annotations say (3 forks of 10
@@ -98,7 +99,7 @@ container's `u1` script
 Under `$OUT/u1/` (`$OUT` default `./out`):
 
     captures/u1-capture-<config hash>-<SITE>-<UTC date>/<UTC start>-r0/   ContentionBench's run
-    runs/<u1-t100|u1-t1k|u1-t10k>/<UTC stamp>-<hex>/   lab run's: manifest.json, jmh.json,
+    runs/<campaign>-<t100|t1k|t10k>/<UTC stamp>-<hex>/   lab run's: manifest.json, jmh.json,
                                          stdout.log, stderr.log, interference.jsonl, config/
     failed/<label>/<UTC stamp>-<hex>/    a lab run that failed or was stopped, out of runs/
     state/u1.log, state/t<tables>/       the script's log; each count's capture log, check, and
