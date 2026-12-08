@@ -49,7 +49,7 @@ mutant() { # name main-dir test-dir
     # every producer is blind
     blindall) mutate $M/TableChange.java "      blind &= kind == Footprint.Kind.BLIND;" "" ;;
     # a merged snapshot keeps its writer's parent
-    noreparent) mutate $M/Landing.java "            parents.put(add.snapshotId, head);" "" ;;
+    noreparent) mutate $M/Landing.java "          parents.put(add.snapshotId, head);" "" ;;
     # a merged snapshot keeps its writer's totals
     nototals) mutate $M/Landing.java "    return summary != null ? summary : add.summary;" "    return add.summary;" ;;
     # a merged ref keeps its writer's retention
