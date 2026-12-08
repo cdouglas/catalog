@@ -4171,8 +4171,11 @@ public class ProtoCodec {
      * rejections misattributed)): where one is, what an encoding's judgment or the merge read
      * of the table lacked it, and its reason (a merge's parent "gone", a window's parent "not an
      * ancestor") would count a record paging rejected as a conflict. Then a delta on its base
-     * that names what the table lacks fails the read ({@link #checkResolved}). Import blocks the
-     * table where it lands cannot take ({@link #imports}) come last.
+     * that names what the table lacks fails the read ({@link #checkResolved}). A delta admitted
+     * past its base on a parent the sealing line had passed then, which its base may have held
+     * sealed ({@link SnapshotSealing#parentBehindTheLine}), comes after the encoding and the
+     * merge, which read a table that holds the parent: a record either refuses keeps its
+     * reason. Import blocks the table where it lands cannot take ({@link #imports}) come last.
      */
     @Override
     public String explain(CatalogState.Builder builder) {
@@ -4191,6 +4194,15 @@ public class ProtoCodec {
       String why = ConflictEncodings.rejection(table(), builder);
       if (why != null) {
         return why;
+      }
+      if (deltaBytes != null && builder.tableVersion(id) != version) {
+        // admitted past its base on a parent that its base may have held sealed: after the
+        // encoding, which read a table that holds the parent, and the merge
+        String behind = SnapshotSealing.parentBehindTheLine(
+            table().delta(), ReplayView.of(builder, id).table(), builder, broughtBackIds());
+        if (behind != null) {
+          return behind;
+        }
       }
       checkHeadOnly(builder);
       if (restatesPooledManifest(builder)) {

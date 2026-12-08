@@ -361,7 +361,27 @@ A record whose parent the line passed while a ref held it inline is refused
 too, though nothing of it sealed (the state keeps no record of which
 snapshots were targets then): only one in flight as that block is crossed,
 or W or more snapshots behind, which the checks above refuse in nearly every
-case, and its writer's retry, reading past the crossing, lands. The rule
+case, and its writer's retry, reading past the crossing, lands.
+
+A parent whose block the line had crossed by the record's base is the
+other way round: sealed at the base, unless a ref held it as the block was
+crossed or a record brought it back before, and the state does not say
+which. A record built on a parent its base held sealed, which it did not
+bring back (no writer sends one: a writer brings a sealed parent back), is
+rejected there (`sealed: parent <id>`), and once a tag brought the parent
+back, a copy of it applied under every encoding that merges, its parent
+inline and its block crossed before the base (Bug 186 (late copy passed
+parent check)). So a record admitted past its base on such a parent
+applies only where the parent is still its branch's head (`sealed: parent
+<id>, behind the sealing line at its base`). A branch's head was its head
+at the base unless the branch was reset onto it since (an advance moves a
+branch only to a new snapshot), which the witness of a record advancing
+the branch reads under every encoding that merges. A writer's record
+builds on its branch's head at its base, so this refuses only one whose
+branch moved since while its head was behind the line, or a new branch's
+on a main that far behind; its writer's retry lands. The check comes
+after the conflict encoding's, which read a table that holds the parent:
+a record either refuses keeps the encoding's reason. The rule
 does not wait for the table to hold a sealed block: every snapshot of every
 block may have come back or expired since.
 

@@ -69,6 +69,9 @@ verify(u, S)                          u: the UpdateTableInline, S: the state whe
     if u.pinned:                        reject "merge: pinned"
     if t is a pointer table:            reject "merge: a pointer table"
     if u.delta cannot merge onto t:     reject "merge: " + why
+    if u.delta moves a branch to new snapshots built on a parent behind the sealing line at its
+       base, which is not that branch's head in t:
+                                        reject "sealed: parent …, behind the sealing line at its base"
   if u.head_only and t is a pointer table:
                                         fail the read                 no writer sends one
   if u's manifest updates add a manifest with another entry than t's pool, a list u brings back,

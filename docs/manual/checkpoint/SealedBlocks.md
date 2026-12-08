@@ -20,7 +20,7 @@ snapshot, or adds a snapshot on one, brings the snapshot back with a proof again
 | In | `InlineTable.sealed_blocks`, by block; each block's page in the log's page store, named `snap.<table id>.<table version>.<block>.<digest>`; `UpdateTableInline.brought_back` |
 | Written by | replay, at the record whose sequence number passes the line ([`SnapshotSealing#seal`][SnapshotSealing], [`SnapshotPages#seal`][SnapshotPages]); the page, by the compactor whose checkpoint first names it; a bring-back, by a writer that moves a ref onto a sealed snapshot or adds a snapshot on one ([`SnapshotPages#bringBack`][SnapshotPages]) |
 | Changed by | an expiry of a sealed snapshot, or its bring-back, takes its id out of `live_ids`, and a block left with none drops from the checkpoint; a full update of a pointer table installs blocks whose pages its writer put ([UpdateTableInline](../records/UpdateTableInline.md), `imported_blocks`) |
-| Its record's rejections | `sealed: no proof of snapshot <id>`, `sealed: brings back a snapshot of no sealed block`, `sealed: snapshot <id> restates pooled manifest <path>`, `sealed: snapshot <id> restates manifest <path> of snapshot <id>`; and, for a record that needs a sealed snapshot it does not bring back, `sealed: parent <id>`, `sealed: ref <name> to <id>`, `sealed: window reaches <id>`, `sealed: a full update holds sealed snapshot <id>`; for a record that adds snapshots on a later version than it read, built on what the sealing line crossed since, `sealed: a snapshot added since its base`, `sealed: parent <id>, its block sealed since its base`; for imported blocks, `import: …` |
+| Its record's rejections | `sealed: no proof of snapshot <id>`, `sealed: brings back a snapshot of no sealed block`, `sealed: snapshot <id> restates pooled manifest <path>`, `sealed: snapshot <id> restates manifest <path> of snapshot <id>`; and, for a record that needs a sealed snapshot it does not bring back, `sealed: parent <id>`, `sealed: ref <name> to <id>`, `sealed: window reaches <id>`, `sealed: a full update holds sealed snapshot <id>`; for a record that adds snapshots on a later version than it read, built on what the sealing line crossed since, `sealed: a snapshot added since its base`, `sealed: parent <id>, its block sealed since its base`; and, admitted by its encoding there, built on a parent behind the line at its base that is not its branch's head, `sealed: parent <id>, behind the sealing line at its base`; for imported blocks, `import: …` |
 | Fails the read | in a checkpoint: blocks out of order, a block without live ids, live ids unsorted or more than its leaves, a digest or Merkle root not 16 bytes. A page whose name is not its bytes' digest, another table's or block's, or of a reader version above 1, fails the load that reads it |
 
 ### Fields
@@ -247,6 +247,16 @@ since its base`) or the block of a parent it does not add (`sealed: parent <id>,
 since its base`). The line moves only with the table's last sequence number, and a block it
 crossed never seals again, so the rejection stays one wherever the record lands later. It does not
 wait for the table to hold a sealed block.
+
+A parent whose block the line had crossed by the record's base may have been sealed there or held
+inline by a ref, and the state does not say which. A record built on one its base held sealed, which
+it did not bring back, is rejected there (`sealed: parent <id>`); once a tag brings the parent back,
+nothing of the above refuses a copy of it. So a record its encoding admits on a later version than
+it read, built on a parent behind the line at its base, applies only where that parent is its
+branch's head (`sealed: parent <id>, behind the sealing line at its base`): a ref holds it, and held
+it at the base unless the branch was reset onto it since, which the record's witness reads. A
+writer's record builds on its branch's head at its base, so only one whose branch moved since, its
+head far behind the table's newest snapshot, meets this, and its writer reads again.
 
 ### Garbage
 

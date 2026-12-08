@@ -910,7 +910,11 @@ head-only full update that holds one; and a delta that adds snapshots, on a
 later version than it read, where the sealing line crossed since its base the
 block of the snapshots numbered after its base's last sequence number or of a
 parent it does not add, though what it needed may be inline again (Bug 179
-(sealed rejection not stable)). A record may bring a sealed snapshot
+(sealed rejection not stable)); and a delta an encoding admits on a later
+version than it read whose new branch head's parent was behind the sealing
+line at its base and is not that branch's head where it lands, which its
+base may have held sealed (Bug 186 (late copy passed parent check);
+SNAPSHOT_PAGING.md). A record may bring a sealed snapshot
 back inline first (a rollback, a tag on an old snapshot, the parent of a
 snapshot it adds: Bug 172 (sealed parent not brought back)):
 

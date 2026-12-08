@@ -20,6 +20,7 @@ package org.apache.iceberg.io;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -190,7 +191,8 @@ final class SnapshotSealing {
    * it inline is refused too, though nothing of it sealed, as the state keeps no record of which
    * snapshots were targets then: it is refused only if that block is crossed while it is in flight,
    * or if W snapshots or more landed since its base, where the checks above refuse nearly every
-   * record; its writer's retry, read past the crossing, lands.
+   * record; its writer's retry, read past the crossing, lands. A parent whose block the line had
+   * crossed by the base is {@link #parentBehindTheLine}'s, after the encoding judged the record.
    */
   static String crossedSinceBase(
       InlineDeltaCodec.DecodedDelta delta, MetadataView table, CatalogState.Builder builder,
@@ -236,6 +238,81 @@ final class SnapshotSealing {
             return "sealed: parent " + parent + ", its block sealed since its base";
           }
         }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Why a delta that a conflict encoding admitted past the version it read, built on a parent the
+   * sealing line had passed at its base, cannot apply, or null: the parent of a chain of new
+   * snapshots it moves a branch to (one it does not add or bring back), inline where it lands, in a
+   * block at or below the line at its base, and not that branch's head there.
+   *
+   * <p>Replay reads what is sealed where a record lands, and a sealed snapshot comes back inline
+   * when a record brings it back (a tag on it). A record rejected for a parent its base held sealed
+   * (`sealed: parent <id>`, from a writer that did not bring it back) would then pass where a copy
+   * of it lands (Bug 186 (late copy passed parent check)). {@link #crossedSinceBase} keeps such a
+   * rejection one for a parent whose block the line crossed after the base; one it had crossed
+   * before is sealed at the base unless a ref held it inline as the block was crossed, or a record
+   * brought it back before the base, and the state keeps no record of either. A parent that is its
+   * branch's head where the record lands is one: a ref holds it, and held it at the base unless
+   * the branch was reset onto it since (an advance moves a branch only to a new snapshot), which
+   * the witness of a record that advances the branch reads under every encoding that merges, so a
+   * copy judged after the reset stays rejected. Any other parent behind the line, which the
+   * record's base may have held sealed, is refused: a writer's record builds on its branch's head
+   * at its base, so only one whose branch moved since while its head was behind the line (W
+   * snapshots or more behind the table's newest), or a new branch's on a main that far behind, is
+   * refused, and its writer's retry, on a fresh read, lands. The line only advances, so the
+   * refusal holds wherever the record lands later, until the parent leaves the table, which other
+   * checks refuse.
+   */
+  static String parentBehindTheLine(
+      InlineDeltaCodec.DecodedDelta delta, MetadataView table, CatalogState.Builder builder,
+      Set<Long> broughtBack) {
+    int block = builder.snapshotBlock();
+    if (delta == null || block == 0 || table == null || table.formatVersion() < 2
+        || delta.baseLastSequenceNumber == null) {
+      // nothing seals; or, without its base's number, crossedSinceBase refuses it
+      return null;
+    }
+    long atBase =
+        SnapshotPages.sealedThrough(delta.baseLastSequenceNumber, block, builder.snapshotWindow());
+    if (atBase < 0) {
+      return null; // nothing was sealed at its base
+    }
+    Map<Long, Long> parents = new HashMap<>();
+    for (InlineDeltaCodec.DeltaUpdate update : delta.updates) {
+      if (update instanceof AddSnapshotUpdate) {
+        parents.put(((AddSnapshotUpdate) update).snapshotId,
+            ((AddSnapshotUpdate) update).parentSnapshotId);
+      }
+    }
+    for (InlineDeltaCodec.DeltaUpdate update : delta.updates) {
+      if (!(update instanceof SetSnapshotRefUpdate)) {
+        continue;
+      }
+      SetSnapshotRefUpdate set = (SetSnapshotRefUpdate) update;
+      if (!"branch".equals(set.refType) || !parents.containsKey(set.snapshotId)) {
+        continue; // a ref to what it does not add, or a tag on what it does: no merge takes it
+      }
+      // the parent its chain of new snapshots was built on
+      Long parent = set.snapshotId;
+      Set<Long> seen = new HashSet<>();
+      while (parent != null && parents.containsKey(parent) && seen.add(parent)) {
+        parent = parents.get(parent);
+      }
+      if (parent == null || parents.containsKey(parent) || broughtBack.contains(parent)) {
+        continue;
+      }
+      Snapshot snapshot = table.snapshot(parent);
+      if (snapshot == null
+          || SnapshotPages.blockOf(snapshot.sequenceNumber(), block) > atBase) {
+        continue; // sealed or gone, which other checks refuse; or inline at its base
+      }
+      SnapshotRef head = table.ref(set.refName);
+      if (head == null || head.snapshotId() != parent) {
+        return "sealed: parent " + parent + ", behind the sealing line at its base";
       }
     }
     return null;

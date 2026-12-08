@@ -10136,7 +10136,7 @@ public class TestCatalogRegressions {
 
       CatalogState landed = commit(updates).state();
 
-      assertThat(judged()).isEmpty();
+      assertThat(judged(io)).isEmpty();
       List<String> list = landed.snapshotManifests(tblId).get(NEW);
       assertThat(list).hasSize(3);
       assertThat(list.subList(0, 2)).containsExactly(kept.get(1), kept.get(0));
@@ -10240,7 +10240,7 @@ public class TestCatalogRegressions {
     private byte[] rejected(List<InlineDeltaCodec.DeltaUpdate> updates, String reason,
         SnapshotPages.BroughtBack... back) {
       assertThatThrownBy(() -> commit(updates, back)).isInstanceOf(CommitFailedException.class);
-      Map<java.util.UUID, Judged> rejected = judged();
+      Map<java.util.UUID, Judged> rejected = judged(io);
       assertThat(rejected).hasSize(1);
       Judged judged = rejected.values().iterator().next();
       assertThat(judged.reasons()).containsExactly(reason);
@@ -10252,12 +10252,8 @@ public class TestCatalogRegressions {
      * reject it there too, as {@code reason} if not null, and the table must not change.
      */
     private void landACopy(byte[] record, String reason) {
-      java.util.UUID recordId = LogEnvelope.decodeRecord(record).id();
-      String first = judged().get(recordId).reasons().get(0);
-      AtomicFileLog file = new AtomicFileLog(io, CATALOG);
-      file.append(record, file.read().tail());
-
-      Judged copies = judged().get(recordId);
+      String first = judged(io).get(LogEnvelope.decodeRecord(record).id()).reasons().get(0);
+      Judged copies = TestCatalogRegressions.landACopy(io, record);
       assertThat(copies.applied()).as("a copy of a record rejected as '%s' applied", first)
           .isFalse();
       assertThat(copies.reasons()).hasSize(2);
@@ -10325,42 +10321,166 @@ public class TestCatalogRegressions {
           .bringingBack(id, List.of(back))
           .commit(log);
     }
+  }
 
-    /** What replay of the catalog's object did with each record it rejected anywhere in it. */
-    private Map<java.util.UUID, Judged> judged() {
-      org.intentlog.LogView view;
-      try (InputStream in = io.newInputFile(CATALOG).newStream()) {
-        view = AtomicFileLog.decode(in.readAllBytes());
-      } catch (IOException e) {
-        throw new java.io.UncheckedIOException(e);
+  /**
+   * Bug 186 (late copy passed parent check): a record whose new snapshot's parent its base held
+   * sealed, which it does not bring back, is rejected (`sealed: parent <id>`), and a copy of it
+   * landing later must be too (S2). Replay checks what is sealed where a record lands, and a
+   * sealed snapshot comes back inline when another record brings it back (a tag on it); the line
+   * check that keeps such a rejection one (SnapshotSealing.crossedSinceBase, Bug 179) covers a
+   * parent whose block the line crossed after the record's base, not one it had crossed before.
+   * So once a tag brought the parent back, a copy of the record applied under every merging
+   * encoding. The state keeps no record of which snapshots were inline at a version, so a record
+   * landing past its base now applies on a parent the line had passed at its base only where that
+   * parent is its branch's head there: a ref held it inline at the base too, unless the branch was
+   * reset onto it since, which the record's witness reads (SnapshotSealing.parentBehindTheLine).
+   * Writers send no such record (they bring a sealed parent back), so it is made by hand: a new
+   * branch's first snapshot on a sealed snapshot. The control is a writer's own: an append to a
+   * branch whose head the line passed, landing after an append to main, merges as before.
+   */
+  @Nested
+  class ARecordRejectedForASealedParent {
+    private static final long NEW = 34L;
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+    private LogCatalog catalog;
+    private CatalogLog log;
+    private Replica<CatalogState> read;
+    private org.apache.iceberg.TableMetadata base;
+    private int tblId;
+
+    @ParameterizedTest
+    @ValueSource(strings = {LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,
+        ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME, PartitionVectorEncoding.NAME,
+        ManifestWindowEncoding.NAME})
+    void staysRejectedOnceAnotherRecordBringsTheParentBack(String encoding) {
+      table(encoding);
+      table().newFastAppend().appendFile(dataFile("s0")).commit();
+      long parent = table().currentSnapshot().snapshotId();
+      table().newFastAppend().appendFile(dataFile("s1")).commit();
+      reread();
+      assertThat(read.state().sealedBlockOf(tblId, parent)).isNotNull();
+
+      // A new branch's first snapshot on the sealed parent, which the record does not bring back
+      String branch = "c";
+      byte[] record = rejected(appendTo(branch, parent), "sealed: parent " + parent);
+
+      // A tag on the parent, in another ref bucket than the branch's, brings it back
+      table().manageSnapshots().createTag(otherBucketThan(branch, "t", "u", "v"), parent).commit();
+      assertThat(CatalogTestSupport.log(io, CATALOG).read().state().sealedBlockOf(tblId, parent))
+          .isNull();
+
+      Judged copies = landACopy(io, record);
+      assertThat(copies.applied()).as("a copy of a record rejected for its sealed parent applied")
+          .isFalse();
+      assertThat(copies.reasons()).hasSize(2);
+      if (!encoding.equals(LamportEncoding.NAME)
+          && !encoding.equals(LamportMinusPropertiesEncoding.NAME)) {
+        // the encoding admits it (it reads the branch's ref bucket, which the tag left alone)
+        assertThat(copies.reasons().get(1))
+            .isEqualTo("sealed: parent " + parent + ", behind the sealing line at its base");
       }
-      byte[][] judging = {null};
-      List<byte[]> records = view.records();
-      Iterable<byte[]> each = () -> new Iterator<>() {
-        private int next = 0;
+      Table table = table();
+      assertThat(table.refs()).doesNotContainKey(branch);
+      assertThat(table.snapshot(NEW)).isNull();
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
 
-        @Override
-        public boolean hasNext() {
-          return next < records.size();
-        }
+    /**
+     * An append to a branch whose head the sealing line passed (a branch behind main) merges past
+     * an append to main: its parent is still its branch's head where it lands, inline since its
+     * base.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME,
+        PartitionVectorEncoding.NAME, ManifestWindowEncoding.NAME})
+    void anAppendToABranchBehindTheLineMergesPastItsBase(String encoding) {
+      table(encoding);
+      table().newFastAppend().appendFile(dataFile("s0")).commit();
+      long head = table().currentSnapshot().snapshotId();
+      String branch = otherBucketThan("main", "b", "c", "d", "e");
+      table().manageSnapshots().createBranch(branch, head).commit();
+      table().newFastAppend().appendFile(dataFile("s1")).commit();
+      table().newFastAppend().appendFile(dataFile("s2")).commit();
+      reread();
+      long line = SnapshotPages.sealedThrough(base.lastSequenceNumber(), 1, 0);
+      assertThat(SnapshotPages.blockOf(base.snapshot(head).sequenceNumber(), 1))
+          .isLessThanOrEqualTo(line);
+      List<InlineDeltaCodec.DeltaUpdate> updates = appendTo(branch, head);
+      table().newFastAppend().appendFile(dataFile("s3")).commit();
+      long mainHead = table().currentSnapshot().snapshotId();
 
-        @Override
-        public byte[] next() {
-          judging[0] = records.get(next++);
-          return judging[0];
-        }
-      };
-      Map<java.util.UUID, List<String>> reasons = new HashMap<>();
-      Map<java.util.UUID, byte[]> bytes = new HashMap<>();
-      Replay.Result<CatalogState.Builder> replayed = Replay.replay(CatalogStateMachine.INSTANCE,
-          view.checkpoint().orElse(null), each, null, (rejected, reason) -> {
-            reasons.computeIfAbsent(rejected, k -> new ArrayList<>()).add(reason);
-            bytes.putIfAbsent(rejected, judging[0]);
-          });
-      Map<java.util.UUID, Judged> judged = new HashMap<>();
-      reasons.forEach((rejected, why) -> judged.put(rejected,
-          new Judged(bytes.get(rejected), why, !replayed.committed().mayApply(rejected))));
-      return judged;
+      commit(updates);
+
+      assertThat(judged(io)).isEmpty();
+      Table table = table();
+      assertThat(table.refs().get(branch).snapshotId()).isEqualTo(NEW);
+      assertThat(table.snapshot(NEW).parentId()).isEqualTo(head);
+      assertThat(table.currentSnapshot().snapshotId()).isEqualTo(mainHead);
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    /** A v2 table paged in blocks of one sequence number, with no window. */
+    private void table(String encoding) {
+      catalog = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of(
+          LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "0",
+          LogCatalogProperties.CONFLICT_ENCODING, encoding));
+      catalog.createNamespace(Namespace.of("ns"));
+      catalog.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION, "2")
+          .create();
+      log = CatalogTestSupport.log(io, CATALOG);
+    }
+
+    private Table table() {
+      return catalog.loadTable(id);
+    }
+
+    /** The catalog and the table as they are now. */
+    private void reread() {
+      read = log.read();
+      tblId = read.state().tableId(id);
+      base = ((org.apache.iceberg.HasTableOperations)
+              LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of()).loadTable(id))
+          .operations().current();
+    }
+
+    /** The first of {@code names} whose ref bucket is not {@code ref}'s. */
+    private String otherBucketThan(String ref, String... names) {
+      int buckets = LogCatalogProperties.DEFAULT_CONFLICT_REF_BUCKETS;
+      return java.util.Arrays.stream(names)
+          .filter(name -> BucketHash.MURMUR3_X86_32.bucket(name, buckets)
+              != BucketHash.MURMUR3_X86_32.bucket(ref, buckets))
+          .findFirst()
+          .orElseThrow();
+    }
+
+    /** A new snapshot {@link #NEW} on {@code parent}, blind, that {@code branch} moves to. */
+    private List<InlineDeltaCodec.DeltaUpdate> appendTo(String branch, long parent) {
+      return List.of(
+          new InlineDeltaCodec.AddSnapshotUpdate(
+              NEW, "", Map.of("operation", "append"), false, List.of(), 0L, null, null,
+              parent, null, null, Footprint.BLIND),
+          new InlineDeltaCodec.SetSnapshotRefUpdate(branch, NEW, "branch", 0, 0L, 0L));
+    }
+
+    private Replica<CatalogState> commit(List<InlineDeltaCodec.DeltaUpdate> updates) {
+      byte[] delta = InlineDeltaCodec.encodeDelta(updates, base.lastUpdatedMillis() + 1, base);
+      return new CatalogMutation(read).updateTableInlineDelta(id, delta).commit(log);
+    }
+
+    /**
+     * Commits a record of {@code updates}, which replay must reject as {@code reason}, alone of
+     * the log's records; returns its bytes.
+     */
+    private byte[] rejected(List<InlineDeltaCodec.DeltaUpdate> updates, String reason) {
+      assertThatThrownBy(() -> commit(updates)).isInstanceOf(CommitFailedException.class);
+      Map<java.util.UUID, Judged> rejected = judged(io);
+      assertThat(rejected).hasSize(1);
+      Judged judged = rejected.values().iterator().next();
+      assertThat(judged.reasons()).containsExactly(reason);
+      return judged.record();
     }
   }
 
@@ -10369,6 +10489,57 @@ public class TestCatalogRegressions {
    * whether one of its copies applied.
    */
   record Judged(byte[] record, List<String> reasons, boolean applied) {}
+
+  /**
+   * What replay of the catalog object {@link #CATALOG} of {@code io} did with each record it
+   * rejected anywhere in it.
+   */
+  private static Map<java.util.UUID, Judged> judged(InMemoryAtomicFileIO io) {
+    org.intentlog.LogView view;
+    try (InputStream in = io.newInputFile(CATALOG).newStream()) {
+      view = AtomicFileLog.decode(in.readAllBytes());
+    } catch (IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
+    byte[][] judging = {null};
+    List<byte[]> records = view.records();
+    Iterable<byte[]> each = () -> new Iterator<>() {
+      private int next = 0;
+
+      @Override
+      public boolean hasNext() {
+        return next < records.size();
+      }
+
+      @Override
+      public byte[] next() {
+        judging[0] = records.get(next++);
+        return judging[0];
+      }
+    };
+    Map<java.util.UUID, List<String>> reasons = new HashMap<>();
+    Map<java.util.UUID, byte[]> bytes = new HashMap<>();
+    Replay.Result<CatalogState.Builder> replayed = Replay.replay(CatalogStateMachine.INSTANCE,
+        view.checkpoint().orElse(null), each, null, (rejected, reason) -> {
+          reasons.computeIfAbsent(rejected, k -> new ArrayList<>()).add(reason);
+          bytes.putIfAbsent(rejected, judging[0]);
+        });
+    Map<java.util.UUID, Judged> judged = new HashMap<>();
+    reasons.forEach((rejected, why) -> judged.put(rejected,
+        new Judged(bytes.get(rejected), why, !replayed.committed().mayApply(rejected))));
+    return judged;
+  }
+
+  /**
+   * Lands a copy of {@code record}, which replay rejected where it landed, at the tail of the
+   * catalog object {@link #CATALOG} of {@code io}, and returns what replay did with it and its
+   * copies.
+   */
+  private static Judged landACopy(InMemoryAtomicFileIO io, byte[] record) {
+    AtomicFileLog file = new AtomicFileLog(io, CATALOG);
+    file.append(record, file.read().tail());
+    return judged(io).get(LogEnvelope.decodeRecord(record).id());
+  }
 
   /**
    * Bug 131 (sealed window misreported as ancestry): manifest-window judges a record on a changed
