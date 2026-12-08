@@ -56,11 +56,17 @@
 #                pooled: its cleanup leaves the files only the manifests it dropped reach (MD1)
 #   mfschemagone a merge pools a manifest whose content's schema the table removed since its writer
 #                read it: no read regenerates it, and it has no file (MI2)
+#   mfhighest    replay applies an update that removes an inline table's highest schema or spec
+#                id, which the next schema or spec then takes: content written with the removed one
+#                regenerates with the other's header (MI3; SPEC_TM.md "The highest schema and spec
+#                ids"). No writer sends one (the fork's builder keeps the highest, and the catalog
+#                refuses to stage one), so no fuzzer reaches it: only the crafted records of
+#                TestCatalogRegressions$AnUpdateRemovingTheHighestSchemaOrSpecId catch it.
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MANIFEST_CONTENT=${MANIFEST_CONTENT:-true}
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfcommitforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfcommitforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone mfhighest"
 EQUIVALENT=""
-ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
+ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent,TestCatalogRegressions\$AnUpdateRemovingTheHighestSchemaOrSpecId
 
 prepare() {
   tries $1/$T/TestCatalogFaultProperties.java each 1500
@@ -132,6 +138,8 @@ mutant() { # name main-dir test-dir
     mfschemagone) mutate $M/Landing.java \
       "        if (content != null && table.schema(content.schemaId()) == null) {" \
       "        if (false && content != null && table.schema(content.schemaId()) == null) {" ;;
+    # replay lets an update remove a table's highest schema or spec id
+    mfhighest) mutate $M/ProtoCodec.java "      checkHighestIds(builder);" "" ;;
     # replay ignores exports
     mfbudgetkeep) mutate $M/CatalogState.java \
       "        if (entry != null && InlineManifests.contentOf(entry) != null) {" \
