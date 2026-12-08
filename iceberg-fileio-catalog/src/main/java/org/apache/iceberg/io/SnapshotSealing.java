@@ -120,16 +120,22 @@ final class SnapshotSealing {
    * content without carrying it, or null: a new snapshot whose parent is sealed (a stale writer,
    * a stale branch); a ref moved onto a sealed snapshot; or, landing on a later version than the
    * one it read ({@code later}), a branch's history back to the parent it built on that reaches a
-   * sealed snapshot (the window a merging encoding reads). On the version it read nothing landed
-   * after it: there is no window, and a branch the delta moves onto a snapshot built on another's
-   * head (a fast-forward) has none to walk (Bug 139 (ref move read as sealed window)). Blocks only
-   * become sealed, so a record rejected so where it lands would be anywhere later (S2).
+   * sealed snapshot (the window a merging encoding reads), or a block that holds what it built on
+   * that the sealing line crossed since it read ({@link #crossedSinceBase}). On the version it
+   * read nothing landed after it: there is no window, and a branch the delta moves onto a
+   * snapshot built on another's head (a fast-forward) has none to walk (Bug 139 (ref move read as
+   * sealed window)). Blocks only become sealed, so a record rejected so where it lands would be
+   * anywhere later (S2).
    */
   static String reason(
       InlineDeltaCodec.DecodedDelta delta, MetadataView table, CatalogState.Builder builder,
       int tblId, Set<Long> broughtBack, boolean later) {
-    if (delta == null || builder.sealedBlocks(tblId).isEmpty()) {
+    if (delta == null) {
       return null;
+    }
+    if (builder.sealedBlocks(tblId).isEmpty()) {
+      // every sealed snapshot may have come back or expired since a block sealed
+      return later ? crossedSinceBase(delta, table, builder, broughtBack) : null;
     }
     // What the record brings back with its proof is inline where the delta applies
     Set<Long> added = new HashSet<>(broughtBack);
@@ -154,6 +160,72 @@ final class SnapshotSealing {
         String window = later ? window(delta, set, table, builder, tblId, added) : null;
         if (window != null) {
           return window;
+        }
+      }
+    }
+    return later ? crossedSinceBase(delta, table, builder, broughtBack) : null;
+  }
+
+  /**
+   * Why a delta that adds snapshots, landing past the version it read, built on what the sealing
+   * line crossed since then, or null: the block of the snapshots numbered after its base's last
+   * sequence number (its branch's history back to its parent, absent a reset, which its witness
+   * reads), or the block of a parent it does not add or bring back. Such a record needed what the
+   * line sealed, though a ref or a bring-back since may have put it inline again (a tag on it), and
+   * the checks above, which read what is sealed where it lands, would no longer see it (Bug 179
+   * (sealed rejection not stable): a copy of a record rejected for its sealed parent, whose writer
+   * gave up and deleted its manifests, applied once a tag brought the parent back). The line is a
+   * function of the table's last sequence number and the catalog's block and window, all of which
+   * only grow or never change, and a parent's block, once crossed, never seals again: a rejection
+   * so is one on any later version (S2). A record whose parent the line passed while a ref held
+   * it inline is refused too, though nothing of it sealed, as the state keeps no record of which
+   * snapshots were targets then: it is refused only if that block is crossed while it is in flight,
+   * or if W snapshots or more landed since its base, where the checks above refuse nearly every
+   * record; its writer's retry, read past the crossing, lands.
+   */
+  static String crossedSinceBase(
+      InlineDeltaCodec.DecodedDelta delta, MetadataView table, CatalogState.Builder builder,
+      Set<Long> broughtBack) {
+    int block = builder.snapshotBlock();
+    if (block == 0 || table == null || table.formatVersion() < 2) {
+      return null; // nothing seals
+    }
+    Set<Long> added = new HashSet<>(broughtBack);
+    boolean adds = false;
+    for (InlineDeltaCodec.DeltaUpdate update : delta.updates) {
+      if (update instanceof AddSnapshotUpdate) {
+        added.add(((AddSnapshotUpdate) update).snapshotId);
+        adds = true;
+      }
+    }
+    if (!adds) {
+      return null;
+    }
+    int window = builder.snapshotWindow();
+    long line = SnapshotPages.sealedThrough(table.lastSequenceNumber(), block, window);
+    Long baseLast = delta.baseLastSequenceNumber;
+    if (baseLast == null) {
+      // no writer sends a table delta without its base's: what it read cannot be placed
+      return line >= 0 ? "sealed: a base it does not number" : null;
+    }
+    long atBase = SnapshotPages.sealedThrough(baseLast, block, window);
+    if (line <= atBase) {
+      return null;
+    }
+    if (line >= SnapshotPages.blockOf(baseLast + 1, block)) {
+      return "sealed: a snapshot added since its base";
+    }
+    for (InlineDeltaCodec.DeltaUpdate update : delta.updates) {
+      if (update instanceof AddSnapshotUpdate) {
+        Long parent = ((AddSnapshotUpdate) update).parentSnapshotId;
+        // a parent that is sealed is refused above, and one removed by its witness
+        Snapshot snapshot =
+            parent != null && !added.contains(parent) ? table.snapshot(parent) : null;
+        if (snapshot != null) {
+          long k = SnapshotPages.blockOf(snapshot.sequenceNumber(), block);
+          if (k > atBase && k <= line) {
+            return "sealed: parent " + parent + ", its block sealed since its base";
+          }
         }
       }
     }

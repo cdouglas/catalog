@@ -266,7 +266,7 @@ A rejected record says why (`Intention.explain`), and writers count conflicts by
 | `window: <why>` | `manifest-window`'s walk of the branch found a manifest the record's checks fail, or could not walk |
 | `removal: <why>` | snapshots were removed since its base, among them what the record builds on (`kept`): `its parent`, or `a snapshot added since its base` |
 | `merge: <why>` | admitted, but the record cannot merge where it lands (among the reasons: it names a parent, a list or a prefix the table no longer has) |
-| `sealed: <why>` | it needs a snapshot the catalog keeps in a page, which it did not bring back, or (`a snapshot added since its base`) the sealing line passed one of those `kept` reads |
+| `sealed: <why>` | it needs a snapshot the catalog keeps in a page, which it did not bring back; or, landing past the version it read, the sealing line crossed since then a block of what it built on (`a snapshot added since its base`, `parent <id>, its block sealed since its base`), whatever came back inline since |
 | `namespace: <why>`, `table: <why>`, `name: <why>`, `view: <why>` | a record the encoding does not judge failed its own check: the version it read moved (`version`), the entry is `gone`, a name is `taken` or `a name freed since` |
 
 ### Code

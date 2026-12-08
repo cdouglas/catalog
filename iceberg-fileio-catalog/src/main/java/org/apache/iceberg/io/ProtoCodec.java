@@ -4054,12 +4054,14 @@ public class ProtoCodec {
     /**
      * Why the update needs a sealed snapshot's content without carrying it, or null
      * (SNAPSHOT_PAGING.md, "Bringing a sealed snapshot back"): a delta's parent, ref target or
-     * window ({@link SnapshotSealing#reason}); a head-only full update that holds a snapshot the
-     * table keeps sealed (its writer sends only the snapshots its base lacks, and a sealed one
-     * comes back only with its proof).
+     * window, or, past the version it read, a block the sealing line crossed since then ({@link
+     * SnapshotSealing#reason}, which a table whose sealed snapshots have all come back or expired
+     * meets too); a head-only full update that holds a snapshot the table keeps sealed (its writer
+     * sends only the snapshots its base lacks, and a sealed one comes back only with its proof).
      */
     private String sealedSnapshotNeeded(CatalogState.Builder builder) {
-      if (!builder.isInlineTable(id) || builder.sealedBlocks(id).isEmpty()) {
+      boolean sealed = !builder.sealedBlocks(id).isEmpty();
+      if (!builder.isInlineTable(id) || !sealed && !broughtBack.isEmpty()) {
         return broughtBack.isEmpty() ? null : "sealed: brings back a snapshot of no sealed block";
       }
       String prefix = builder.manifestListPrefix(id);
@@ -4081,7 +4083,7 @@ public class ProtoCodec {
             table().delta(), ReplayView.of(builder, id).table(), builder, id, back,
             builder.tableVersion(id) != version);
       }
-      if (fullMetadata != null && headOnly) {
+      if (fullMetadata != null && headOnly && sealed) {
         Chain<Snapshot> sent =
             InlineMetadataCodecs.byTag(fullMetadataCodec).decodeFields(fullMetadata).snapshots;
         for (int i = 0; i < sent.size(); i++) {

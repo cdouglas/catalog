@@ -50,10 +50,21 @@
 # try 153 of 300 of aCommitRacingItsGuardsIsWhatItsRetryWouldCommit; locally, 2026-12-07,
 # aValidatedCommitWhoseHistoryExpiredIsWhatItsRetryWouldCommit, which draws such deletes, at try
 # 40; the contracts pass).
+# sealnoline and sealnoparent each drop half of Bug 179's fix (sealed rejection not stable;
+# SnapshotSealing.crossedSinceBase): a record that adds snapshots, landing past its base, conflicts
+# where the sealing line crossed since then the block after its base's last sequence number
+# (sealnoline drops it) or the block of its parent (sealnoparent). Without it, a copy of a record
+# rejected for its sealed parent or window, whose writer gave up and deleted its manifests,
+# applies once tags bring what it needed back inline. No fuzzer reaches that: the contract's and
+# the rebase oracle's R retries until it lands (its retry's snapshot then holds every copy), and
+# the paged twin judges R's record once. TestCatalogRegressions$ARecordRejectedForASealedSnapshot
+# does, at paging 2/1 of its own: sealnoline fails its branch case by S2 (a copy applies) and its
+# history and window cases by reason; sealnoparent fails its case of a parent at a block's end by
+# S2.
 MUTANTS="minseqshift blindunguarded listfilestamp sealedlast writertime keptnoparent keptnosince
-  validatedkept"
+  validatedkept sealnoline sealnoparent"
 EQUIVALENT="blindnodrop"
-ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding
+ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestCatalogRegressions\$ARecordRejectedForASealedSnapshot
 
 prepare() {
   tries $1/$T/TestRebaseProperties.java each 300
@@ -111,6 +122,13 @@ mutant() { # name main-dir test-dir
       }" ;;
     # a validated record reads what a blind one does of a removal, not any removal since its base
     validatedkept) mutate $M/ConcernVectorEncoding.java "    if (!change.blind" "    if (!change.validated" ;;
+    # a record that adds snapshots past its base is not refused for the block after its base (Bug 179)
+    sealnoline) mutate $M/SnapshotSealing.java "    if (line >= SnapshotPages.blockOf(baseLast + 1, block)) {
+      return \"sealed: a snapshot added since its base\";
+    }
+" "" ;;
+    # ... nor for its parent's block (Bug 179)
+    sealnoparent) mutate $M/SnapshotSealing.java "          if (k > atBase && k <= line) {" "          if (false) {" ;;
     # blind-append's read of dropped manifests alone (equivalent, above)
     blindnodrop) mutate $M/BlindAppendEncoding.java "    if (!change.drops.isEmpty()) {
       witness.ref(change.advanced.iterator().next(), ConcernStamps.Ref.DROP);

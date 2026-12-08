@@ -63,7 +63,6 @@ import org.intentlog.Replica;
 import org.intentlog.memory.InMemorySharedLog;
 import org.intentlog.wire.LogEnvelope;
 import org.intentlog.wire.UuidV7;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -11884,10 +11883,9 @@ public class TestCatalogRegressions {
    * that the Kept check waits on has not moved. The copy stays rejected: its walk of main's
    * history back to P ({@link SnapshotSealing#reason}, for a record landing past the version it
    * read) meets a sealed snapshot, S itself once all else there is back inline; once S is back
-   * too, Landing's checks see it. Under partition-vector and blind-append that walk alone holds
-   * the copy once P is back: without it the copy is admitted, and its apply, which counts sealed
-   * ids as taken (NativeDelta), fails the read ({@code Snapshot already exists}); manifest-window's
-   * own window walk holds it too. Found reviewing Landing's duplicate checks against paging.
+   * too, the sealing line holds it: since R1's base it crossed the blocks numbered after it
+   * ({@link SnapshotSealing#crossedSinceBase}). Found reviewing Landing's duplicate checks against
+   * paging.
    */
   @Nested
   class ACopyOfARecordWhoseRetrysSnapshotIsSealed {
@@ -12003,9 +12001,10 @@ public class TestCatalogRegressions {
           "mem:///data/z.parquet");
       CheckpointRoundTrip.assertEveryCheckpoint(log);
 
-      // Where S is inline, Landing's check of its manifest (the pool holds M again, with S's
-      // list) or manifest-window's window (H's list is a file); where S is sealed, the walk of
-      // main back to P meets a sealed snapshot, S itself at the last
+      // Just after R2, Landing's check of its manifest (the pool holds M, with S's list) or
+      // manifest-window's window (H's list is a file); where S is sealed, the walk of main back to
+      // P meets a sealed snapshot, S itself at the last; once S is back, the sealing line, which
+      // has passed the blocks numbered after R1's base
       boolean window = encoding.equals(ManifestWindowEncoding.NAME);
       String inline = window ? "window: a snapshot without an inline list"
           : "merge: a manifest it wrote is in the table already";
@@ -12016,7 +12015,7 @@ public class TestCatalogRegressions {
       expected.put("S sealed, M out of the pool", "sealed: parent " + parent);
       expected.put("P brought back", "sealed: window reaches " + y);
       expected.put("all but S back", "sealed: window reaches " + s);
-      expected.put("S back", inline);
+      expected.put("S back", "sealed: a snapshot added since its base");
       assertThat(reasons).as("P %s, H %s, S %s, y %s", parent, h, s, y)
           .containsExactlyEntriesOf(expected);
     }
@@ -12034,9 +12033,10 @@ public class TestCatalogRegressions {
    * bring back what was sealed (never resetting main, removing nothing), and a copy of R1 lands (on
    * a log of blind appends, a resend that lands late): R1 never applied, so it is judged afresh.
    * It must stay rejected, or a commit reported failed takes effect, naming a manifest its writer
-   * deleted. It does not, under partition-vector, blind-append and manifest-window: the copy
-   * applies, main's head becomes R1's snapshot, and a scan of main fails on the missing M (the
-   * three appends' cases are disabled until the fix). A ref move rejected for its sealed target
+   * deleted: under partition-vector, blind-append and manifest-window it applied, main's head
+   * became R1's snapshot, and a scan of main failed on the missing M. It is held by the sealing
+   * line ({@link SnapshotSealing#crossedSinceBase}): since R1's base it crossed the block of R1's
+   * parent, or of the snapshots numbered after its base. A ref move rejected for its sealed target
    * stays rejected: past the version it read it is a ref reset, which Iceberg commits once.
    */
   @Nested
@@ -12116,9 +12116,14 @@ public class TestCatalogRegressions {
      * sealed snapshot.
      */
     private void bringBack(LogCatalog other, long parent) {
+      bringBack(other, org.apache.iceberg.SnapshotRef.MAIN_BRANCH, parent);
+    }
+
+    /** As {@link #bringBack(LogCatalog, long)}, for the history of {@code branch}. */
+    private void bringBack(LogCatalog other, String branch, long parent) {
       Table table = other.loadTable(paged.id);
       List<Long> history = new ArrayList<>();
-      for (long at = table.currentSnapshot().snapshotId(); ; at = table.snapshot(at).parentId()) {
+      for (long at = table.refs().get(branch).snapshotId(); ; at = table.snapshot(at).parentId()) {
         history.add(at);
         if (at == parent) {
           break;
@@ -12132,17 +12137,19 @@ public class TestCatalogRegressions {
       }
       CatalogState back = paged.state();
       for (long at : history) {
-        assertThat(paged.inline(back, at)).as("%s of main's history inline", at).isTrue();
+        assertThat(paged.inline(back, at)).as("%s of %s's history inline", at, branch).isTrue();
       }
     }
 
     /**
-     * Checks that a copy of R1 landing now is rejected and, once it lands, changes nothing: no
-     * snapshot R1 added, no file R1 appended, and every file main names readable.
+     * Checks that a copy of R1 landing now is rejected, for {@code reason}, and, once it lands,
+     * changes nothing: no snapshot R1 added, no file R1 appended, and every file main names
+     * readable.
      */
-    private void assertCopyRejected(byte[] r1, String encoding) {
+    private void assertCopyRejected(byte[] r1, String encoding, String reason) {
       Replay.Result<CatalogState.Builder> copy = paged.copy(r1);
       assertThat(copy.outcome()).as("a copy of R1 (S2)").isEqualTo(Replay.Outcome.REJECTED);
+      assertThat(copy.rejection()).as("a copy of R1").isEqualTo(reason);
       paged.log.append(r1, null);
       Table read = catalog(encoding).loadTable(paged.id);
       long s = snapshot(r1);
@@ -12156,8 +12163,6 @@ public class TestCatalogRegressions {
      * P mid-block (block 1: P, x): x, y and z seal it, and R1 is rejected for its parent. Tags
      * bring back P and x; y and z, past the sealing line, are inline.
      */
-    @Disabled("Bug 179 (sealed rejection not stable): once tags bring what it needed back inline,"
-        + " a copy of R1 applies, naming the manifest its writer deleted")
     @ParameterizedTest
     @ValueSource(strings = {
         PartitionVectorEncoding.NAME, BlindAppendEncoding.NAME, ManifestWindowEncoding.NAME})
@@ -12170,15 +12175,13 @@ public class TestCatalogRegressions {
           "sealed: parent " + parent);
       deletedManifest(r1);
       bringBack(other, parent);
-      assertCopyRejected(r1, encoding);
+      assertCopyRejected(r1, encoding, "sealed: a snapshot added since its base");
     }
 
     /**
      * P at a block's end (block 1: b, P): x and y seal it, and R1 is rejected for its parent; the
      * block of the snapshots numbered after R1's base (x, y) is not sealed. A tag brings P back.
      */
-    @Disabled("Bug 179 (sealed rejection not stable): once tags bring what it needed back inline,"
-        + " a copy of R1 applies, naming the manifest its writer deleted")
     @ParameterizedTest
     @ValueSource(strings = {
         PartitionVectorEncoding.NAME, BlindAppendEncoding.NAME, ManifestWindowEncoding.NAME})
@@ -12197,15 +12200,14 @@ public class TestCatalogRegressions {
       assertThat(paged.inline(state, x)).as("x inline").isTrue();
       assertThat(paged.inline(state, y)).as("y inline").isTrue();
       bringBack(other, parent);
-      assertCopyRejected(r1, encoding);
+      assertCopyRejected(
+          r1, encoding, "sealed: parent " + parent + ", its block sealed since its base");
     }
 
     /**
      * P tagged, so it stays inline as its block seals; x, sealed with it, is in main's history
      * back to P, and R1 is rejected for its window. A tag brings x back.
      */
-    @Disabled("Bug 179 (sealed rejection not stable): once tags bring what it needed back inline,"
-        + " a copy of R1 applies, naming the manifest its writer deleted")
     @ParameterizedTest
     @ValueSource(strings = {
         PartitionVectorEncoding.NAME, BlindAppendEncoding.NAME, ManifestWindowEncoding.NAME})
@@ -12229,7 +12231,47 @@ public class TestCatalogRegressions {
           .isEqualTo("sealed: window reaches " + x[0]);
       deletedManifest(r1);
       bringBack(other, parent);
-      assertCopyRejected(r1, encoding);
+      assertCopyRejected(r1, encoding, "sealed: a snapshot added since its base");
+    }
+
+    /**
+     * R1 appends to branch {@code b}, whose head P is older than main's: main's appends since b
+     * was made crossed P's block while b held P inline, before R1 read the table. x, y and z on b
+     * seal x, in b's history back to P, and R1 is rejected for its window. A tag brings x back;
+     * only the line's crossing of the block after R1's base holds the copy, P's block having been
+     * crossed before it.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+        PartitionVectorEncoding.NAME, BlindAppendEncoding.NAME, ManifestWindowEncoding.NAME})
+    void aRecordRejectedForItsBranchsSealedWindowStaysRejectedOnceItIsBack(String encoding) {
+      LogCatalog writer = catalog(encoding);
+      long parent = create(writer, "a", "b");
+      writer.loadTable(paged.id).manageSnapshots().createBranch("b", parent).commit();
+      for (String file : List.of("c", "d", "e", "f")) {
+        writer.loadTable(paged.id).newFastAppend().appendFile(dataFile(file)).commit();
+      }
+      LogCatalog other = catalog(encoding);
+      long[] x = {0L};
+      byte[] r1 = paged.firstRecord(() -> {
+        for (String file : List.of("x", "y", "z")) {
+          other.loadTable(paged.id).newFastAppend().appendFile(dataFile(file)).toBranch("b")
+              .commit();
+          if (x[0] == 0L) {
+            x[0] = other.loadTable(paged.id).refs().get("b").snapshotId();
+          }
+        }
+      }, () -> assertThatThrownBy(() -> writer.loadTable(paged.id).newFastAppend()
+          .appendFile(dataFile("r")).toBranch("b").commit())
+          .isInstanceOf(CommitFailedException.class));
+      assertThat(paged.inline(paged.state(), parent)).as("P inline").isTrue();
+      Replay.Result<CatalogState.Builder> landed =
+          paged.replay(LogEnvelope.decodeRecord(r1).id());
+      assertThat(landed.rejection()).as("R1 where it landed")
+          .isEqualTo("sealed: window reaches " + x[0]);
+      deletedManifest(r1);
+      bringBack(other, "b", parent);
+      assertCopyRejected(r1, encoding, "sealed: a snapshot added since its base");
     }
 
     /**

@@ -287,9 +287,43 @@ writer, a stale branch), or, landing on a later version than the one it
 read, a window that reaches one. On the version it read nothing landed
 after it, so there is no window, nor for a branch the record moves onto a
 snapshot built on another branch's head (a fast-forward in the transaction
-that appended it) to walk (Bug 139 (ref move read as sealed window)). This is
-stable (S2): blocks only become sealed, so a record that conflicts where it
-lands would conflict anywhere later. The sealed reason comes before the conflict encoding's, which
+that appended it) to walk (Bug 139 (ref move read as sealed window)).
+
+Those checks read what is sealed where a record lands, and a sealed snapshot
+comes back inline when a record brings it back: alone, they would not keep a
+rejection one (S2). A copy of a record rejected for its sealed parent, whose
+writer gave up and deleted the manifests it wrote, applied once a tag brought
+the parent back, and its table named a manifest that no longer existed (Bug
+179 (sealed rejection not stable)). So a record that adds snapshots, landing
+on a later version than the one it read, also conflicts where the sealing
+line crossed, since its base, the block of the snapshots numbered after its
+base's last sequence number (`sealed: a snapshot added since its base`) or
+the block of a parent it does not add or bring back (`sealed: parent <id>,
+its block sealed since its base`). The line is a function of the table's
+last sequence number, which only grows, and of B and W, which the catalog
+fixes; a block it crossed never seals again. So a record that needed what
+the line sealed since it read stays rejected, whatever comes back inline:
+
+- **A parent sealed where it lands**, inline at its base, was sealed by a
+  block crossed since then (a block seals once, and a target in it stays
+  inline for good): brought back, the parent's block still counts.
+- **A window that reaches a sealed snapshot** reaches one numbered after the
+  record's base: a branch's history from its head back to the record's
+  parent holds only snapshots added since, unless the branch was reset,
+  which the record's witness reads. Its block is at or past the block of
+  base + 1.
+- **A ref moved onto a sealed snapshot** the record does not add is a reset,
+  which every encoding judges by the version alone past the version read.
+
+A record whose parent the line passed while a ref held it inline is refused
+too, though nothing of it sealed (the state keeps no record of which
+snapshots were targets then): only one in flight as that block is crossed,
+or W or more snapshots behind, which the checks above refuse in nearly every
+case, and its writer's retry, reading past the crossing, lands. The rule
+does not wait for the table to hold a sealed block: every snapshot of every
+block may have come back or expired since.
+
+The sealed reason comes before the conflict encoding's, which
 judged a table that lacked the snapshot (a merge whose parent's summary is
 gone, a window whose parent "is not an ancestor"): conflict counts would
 otherwise take a record paging rejected for a conflict (Bug 129 (sealed

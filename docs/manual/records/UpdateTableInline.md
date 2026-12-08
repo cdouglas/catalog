@@ -53,6 +53,9 @@ verify(u, S)                          u: the UpdateTableInline, S: the state whe
   if t.version < u.version:             fail the read                 no writer reads one ahead
   if u needs a sealed snapshot it does not bring back:
                                         reject "sealed: …"
+  if t.version ≠ u.version, u.delta adds snapshots, and since its base the sealing line crossed
+     the block after its base's last sequence number, or its parent's:
+                                        reject "sealed: …"     whatever came back inline since
   if u.delta, t is inline and t.version = u.version:   t is as its writer read it
     if u.delta names what t lacks:      fail the read                 a writer names what it read
   W := witness(u, t)                        by payload and encoding (Conflict)
