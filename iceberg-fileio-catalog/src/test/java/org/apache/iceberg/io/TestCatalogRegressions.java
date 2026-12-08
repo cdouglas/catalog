@@ -11757,10 +11757,14 @@ public class TestCatalogRegressions {
   class TheManifestCountsOfAMergedSnapshot {
     private final TableIdentifier id = TableIdentifier.of("ns", "t");
 
-    /** w0 stages each commit's first attempt on the table its operations hold. */
+    /**
+     * w0 stages each commit's first attempt on the table its operations hold. Unpaged: at a block
+     * small enough that the race seals w0's parent's block, replay refuses w0's record whatever its
+     * counts (SnapshotSealing.crossedSinceBase).
+     */
     private Map<String, String> properties(String encoding) {
       return Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding,
-          LogCatalogProperties.COMMIT_REFRESH, "never");
+          LogCatalogProperties.COMMIT_REFRESH, "never", LogCatalogProperties.SNAPSHOT_BLOCK, "0");
     }
 
     private Table create(LogCatalog w0, int formatVersion) {
@@ -12652,7 +12656,9 @@ public class TestCatalogRegressions {
     @Test
     void aMergedRecordCountsThemWhereItLands() throws IOException {
       InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
-      Map<String, String> properties = Map.of(LogCatalogProperties.COMMIT_REFRESH, "never");
+      // unpaged, so the race seals no block of w0's parent's (TheManifestCountsOfAMergedSnapshot)
+      Map<String, String> properties = Map.of(LogCatalogProperties.COMMIT_REFRESH, "never",
+          LogCatalogProperties.SNAPSHOT_BLOCK, "0");
       LogCatalog w0 = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", properties);
       Table t0 = create(w0);
       t0.newFastAppend().appendFile(dataFile("f1")).commit();
