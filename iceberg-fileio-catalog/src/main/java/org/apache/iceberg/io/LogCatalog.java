@@ -2931,8 +2931,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * back before, holds for it: a list from before the table's upgrade to v3, whose manifest a
      * later inline list pools with row ids (Bug 130 (bring-back restates pooled manifest); replay
      * refuses the record), or the two lists, each sealed in its own page (Bug 183 (brought-back
-     * lists restate each other)). The pool's entries never change, so the commit writes a metadata
-     * file, as for a list it adds that would restate one.
+     * lists restate each other); replay refuses that record too, Bug 184 (replay kept restated
+     * brought-back entry)). The pool's entries never change, so the commit writes a metadata file,
+     * as for a list it adds that would restate one.
      */
     private static boolean restatesThePool(
         CatalogState proto, Integer tblId, List<SnapshotPages.BroughtBack> back) {
@@ -3154,7 +3155,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * keeps its manifests by path, so one whose list gives row ids to a manifest the brought-back
      * list names without them (a snapshot from before the upgrade, sealed since, which the pool
      * then no longer holds) would read it without them (Bug 182 (brought-back list drops row
-     * ids)).
+     * ids)). Replay refuses a list that sends such a manifest with another entry than a list its
+     * record brings back (Bug 184 (replay kept restated brought-back entry)), but one that keeps
+     * it by path says nothing of its entry.
      */
     private boolean restatesAManifest(
         CatalogState proto,

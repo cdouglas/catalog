@@ -51,6 +51,11 @@ verify(u, S)                          u: the UpdateTableInline, S: the state whe
   t := S.tables[u.id]
   if t is none:                         reject "table: gone"
   if t.version < u.version:             fail the read                 no writer reads one ahead
+  for each b in u.brought_back, in order:
+    if b's proof fails against t's sealed block:
+                                        reject "sealed: no proof of snapshot …"
+    if b's list names a manifest with another entry than t's pool, or than the list of a snapshot
+       u brings back before b:          reject "sealed: snapshot … restates …"
   if u needs a sealed snapshot it does not bring back:
                                         reject "sealed: …"
   if t.version ≠ u.version, u.delta adds snapshots, and since its base the sealing line crossed
@@ -66,7 +71,8 @@ verify(u, S)                          u: the UpdateTableInline, S: the state whe
     if u.delta cannot merge onto t:     reject "merge: " + why
   if u.head_only and t is a pointer table:
                                         fail the read                 no writer sends one
-  if u's manifest updates restate a pooled manifest:
+  if u's manifest updates add a manifest with another entry than t's pool, a list u brings back,
+     or another of its updates gives it:
                                         reject "pool: restates a pooled manifest"
   if an imported block fails its check: reject "import: …"
   admit

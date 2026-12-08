@@ -228,12 +228,15 @@ fails the read.
 ### The pool
 
 A pooled path's entry never changes but for its content, which an export drops ([Exporting
-content](#exporting-content)): every list that names the path shares it. An update that adds a
-path the pool holds must bring an entry equal to the pool's in every field, its content where
-both hold one, and the pool keeps its own; one that adds a path with another entry, or one path twice with two entries, does
-not apply (`pool: restates a pooled manifest`). Writers never send one: a commit whose lists
-would give a pooled manifest another entry (a first row id, which the first v3 commit gives a
-kept manifest) moves the table to a metadata file instead
+content](#exporting-content)): every list that names the path shares it. The lists of sealed
+snapshots a record brings back join the pool before its manifest updates
+([SealedBlocks](../checkpoint/SealedBlocks.md#bringing-a-snapshot-back)). An update that adds a
+path the pool holds, or one a list its record brings back names, must bring an entry equal to
+that one in every field, its content where both hold one, and the pool keeps its own; one that
+adds a path with another entry, or one path twice with two entries, does not apply (`pool:
+restates a pooled manifest`). Writers never send one: a commit whose lists would give a pooled
+or brought-back manifest another entry (a first row id, which the first v3 commit gives a kept
+manifest) moves the table to a metadata file instead
 ([UpdateTableLocation](../records/UpdateTableLocation.md)).
 
 ### Exporting content

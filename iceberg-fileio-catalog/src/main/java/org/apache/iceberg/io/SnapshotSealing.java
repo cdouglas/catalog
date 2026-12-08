@@ -244,8 +244,9 @@ final class SnapshotSealing {
   /**
    * Brings {@code back} inline, as a record carrying them applies (each proven against its block's
    * Merkle root by verify): each snapshot joins the inline snapshots in sequence order, with its
-   * list and the pool entries it names (a pooled path's entry never changes, so an entry the pool
-   * holds is the leaf's), and leaves its block's live ids.
+   * list and the pool entries it names (a pooled path's entry never changes, so verify admits only
+   * leaves whose entries agree with the pool's and with each other's: {@link
+   * SnapshotPages#restatedByLeaf}), and leaves its block's live ids.
    */
   static void bringBack(
       CatalogState.Builder builder, int tblId, List<SnapshotPages.BroughtBack> back) {

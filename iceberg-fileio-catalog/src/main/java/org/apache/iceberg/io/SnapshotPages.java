@@ -612,24 +612,53 @@ final class SnapshotPages {
   }
 
   /**
-   * The path of a manifest the list of the snapshot {@code back} brings inline names with another
-   * entry than the pool of table {@code tblId} holds for it, or null: a list from before the
-   * table's upgrade to v3, whose manifest a later inline list pools with row ids (Bug 130
-   * (bring-back restates pooled manifest)). Such a record does not apply, and its writer writes a
-   * metadata file instead.
+   * Why the list of the snapshot {@code back} brings inline cannot join the pool of table {@code
+   * tblId}, or null: it names a manifest with another entry than the pool holds for it, as a list
+   * from before the table's upgrade to v3 does whose manifest a later inline list pools with row
+   * ids (Bug 130 (bring-back restates pooled manifest)); or than the list of a snapshot its record
+   * brings back before it, as the two lists do once each has sealed in its own page (Bug 184
+   * (replay kept restated brought-back entry)). The brought-back lists join the pool in their
+   * record's order, before the lists it sends, and a pooled path's entry never changes, so such a
+   * record does not apply; its writer writes a metadata file instead. {@code earlier} holds the
+   * entries of the lists brought back before, by path, with their snapshots' ids; this list's are
+   * added.
    */
   static String restatedByLeaf(
-      CatalogState.Builder builder, int tblId, BroughtBack back, String prefix) {
+      CatalogState.Builder builder, int tblId, BroughtBack back, String prefix,
+      Map<String, Map.Entry<Long, ManifestFile>> earlier) {
     Leaf leaf = decodeLeaf(back.leaf, prefix != null ? prefix : "");
     if (leaf.manifests == null) {
       return null;
     }
     for (ManifestFile manifest : leaf.manifests) {
       if (builder.restatesPooledManifest(tblId, manifest.path(), () -> manifest)) {
-        return manifest.path();
+        return "pooled manifest " + manifest.path();
+      }
+      Map.Entry<Long, ManifestFile> named =
+          earlier.putIfAbsent(manifest.path(), Map.entry(back.snapshotId, manifest));
+      if (named != null && !CatalogState.Builder.samePoolEntry(named.getValue(), manifest)) {
+        return "manifest " + manifest.path() + " of snapshot " + named.getKey();
       }
     }
     return null;
+  }
+
+  /**
+   * The entries the lists {@code back} brings inline name, by path: the entries the pool holds for
+   * them once the record's brought-back lists have joined it, which {@link #restatedByLeaf} has
+   * found to agree.
+   */
+  static Map<String, ManifestFile> broughtBackEntries(List<BroughtBack> back, String prefix) {
+    Map<String, ManifestFile> entries = new HashMap<>();
+    for (BroughtBack brought : back) {
+      List<ManifestFile> list = decodeLeaf(brought.leaf, prefix != null ? prefix : "").manifests;
+      if (list != null) {
+        for (ManifestFile manifest : list) {
+          entries.putIfAbsent(manifest.path(), manifest);
+        }
+      }
+    }
+    return entries;
   }
 
   /**

@@ -4065,16 +4065,19 @@ public class ProtoCodec {
         return broughtBack.isEmpty() ? null : "sealed: brings back a snapshot of no sealed block";
       }
       String prefix = builder.manifestListPrefix(id);
+      Map<String, Map.Entry<Long, ManifestFile>> earlier = new HashMap<>();
       for (SnapshotPages.BroughtBack back : broughtBack) {
         if (!back.proves(builder.sealedBlockOf(id, back.snapshotId), prefix != null ? prefix : "")) {
           return "sealed: no proof of snapshot " + back.snapshotId;
         }
         // Its list joins the pool, whose entries never change (Bug 130 (bring-back restates
         // pooled manifest)): a list from before a v3 upgrade, whose manifest a later inline list
-        // pools with row ids
-        String restated = SnapshotPages.restatedByLeaf(builder, id, back, prefix);
+        // pools with row ids; so do the lists brought back before it, which may name its
+        // manifests with other entries, each list sealed in its own page (Bug 184 (replay kept
+        // restated brought-back entry))
+        String restated = SnapshotPages.restatedByLeaf(builder, id, back, prefix, earlier);
         if (restated != null) {
-          return "sealed: snapshot " + back.snapshotId + " restates pooled manifest " + restated;
+          return "sealed: snapshot " + back.snapshotId + " restates " + restated;
         }
       }
       Set<Long> back = broughtBackIds();
@@ -4197,15 +4200,20 @@ public class ProtoCodec {
 
     /**
      * Whether the update's manifest updates (a delta's, or those a FULL update carries) add a path
-     * with an entry that differs from the one the table's pool holds for it, or from the one an
-     * earlier update of the record adds for it (SPEC_ML.md, AddManifestDelta). Every list that
-     * names a path shares its entry, so such an update would change lists that never change, or
-     * pool one of two entries over the other (errata U9, round p26-r0: a retried transaction's two
-     * snapshots naming one manifest at different sequence numbers): it does not apply. Writers
-     * never send one (an update that would change a pooled entry evicts the table: LogCatalog's
-     * restatesAManifest). A delta admitted on a later version adds no pooled path ({@link
-     * Landing#unmergeable}), so the check meets only an update on the version it read, where its
-     * entries are as its writer sent them.
+     * with an entry that differs from the one the table's pool holds for it, from the one a list
+     * the record brings back names for it, or from the one an earlier update of the record adds for
+     * it (SPEC_ML.md, AddManifestDelta). Every list that names a path shares its entry, and the
+     * brought-back lists join the pool first ({@link SnapshotSealing#bringBack}), so such an
+     * update would change lists that never change, or pool one of two entries over the other
+     * (errata U9, round p26-r0: a retried transaction's two snapshots naming one manifest at
+     * different sequence numbers; Bug 184 (replay kept restated brought-back entry): a list giving
+     * row ids to a manifest a list from before a v3 upgrade names without them, its snapshot
+     * sealed and the manifest out of the pool): it does not apply. Writers never send one (an
+     * update that would change a pooled entry evicts the table: LogCatalog's restatesAManifest). A
+     * delta admitted on a later version adds no pooled path ({@link Landing#unmergeable}), and
+     * brings back only snapshots its base held ({@link SnapshotSealing#crossedSinceBase}), whose
+     * entries' sequence numbers and row ids are below those its finalizing moves: the check
+     * compares entries as their writer sent them.
      */
     private boolean restatesPooledManifest(CatalogState.Builder builder) {
       InlineDeltaCodec.DecodedDelta manifests;
@@ -4223,6 +4231,10 @@ public class ProtoCodec {
         return false;
       }
       String prefix = builder.manifestListPrefix(id);
+      // the entries of the lists the record brings back, resolved, which join the pool first
+      Map<String, ManifestFile> back = broughtBack.isEmpty()
+          ? Map.of()
+          : SnapshotPages.broughtBackEntries(broughtBack, prefix);
       // the entries the record adds, by resolved path, each resolved only if its path comes again
       Map<String, ManifestFile> added = new HashMap<>();
       for (InlineDeltaCodec.DeltaUpdate update : manifests.updates) {
@@ -4234,6 +4246,11 @@ public class ProtoCodec {
           String path = InlineDeltaCodec.resolvedPath(manifest, prefix);
           if (builder.restatesPooledManifest(id, path,
               () -> InlineDeltaCodec.resolve(manifest, prefix))) {
+            return true;
+          }
+          ManifestFile brought = back.get(path);
+          if (brought != null && !CatalogState.Builder.samePoolEntry(
+              brought, InlineDeltaCodec.resolve(manifest, prefix))) {
             return true;
           }
           ManifestFile earlier = added.putIfAbsent(path, manifest);

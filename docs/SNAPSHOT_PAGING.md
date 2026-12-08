@@ -278,6 +278,17 @@ without reading the page:
   in one transaction) would pool one entry and read the other list with
   it; its writer compares the lists it brings back with each other, and
   writes a metadata file (Bug 183 (brought-back lists restate each other)).
+  Replay judges a record's lists as they join the pool, in order: the
+  lists it brings back, each against the pool and the ones brought back
+  before it, then the manifests its own lists add, against the pool and
+  every list it brings back. A record whose brought-back lists name one
+  manifest with two entries does not apply (`sealed: snapshot ...
+  restates manifest ... of snapshot ...`), nor does one whose own lists
+  add a manifest with another entry than a list it brings back names
+  (`pool: restates a pooled manifest`), as one restating the pool does
+  not (Bug 184 (replay kept restated brought-back entry)). Both depend on
+  the record alone once its leaves are proven, so either rejection holds
+  wherever the record lands.
 - **What the record names.** What it brings back is inline where its delta
   applies: a new snapshot whose parent it brings back (a snapshot staged
   on a branch the record creates at, or rolls main back to, a sealed
