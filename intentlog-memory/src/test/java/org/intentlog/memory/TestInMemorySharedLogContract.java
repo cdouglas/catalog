@@ -18,11 +18,18 @@
  */
 package org.intentlog.memory;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.intentlog.LogTail;
 import org.intentlog.SharedLog;
 import org.intentlog.testkit.SharedLogContract;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
 
-/** The SharedLog contract on the in-memory log, with appends unconditional and conditional. */
+/**
+ * The SharedLog contract on the in-memory log, with appends unconditional and conditional; and
+ * the size its tails report.
+ */
 class TestInMemorySharedLogContract {
 
   @Nested
@@ -54,6 +61,32 @@ class TestInMemorySharedLogContract {
     protected boolean refuseNextWrite(Refusal refusal) {
       return notSentNext((InMemorySharedLog) log, refusal);
     }
+  }
+
+  /**
+   * A tail's bytes are those of the checkpoint a read from it starts at and of the records after
+   * that checkpoint through it, however many (past the first block of positions it keeps sums for)
+   * and wherever the checkpoints are.
+   */
+  @Test
+  void aTailsBytesAreItsCheckpointsAndTheRecordsAfterIt() {
+    InMemorySharedLog log = new InMemorySharedLog("log");
+    log.putCheckpoint(log.probe(), new byte[7]);
+    long records = 0;
+    for (int i = 1; i <= 200; i++) {
+      log.append(new byte[i], null);
+      records += i;
+    }
+    LogTail before = log.probe();
+    assertThat(before.bytes()).isEqualTo(7 + records);
+    assertThat(log.read().tail().bytes()).isEqualTo(7 + records);
+
+    log.putCheckpoint(before, new byte[11]);
+    log.append(new byte[13], null);
+    log.append(new byte[17], null);
+    assertThat(log.probe().bytes()).isEqualTo(11 + 13 + 17);
+    assertThat(log.read().tail().bytes()).isEqualTo(11 + 13 + 17);
+    assertThat(log.readAfter(before).tail().bytes()).isEqualTo(11 + 13 + 17);
   }
 
   /** The log's next append is not sent; it has no way to be full or refused. */
