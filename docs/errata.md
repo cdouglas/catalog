@@ -10,10 +10,10 @@ For invariants that must not regress, see [design.md](design.md). For the
 wire format see [SPEC.md](SPEC.md), [ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)
 and [LOG.md](LOG.md). Bugs in Apache Iceberg itself are in
 [ICEBERG_ISSUES.md](ICEBERG_ISSUES.md): upstream fixed C1 (1.11.0) and the
-fork's `core-fixes` branch fixes C2-C42, so this project's tests work around
+fork's `core-fixes` branch fixes C2-C44, so this project's tests work around
 none of them. `TestIcebergCoreIssues` asserts each is absent (C37, C39 and C40,
 in Iceberg's Flink module, in the Flink integration tests: `MaintenanceIT`,
-`DynamicSinkIT`, `WritesIT`); on stock Iceberg 1.12.0 C2-C42 come back.
+`DynamicSinkIT`, `WritesIT`); on stock Iceberg 1.12.0 C2-C44 come back.
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
@@ -542,6 +542,31 @@ table id at or below the catalog's.
 
 **Trigger to revisit:** upstream adding last-assigned schema and spec ids to the table spec, or a
 deployment whose writers or REST servers this fork does not control.
+
+### D48. View version ids have no counter: the fork keeps the highest instead
+
+A new view version takes the highest version id the view holds, plus one, and view metadata records
+no last-assigned version id. Since Iceberg's expiry of view versions keeps the current version
+first (#12067, 1.7.2 and 1.8.0), a view whose current version is not its newest, at a history size
+of 1, drops its highest version, and the next version takes that id for another definition:
+[C44](iceberg-issues/C44.md) (view version id reused). As with schema ids (D47), this project holds
+that to be an error in Iceberg's design: a version id leaves its metadata file (a REST
+`set-current-view-version`, the materialized view spec's freshness by version id), so it needs a
+counter, as the catalog counts namespace, table and view ids. Upstream's position (#8147, 2023) is
+that view version ids may be assigned any way "as long as there aren't duplicates".
+
+The fork works around it without a spec change: `ViewMetadata.Builder.build` keeps the version with
+the highest id among those it retains, so the highest a view holds is the highest it ever assigned.
+The cost is one version more than `version.history.num-entries` (only at a history size of 1 with
+an older version current), and it holds only where the writer's Iceberg has the fix. This catalog
+judges view updates by its own versions of a view, not by Iceberg's version ids, so its own commits
+are unaffected either way.
+
+The fix this defers: a last-assigned version id in view metadata, which a new version takes the
+next of and an expiry leaves alone.
+
+**Trigger to revisit:** upstream adding a last-assigned view version id to the view spec, or the
+materialized view spec landing with freshness by version id.
 
 ### D16. The committed set's retention and admission window are not derived from the store
 

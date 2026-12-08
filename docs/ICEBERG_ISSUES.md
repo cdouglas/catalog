@@ -14,18 +14,16 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C43 on branch `core-fixes`, and
-C44 on branch `c44` off it, each in an upstream-style commit with its
-tests, so the project's tests no longer work around any of them.
+Upstream fixed C1. The fork fixes C2 to C44 on branch `core-fixes`, each
+in an upstream-style commit with its tests, so the project's tests no longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
 `InMemoryCatalog` (on `JdbcCatalog` over SQLite for C28, C33 and C34) that
 asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
-`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's, C42's
-and C43's canaries are in `TestIcebergCoreIssues`, as is C44's, which passes only against a
-publish of the fork with its fix. Every other canary passes against the fork. A
+`DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's, C42's,
+C43's and C44's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -135,8 +133,8 @@ write-up noted on 2026-12-08, has been in Iceberg since 1.7.2 and 1.8.0
 (#12067), and `ViewMetadata.java` is unchanged on main since 2025-10-28;
 upstream has no report of it, but a 2023 maintainer position that view
 version ids may be assigned any way "as long as there aren't duplicates",
-and an open materialized view spec that judges freshness by them. The fork fixed
-it on branch `c44`, not yet on `core-fixes`. The Fork column is
+and an open materialized view spec that judges freshness by them. The fork fixes
+it on `core-fixes`. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -184,7 +182,7 @@ it on branch `c44`, not yet on `core-fixes`. The Fork column is
 | C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs | fixed, `core-fixes` bc5f8aa | yes | yes | not reported (2026-12-03); [#9383](https://github.com/apache/iceberg/issues/9383) (closed by the stale bot) reports delete files kept by the table-wide minimum, not this |
 | C42. A commit retried after a conflict counts the manifests an earlier attempt replaced | fixed, `core-fixes` 72c5271 | yes (since 1.11.0) | yes | not reported as an issue (2026-12-07); open PR [#19187](https://github.com/apache/iceberg/pull/19187) (for [#19186](https://github.com/apache/iceberg/issues/19186), C36's case) fixes it as a part, by the same rule, which its review endorses |
 | C43. A new schema or partition spec takes the id of one an expiry removed | fixed, `core-fixes` 9db0674 | yes (specs since 1.8.0, schemas since 1.9.0) | yes | not reported (2026-12-08); [#18677](https://github.com/apache/iceberg/issues/18677) (open) reports reuse within one REST commit, and its fixes (PR #18678, stale-closed; PR [#19389](https://github.com/apache/iceberg/pull/19389), open) keep the reuse; #2096 (2021) declined a `last-assigned-schema-id`, ids being "local to a metadata file", before removal existed |
-| C44. A new view version takes the id of one the view's expiry dropped | fixed on branch `c44` (c14f501), not yet on `core-fixes` | yes (since 1.7.2 and 1.8.0) | yes | not reported (2026-12-08); [#12067](https://github.com/apache/iceberg/pull/12067) (1.7.2, 1.8.0) kept the current version by keeping one fewer of the highest; [#8147](https://github.com/apache/iceberg/pull/8147) (2023) left views without REST requirements on the premise that a new version takes a new id; the open materialized view spec ([#11041](https://github.com/apache/iceberg/pull/11041)) and implementation ([#9830](https://github.com/apache/iceberg/pull/9830)) judge freshness by version id |
+| C44. A new view version takes the id of one the view's expiry dropped | fixed (c14f501) | yes (since 1.7.2 and 1.8.0) | yes | not reported (2026-12-08); [#12067](https://github.com/apache/iceberg/pull/12067) (1.7.2, 1.8.0) kept the current version by keeping one fewer of the highest; [#8147](https://github.com/apache/iceberg/pull/8147) (2023) left views without REST requirements on the premise that a new version takes a new id; the open materialized view spec ([#11041](https://github.com/apache/iceberg/pull/11041)) and implementation ([#9830](https://github.com/apache/iceberg/pull/9830)) judge freshness by version id |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1401,10 +1399,10 @@ takes its id. The id then names two definitions in the view's life:
   and `reuseOrCreateNewViewVersionId` takes one past the highest present.
 - **Found by:** C43's write-up, 2026-12-08, from the builder's id rule;
   shown by tests the same day.
-- **Fork:** fixed on branch `c44`, c14f501, on `core-fixes` 9db0674: the
+- **Fork:** fixed on `core-fixes`, c14f501 (in `core-perf` fe3fc38f3c and `atomicio` d916497ced): the
   build counts the version with the highest id among those it keeps, so
   the highest a view has is the highest it ever assigned. No spec change.
-  Not yet on `core-fixes`, `core-perf` or `atomicio`, nor published.
+  The counter it defers is errata [D48](errata.md) (no view version counter).
 - **In fileio-catalog:** the reuse happens in its views (its writers build
   view metadata through Iceberg's builder), but nothing in the catalog
   compares Iceberg view version ids: a view update applies only on the
@@ -1412,9 +1410,8 @@ takes its id. The id then names two definitions in the view's life:
   checked by its metadata location, which for an inline view names that
   version. A stale revert fails as a conflict, and Iceberg's retry
   deduplicates by content on a fresh read. `ViewCatalogTests`' two new
-  cases run in `TestLocalViewCatalog`'s modes once the fork is published.
-- **Canary:** `aViewVersionIdNeverNamesAnotherDefinition`, which fails
-  until the fork is published with the fix.
+  cases run in `TestLocalViewCatalog`'s modes.
+- **Canary:** `aViewVersionIdNeverNamesAnotherDefinition`.
 
 ## Backports
 
