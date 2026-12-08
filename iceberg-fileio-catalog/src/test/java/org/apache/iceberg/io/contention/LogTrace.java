@@ -99,6 +99,11 @@ final class LogTrace {
           // the catalog: its conflict encoding, and inline TM+ML (ml), TM (tm) or pointer tables
           + "\"encoding\": \"manifest-window\","
           + "\"mode\": \"ml\","
+          // snapshot paging (fileio.catalog.snapshot.block, .window), as the contention driver's:
+          // fixed by the catalog's first record; block 0 pages nothing. The defaults are the
+          // catalog's, which every trace before these keys ran (ContentionRun.LATER_KEYS)
+          + "\"snapshot_block\": 256,"
+          + "\"snapshot_window\": 1024,"
           // the tables, as the contention driver's
           + "\"tables\": 16,"
           + "\"table_dist\": \"uniform\","
@@ -184,6 +189,9 @@ final class LogTrace {
     props.put(LogCatalogProperties.MAX_APPEND_COUNT, String.valueOf(Integer.MAX_VALUE));
     props.put(LogCatalogProperties.MAX_APPEND_SIZE, String.valueOf(Long.MAX_VALUE));
     props.put(LogCatalogProperties.CONFLICT_ENCODING, config.string("encoding"));
+    // Every client's, as the encoding: the first record (the admin's) fixes the catalog's paging
+    props.put(LogCatalogProperties.SNAPSHOT_BLOCK, config.string("snapshot_block"));
+    props.put(LogCatalogProperties.SNAPSHOT_WINDOW, config.string("snapshot_window"));
     props.put(LogCatalogProperties.RACE_MIN_WAIT_MS, "0");
     props.put(LogCatalogProperties.THROTTLE_MIN_WAIT_MS, "0");
     String prefix = CatalogProperties.TABLE_DEFAULT_PREFIX;

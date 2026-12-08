@@ -23,12 +23,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import org.apache.iceberg.io.ContentionAccess;
+import org.intentlog.Intention;
+import org.intentlog.LogView;
+import org.intentlog.Replay;
+import org.intentlog.StateMachine;
+import org.intentlog.fileio.AtomicFileLog;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
  * The log generator: a trace depends on its configuration and seed alone (the scheduler's turns,
- * not the host's threads, order the writers), and the oracle trace holds only entries that apply.
+ * not the host's threads, order the writers), the oracle trace holds only entries that apply, and
+ * a trace pages its tables' snapshots as its configuration says.
  */
 class TestLogTrace {
 
@@ -65,5 +72,43 @@ class TestLogTrace {
 
     assertThat(oracle.get("rejected")).isEqualTo(0L);
     assertThat((Integer) oracle.get("entries")).isGreaterThanOrEqualTo(60);
+  }
+
+  private static final String PAGING =
+      "{\"writers\": 1, \"tables\": 1, \"entries\": 40, \"preload_commits\": 0,"
+          + " \"mix\": {\"fast_append\": 1.0}, \"snapshot_block\": %d, \"snapshot_window\": 1}";
+
+  /** The snapshot pages a replay of the trace's log.bin seals, by name. */
+  private static Map<String, byte[]> sealedPages(Path dir, int block) throws Exception {
+    BenchConfig config = BenchConfig.expand(
+        BenchConfig.parse(String.format(PAGING, block)), LogTrace.DEFAULTS,
+        ContentionRun.LATER_KEYS).get(0);
+    new LogTrace(config, dir).run();
+    LogView log = AtomicFileLog.decode(Files.readAllBytes(dir.resolve("log.bin")));
+    return pages(ContentionAccess.machine(), log);
+  }
+
+  private static <S, B extends StateMachine.Builder<S>, I extends Intention<B>>
+      Map<String, byte[]> pages(StateMachine<S, B, I> machine, LogView log) {
+    S state = Replay.replay(machine, log.checkpoint().orElseThrow(), log.records(), null)
+        .builder().build();
+    return machine.pages(state);
+  }
+
+  @Test
+  void aTracePagesSnapshotsAsItsConfigurationSays(@TempDir Path dir) throws Exception {
+    assertThat(sealedPages(dir.resolve("paged"), 2)).isNotEmpty();
+    assertThat(sealedPages(dir.resolve("unpaged"), 0)).isEmpty();
+  }
+
+  @Test
+  void theCatalogsPagingHashesAsATraceWithoutTheKeys() {
+    String without = "{\"entries\": 10}";
+    String with = "{\"entries\": 10, \"snapshot_block\": 256, \"snapshot_window\": 1024}";
+    String hash = BenchConfig.expand(BenchConfig.parse(without), LogTrace.DEFAULTS,
+        ContentionRun.LATER_KEYS).get(0).hash();
+
+    assertThat(BenchConfig.expand(BenchConfig.parse(with), LogTrace.DEFAULTS,
+        ContentionRun.LATER_KEYS).get(0).hash()).isEqualTo(hash);
   }
 }
