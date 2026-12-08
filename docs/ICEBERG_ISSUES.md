@@ -1360,14 +1360,11 @@ with the first schema), and the next new one takes the removed id:
   upstream's. A spec change: each field is written only once the highest
   was removed, and reads as the highest present when absent. Published
   2026-12-08 (`atomicio` 992b999415).
-- **In fileio-catalog:** Bug 189's digest (branch `mfcontent`) guards
-  inline manifest content against the reuse. The catalog's writers and
-  replay apply removals through the fork's builder, but an inline table
-  is kept as fields (`TableFields`), whose metadata
-  (`InlineTableMetadata.create`) leaves the counters out, so they read as
-  the highest ids present: an inline table whose highest schema or spec
-  was removed still assigns its id again until the catalog carries the
-  counters.
+- **In fileio-catalog:** Bug 189 (reused schema id regenerates): an
+  inline table carries the counters through replay and loads
+  (`TableFields`, `InlineTableMetadata.create`), and replay fails the read
+  on an update that numbers a new schema or spec at or below the table's
+  counter, or lowers one (SPEC_TM.md "Schema and spec id counters").
 - **Canary:** `aRemovedSpecOrSchemaIdNeverNamesAnother`.
 
 ### C44. A new view version takes the id of one the view's expiry dropped

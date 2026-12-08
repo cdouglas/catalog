@@ -1287,8 +1287,21 @@ public class TestProtoActions {
   // Inline table checkpoint tests
   // ============================================================
 
+  /**
+   * An inline table's metadata encoded by {@code codec}, marked by a property: replay decodes the
+   * head of a full update, and the table it lands on, for their schema and spec id counters.
+   */
+  private static byte[] inlineMetadata(InlineMetadataCodec codec, String marker) {
+    return codec.encode(org.apache.iceberg.TableMetadata.newTableMetadata(
+        new org.apache.iceberg.Schema(
+            org.apache.iceberg.types.Types.NestedField.required(
+                1, "id", org.apache.iceberg.types.Types.LongType.get())),
+        org.apache.iceberg.PartitionSpec.unpartitioned(), "s3://bucket/db/tbl",
+        Map.of("marker", marker)));
+  }
+
   private static final byte[] SAMPLE_INLINE_METADATA =
-      "{\"format-version\":2,\"table-uuid\":\"abc\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      inlineMetadata(InlineMetadataCodecs.JSON_GZIP, "sample");
   private static final String SAMPLE_MANIFEST_PREFIX = "s3://bucket/db/tbl/metadata/snap-";
 
   @Nested
@@ -1463,8 +1476,7 @@ public class TestProtoActions {
           .ns(1, 0, "db", 1)
           .inlineTbl(1, 1, "tbl", 1, SAMPLE_INLINE_METADATA, SAMPLE_MANIFEST_PREFIX)
           .build();
-      byte[] newMeta = "{\"format-version\":2,\"updated\":true}".getBytes(
-          java.nio.charset.StandardCharsets.UTF_8);
+      byte[] newMeta = inlineMetadata(InlineMetadataCodecs.JSON_GZIP, "updated");
       Replica<CatalogState> result = apply(file, txn(updateTblInlineFull(1, 1, newMeta)));
 
       TableIdentifier tbl = TableIdentifier.of(Namespace.of("db"), "tbl");
@@ -1511,8 +1523,8 @@ public class TestProtoActions {
           .ns(1, 0, "db", 1)
           .inlineTbl(1, 1, "tbl", 1, SAMPLE_INLINE_METADATA, SAMPLE_MANIFEST_PREFIX)
           .build();
-      byte[] meta1 = "{\"writer\":\"a\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-      byte[] meta2 = "{\"writer\":\"b\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      byte[] meta1 = inlineMetadata(InlineMetadataCodecs.JSON_GZIP, "a");
+      byte[] meta2 = inlineMetadata(InlineMetadataCodecs.JSON_GZIP, "b");
 
       ProtoCodec.Transaction t1 = txn(updateTblInlineFull(1, 1, meta1));
       ProtoCodec.Transaction t2 = txn(updateTblInlineFull(1, 1, meta2));
@@ -1601,7 +1613,7 @@ public class TestProtoActions {
           .build();
       Replica<CatalogState> fresh = CatalogTestSupport.replay(origBytes);
 
-      byte[] newMeta = "{\"updated\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      byte[] newMeta = inlineMetadata(InlineMetadataCodecs.JSON_GZIP, "updated");
       CatalogMutation mut = new CatalogMutation(fresh);
       mut.updateTableInline(
           TableIdentifier.of(Namespace.of("db"), "events"),
@@ -1676,13 +1688,13 @@ public class TestProtoActions {
 
     @Test
     void updateInlineFullActionPreservesCodec() {
-      byte[] meta0 = new byte[] {0x10, 0x20};
+      byte[] meta0 = inlineMetadata(InlineMetadataCodecs.JSON_GZIP, "0");
       byte[] file = catalog()
           .ns(1, 0, "db", 1)
           .inlineTbl(1, 1, "tbl", 1, meta0, InlineMetadataCodecs.TAG_JSON_GZIP, "")
           .build();
 
-      byte[] meta1 = new byte[] {0x30, 0x40, 0x50};
+      byte[] meta1 = inlineMetadata(InlineMetadataCodecs.STRUCTURAL, "1");
       ProtoCodec.Transaction txn = txn(
           updateTblInlineFull(1, 1, meta1, InlineMetadataCodecs.TAG_STRUCTURAL));
       Replica<CatalogState> result = apply(file, txn);

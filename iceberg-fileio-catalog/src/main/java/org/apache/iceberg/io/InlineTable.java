@@ -67,8 +67,17 @@ final class InlineTable {
    * for, so replay decodes it only if a record or a load needs the table.
    */
   static InlineTable ofHeadOnly(InlineTable base, byte[] head, byte codec, long[] removed) {
+    return ofHeadOnly(base, head, codec, removed, null);
+  }
+
+  /**
+   * As {@link #ofHeadOnly(InlineTable, byte[], byte, long[])}, with {@code head}'s id counters if
+   * known ({@link #idCounters}).
+   */
+  static InlineTable ofHeadOnly(
+      InlineTable base, byte[] head, byte codec, long[] removed, IdCounters counters) {
     InlineTable table = new InlineTable(codec, null, null, null);
-    table.pending = new HeadOnly(Objects.requireNonNull(base, "base"), head, removed);
+    table.pending = new HeadOnly(Objects.requireNonNull(base, "base"), head, removed, counters);
     return table;
   }
 
@@ -76,12 +85,47 @@ final class InlineTable {
     private final InlineTable base;
     private final byte[] head;
     private final long[] removed;
+    // The head's id counters, the table's: read when first asked for
+    private volatile IdCounters counters;
 
-    private HeadOnly(InlineTable base, byte[] head, long[] removed) {
+    private HeadOnly(InlineTable base, byte[] head, long[] removed, IdCounters counters) {
       this.base = base;
       this.head = head;
       this.removed = removed;
+      this.counters = counters;
     }
+  }
+
+  /**
+   * The table's last assigned schema and spec ids and the ids it has ({@link IdCounters}), read
+   * without merging a head-only update it has not merged (its head holds every schema and spec of
+   * the table, and its counters) and without keeping a decode it makes: replay decodes a table a
+   * head-only update leaves pending only once a record or a load needs it whole
+   * (docs/CLIENT_MEMORY.md).
+   */
+  IdCounters idCounters() {
+    TableFields decoded = fields;
+    if (decoded != null) {
+      return IdCounters.of(decoded);
+    }
+    HeadOnly merge = pending;
+    if (merge != null) {
+      IdCounters counters = merge.counters;
+      if (counters == null) {
+        counters = IdCounters.of(InlineMetadataCodecs.byTag(codec).decodeFields(merge.head));
+        merge.counters = counters;
+      }
+      return counters;
+    }
+    decoded = fields; // a merge that cleared pending set it first
+    if (decoded != null) {
+      return IdCounters.of(decoded);
+    }
+    TableMetadata made = metadata;
+    if (made != null) {
+      return IdCounters.of(made);
+    }
+    return IdCounters.of(InlineMetadataCodecs.byTag(codec).decodeFields(bytes));
   }
 
   /** The table as {@code fields}, to encode with codec {@code codec}. */

@@ -36,7 +36,11 @@ import org.apache.iceberg.util.SerializableSupplier;
 public final class InlineTableMetadata {
   private InlineTableMetadata() {}
 
-  /** Metadata at {@code metadataFileLocation} (null: none) with exactly these fields. */
+  /**
+   * Metadata at {@code metadataFileLocation} (null: none) with exactly these fields, its last
+   * assigned schema and spec ids among them (TableMetadata refuses one below the highest id the
+   * table has).
+   */
   @SuppressWarnings("checkstyle:ParameterNumber")
   public static TableMetadata create(
       String metadataFileLocation,
@@ -48,8 +52,10 @@ public final class InlineTableMetadata {
       int lastColumnId,
       int currentSchemaId,
       List<Schema> schemas,
+      int lastSchemaId,
       int defaultSpecId,
       List<PartitionSpec> specs,
+      int lastSpecId,
       int lastAssignedPartitionId,
       int defaultSortOrderId,
       List<SortOrder> sortOrders,
@@ -73,8 +79,10 @@ public final class InlineTableMetadata {
         lastColumnId,
         currentSchemaId,
         schemas,
+        lastSchemaId,
         defaultSpecId,
         specs,
+        lastSpecId,
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,
@@ -108,8 +116,10 @@ public final class InlineTableMetadata {
       int lastColumnId,
       int currentSchemaId,
       List<Schema> schemas,
+      int lastSchemaId,
       int defaultSpecId,
       List<PartitionSpec> specs,
+      int lastSpecId,
       int lastAssignedPartitionId,
       int defaultSortOrderId,
       List<SortOrder> sortOrders,
@@ -134,8 +144,10 @@ public final class InlineTableMetadata {
         lastColumnId,
         currentSchemaId,
         schemas,
+        lastSchemaId,
         defaultSpecId,
         specs,
+        lastSpecId,
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,

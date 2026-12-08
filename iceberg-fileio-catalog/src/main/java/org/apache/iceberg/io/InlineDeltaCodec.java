@@ -1093,15 +1093,15 @@ public class InlineDeltaCodec {
     }
     // Replay adds the commit's new schemas and specs to the base's before it removes any, and
     // Iceberg numbers each one it adds afresh: the id of an equal one it holds, else one past the
-    // highest. A transaction that removed unused ones (an expiry's metadata cleanup) before it
-    // added one gave it another id, which only full mode carries.
+    // last it assigned. A transaction that added one, removed it (an expiry's metadata cleanup)
+    // and added another gave the other an id replay would not, which only full mode carries.
     if (!replayKeepsTheWritersIds(oldMeta, newMeta)) {
       return null;
     }
-    // Replay takes the base's last column and partition ids up to the highest in the schemas and
-    // specs the commit added. A transaction that added one and removed it again with unused ones
-    // (an expiry's metadata cleanup) left a last id above every schema's or spec's: only full mode
-    // carries that.
+    // Replay takes the base's last column, partition, schema and spec ids up to the highest in
+    // the schemas and specs the commit added. A transaction that added one and removed it again
+    // with unused ones (an expiry's metadata cleanup) left a last id above every schema's or
+    // spec's: only full mode carries that.
     if (!replayKeepsTheLastIds(oldMeta, newMeta)) {
       return null;
     }
@@ -1358,9 +1358,9 @@ public class InlineDeltaCodec {
   }
 
   /**
-   * Whether replay derives {@code newMeta}'s last column and partition ids: the base's, raised to
-   * the highest field id in the schemas and specs the commit adds, as TableMetadata.Builder does
-   * when it adds one.
+   * Whether replay derives {@code newMeta}'s last column and partition ids, and its last schema
+   * and spec ids: the base's, raised to the highest field id in the schemas and specs the commit
+   * adds and to their ids, as TableMetadata.Builder does when it adds one.
    */
   private static boolean replayKeepsTheLastIds(TableMetadata oldMeta, TableMetadata newMeta) {
     Set<Integer> oldSchemaIds = new HashSet<>();
@@ -1368,9 +1368,11 @@ public class InlineDeltaCodec {
       oldSchemaIds.add(s.schemaId());
     }
     int lastColumnId = oldMeta.lastColumnId();
+    int lastSchemaId = oldMeta.lastSchemaId();
     for (org.apache.iceberg.Schema s : newMeta.schemas()) {
       if (!oldSchemaIds.contains(s.schemaId())) {
         lastColumnId = Math.max(lastColumnId, s.highestFieldId());
+        lastSchemaId = Math.max(lastSchemaId, s.schemaId());
       }
     }
     Set<Integer> oldSpecIds = new HashSet<>();
@@ -1378,22 +1380,28 @@ public class InlineDeltaCodec {
       oldSpecIds.add(s.specId());
     }
     int lastPartitionId = oldMeta.lastAssignedPartitionId();
+    int lastSpecId = oldMeta.lastSpecId();
     for (org.apache.iceberg.PartitionSpec s : newMeta.specs()) {
       if (!oldSpecIds.contains(s.specId())) {
         for (org.apache.iceberg.PartitionField field : s.fields()) {
           lastPartitionId = Math.max(lastPartitionId, field.fieldId());
         }
+        lastSpecId = Math.max(lastSpecId, s.specId());
       }
     }
     return lastColumnId == newMeta.lastColumnId()
-        && lastPartitionId == newMeta.lastAssignedPartitionId();
+        && lastPartitionId == newMeta.lastAssignedPartitionId()
+        && lastSchemaId == newMeta.lastSchemaId()
+        && lastSpecId == newMeta.lastSpecId();
   }
 
   /**
    * Whether replay, adding the new schemas and specs in order to the base's, numbers each as the
    * writer did. Mirrors TableMetadata.Builder: a schema takes the id of the first equal schema,
-   * else one past the highest id it has passed, starting from the current schema's; a spec takes
-   * the id of the first compatible spec, else one past the highest.
+   * else one past the highest id it has passed, starting from the larger of the current schema's
+   * and one past the last schema id the table assigned; a spec takes the id of the first
+   * compatible spec, else one past the highest it has passed, starting one past the last spec id.
+   * Each one added raises its counter.
    */
   private static boolean replayKeepsTheWritersIds(TableMetadata oldMeta, TableMetadata newMeta) {
     Set<Integer> oldSchemaIds = new HashSet<>();
@@ -1401,11 +1409,12 @@ public class InlineDeltaCodec {
     for (org.apache.iceberg.Schema s : schemas) {
       oldSchemaIds.add(s.schemaId());
     }
+    int lastSchemaId = oldMeta.lastSchemaId();
     for (org.apache.iceberg.Schema added : newMeta.schemas()) {
       if (oldSchemaIds.contains(added.schemaId())) {
         continue;
       }
-      int id = oldMeta.currentSchemaId();
+      int id = Math.max(oldMeta.currentSchemaId(), lastSchemaId + 1);
       for (org.apache.iceberg.Schema s : schemas) {
         if (s.sameSchema(added)) {
           id = s.schemaId();
@@ -1418,17 +1427,19 @@ public class InlineDeltaCodec {
         return false;
       }
       schemas.add(added);
+      lastSchemaId = Math.max(lastSchemaId, id);
     }
     Set<Integer> oldSpecIds = new HashSet<>();
     List<org.apache.iceberg.PartitionSpec> specs = new ArrayList<>(oldMeta.specs());
     for (org.apache.iceberg.PartitionSpec s : specs) {
       oldSpecIds.add(s.specId());
     }
+    int lastSpecId = oldMeta.lastSpecId();
     for (org.apache.iceberg.PartitionSpec added : newMeta.specs()) {
       if (oldSpecIds.contains(added.specId())) {
         continue;
       }
-      int id = 0;
+      int id = Math.max(0, lastSpecId + 1);
       for (org.apache.iceberg.PartitionSpec s : specs) {
         if (added.compatibleWith(s)) {
           id = s.specId();
@@ -1441,6 +1452,7 @@ public class InlineDeltaCodec {
         return false;
       }
       specs.add(added);
+      lastSpecId = Math.max(lastSpecId, id);
     }
     return true;
   }

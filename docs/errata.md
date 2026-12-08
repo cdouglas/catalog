@@ -17,7 +17,7 @@ in Iceberg's Flink module, in the Flink integration tests: `MaintenanceIT`,
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, D37, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
+D32, D34, D35, D36, D37, D47, D48, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -515,58 +515,6 @@ against every append there.
 
 **Trigger to revisit:** a writer that reuses data file paths, or an engine that depends on a
 delete by path removing every entry of the path.
-
-### D47. Schema and partition spec ids have no counter: the fork keeps the highest instead
-
-Iceberg gives a new schema or partition spec the highest id the table holds, plus one, and records no
-last-assigned schema or spec id, as it does for column ids (`last-column-id`) and partition field ids
-(`last-partition-id`). Since Iceberg allowed schemas and specs to be removed (specs in 1.8.0, schemas
-in 1.9.0; an expiry with `cleanExpiredMetadata`), removing the highest one frees its id for the next,
-which then names a different schema or spec: [C43](iceberg-issues/C43.md) (removed schema/spec id
-reused). This project holds that to be an error in Iceberg's design, not a choice to follow: ids that
-outlive their metadata file (REST requirements, manifest headers, manifest lists) need a counter, for
-the reason the catalog counts namespace, table and view ids. Upstream declined a last-assigned schema
-id in 2021 (#2096), before removal existed, on the grounds that schema ids never left their metadata
-file.
-
-The fork works around it without a spec change: `TableMetadata.Builder.removeSchemas` and
-`removeSpecs` never remove the schema or spec with the highest id, so the highest id present is the
-highest ever assigned. The cost is one schema and one spec a table may hold that nothing uses (only
-on a table whose current schema or default spec went back to a lower id), and it holds only where
-the writer's Iceberg has the fix.
-
-The fix this defers: a last-assigned schema id and spec id in table metadata, which a new schema or
-spec takes the next of and a removal leaves alone, carried in `metadata.json` and in an inline table's
-fields; replay would then refuse a schema or spec id at or below its table's counter, as it refuses a
-table id at or below the catalog's.
-
-**Trigger to revisit:** upstream adding last-assigned schema and spec ids to the table spec, or a
-deployment whose writers or REST servers this fork does not control.
-
-### D48. View version ids have no counter: the fork keeps the highest instead
-
-A new view version takes the highest version id the view holds, plus one, and view metadata records
-no last-assigned version id. Since Iceberg's expiry of view versions keeps the current version
-first (#12067, 1.7.2 and 1.8.0), a view whose current version is not its newest, at a history size
-of 1, drops its highest version, and the next version takes that id for another definition:
-[C44](iceberg-issues/C44.md) (view version id reused). As with schema ids (D47), this project holds
-that to be an error in Iceberg's design: a version id leaves its metadata file (a REST
-`set-current-view-version`, the materialized view spec's freshness by version id), so it needs a
-counter, as the catalog counts namespace, table and view ids. Upstream's position (#8147, 2023) is
-that view version ids may be assigned any way "as long as there aren't duplicates".
-
-The fork works around it without a spec change: `ViewMetadata.Builder.build` keeps the version with
-the highest id among those it retains, so the highest a view holds is the highest it ever assigned.
-The cost is one version more than `version.history.num-entries` (only at a history size of 1 with
-an older version current), and it holds only where the writer's Iceberg has the fix. This catalog
-judges view updates by its own versions of a view, not by Iceberg's version ids, so its own commits
-are unaffected either way.
-
-The fix this defers: a last-assigned version id in view metadata, which a new version takes the
-next of and an expiry leaves alone.
-
-**Trigger to revisit:** upstream adding a last-assigned view version id to the view spec, or the
-materialized view spec landing with freshness by version id.
 
 ### D16. The committed set's retention and admission window are not derived from the store
 

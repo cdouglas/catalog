@@ -3887,7 +3887,8 @@ public class TestCatalogRegressions {
   // Bug 52: replay of an inline delta adds the commit's new schemas and
   // partition specs before it removes the ones the commit dropped, and
   // TableMetadata.Builder numbers each schema or spec it adds: the id of an
-  // equal one it holds, else one past the highest. A transaction whose
+  // equal one it holds, else one past the highest (since Bug 189, past the
+  // last it assigned). A transaction whose
   // expiry cleaned up unused specs and schemas and then went back to one of
   // them (dropped the partition field or column the removed one lacked)
   // had a fresh id from its writer, but on replay took the removed one's:
@@ -4724,6 +4725,51 @@ public class TestCatalogRegressions {
       assertThat(read.lastAssignedPartitionId())
           .as("the replayed id")
           .isEqualTo(written.lastAssignedPartitionId());
+      // and the last spec id, which the removed spec's id raised (Bug 189 (reused schema id
+      // regenerates))
+      assertThat(written.lastSpecId()).as("the written spec counter").isEqualTo(1);
+      assertThat(read.lastSpecId()).as("the replayed spec counter").isEqualTo(1);
+    }
+
+    /**
+     * As for specs, a schema a transaction added and removed again raised the last schema id,
+     * which no schema the table has holds: the commit goes in full, and replay keeps the counter.
+     * The schema renames a column and back, so the last column id, which would send the commit in
+     * full by itself, does not move.
+     */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(
+        value = LocalCatalogMode.class, names = {"APPEND_TM", "APPEND_ML"})
+    void replaysToItsLastSchemaId(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      FileIOCatalog catalog = catalog(io, mode);
+      catalog.createNamespace(mixedNs);
+      Table table = catalog.createTable(mixed, intSchema);
+      table.newFastAppend().appendFile(dataFile("a")).commit();
+      table.newFastAppend().appendFile(dataFile("b")).commit();
+
+      org.apache.iceberg.Transaction txn = table.newTransaction();
+      txn.updateSchema().renameColumn("id", "key").commit();
+      txn.updateSchema().renameColumn("key", "id").commit();
+      txn.expireSnapshots()
+          .expireOlderThan(System.currentTimeMillis() + 1)
+          .retainLast(1)
+          .cleanExpiredMetadata(true)
+          .commit();
+      org.apache.iceberg.TableMetadata written =
+          ((org.apache.iceberg.HasTableOperations) txn.table()).operations().current();
+      txn.commitTransaction();
+      assertThat(written.schemasById()).as("the schemas after the cleanup").containsOnlyKeys(0);
+      assertThat(written.lastColumnId()).as("the last column id").isEqualTo(1);
+      assertThat(written.lastSchemaId()).as("the written counter").isEqualTo(1);
+
+      Table read = catalog(io, LocalCatalogMode.APPEND).loadTable(mixed);
+      assertThat(((org.apache.iceberg.HasTableOperations) read).operations().current()
+              .lastSchemaId())
+          .as("the replayed counter")
+          .isEqualTo(1);
+      read.updateSchema().addColumn("y", Types.StringType.get()).commit();
+      assertThat(read.schema().schemaId()).as("past the counter").isEqualTo(2);
     }
   }
 
@@ -11855,6 +11901,216 @@ public class TestCatalogRegressions {
       delta.write(CatalogTestSupport.propertyDelta("k", "v", 1_767_225_600_000L));
       delta.write(unknown);
       unreadable(file, update(delta.toByteArray()));
+    }
+  }
+
+  /**
+   * Bug 189 (reused schema id regenerates): an inline table forgot the highest schema and spec ids
+   * it had assigned once an expiry with cleanExpiredMetadata removed the highest of them, and its
+   * next schema or spec took the removed one's id; inline manifest content, which names its
+   * header's schema by id, then regenerated from the other schema. Iceberg recorded no last
+   * assigned id; the fork's TableMetadata keeps one (lastSchemaId, lastSpecId; C43), and an inline
+   * table now carries it through replay and loads. A record that numbers a new schema or spec at or
+   * below the counter, or lowers it, is one no writer sends: replay fails the read on it, naming the
+   * record. Found by soak p62-s-2's contract job (a replace back to the table's first schema).
+   */
+  @Nested
+  class AnIdAnExpiryRemoved {
+    private static final String LOCATION = "s3://bucket/db/t";
+    private final Schema first =
+        new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    private final Schema second = new Schema(
+        Types.NestedField.required(1, "id", Types.LongType.get()),
+        Types.NestedField.optional(2, "x", Types.IntegerType.get()));
+    private final Schema third = new Schema(
+        Types.NestedField.required(1, "id", Types.LongType.get()),
+        Types.NestedField.optional(3, "y", Types.IntegerType.get()));
+    private final org.apache.iceberg.TableMetadata created =
+        org.apache.iceberg.TableMetadata.newTableMetadata(
+            first, org.apache.iceberg.PartitionSpec.unpartitioned(), LOCATION, Map.of());
+
+    /** Schema 1 and spec 1 added, then removed: schemas and specs {0}, both counters at 1. */
+    private org.apache.iceberg.TableMetadata removed() {
+      org.apache.iceberg.TableMetadata.Builder builder =
+          org.apache.iceberg.TableMetadata.buildFrom(created)
+              .addSchema(second)
+              .addPartitionSpec(
+                  org.apache.iceberg.PartitionSpec.builderFor(first).bucket("id", 4).build());
+      new org.apache.iceberg.MetadataUpdate.RemoveSchemas(Set.of(1)).applyTo(builder);
+      new org.apache.iceberg.MetadataUpdate.RemovePartitionSpecs(Set.of(1)).applyTo(builder);
+      org.apache.iceberg.TableMetadata table = builder.build();
+      assertThat(table.schemasById()).containsOnlyKeys(0);
+      assertThat(table.specsById()).containsOnlyKeys(0);
+      assertThat(table.lastSchemaId()).isEqualTo(1);
+      assertThat(table.lastSpecId()).isEqualTo(1);
+      return table;
+    }
+
+    /** The catalog with db (namespace 1) at version 2 holding inline table t (1), at version 3. */
+    private byte[] holding(org.apache.iceberg.TableMetadata table) {
+      return TestProtoActions.catalog()
+          .ns(1, 0, "db", 2)
+          .inlineTbl(1, 1, "t", 3, InlineMetadataCodecs.STRUCTURAL.encode(table),
+              CatalogTestSupport.inlineTableCodec(), LOCATION + "/metadata/")
+          .build();
+    }
+
+    private byte[] delta(InlineDeltaCodec.DeltaUpdate... updates) {
+      // after the table's last update, whose version replay logs
+      long at = System.currentTimeMillis() + 3_600_000L;
+      return intentionOf(ProtoCodec.UpdateTableInlineAction.delta(
+          1, 3, InlineDeltaCodec.encodeDelta(List.of(updates), at)));
+    }
+
+    private byte[] fullHead(byte[] head, byte codec) {
+      return intentionOf(new ProtoCodec.UpdateTableInlineAction(
+          1, 3, null, head, codec, null, false, true, new long[0]));
+    }
+
+    private byte[] fullHead(org.apache.iceberg.TableMetadata head) {
+      return fullHead(InlineMetadataCodecs.STRUCTURAL.encode(head),
+          CatalogTestSupport.inlineTableCodec());
+    }
+
+    private InlineDeltaCodec.AddSchemaUpdate addSchema(int schemaId, Schema schema) {
+      return new InlineDeltaCodec.AddSchemaUpdate(schemaId, schema.highestFieldId(),
+          org.apache.iceberg.SchemaParser.toJson(schema).getBytes(
+              java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private InlineDeltaCodec.AddPartitionSpecUpdate addSpec(int specId) {
+      org.apache.iceberg.PartitionSpec spec =
+          org.apache.iceberg.PartitionSpec.builderFor(first).truncate("id", 10).build();
+      return new InlineDeltaCodec.AddPartitionSpecUpdate(specId, 1000,
+          org.apache.iceberg.PartitionSpecParser.toJson(spec).getBytes(
+              java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /** The read of {@code file} with {@code intention}'s record fails, saying {@code why}. */
+    private void refused(byte[] file, byte[] intention, String why) {
+      unreadable(file, intention);
+      org.intentlog.LogView view = AtomicFileLog.decode(file);
+      List<byte[]> records = new ArrayList<>(view.records());
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(UuidV7.newUuidV7(), intention));
+      assertThatThrownBy(() -> CatalogTestSupport.replay(
+              AtomicFileLog.encode(view.checkpoint().orElseThrow(), records)))
+          .hasStackTraceContaining(why);
+    }
+
+    /** Table t after {@code intention}'s record lands on {@code file}, which it applies to. */
+    private org.apache.iceberg.TableMetadata applied(byte[] file, byte[] intention) {
+      org.intentlog.LogView view = AtomicFileLog.decode(file);
+      List<byte[]> records = new ArrayList<>(view.records());
+      java.util.UUID id = UuidV7.newUuidV7();
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(id, intention));
+      Replay.Result<CatalogState.Builder> result = Replay.replay(
+          CatalogStateMachine.forCatalog(false, Set.of()), view.checkpoint().orElseThrow(),
+          records, id);
+      assertThat(result.outcome()).as("the record").isEqualTo(Replay.Outcome.APPLIED);
+      return result.builder().build().inlineTable(1).fields().toMetadata(LOCATION);
+    }
+
+    /**
+     * Through Iceberg's API, in every mode: once an expiry removes the table's highest schema and
+     * spec, the next schema and spec take ids past them, in the writer's table and in a reader's.
+     */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(LocalCatalogMode.class)
+    void namesNoLaterSchemaOrSpec(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", Map.of());
+      TableIdentifier id = TableIdentifier.of("db", "t");
+      catalog.createNamespace(id.namespace());
+      Table table = catalog.createTable(id, SCHEMA);
+      // schema 1 and spec 1, each left for the one before
+      table.updateSchema().addColumn("x", Types.IntegerType.get()).commit();
+      table.newFastAppend().appendFile(file("a")).commit();
+      table.updateSchema().deleteColumn("x").commit();
+      table.updateSpec().addField("data").commit();
+      table.updateSpec().removeField("data").commit();
+      table.newFastAppend().appendFile(file("b")).commit();
+      table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1)
+          .cleanExpiredMetadata(true).commit();
+      assertThat(table.schemas()).as("schemas after the expiry").containsOnlyKeys(0);
+      assertThat(table.specs()).as("specs after the expiry").containsOnlyKeys(0);
+
+      table.updateSchema().addColumn("y", Types.StringType.get()).commit();
+      table.updateSpec().addField("y").commit();
+
+      for (Table read : List.of(table, mode.catalog(io, WAREHOUSE, "c", Map.of()).loadTable(id))) {
+        org.apache.iceberg.TableMetadata metadata =
+            ((org.apache.iceberg.HasTableOperations) read).operations().current();
+        assertThat(metadata.schemasById()).as("schemas").containsOnlyKeys(0, 2);
+        assertThat(metadata.currentSchemaId()).isEqualTo(2);
+        assertThat(metadata.lastSchemaId()).isEqualTo(2);
+        assertThat(metadata.specsById()).as("specs").containsOnlyKeys(0, 2);
+        assertThat(metadata.defaultSpecId()).isEqualTo(2);
+        assertThat(metadata.lastSpecId()).isEqualTo(2);
+      }
+    }
+
+    @Test
+    void aDeltaNumberingANewSchemaAtOrBelowTheCounterFailsTheRead() {
+      byte[] file = holding(removed());
+      refused(file, delta(addSchema(1, third)), "schema 1, at or below the table's last schema id 1");
+      refused(file, delta(addSchema(0, third)), "schema 0, at or below the table's last schema id 1");
+    }
+
+    @Test
+    void aDeltaNumberingANewSpecAtOrBelowTheCounterFailsTheRead() {
+      refused(holding(removed()), delta(addSpec(1)),
+          "spec 1, at or below the table's last spec id 1");
+    }
+
+    @Test
+    void aFullUpdateReusingAnIdFailsTheRead() {
+      // schema 1 again, with other columns: the head's own counter is its highest, 1
+      org.apache.iceberg.TableMetadata reused =
+          org.apache.iceberg.TableMetadata.buildFrom(created).addSchema(third).build();
+      assertThat(reused.schemasById()).containsOnlyKeys(0, 1);
+      assertThat(reused.lastSchemaId()).isEqualTo(1);
+      refused(holding(removed()), fullHead(reused),
+          "schema 1, at or below the table's last schema id 1");
+    }
+
+    @Test
+    void aFullUpdateLoweringACounterFailsTheRead() {
+      // the head without the counters: a writer that keeps none
+      refused(holding(removed()), fullHead(created), "lowers the table's last schema id 1 to 0");
+      org.apache.iceberg.TableMetadata.Builder builder =
+          org.apache.iceberg.TableMetadata.buildFrom(created).addSchema(second);
+      new org.apache.iceberg.MetadataUpdate.RemoveSchemas(Set.of(1)).applyTo(builder);
+      refused(holding(removed()), fullHead(builder.build()),
+          "lowers the table's last spec id 1 to 0");
+    }
+
+    /** A head whose counter is below its highest id: the parser refuses it. */
+    @Test
+    void aHeadWhoseCounterIsBelowItsHighestIdFailsTheRead() throws IOException {
+      org.apache.iceberg.TableMetadata two =
+          org.apache.iceberg.TableMetadata.buildFrom(created).addSchema(second).build();
+      com.fasterxml.jackson.databind.node.ObjectNode json =
+          (com.fasterxml.jackson.databind.node.ObjectNode)
+              org.apache.iceberg.util.JsonUtil.mapper()
+                  .readTree(org.apache.iceberg.TableMetadataParser.toJson(two));
+      json.put("last-schema-id", 0);
+      ByteArrayOutputStream gz = new ByteArrayOutputStream();
+      try (java.util.zip.GZIPOutputStream out = new java.util.zip.GZIPOutputStream(gz)) {
+        out.write(json.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      }
+      refused(holding(created), fullHead(gz.toByteArray(), InlineMetadataCodecs.TAG_JSON_GZIP),
+          "Invalid last schema id: 0 < 1 (highest schema id)");
+    }
+
+    /** New ids past the counters apply, and advance them. */
+    @Test
+    void newIdsPastTheCountersApply() {
+      org.apache.iceberg.TableMetadata after =
+          applied(holding(removed()), delta(addSchema(2, third), addSpec(2)));
+      assertThat(after.schemasById()).containsOnlyKeys(0, 2);
+      assertThat(after.lastSchemaId()).isEqualTo(2);
+      assertThat(after.specsById()).containsOnlyKeys(0, 2);
+      assertThat(after.lastSpecId()).isEqualTo(2);
     }
   }
 

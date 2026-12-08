@@ -1146,7 +1146,7 @@ could otherwise apply once the entry caught up.
 | UpdateTableLocation      | the conflict encoding admits it: the table version matches |
 | ReadTable                | the conflict encoding admits it: a read pin's table version matches; a read witness's refs and the table's schema are unchanged since its version |
 | CreateTableInline        | the name binds in the namespace (below)                   |
-| UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches; a delta on the version it read that names what the table lacks there (a parent, a parent's list, its manifests' prefix) fails the read |
+| UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches; a delta on the version it read that names what the table lacks there (a parent, a parent's list, its manifests' prefix) fails the read, as does an update that numbers a new schema or spec at or below the table's last assigned id or lowers it ([SPEC_TM.md](SPEC_TM.md#schema-and-spec-id-counters)) |
 | RenameTable              | table version matches; the new name binds in the destination namespace (below) |
 | CreateView               | the name binds in the namespace (below)                   |
 | UpdateView               | view version matches (every encoding)                     |

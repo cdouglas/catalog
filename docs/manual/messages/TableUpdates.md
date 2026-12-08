@@ -16,7 +16,7 @@ builder would only read them ([`NativeDelta`][NativeDelta]).
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], diffing the metadata the commit makes against the metadata its writer read |
 | Applies | as the builder applies the update, in the delta's order |
 | On a later version | refs a commit moves to its new snapshots, snapshot removals (an expiry), properties and statistics merge where the encoding admits them; an update that adds, sets or removes a schema, spec or sort order applies only on its base (`merge: …`, [TableMetadataDelta](TableMetadataDelta.md#where-it-cannot-merge)), and writers pin it |
-| Fails the read | an update that does not decode, a sort field whose kind, direction or null order is `UNSPECIFIED`, an update the builder refuses where it lands (no writer sends one: its own builder took it, and replay merges a delta past its base only where it can) |
+| Fails the read | an update that does not decode, a sort field whose kind, direction or null order is `UNSPECIFIED`, an update the builder refuses where it lands (no writer sends one: its own builder took it, and replay merges a delta past its base only where it can), a new schema or spec whose id is at or below the table's last assigned one (no writer sends one: [below](#schemas)) |
 
 ## Refs and snapshots
 
@@ -125,20 +125,30 @@ offset  bytes                      field                                        
 
 ```
 apply(a, t)                           a: an AddSchema
-  t.addSchema(parse(gunzip(a.schema_json)))       the builder numbers it, and raises the last
-                                                   column id to its fields'
+  if a.schema_id <= t.last_schema_id:             fail the read       no writer renumbers
+  t.addSchema(parse(gunzip(a.schema_json)))       the builder numbers it past t.last_schema_id,
+                                                   and raises the last column and schema ids
 apply(c, t)                           c: a SetCurrentSchema
   t.current_schema := c.schema_id
 apply(x, t)                           x: a RemoveSchemas
   remove each schema of x.schema_ids from t       never the current one
 ```
 
-A schema goes as Iceberg's JSON of it (`SchemaParser`), gzipped. Replay ignores `schema_id` and
-`last_column_id`: the builder numbers what it adds (an equal schema's id, else one past the
-highest) and raises the last column id, so a writer whose commit the builder would number
-otherwise sends it whole. A delta adds, then sets current, then removes, since the builder refuses
-to remove the current schema. `RemoveSchemas` comes from an expiry that cleans up the schemas no
-snapshot reaches (`cleanExpiredMetadata`), or from a replace.
+A schema goes as Iceberg's JSON of it (`SchemaParser`), gzipped. Replay applies neither
+`schema_id` nor `last_column_id`: the builder numbers what it adds (an equal schema's id, else one
+past the last schema id the table assigned) and raises the last column and schema ids, so a writer
+whose commit the builder would number otherwise sends it whole. A delta adds, then sets current,
+then removes, since the builder refuses to remove the current schema. `RemoveSchemas` comes from
+an expiry that cleans up the schemas no snapshot reaches (`cleanExpiredMetadata`), or from a
+replace, and leaves the last schema id where it is.
+
+The table keeps the last schema id it assigned, which no removal lowers, so a schema's id names
+it for the table's life: [inline manifest content](../../INLINE_MANIFESTS.md) names the schema its
+header was written with by id. An `AddSchema` applies only on the version its writer read (`merge:
+…` past it), whose builder numbered it past the last schema id, so one whose `schema_id` is at or
+below it fails the read, as does a full update that lowers the counter or adds a schema at or below
+it ([UpdateTableInline](../records/UpdateTableInline.md#verify);
+[SPEC_TM.md](../../SPEC_TM.md#schema-and-spec-id-counters)).
 
 A column added, `price`, as `updateSchema` commits it:
 
@@ -190,9 +200,11 @@ offset  bytes                      field                                        
 
 <!-- end generated -->
 
-As schemas: a spec goes as Iceberg's JSON of it (`PartitionSpecParser`), gzipped; replay ignores
-`spec_id` and `last_partition_id`, and the builder binds each spec it adds to the schema current
-by then, the commit's. A delta adds, then sets the default, then removes.
+As schemas: a spec goes as Iceberg's JSON of it (`PartitionSpecParser`), gzipped; replay applies
+neither `spec_id` nor `last_partition_id`, and the builder binds each spec it adds to the schema
+current by then, the commit's, and numbers it past the last spec id the table assigned. A delta
+adds, then sets the default, then removes, and an `AddPartitionSpec` whose `spec_id` is at or below
+the last spec id fails the read.
 
 ## Sort orders
 

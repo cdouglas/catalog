@@ -429,12 +429,15 @@ the partition column did not validate), with the commit's new snapshots
 in it (Bug 60: Iceberg logs main's move to a snapshot at the snapshot's
 time only if the same builder added it). And it must number new schemas
 and specs as the writer did: the builder gives each the id of an equal
-one, else one past the highest, and replay adds before it removes (Bug
-52: a transaction that cleaned up unused specs, then went back to one).
-Replay's last column and partition ids are the base's, up to the
-highest in the schemas and specs it adds, so a commit whose last id is
-above those goes in full (Bug 63: a transaction that added a partition
-field, removed it, and cleaned up the spec that had it).
+one, else one past the last schema or spec id the table assigned, and
+replay adds before it removes (Bug 52: a transaction that cleaned up
+unused specs, then went back to one). Replay's last column, partition,
+schema and spec ids are the base's, up to the highest in the schemas and
+specs it adds, so a commit whose last id is above those goes in full (Bug
+63: a transaction that added a partition field, removed it, and cleaned
+up the spec that had it). The last schema and spec ids outlive the
+schemas and specs that raised them, so no id names two (Bug 189 (reused
+schema id regenerates); SPEC_TM.md "Schema and spec id counters").
 `TestInlineDeltaProperties` runs random Iceberg operations and checks
 that each commit's delta, replayed on its base as the inline codec
 stores it, gives the committed metadata, and that the codec stores

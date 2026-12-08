@@ -51,9 +51,13 @@ final class TableFields implements MetadataView {
   final int currentSchemaId;
   final List<Schema> schemas;
   final Map<Integer, Schema> schemasById;
+  // The last schema and spec ids the table assigned, at or above the highest it has: a removed
+  // schema's or spec's id is never assigned again (SPEC_TM.md, "Schema and spec id counters")
+  final int lastSchemaId;
   final int defaultSpecId;
   final List<PartitionSpec> specs;
   final Map<Integer, PartitionSpec> specsById;
+  final int lastSpecId;
   final int lastAssignedPartitionId;
   final int defaultSortOrderId;
   final List<SortOrder> sortOrders;
@@ -80,9 +84,11 @@ final class TableFields implements MetadataView {
       int currentSchemaId,
       List<Schema> schemas,
       Map<Integer, Schema> schemasById,
+      int lastSchemaId,
       int defaultSpecId,
       List<PartitionSpec> specs,
       Map<Integer, PartitionSpec> specsById,
+      int lastSpecId,
       int lastAssignedPartitionId,
       int defaultSortOrderId,
       List<SortOrder> sortOrders,
@@ -106,9 +112,11 @@ final class TableFields implements MetadataView {
     this.currentSchemaId = currentSchemaId;
     this.schemas = schemas;
     this.schemasById = schemasById;
+    this.lastSchemaId = lastSchemaId;
     this.defaultSpecId = defaultSpecId;
     this.specs = specs;
     this.specsById = specsById;
+    this.lastSpecId = lastSpecId;
     this.lastAssignedPartitionId = lastAssignedPartitionId;
     this.defaultSortOrderId = defaultSortOrderId;
     this.sortOrders = sortOrders;
@@ -138,9 +146,11 @@ final class TableFields implements MetadataView {
         metadata.currentSchemaId(),
         metadata.schemas(),
         metadata.schemasById(),
+        metadata.lastSchemaId(),
         metadata.defaultSpecId(),
         metadata.specs(),
         metadata.specsById(),
+        metadata.lastSpecId(),
         metadata.lastAssignedPartitionId(),
         metadata.defaultSortOrderId(),
         metadata.sortOrders(),
@@ -178,9 +188,11 @@ final class TableFields implements MetadataView {
         fields.currentSchemaId,
         fields.schemas,
         fields.schemasById,
+        fields.lastSchemaId,
         fields.defaultSpecId,
         fields.specs,
         fields.specsById,
+        fields.lastSpecId,
         fields.lastAssignedPartitionId,
         fields.defaultSortOrderId,
         fields.sortOrders,
@@ -212,8 +224,10 @@ final class TableFields implements MetadataView {
         lastColumnId,
         currentSchemaId,
         schemas,
+        lastSchemaId,
         defaultSpecId,
         specs,
+        lastSpecId,
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,
@@ -247,8 +261,10 @@ final class TableFields implements MetadataView {
         lastColumnId,
         currentSchemaId,
         schemas,
+        lastSchemaId,
         defaultSpecId,
         specs,
+        lastSpecId,
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,
@@ -292,9 +308,11 @@ final class TableFields implements MetadataView {
         currentSchemaId,
         schemas,
         schemasById,
+        lastSchemaId,
         defaultSpecId,
         specs,
         specsById,
+        lastSpecId,
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,
@@ -327,8 +345,10 @@ final class TableFields implements MetadataView {
         lastColumnId,
         currentSchemaId,
         schemas,
+        lastSchemaId,
         defaultSpecId,
         specs,
+        lastSpecId,
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,
@@ -356,9 +376,11 @@ final class TableFields implements MetadataView {
         head.currentSchemaId(),
         head.schemas(),
         head.schemasById(),
+        head.lastSchemaId(),
         head.defaultSpecId(),
         head.specs(),
         head.specsById(),
+        head.lastSpecId(),
         head.lastAssignedPartitionId(),
         head.defaultSortOrderId(),
         head.sortOrders(),
@@ -387,9 +409,11 @@ final class TableFields implements MetadataView {
         currentSchemaId,
         schemas,
         schemasById,
+        lastSchemaId,
         defaultSpecId,
         specs,
         specsById,
+        lastSpecId,
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,

@@ -3971,6 +3971,8 @@ public class ProtoCodec {
     List<SnapshotPages.SealedBlock> imported = List.of();
     // The head of a full update with imported blocks, as their check decoded it
     private volatile TableFields importedHead;
+    // The id counters of a full update's head, as their check read them
+    private volatile IdCounters headCounters;
 
     /** This full update of a pointer table, installing {@code blocks} as its sealed blocks. */
     public UpdateTableInlineAction importing(List<SnapshotPages.SealedBlock> blocks) {
@@ -4167,6 +4169,49 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks, for an update the encoding admitted on an inline table, that it numbers each schema
+     * and spec it adds past the table's last assigned schema and spec ids and lowers neither
+     * ({@link IdCounters}). A delta that adds schemas or specs, and a full update, apply only on
+     * the version their writer read (the merge refuses a delta that numbers a new schema, spec or
+     * sort order past its base, and a full update is pinned), where the table is as the writer read
+     * it, and the writer's builder numbers past its counters and carries them, so such an update is
+     * one no writer sends: it fails the read rather than being rejected (Bug 189 (reused schema id
+     * regenerates)). A full update's head is decoded for its counters, so a head the parser
+     * refuses (a counter below the head's highest id) fails the read here too.
+     *
+     * @throws UndefinedValueException for an update that renumbers an id or lowers a counter
+     */
+    private void checkIdCounters(CatalogState.Builder builder) {
+      InlineTable current = builder.inlineTable(id);
+      if (current == null) {
+        return; // a pointer table, whose ids replay does not hold, or one a record re-inlines
+      }
+      String renumbered;
+      if (deltaBytes != null) {
+        List<InlineDeltaCodec.DeltaUpdate> updates = table().delta().updates;
+        if (!IdCounters.addsAny(updates)) {
+          return;
+        }
+        renumbered = IdCounters.of(current.fields()).renumbered(updates);
+      } else if (fullMetadata != null) {
+        IdCounters head = headCounters;
+        if (head == null) {
+          TableFields decoded = importedHead;
+          head = IdCounters.of(decoded != null ? decoded
+              : InlineMetadataCodecs.byTag(fullMetadataCodec).decodeFields(fullMetadata));
+          headCounters = head;
+        }
+        renumbered = current.idCounters().renumbered(head);
+      } else {
+        return;
+      }
+      if (renumbered != null) {
+        throw new UndefinedValueException(
+            "table: update of table " + id + " " + renumbered + ", which no writer does");
+      }
+    }
+
+    /**
      * Why the update does not apply. A sealed snapshot it needed comes first (Bug 129 (sealed
      * rejections misattributed)): where one is, what an encoding's judgment or the merge read
      * of the table lacked it, and its reason (a merge's parent "gone", a window's parent "not an
@@ -4205,6 +4250,7 @@ public class ProtoCodec {
         }
       }
       checkHeadOnly(builder);
+      checkIdCounters(builder);
       if (restatesPooledManifest(builder)) {
         return POOL_RESTATED;
       }
@@ -4376,7 +4422,8 @@ public class ProtoCodec {
           // inline table): replay decodes no table's metadata that it does not need
           TableFields head = importedHead;
           InlineTable after = headOnly && current != null
-              ? InlineTable.ofHeadOnly(current, fullMetadata, fullMetadataCodec, removedSnapshotIds)
+              ? InlineTable.ofHeadOnly(
+                  current, fullMetadata, fullMetadataCodec, removedSnapshotIds, headCounters)
               : head != null && !imported.isEmpty()
                   ? InlineTable.ofDecoded(fullMetadata, fullMetadataCodec, head)
                   : InlineTable.ofBytes(fullMetadata, fullMetadataCodec);

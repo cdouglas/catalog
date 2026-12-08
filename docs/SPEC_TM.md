@@ -522,13 +522,16 @@ message SetPartitionStatistics  { bytes partition_statistics_json = 1; }  // gzi
 message RemovePartitionStatistics { fixed64 snapshot_id = 1; }
 ```
 
-Replay ignores the ids `AddSchema`, `AddPartitionSpec` and `AddSortOrder`
-carry (`schema_id`, `last_column_id`, `spec_id`, `last_partition_id`,
-`order_id`): Iceberg's builder numbers each schema, spec and sort order
-it adds (an equal one's id, else one past the highest) and raises the
-last column and partition ids to the added fields'. So `computeDelta`
-sends in full a commit whose new schema or spec ids, or last column or
-partition ids, replay would derive otherwise (see "Delivery Modes"). The
+Replay applies none of the ids `AddSchema`, `AddPartitionSpec` and
+`AddSortOrder` carry (`schema_id`, `last_column_id`, `spec_id`,
+`last_partition_id`, `order_id`): Iceberg's builder numbers each schema,
+spec and sort order it adds (an equal one's id, else one past the last
+schema or spec id the table assigned, "Schema and spec id counters"; a sort
+order one past the highest) and raises the last column, partition, schema
+and spec ids to the added ones'. So `computeDelta` sends in full a commit
+whose new schema or spec ids, or last column, partition, schema or spec
+ids, replay would derive otherwise (see "Delivery Modes"). Replay reads
+`schema_id` and `spec_id` only to check them against the counters. The
 builder also binds each sort order and spec it adds to the schema current
 by then, the commit's, while Iceberg's metadata parser binds sort orders
 other than the default unchecked: an order that names a column the commit
@@ -582,7 +585,8 @@ through `Builder.buildFrom(base)` and the loaded table would still expose
 them. The `applyTo` for both routes through
 `MetadataUpdate.RemoveSchemas` / `MetadataUpdate.RemovePartitionSpecs`
 because `TableMetadata.Builder.removeSchemas` / `removeSpecs` are
-package-private.
+package-private. A removal leaves the last schema and spec ids where they
+are ("Schema and spec id counters").
 
 **Update ordering inside a delta:** `Add → SetCurrent / SetDefault → Remove`
 for both schemas and partition specs. The Builder rejects removing the
@@ -669,6 +673,46 @@ updates in its `ml_delta` payload, with the list of any inline snapshot
 the table holds no inline list for, so the lists land atomically with
 the TM replacement; pointer mode writes them to Avro files (see
 [SPEC_ML.md](SPEC_ML.md) §"Writers in Different Modes").
+
+### Schema and spec id counters
+
+The fork's table metadata keeps the last schema id and the last partition
+spec id it assigned (`TableMetadata.lastSchemaId`, `lastSpecId`; JSON
+`last-schema-id` and `last-spec-id`, written only when above the highest id
+the table has, and read as that highest when absent). Its builder numbers a
+new schema or spec past the larger of its counter and the highest id the
+table has, and a removal leaves the counter, so a removed schema's or
+spec's id never names another: inline manifest content names the schema
+its header was written with by id ([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md),
+MD2), and a reused id would regenerate it with the other schema's header.
+An inline table carries the counters in its head (the metadata JSON every
+codec keeps, so no catalog.proto field); a load passes them to the
+metadata it makes, and replay keeps them in the table's fields, raised by
+the builder as it applies a delta's additions (`NativeDelta`).
+
+Replay fails the read, naming the record, on an `UpdateTableInline` of an
+inline table that would undo them (`UpdateTableInlineAction.checkIdCounters`,
+after the conflict encoding and the merge admitted it):
+
+- a delta whose `AddSchema` or `AddPartitionSpec` carries an id at or
+  below the table's counter where it applies, each addition raising it;
+- a full update whose head's counter is below the table's, or whose head
+  has a schema or spec the table lacks with an id at or below the table's
+  counter;
+- a full update whose head the metadata parser refuses: a counter below
+  the head's highest id.
+
+Each applies only on the version its writer read: the merge refuses a
+delta that numbers a new schema, spec or sort order past its base, and a
+full update is pinned. There the table is as its writer read it, and the
+writer's builder numbers past the counters and carries them, so such an
+update is one no writer sends: it fails the read rather than being
+rejected, as values no writer sends do ([LOG.md](LOG.md#replay)). A copy of
+the record landing on a later version is rejected by the encoding or the
+merge first, and the counters only grow, so the verdict on each record is
+the same in every reader. A pointer table's ids are its metadata file's,
+which replay never reads; a writer that re-inlines one carries its
+counters in the head.
 
 ### Late-bound fields
 
@@ -1096,7 +1140,7 @@ fields it does not know.
 | Action                | Precondition                                              |
 |-----------------------|-----------------------------------------------------------|
 | `CreateTableInline`   | Namespace version matches (skip if late-bound)            |
-| `UpdateTableInline`   | The catalog's conflict encoding admits it (SPEC.md "Conflict Encodings"); under `lamport`, the table version matches |
+| `UpdateTableInline`   | The catalog's conflict encoding admits it (SPEC.md "Conflict Encodings"); under `lamport`, the table version matches; one that numbers a new schema or spec at or below the table's counter, or lowers a counter, fails the read ("Schema and spec id counters") |
 
 `UpdateTableInline` subsumes `UpdateTableLocation` for inline tables: a
 version mismatch means a concurrent writer modified the table, and unless

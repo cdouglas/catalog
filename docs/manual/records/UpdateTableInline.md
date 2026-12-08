@@ -9,13 +9,13 @@ the catalog. Every commit to an inline table through Iceberg's API is one of the
 
 ## At a glance
 
-|               |                                                                                                                                                                                                                                                                                                                                     |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Written by    | a commit to an inline table through Iceberg's API ([`LogCatalog.FileIOTableOperations`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#updateTableInline`][CatalogMutation])                                                                             |
-| Payload       | one of `delta` (a [TableMetadataDelta][SPEC_TM]) or `full_metadata` (encoded by `full_metadata_codec`); none fails the read. A table moving to a metadata file (an eviction) is an `UpdateTableLocation` (Action 7)                                                                                                                 |
-| Applies where | the table exists, and is at `version`; or a later version where the encoding admits the record's witness and its delta merges there (an unpinned delta only)                                                                                                                                                                        |
-| Changes       | the table's metadata, its manifest lists, its sealed blocks; its version becomes the version where the record lands, plus one; the encoding's [stamps](../conflict/stamps.md) at that version                                                                                                                                       |
-| Rejections    | `table: gone`, `sealed: …`, the encoding's (`whole: …`, `concern: …`, `ref: …`, `partition: …`, `window: …`), `merge: …`, `pool: restates a pooled manifest`, `import: …`; a version past the table's, a head-only update of a pointer table, and a delta naming what the table lacks on the version its writer read, fail the read |
+|               |                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Written by    | a commit to an inline table through Iceberg's API ([`LogCatalog.FileIOTableOperations`][LogCatalog]), and a catalog transaction's ([`CatalogMutation#updateTableInlineDelta`][CatalogMutation], [`CatalogMutation#updateTableInline`][CatalogMutation])                                                                                                                                                                      |
+| Payload       | one of `delta` (a [TableMetadataDelta][SPEC_TM]) or `full_metadata` (encoded by `full_metadata_codec`); none fails the read. A table moving to a metadata file (an eviction) is an `UpdateTableLocation` (Action 7)                                                                                                                                                                                                          |
+| Applies where | the table exists, and is at `version`; or a later version where the encoding admits the record's witness and its delta merges there (an unpinned delta only)                                                                                                                                                                                                                                                                 |
+| Changes       | the table's metadata, its manifest lists, its sealed blocks; its version becomes the version where the record lands, plus one; the encoding's [stamps](../conflict/stamps.md) at that version                                                                                                                                                                                                                                |
+| Rejections    | `table: gone`, `sealed: …`, the encoding's (`whole: …`, `concern: …`, `ref: …`, `partition: …`, `window: …`), `merge: …`, `pool: restates a pooled manifest`, `import: …`; a version past the table's, a head-only update of a pointer table, a new schema or spec numbered at or below the table's last assigned id or a lowered one, and a delta naming what the table lacks on the version its writer read, fail the read |
 
 ### Fields
 
@@ -74,6 +74,11 @@ verify(u, S)                          u: the UpdateTableInline, S: the state whe
                                         reject "sealed: parent …, behind the sealing line at its base"
   if u.head_only and t is a pointer table:
                                         fail the read                 no writer sends one
+  if t is inline and u numbers a new schema or spec at or below t's last schema or spec id
+     (u.delta's AddSchema and AddPartitionSpec, each raising it; a schema or spec of
+     u.full_metadata's head t lacks), or u.full_metadata's head has a lower last schema or spec id
+     than t, or one below its own highest:
+                                        fail the read                 no writer renumbers
   if u's manifest updates add a manifest with another entry than t's pool, a list u brings back,
      or another of its updates gives it:
                                         reject "pool: restates a pooled manifest"
