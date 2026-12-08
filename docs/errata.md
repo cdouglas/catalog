@@ -516,6 +516,33 @@ against every append there.
 **Trigger to revisit:** a writer that reuses data file paths, or an engine that depends on a
 delete by path removing every entry of the path.
 
+### D47. Schema and partition spec ids have no counter: the fork keeps the highest instead
+
+Iceberg gives a new schema or partition spec the highest id the table holds, plus one, and records no
+last-assigned schema or spec id, as it does for column ids (`last-column-id`) and partition field ids
+(`last-partition-id`). Since Iceberg allowed schemas and specs to be removed (specs in 1.8.0, schemas
+in 1.9.0; an expiry with `cleanExpiredMetadata`), removing the highest one frees its id for the next,
+which then names a different schema or spec: [C43](iceberg-issues/C43.md) (removed schema/spec id
+reused). This project holds that to be an error in Iceberg's design, not a choice to follow: ids that
+outlive their metadata file (REST requirements, manifest headers, manifest lists) need a counter, for
+the reason the catalog counts namespace, table and view ids. Upstream declined a last-assigned schema
+id in 2021 (#2096), before removal existed, on the grounds that schema ids never left their metadata
+file.
+
+The fork works around it without a spec change: `TableMetadata.Builder.removeSchemas` and
+`removeSpecs` never remove the schema or spec with the highest id, so the highest id present is the
+highest ever assigned. The cost is one schema and one spec a table may hold that nothing uses (only
+on a table whose current schema or default spec went back to a lower id), and it holds only where
+the writer's Iceberg has the fix.
+
+The fix this defers: a last-assigned schema id and spec id in table metadata, which a new schema or
+spec takes the next of and a removal leaves alone, carried in `metadata.json` and in an inline table's
+fields; replay would then refuse a schema or spec id at or below its table's counter, as it refuses a
+table id at or below the catalog's.
+
+**Trigger to revisit:** upstream adding last-assigned schema and spec ids to the table spec, or a
+deployment whose writers or REST servers this fork does not control.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention
