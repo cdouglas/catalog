@@ -28,18 +28,13 @@ canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
 They matter most for C3 and C6, which the fuzzers don't reach reliably.
-The tests use only iceberg-core, so they also run in Iceberg's own test
-tree, where on stock 1.12.0 every canary but C1's fails. From the
-fileio-catalog directory, with the clone in a temporary directory:
-
-```bash
-tmp=$(mktemp -d)
-git clone --depth 1 --branch apache-iceberg-1.12.0 https://github.com/apache/iceberg.git "$tmp/iceberg"
-mkdir -p "$tmp/iceberg/core/src/test/java/org/apache/iceberg/io"
-cp iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestIcebergCoreIssues.java \
-   "$tmp/iceberg/core/src/test/java/org/apache/iceberg/io/"
-cd "$tmp/iceberg" && ./gradlew :iceberg-core:test --tests org.apache.iceberg.io.TestIcebergCoreIssues
-```
+The file runs in fileio-catalog's build, against the fork. It does not
+compile in Iceberg's own test tree: C32's (partitions spec_id read-order
+dependent) canary calls `TestMetadataTableOrder`'s helpers, whose class
+builds a FileIOCatalog (`LocalCatalogMode`). To check a canary against
+stock Iceberg, copy it into a test class of its own in Iceberg's
+`core/src/test/java` (C32's with `TestMetadataTableOrder`'s two static
+helpers) and run that class there.
 
 ## Status
 
@@ -127,14 +122,16 @@ since 1.8.0 (specs) and 1.9.0 (schemas), and `TableMetadata.java` is
 unchanged on main since 2026-10-07; upstream has a report of one of its
 three consequences (#18677, open), whose fixes keep the reuse, and a 2021
 maintainer position that schema ids are local to a metadata file, which
-predates removal. The fork fixed it the same day. C44 (a new view
+predates removal. The fork fixed it the same day by recording the
+highest schema and spec ids assigned, a spec change. C44 (a new view
 version taking the id of one the view's expiry dropped), which C43's
 write-up noted on 2026-12-08, has been in Iceberg since 1.7.2 and 1.8.0
 (#12067), and `ViewMetadata.java` is unchanged on main since 2025-10-28;
 upstream has no report of it, but a 2023 maintainer position that view
 version ids may be assigned any way "as long as there aren't duplicates",
-and an open materialized view spec that judges freshness by them. The fork fixes
-it on `core-fixes`. The Fork column is
+and an open materialized view spec that judges freshness by them. The fork
+fixed it the same day by recording the highest version id assigned, a spec
+change. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -181,8 +178,8 @@ it on `core-fixes`. The Fork column is
 | C40. Flink's sink loses a writer's last rows when a checkpoint comes between its writers' ends | fixed, `core-fixes` 0372749 | yes (since 1.7.0) | yes | not reported (2026-12-02); [#15846](https://github.com/apache/iceberg/issues/15846) (open) reaches the same replace with unaligned checkpoints, whose fix, PR [#15913](https://github.com/apache/iceberg/pull/15913) (closed by the stale bot), does not reach this case |
 | C41. A merging commit takes a manifest without live files for data, and keeps delete files no row needs | fixed, `core-fixes` bc5f8aa | yes | yes | not reported (2026-12-03); [#9383](https://github.com/apache/iceberg/issues/9383) (closed by the stale bot) reports delete files kept by the table-wide minimum, not this |
 | C42. A commit retried after a conflict counts the manifests an earlier attempt replaced | fixed, `core-fixes` 72c5271 | yes (since 1.11.0) | yes | not reported as an issue (2026-12-07); open PR [#19187](https://github.com/apache/iceberg/pull/19187) (for [#19186](https://github.com/apache/iceberg/issues/19186), C36's case) fixes it as a part, by the same rule, which its review endorses |
-| C43. A new schema or partition spec takes the id of one an expiry removed | fixed, `core-fixes` 9db0674 | yes (specs since 1.8.0, schemas since 1.9.0) | yes | not reported (2026-12-08); [#18677](https://github.com/apache/iceberg/issues/18677) (open) reports reuse within one REST commit, and its fixes (PR #18678, stale-closed; PR [#19389](https://github.com/apache/iceberg/pull/19389), open) keep the reuse; #2096 (2021) declined a `last-assigned-schema-id`, ids being "local to a metadata file", before removal existed |
-| C44. A new view version takes the id of one the view's expiry dropped | fixed (c14f501) | yes (since 1.7.2 and 1.8.0) | yes | not reported (2026-12-08); [#12067](https://github.com/apache/iceberg/pull/12067) (1.7.2, 1.8.0) kept the current version by keeping one fewer of the highest; [#8147](https://github.com/apache/iceberg/pull/8147) (2023) left views without REST requirements on the premise that a new version takes a new id; the open materialized view spec ([#11041](https://github.com/apache/iceberg/pull/11041)) and implementation ([#9830](https://github.com/apache/iceberg/pull/9830)) judge freshness by version id |
+| C43. A new schema or partition spec takes the id of one an expiry removed | fixed, `core-fixes` 69ecc4a (counters `last-schema-id`, `last-spec-id`; spec change) | yes (specs since 1.8.0, schemas since 1.9.0) | yes | not reported (2026-12-08); [#18677](https://github.com/apache/iceberg/issues/18677) (open) reports reuse within one REST commit, and its fixes (PR #18678, stale-closed; PR [#19389](https://github.com/apache/iceberg/pull/19389), open) keep the reuse; #2096 (2021) declined a `last-assigned-schema-id`, ids being "local to a metadata file", before removal existed |
+| C44. A new view version takes the id of one the view's expiry dropped | fixed, `core-fixes` 22183ce (counter `last-version-id`; spec change) | yes (since 1.7.2 and 1.8.0) | yes | not reported (2026-12-08); [#12067](https://github.com/apache/iceberg/pull/12067) (1.7.2, 1.8.0) kept the current version by keeping one fewer of the highest; [#8147](https://github.com/apache/iceberg/pull/8147) (2023) left views without REST requirements on the premise that a new version takes a new id; the open materialized view spec ([#11041](https://github.com/apache/iceberg/pull/11041)) and implementation ([#9830](https://github.com/apache/iceberg/pull/9830)) judge freshness by version id |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1357,19 +1354,20 @@ with the first schema), and the next new one takes the removed id:
   `removeSchemas` and `removeSpecs` remove the highest when asked.
 - **Found by:** fileio-catalog's Bug 189 (reused schema id regenerates),
   2026-12-08, and a look at what else names schemas and specs by id.
-- **Fork:** fixed, `core-fixes` 9db0674: the builder never removes the
-  schema or spec with the highest id, so the highest a table has is the
-  highest it ever assigned. No spec change. Published 2026-12-08
-  (`atomicio` 94cbda4d2e).
+- **Fork:** fixed, `core-fixes` 69ecc4a: table metadata records the
+  highest schema and spec ids ever assigned (`last-schema-id`,
+  `last-spec-id`), and the builder assigns past them; removal is
+  upstream's. A spec change: each field is written only once the highest
+  was removed, and reads as the highest present when absent. Published
+  2026-12-08 (`atomicio` 992b999415).
 - **In fileio-catalog:** Bug 189's digest (branch `mfcontent`) guards
-  inline manifest content against the reuse. With the fork's fix, the
-  catalog's writers and replay apply removals through the fork's builder,
-  so no id names two schemas or specs; the digest's remaining use is
-  noticing a header that another Iceberg release writes differently.
-  Recommended instead: drop the digest and have replay fail the read on a
-  table update that would leave a table's highest schema or spec id lower
-  (a removal naming it, a full update whose head lacks it), which no
-  writer sends, as for the catalog's own id counters (no wire change).
+  inline manifest content against the reuse. The catalog's writers and
+  replay apply removals through the fork's builder, but an inline table
+  is kept as fields (`TableFields`), whose metadata
+  (`InlineTableMetadata.create`) leaves the counters out, so they read as
+  the highest ids present: an inline table whose highest schema or spec
+  was removed still assigns its id again until the catalog carries the
+  counters.
 - **Canary:** `aRemovedSpecOrSchemaIdNeverNamesAnother`.
 
 ### C44. A new view version takes the id of one the view's expiry dropped
@@ -1399,10 +1397,11 @@ takes its id. The id then names two definitions in the view's life:
   and `reuseOrCreateNewViewVersionId` takes one past the highest present.
 - **Found by:** C43's write-up, 2026-12-08, from the builder's id rule;
   shown by tests the same day.
-- **Fork:** fixed on `core-fixes`, c14f501 (in `core-perf` fe3fc38f3c and `atomicio` d916497ced): the
-  build counts the version with the highest id among those it keeps, so
-  the highest a view has is the highest it ever assigned. No spec change.
-  The counter it defers is errata [D48](errata.md) (no view version counter).
+- **Fork:** fixed, `core-fixes` 22183ce: view metadata records the
+  highest version id ever assigned (`last-version-id`), and the builder
+  assigns past it; expiry is #12067's. A spec change: the field is
+  written only once the highest expired, and reads as the highest
+  present when absent. Published 2026-12-08 (`atomicio` 992b999415).
 - **In fileio-catalog:** the reuse happens in its views (its writers build
   view metadata through Iceberg's builder), but nothing in the catalog
   compares Iceberg view version ids: a view update applies only on the
