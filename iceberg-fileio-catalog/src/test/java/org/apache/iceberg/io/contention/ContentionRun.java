@@ -180,7 +180,8 @@ final class ContentionRun {
    * basis before 2026-11-13; expiry_merge: false, as no expiry merged before 2026-11-17, errata
    * D17's fix; snapshot_block and snapshot_window: the catalog's defaults since 2026-11-06, which
    * every capture in format 4 ran (runs before 2026-11-06 paged no snapshots, and hash alike, as
-   * they did before these keys); max_records: none): one at that value is left
+   * they did before these keys); max_records: none; snapshot_paging: the ingest benchmark's
+   * log's, its only paging before 2026-12-08): one at that value is left
    * out of the hash, so a configuration keeps the hash its earlier runs recorded. Every driver of
    * this package's configurations hashes with them.
    */
@@ -190,7 +191,8 @@ final class ContentionRun {
           Map.entry("capture_format", "1"), Map.entry("txn_isolation", "serializable"),
           Map.entry("generate", ""), Map.entry("race_basis", "fixed"),
           Map.entry("expiry_merge", "false"), Map.entry("snapshot_block", "256"),
-          Map.entry("snapshot_window", "1024"), Map.entry("max_records", "0"));
+          Map.entry("snapshot_window", "1024"), Map.entry("max_records", "0"),
+          Map.entry("snapshot_paging", "log"));
 
   private final BenchConfig config;
   private final Path dir;
