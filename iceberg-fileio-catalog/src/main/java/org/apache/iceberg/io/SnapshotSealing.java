@@ -124,8 +124,17 @@ final class SnapshotSealing {
    * that the sealing line crossed since it read ({@link #crossedSinceBase}). On the version it
    * read nothing landed after it: there is no window, and a branch the delta moves onto a
    * snapshot built on another's head (a fast-forward) has none to walk (Bug 139 (ref move read as
-   * sealed window)). Blocks only become sealed, so a record rejected so where it lands would be
-   * anywhere later (S2).
+   * sealed window)).
+   *
+   * <p>A rejection here stays one wherever the record lands later (S2), though a block's snapshots
+   * come back inline when a record brings them back (a ref moved onto one, the parent of a
+   * snapshot a record adds), so the checks of what is sealed where it lands do not hold it alone.
+   * A record rejected for a sealed parent, inline where its writer read it, or for a window
+   * reaching a sealed snapshot, numbered after its base (a branch's history back to the parent,
+   * absent a reset, which its witness reads), built on what the sealing line crossed since its
+   * base, which {@link #crossedSinceBase} refuses on any later version: the line only advances, and
+   * a crossed block never seals again. A ref moved onto a sealed snapshot the record does not add
+   * is a reset, which past the version it read every encoding judges by the version alone.
    */
   static String reason(
       InlineDeltaCodec.DecodedDelta delta, MetadataView table, CatalogState.Builder builder,
