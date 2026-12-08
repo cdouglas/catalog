@@ -64,10 +64,19 @@
 # does, at paging 2/1 of its own: sealnoline fails its branch case by S2 (a copy applies) and its
 # history and window cases by reason; sealnoparent fails its case of a parent at a block's end by
 # S2.
+# mainresetunread undoes Bug 188's fix (absent branch read main's head): a record whose chain lands
+# off the snapshot it was built on (its branch absent where it lands, so the chain lands on main's
+# head, or moved since) does not read main's resets, so a copy of a record refused on main's head
+# after main was reset (its list a file, or, under manifest-window, R's parent no ancestor of it)
+# applies once main is set back or its branch is created on that head. No fuzzer has reached it:
+# the rebase oracle at 100 tries a property (seed 187187) judged every R alike with the fix and
+# without, its windows seldom resetting main under a commit to another branch.
+# TestCatalogRegressions$ARecordOnABranchTheTableLacks catches it (locally, 2026-12-08: 16 of its
+# 24 cases, 7 by S2, 6 by a record the fix refuses merging where it landed, 3 by the reason).
 MUTANTS="minseqshift blindunguarded listfilestamp sealedlast writertime keptnoparent keptnosince
-  validatedkept sealnoline sealnoparent"
+  validatedkept sealnoline sealnoparent mainresetunread"
 EQUIVALENT="blindnodrop"
-ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestCatalogRegressions\$ARecordRejectedForASealedSnapshot
+ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestCatalogRegressions\$ARecordRejectedForASealedSnapshot,TestCatalogRegressions\$ARecordOnABranchTheTableLacks
 
 prepare() {
   tries $1/$T/TestRebaseProperties.java each 300
@@ -132,6 +141,8 @@ mutant() { # name main-dir test-dir
 " "" ;;
     # ... nor for its parent's block (Bug 179)
     sealnoparent) mutate $M/SnapshotSealing.java "          if (k > atBase && k <= line) {" "          if (false) {" ;;
+    # a record whose chain lands off its parent reads nothing of main (Bug 188)
+    mainresetunread) mutate $M/ConcernVectorEncoding.java "    if (!SnapshotRef.MAIN_BRANCH.equals(ref) && change.landsOffItsParent(ref, landing.table())) {" "    if (false) {" ;;
     # blind-append's read of dropped manifests alone (equivalent, above)
     blindnodrop) mutate $M/BlindAppendEncoding.java "    if (!change.drops.isEmpty()) {
       witness.ref(change.advanced.iterator().next(), ConcernStamps.Ref.DROP);
