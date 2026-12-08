@@ -210,8 +210,8 @@ benchmark will measure storage latency and other catalogs). Its traces come from
   that never produced an entry: client-side checks).
 - Ingested (`IngestRun`): `records_s`, and `goodput_s`, the entries that applied per second of
   ingest (every operation is one entry). A short fold (20k records: under a second) is noisy:
-  compare with JMH over the traces (havoc `run.sh jmh` finds traces/ as captures/; view
-  `trace_fold`, joined to `trace_ingest` by `trace_dir`).
+  compare with JMH over the traces (havoc `run.sh jmh` finds traces/ as captures/; the October
+  folds are archived with bench/results/jmh, and no view reads them).
 - The oracle trace's fold rate is not a ceiling on the contended trace's goodput where an entry's
   cost grows with the state (inline manifest lists that fast appends lengthen): a contended trace
   that applies half its entries ends with half the snapshots, and folds each applied entry more

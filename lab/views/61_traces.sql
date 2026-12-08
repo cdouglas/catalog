@@ -16,11 +16,6 @@ SELECT r.run_id, r.trace_dir, r.trace_label, r.trace_encoding, r.trace_oracle, r
 FROM runs r
 WHERE r.source = 'ingest' AND r.trace_dir LIKE 'traces/%';
 
--- JMH IngestFoldBench.fold over a trace (its log param names traces/<label>-<hash>/log.bin), per
--- run: the fold's records/s with its error. The run's label says the build (j-g1a-8d9277a, ...).
-CREATE OR REPLACE VIEW trace_fold AS
-SELECT j.run_id, regexp_extract(j.params['log'], 'traces/[^/]+') AS trace_dir,
-       CAST(j.params['batch'] AS INTEGER) AS batch, j.params['committed'] AS committed,
-       j.score AS records_s, j.score_error AS records_s_error
-FROM jmh j
-WHERE j.metric = 'records' AND j.params['log'] LIKE '%traces/%';
+-- The JMH folds over these traces (IngestFoldBench.fold, the jmh source: 2026-10-30/31) are
+-- archived in the backup bucket with bench/results/jmh; no view reads them, so an ingest needs
+-- none of them on disk.
