@@ -110,9 +110,11 @@ print(found[0])' "$t") || die "$config: no one run at $t tables"
 
 # ReplayBench's stage benchmarks on the capture of $1 tables, as a lab run
 replay() {
-  local t=$1 dir=$state/t$1 capture code_hash name err run_dir code=0 jmh
+  local t=$1 dir=$state/t$1 capture code_hash encoding name err run_dir code=0 jmh
   capture=$(cat "$dir/capture")
   code_hash=$(json "$dir/capture-check.json" 'j["code_hash"]')
+  # ReplayBench refuses a log whose tables and encoding its parameters do not name: the capture's
+  encoding=$(json "$capture/manifest.json" 'j["config"]["encoding"]')
   name=$(label "$t")
   # runs/ holds only accepted runs: an earlier one this count did not accept (a container stopped
   # while it ran) goes with the failed ones
@@ -124,7 +126,7 @@ replay() {
   done
   jmh=(java -Xmx1g "${jvm[@]}" -cp "$cp" org.openjdk.jmh.Main 'ReplayBench.stage'
     -jvmArgsAppend "-Xmx$jmh_heap -Dorg.slf4j.simpleLogger.defaultLogLevel=warn"
-    -p "log=$capture/log.bin" -p "tables=$t" -p encoding=manifest-window -p mode=ml
+    -p "log=$capture/log.bin" -p "tables=$t" -p "encoding=$encoding" -p mode=ml
     -p stageRecords=1000 -foe true)
   # shellcheck disable=SC2206 # JMH_ARGS is words
   [ -z "${JMH_ARGS:-}" ] || jmh+=($JMH_ARGS)
