@@ -4685,7 +4685,14 @@ public class TestCatalogRegressions {
   // snapshots with metadata cleanup, which dropped the spec it had added,
   // left the last partition id above every spec's: the delta replayed to
   // the earlier one. Such a commit now goes in full. Found by
-  // TestInlineDeltaProperties in a long run.
+  // TestInlineDeltaProperties in a long run. The fork's builder keeps a
+  // table's highest spec (C43), so a commit through it that drops a spec it
+  // added holding the last partition id also adds a higher spec, whose id
+  // replay would number otherwise, which sends it in full on its own: the
+  // commit below adds a spec of two fields, then one of the first field
+  // alone, and the cleanup drops the first. A builder without C43's fix
+  // makes the original case, which the writer's check sends in full
+  // (aCommitWhoseLastPartitionIdNoSpecHoldsGoesInFull).
   // ============================================================
 
   @Nested
@@ -4703,8 +4710,10 @@ public class TestCatalogRegressions {
       table.newFastAppend().appendFile(dataFile("b")).commit();
 
       org.apache.iceberg.Transaction txn = table.newTransaction();
-      txn.updateSpec().addField("id").commit();
-      txn.updateSpec().removeField("id").commit();
+      org.apache.iceberg.expressions.UnboundTerm<Object> bucket =
+          org.apache.iceberg.expressions.Expressions.bucket("id", 4);
+      txn.updateSpec().addField("id").addField(bucket).commit();
+      txn.updateSpec().removeField(bucket).commit();
       txn.expireSnapshots()
           .expireOlderThan(System.currentTimeMillis() + 1)
           .retainLast(1)
@@ -4713,8 +4722,10 @@ public class TestCatalogRegressions {
       org.apache.iceberg.TableMetadata written =
           ((org.apache.iceberg.HasTableOperations) txn.table()).operations().current();
       txn.commitTransaction();
-      assertThat(written.specs()).as("the specs after the cleanup").hasSize(1);
-      assertThat(written.lastAssignedPartitionId()).as("the written id").isEqualTo(1000);
+      assertThat(written.specsById()).as("the specs after the cleanup").containsOnlyKeys(0, 2);
+      assertThat(written.spec().fields()).singleElement()
+          .satisfies(field -> assertThat(field.fieldId()).isEqualTo(1000));
+      assertThat(written.lastAssignedPartitionId()).as("the written id").isEqualTo(1001);
 
       org.apache.iceberg.TableMetadata read =
           ((org.apache.iceberg.HasTableOperations) catalog(io, LocalCatalogMode.APPEND)
@@ -4724,6 +4735,37 @@ public class TestCatalogRegressions {
       assertThat(read.lastAssignedPartitionId())
           .as("the replayed id")
           .isEqualTo(written.lastAssignedPartitionId());
+    }
+
+    /** The original case, as a builder without C43's fix commits it: the spec added is gone. */
+    @Test
+    void aCommitWhoseLastPartitionIdNoSpecHoldsGoesInFull() throws IOException {
+      org.apache.iceberg.TableMetadata base = org.apache.iceberg.TableMetadata.newTableMetadata(
+          intSchema, org.apache.iceberg.PartitionSpec.unpartitioned(), "mem:///w/ns/t", Map.of());
+      org.apache.iceberg.TableMetadata added = org.apache.iceberg.TableMetadata.buildFrom(base)
+          .addPartitionSpec(
+              org.apache.iceberg.PartitionSpec.builderFor(intSchema).identity("id").build())
+          .setProperties(Map.of("k", "v"))
+          .build();
+      // the commit's metadata without spec 1, which held the last partition id
+      com.fasterxml.jackson.databind.node.ObjectNode json =
+          (com.fasterxml.jackson.databind.node.ObjectNode)
+              org.apache.iceberg.util.JsonUtil.mapper()
+                  .readTree(org.apache.iceberg.TableMetadataParser.toJson(added));
+      com.fasterxml.jackson.databind.node.ArrayNode specs =
+          (com.fasterxml.jackson.databind.node.ArrayNode) json.get("partition-specs");
+      for (int i = specs.size() - 1; i >= 0; i--) {
+        if (specs.get(i).get("spec-id").asInt() == 1) {
+          specs.remove(i);
+        }
+      }
+      org.apache.iceberg.TableMetadata dropped =
+          org.apache.iceberg.TableMetadataParser.fromJson(json.toString());
+      assertThat(dropped.specsById()).containsOnlyKeys(0);
+      assertThat(dropped.lastAssignedPartitionId()).isEqualTo(1000);
+
+      assertThat(InlineDeltaCodec.computeDelta(base, dropped, "")).as("in full").isNull();
+      assertThat(InlineDeltaCodec.computeDelta(base, added, "")).as("a delta").isNotNull();
     }
   }
 
