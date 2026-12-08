@@ -7495,6 +7495,16 @@ public class TestCatalogRegressions {
       if (catalog.inlineManifestBuffers() != null) {
         before.addAll(catalog.inlineManifestBuffers().paths());
       }
+      // and the manifests the table's snapshots name, whose content the catalog may hold: the
+      // update, going to a metadata file, first writes those of the version it read (x's) to
+      // their own paths, and an attempt that fails leaves them, which a racing writer's landed
+      // record may need (MD7)
+      Table latest = catalog(io, LocalCatalogMode.AZLOG_ML).loadTable(mixed);
+      for (org.apache.iceberg.Snapshot snapshot : latest.snapshots()) {
+        for (ManifestFile manifest : snapshot.allManifests(latest.io())) {
+          before.add(manifest.path());
+        }
+      }
 
       // staged on the transaction's read, the update goes to a metadata file, which applies only
       // on the version it was built on: its record conflicts where it lands
