@@ -37,3 +37,44 @@ SELECT
     / nullif(max(position) - min(position), 0) AS checkpoint_bytes_per_record
 FROM compactions
 GROUP BY run_id;
+
+-- Per ingest run, the paging its checkpoints ran (docs/SNAPSHOT_PAGING.md, COMMITTED_PAGING.md):
+-- its snapshot paging, the log's unless the run turned it off (snapshot_paging off), the log's
+-- being what its checkpoint or first record fixed (the trace's or capture's snapshot_block; a
+-- capture that recorded none ran the catalog's default then: 256 from 2026-11-06, none before);
+-- and the committed set's, the run's own (committed page; keep, the default, and discard page
+-- nothing). paging is 'on' where both page, 'off' where neither does, else the one that does
+-- ('snapshots' or 'committed').
+CREATE OR REPLACE VIEW ingest_paging AS
+WITH r AS (
+  SELECT run_id,
+         CASE WHEN snapshot_paging = 'off' THEN 0
+              ELSE coalesce(snapshot_block,
+                            CASE WHEN json_extract_string(manifest, '$.capture.manifest.started')
+                                      >= '2026-11-06' THEN 256 ELSE 0 END) END AS snapshot_block,
+         coalesce("committed", 'keep') AS "committed"
+  FROM runs
+  WHERE source = 'ingest')
+SELECT run_id, snapshot_block, "committed",
+       snapshot_block > 0 AS snapshots_paged,
+       "committed" = 'page' AS committed_paged,
+       CASE WHEN snapshot_block > 0 AND "committed" = 'page' THEN 'on'
+            WHEN snapshot_block = 0 AND "committed" <> 'page' THEN 'off'
+            WHEN "committed" = 'page' THEN 'committed'
+            ELSE 'snapshots' END AS paging
+FROM r;
+
+-- Per ingest run and compaction, the checkpoint at its position, with the run's paging: records
+-- is the records ingested before it (an oracle trace's are all committed: oracle true; a
+-- contended trace's or a capture's include those replay rejected), and the checkpoint's bytes
+-- whole and in parts (the committed set's, the state's, inline tables' history: their metadata,
+-- lists, pool and sealed blocks' references), with snapshot paging's pages in the store beside
+-- it, which no reader fetches with the checkpoint. Paper u4's Figure 6b reads it (catalog-bench
+-- lab/paperfigs, FIG6B).
+CREATE OR REPLACE VIEW ingest_checkpoints AS
+SELECT c.run_id, p.paging, r.trace_oracle AS oracle, c.position AS records, c.checkpoint_bytes,
+       c.committed_bytes, c.state_bytes, c.inline_metadata, c.inline_lists, c.inline_pool,
+       c.inline_sealed, c.snapshot_pages, c.snapshot_page_bytes, c.encode_ms, c.decode_ms
+FROM compactions c
+JOIN ingest_paging p USING (run_id)
+JOIN runs r USING (run_id);
