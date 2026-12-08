@@ -197,6 +197,22 @@ title = "u1: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage
 select = ["u1-t*"]
 finding = "Replay applies 99k records/s at 100 tables, 85k at 1k and 66k at 10k (one thread, c7a.4xlarge), while decode (~385k), witness (~355k) and check (~280k) barely depend on the catalog's size: the cost that grows with the catalog is outside those stages. Its captures (cap6's three logs) hold records of 191 B at the median and 562 B at p99, u2's two record sizes (catalog-bench docs/MEDIA.md)"
 
+# u1 again, under each encoding (2026-12-08, session catalog-b4ba6522): bench/havoc's run.sh u1 on an
+# AWS c7a.4xlarge, fileio e453070c (main dd72a24b's code; fork b71b15b6a1), captures under
+# u1-capture-w4.json (manifest-window, package bench-20261208T062215Z-e453070c0) and
+# u1-capture-w4-pv.json (partition-vector, package bench-20261208T094626Z-0da7f716c: the same code,
+# with u1 passing the capture's encoding to ReplayBench; its first attempt, in the earlier package,
+# named manifest-window and failed at once). Strict elision replay refuses u1's earlier captures.
+[campaigns.u1mw]
+reruns = [{ campaign = "u1", note = "main dd72a24b's code (partition-vector the default, summary elision, Bugs 175-179); the capture names manifest-window" }]
+title = "u1 under manifest-window: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage*, AWS c7a.4xlarge), fileio e453070c"
+select = ["u1mw-t*"]
+
+[campaigns.u1pv]
+compares = [{ campaign = "u1mw", note = "the same workload and code under manifest-window" }]
+title = "u1 under partition-vector, the catalog's default: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage*, AWS c7a.4xlarge), fileio e453070c"
+select = ["u1pv-t*"]
+
 # d17-expiry rerun after Bug 117 (merged expiry cleans stale base): an expiry no longer merges
 # past another snapshot removal (fileio 6a4c762, havoc, 2026-11-18)
 [campaigns.d17-expiry-b117]
