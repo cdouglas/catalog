@@ -2538,7 +2538,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
         if (metadataBytes.length + (manifestBytes != null ? manifestBytes.length : 0)
                 <= inline.maxUpdateSize
-            && !restatesAManifest(null, null, metadata, true, all)) {
+            && !restatesAManifest(null, null, metadata, true, all, List.of())) {
           if (manifestBytes != null) {
             byte[] sent = manifestBytes;
             long content = contentBytes(manifests);
@@ -2600,10 +2600,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         // load that it does not touch, which a paged table holds in pages (SNAPSHOT_PAGING.md,
         // "Sizes"): a delta reads only these
         SnapshotChange change = SnapshotChange.of(base, metadata);
+        // The sealed snapshots the commit brings back inline, in a delta or a full update alike
+        List<SnapshotPages.BroughtBack> back =
+            isInline ? broughtBack(proto, tblId, metadata, change) : List.of();
         List<InlineDeltaCodec.DeltaUpdate> manifests =
             manifestUpdates(isInline ? proto : null, base, metadata, prefix, false, change);
         if (manifests != null
-            && restatesAManifest(isInline ? proto : null, base, metadata, false, change)) {
+            && restatesAManifest(isInline ? proto : null, base, metadata, false, change, back)) {
           return toFile(mut, metadata, orFile);
         }
         // the oldest content the table holds, written to its files if the commit would take the
@@ -2644,8 +2647,6 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                   delta, metadata.lastUpdatedMillis(), base, listSizes);
             }
             if (deltaBytes.length <= inline.maxUpdateSize) {
-              List<SnapshotPages.BroughtBack> back =
-                  broughtBack(proto, tblId, metadata, change);
               if (restatesThePool(proto, tblId, back)) {
                 return toFile(mut, metadata, orFile);
               }
@@ -2665,7 +2666,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         // holds no list for, which the full metadata names by its sentinel (Bug 62).
         manifests = manifestUpdates(isInline ? proto : null, base, metadata, prefix, true, change);
         if (manifests != null
-            && restatesAManifest(isInline ? proto : null, base, metadata, true, change)) {
+            && restatesAManifest(isInline ? proto : null, base, metadata, true, change, back)) {
           return toFile(mut, metadata, orFile);
         }
         if (export != null) {
@@ -2709,8 +2710,6 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
         if (fullBytes.length + (manifestBytes != null ? manifestBytes.length : 0)
             <= inline.maxUpdateSize) {
-          List<SnapshotPages.BroughtBack> back =
-              held != null ? broughtBack(proto, tblId, metadata, change) : List.of();
           if (restatesThePool(proto, tblId, back)) {
             return toFile(mut, metadata, orFile);
           }
@@ -3138,23 +3137,38 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     /**
      * Whether a list the commit of {@code metadata} sends names a manifest with another entry than
-     * the table's pool, or another list it sends, holds for its path, in any field replay compares
-     * ({@link CatalogState.Builder#samePoolEntry}): the first snapshot of a table upgraded to v3,
-     * which gives row ids to the data manifests it keeps, or two snapshots naming one manifest at
-     * different sequence numbers (Bug 137 (writer compared only row ids)). The inline lists share
-     * one entry per path, and changing it would change the lists that hold it (design.md I3a);
-     * replay refuses such a record (Bug 136), so the commit writes a metadata file, which holds each
-     * snapshot's list as it is.
+     * the table's pool, a list the commit brings back ({@code back}), or another list it sends,
+     * holds for its path, in any field replay compares ({@link CatalogState.Builder#samePoolEntry}):
+     * the first snapshot of a table upgraded to v3, which gives row ids to the data manifests it
+     * keeps, or two snapshots naming one manifest at different sequence numbers (Bug 137 (writer
+     * compared only row ids)). The inline lists share one entry per path, and changing it would
+     * change the lists that hold it (design.md I3a); replay refuses such a record (Bug 136), so the
+     * commit writes a metadata file, which holds each snapshot's list as it is. A brought-back
+     * list joins the inline lists before the lists the commit sends, and a new snapshot on it
+     * keeps its manifests by path, so one whose list gives row ids to a manifest the brought-back
+     * list names without them (a snapshot from before the upgrade, sealed since, which the pool
+     * then no longer holds) would read it without them (Bug 182 (brought-back list drops row
+     * ids)).
      */
     private boolean restatesAManifest(
         CatalogState proto,
         TableMetadata base,
         TableMetadata metadata,
         boolean full,
-        SnapshotChange change) {
+        SnapshotChange change,
+        List<SnapshotPages.BroughtBack> back) {
       Integer tblId = proto != null ? proto.tableId(tableId) : null;
       Map<String, ManifestFile> pool = tblId != null ? proto.manifestPool(tblId) : Map.of();
       Map<String, ManifestFile> named = new HashMap<>();
+      if (!back.isEmpty()) {
+        String prefix = proto.allManifestPrefixes().getOrDefault(tblId, "");
+        for (SnapshotPages.BroughtBack brought : back) {
+          List<ManifestFile> list = SnapshotPages.decodeLeaf(brought.leaf, prefix).manifests;
+          if (list != null) {
+            list.forEach(m -> named.putIfAbsent(m.path(), m));
+          }
+        }
+      }
       for (Snapshot snapshot : sendCandidates(metadata, full, change)) {
         if (!sendsList(snapshot, proto, base, full, change)) {
           continue;

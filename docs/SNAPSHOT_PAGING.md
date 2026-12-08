@@ -262,6 +262,16 @@ without reading the page:
   read the manifest without its row ids. Its writer, seeing the restatement
   in its read, writes a metadata file instead, as for a list it adds that
   would restate the pool (Bug 130 (bring-back restates pooled manifest)).
+  The other way round, a list the record adds can name a manifest of a
+  list it brings back with another entry: a v3 snapshot built on a sealed
+  snapshot from before the upgrade (main rolled back onto it and appended
+  to) gives row ids to the manifests it keeps, which the brought-back list
+  names without them, and the pool, its snapshot sealed, no longer holds.
+  The new list is its parent's, changed, and keeps those manifests by
+  path, so replay would read them without row ids and cannot tell. Its
+  writer compares the lists it sends with the lists it brings back, as
+  with the pool, and writes a metadata file (Bug 182 (brought-back list
+  drops row ids)).
 - **What the record names.** What it brings back is inline where its delta
   applies: a new snapshot whose parent it brings back (a snapshot staged
   on a branch the record creates at, or rolls main back to, a sealed

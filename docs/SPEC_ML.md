@@ -168,7 +168,8 @@ inline list (empty for none). On apply:
   one entry each time; an update (a delta, or the manifest updates a
   full update carries) that adds one with another entry does not apply
   (`pool: restates a pooled manifest`). Writers never send one: a
-  commit whose lists give a path another entry than the pool's, or two
+  commit whose lists give a path another entry than the pool's, or than
+  a sealed snapshot's list it brings back (SNAPSHOT_PAGING.md), or two
   entries, in any field (a first row id the first v3 commit gives a
   kept manifest), evicts the table instead (the restate rule below),
   and a delta merged on a later version adds no path the table holds

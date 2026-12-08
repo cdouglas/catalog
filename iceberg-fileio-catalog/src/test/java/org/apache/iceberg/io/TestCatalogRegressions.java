@@ -9587,6 +9587,89 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Bug 182 (brought-back list drops row ids): a commit that moves main back onto a sealed snapshot
+   * from before the table's upgrade to v3 and appends there brings that snapshot back, and builds
+   * the new snapshot's list on the list the leaf carries, by path. The new snapshot keeps the old
+   * snapshot's manifest, to which its v3 list gives row ids (a first-row-id), but the leaf names it
+   * without them. Replay pools the leaf's entry and builds the new list on it, so the table's
+   * current snapshot read the manifest without row ids. The writer checked its lists against the
+   * pool, which no longer held the manifest (its snapshot sealed), and not against the lists it
+   * brought back. An unpaged table's writer, whose pool holds the old entry, writes a metadata
+   * file. Found by the rebase oracle's paged twin, round p60-r0's rebase.7.
+   */
+  @Nested
+  class ARowIdOfAManifestOfABroughtBackList {
+    @Test
+    void anAppendOnASnapshotFromBeforeAnUpgradeMainWasRolledBackTo() throws Exception {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      Map<String, String> paging = Map.of(
+          LogCatalogProperties.SNAPSHOT_BLOCK, "1", LogCatalogProperties.SNAPSHOT_WINDOW, "0");
+      LogCatalog catalog = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", paging);
+      catalog.createNamespace(Namespace.of("ns"));
+      TableIdentifier id = TableIdentifier.of("ns", "t");
+      Table table = catalog.buildTable(id, SCHEMA)
+          .withProperty(org.apache.iceberg.TableProperties.FORMAT_VERSION, "2")
+          .create();
+      table.newFastAppend().appendFile(dataFile("r0")).commit();
+      long beforeUpgrade = table.currentSnapshot().snapshotId();
+      table.updateProperties().set(org.apache.iceberg.TableProperties.FORMAT_VERSION, "3").commit();
+      // A rewrite's list names none of the old snapshot's manifests, which seals
+      table.newRewrite()
+          .deleteFile(dataFile("r0"))
+          .addFile(dataFile("r1"))
+          .commit();
+      CatalogState state = catalog.log().read().state();
+      int tblId = state.tableId(id);
+      assertThat(state.sealedBlockOf(tblId, beforeUpgrade)).isNotNull();
+      List<String> old = table.snapshot(beforeUpgrade).dataManifests(io).stream()
+          .map(ManifestFile::path).toList();
+      assertThat(state.manifestPool(tblId).keySet()).doesNotContainAnyElementsOf(old);
+
+      org.apache.iceberg.Transaction txn = table.newTransaction();
+      txn.manageSnapshots().rollbackTo(beforeUpgrade).commit();
+      txn.newFastAppend().appendFile(dataFile("r2")).commit();
+      Map<String, Long> committed = firstRowIds(txn.table().currentSnapshot(), io);
+      assertThat(committed.keySet()).containsAll(old);
+      assertThat(committed.values()).doesNotContainNull();
+      txn.commitTransaction();
+
+      Table read = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", paging).loadTable(id);
+      assertThat(read.currentSnapshot().parentId()).isEqualTo(beforeUpgrade);
+      assertThat(firstRowIds(read.currentSnapshot(), io)).isEqualTo(committed);
+      assertThat(firstRowIds(read.snapshot(beforeUpgrade), io).values()).containsOnlyNulls();
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    @Test
+    void aStagedAppendOnARollbackInACatalogTransaction() {
+      // round p60-r0, rebase.7 (seed 7450575000154253488, try 33)
+      TestRebaseProperties.verifyStep(LamportMinusPropertiesEncoding.NAME, 2, true,
+          LocalCatalogMode.APPEND_ML, false, true, List.of(),
+          List.of(cmd(TableScript.Kind.REPLACE_PARTITIONS, 10, 9, 9),
+              cmd(TableScript.Kind.UPGRADE, 2, 2, 10),
+              cmd(TableScript.Kind.REWRITE_FILES, 10, 9, 8),
+              cmd(TableScript.Kind.UPGRADE, 1, 3, 10),
+              cmd(TableScript.Kind.BRANCH_APPEND, 6, 9, 9),
+              cmd(TableScript.Kind.CATALOG_TXN, 2, 2, 2),
+              cmd(TableScript.Kind.ROLLBACK, 6, 3, 9),
+              cmd(TableScript.Kind.UPGRADE, 2, 0, 9),
+              cmd(TableScript.Kind.STAGED_APPEND, 9, 8, 10)),
+          List.of(cmd(TableScript.Kind.CREATE_TAG, 11, 6, 0),
+              cmd(TableScript.Kind.MERGE_APPEND, 4, 1, 11)),
+          List.of(cmd(TableScript.Kind.BRANCH_APPEND, 5, 4, 0)), new int[] {1, 0});
+    }
+
+    /** Each data manifest of {@code snapshot}'s list, by path, with its first row id. */
+    private Map<String, Long> firstRowIds(org.apache.iceberg.Snapshot snapshot, FileIO io) {
+      Map<String, Long> ids = new java.util.TreeMap<>();
+      for (ManifestFile manifest : snapshot.dataManifests(io)) {
+        ids.put(manifest.path(), manifest.firstRowId());
+      }
+      return ids;
+    }
+  }
+
+  /**
    * Bug 131 (sealed window misreported as ancestry): manifest-window judges a record on a changed
    * table by the snapshots its branch took since the record's parent, walking back from the head;
    * a branch the record creates lands on main's head, so the walk starts there. On a paged table
