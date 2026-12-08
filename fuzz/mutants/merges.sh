@@ -30,7 +30,10 @@
 # writertime stamps a merged record's snapshot with its writer's time, not the landing table's
 # where that is later (Landing.timestamp; SPEC_TM.md "Late-bound fields"): the snapshot log goes
 # back by the window's length, which only TableViews.logical's order item sees (C5, gap plan 2.7;
-# locally caught at tries 3 to 12 of 300 by five rebase properties).
+# locally caught at tries 3 to 12 of 300 by five rebase properties). Since the order item holds a
+# snapshot's log entry only to the entries of snapshots added before it (a commit's ref change on
+# main is stamped after the snapshot it then adds, round p60-s-1), locally 2026-12-07 at tries 1
+# to 8 of 300 by aMergedAppend..., aBlindAppend... and anAdmittedCommitIsWhatItsRetryWouldCommit.
 # keptnoparent and keptnosince weaken what a blind record reads of a removal of snapshots since its
 # base (ConcernEncoding.Kept, which replaced its read of any removal).
 # keptnoparent drops the read of its parent, so a record whose parent an expiry removed passes the

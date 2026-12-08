@@ -439,15 +439,30 @@ final class TableViews {
    * where its writer's are older (SPEC_TM.md, "Late-bound fields"). A run during which the clock
    * stepped back may have them out of order however they were stamped ({@link ClockSteps}), so a
    * comparison across such a run drops the item.
+   *
+   * <p>A log entry of a snapshot a commit adds has the snapshot's time, taken as its producer
+   * applied; any other (main moved onto a snapshot the commit did not add: a rollback, a retention
+   * change) has the commit's last-updated time, taken as its metadata is built, after the
+   * snapshots it adds. So within one commit the log goes back where such an entry precedes a
+   * snapshot the commit adds (a catalog transaction that changes main's retention, then appends),
+   * by the time between the two stamps, 0 ms or more: whether it goes back at all differs between
+   * two runs of one schedule. A snapshot's entry is held only to the entries of snapshots added
+   * before it, any other entry to every entry before it, and the last update to all of them.
    */
   static String order(TableMetadata metadata, Map<Long, Integer> position) {
     List<String> back = new ArrayList<>();
     long last = Long.MIN_VALUE;
+    long lastAdded = Long.MIN_VALUE;
     for (org.apache.iceberg.HistoryEntry entry : metadata.snapshotLog()) {
-      if (entry.timestampMillis() < last) {
+      Snapshot snapshot = metadata.snapshot(entry.snapshotId());
+      boolean added = snapshot != null && snapshot.timestampMillis() == entry.timestampMillis();
+      if (entry.timestampMillis() < (added ? lastAdded : last)) {
         back.add("log at #" + position.get(entry.snapshotId()));
       }
       last = Math.max(last, entry.timestampMillis());
+      if (added) {
+        lastAdded = Math.max(lastAdded, entry.timestampMillis());
+      }
     }
     for (Snapshot s : metadata.snapshots()) {
       Snapshot parent = s.parentId() == null ? null : metadata.snapshot(s.parentId());
