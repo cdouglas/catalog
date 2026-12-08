@@ -381,6 +381,32 @@ final class TableScript {
     }
 
     /**
+     * Has this runner's own handle hold its current snapshot's manifest list, as {@link
+     * #loadStale} has a stale handle hold it, and for the same reason: an inline-ML catalog's
+     * handle holds the lists of the version it loaded, where a pointer catalog's reads one from its
+     * file when first asked, and a step may leave it unread (a fast append reads nothing back; a
+     * step rejected after its refresh). Other handles' commits (a stale step's, a catalog
+     * transaction's, a replace's) then leave the handle behind, and once one of them expired its
+     * snapshot and cleaned up the snapshot's files, the runner's next scan (a delete by name's, a
+     * rewrite's) planned on in the inline catalog and failed in the pointer catalog (round p60-r0).
+     * Read at the end of each step (the handle moves only in this runner's steps), it holds the
+     * list in both, as a handle that scanned does; its manifests it reads as the table has them. A
+     * list already gone there is a stale read ({@link #staleRead}), as a scan's would be.
+     */
+    private void holdCurrentList() {
+      try {
+        Snapshot current = table.currentSnapshot();
+        if (current != null) {
+          current.allManifests(table.io());
+        }
+      } catch (RuntimeException e) {
+        if (!staleRead(e)) {
+          throw unexpected(e);
+        }
+      }
+    }
+
+    /**
      * Runs commands on the tables another runner created, through {@code catalog}, with the files it
      * adds under {@code mem:///data/<names>/}, apart from that runner's.
      */
@@ -391,6 +417,7 @@ final class TableScript {
       this.names = "mem:///data/" + names + "/";
       this.table = catalog.loadTable(ID);
       this.stale = table;
+      holdCurrentList();
     }
 
     /** The catalog this runner commits through. */
@@ -442,6 +469,7 @@ final class TableScript {
       // steps alike in every catalog that rejected it (round p27-s, diff.4)
       int start = nextFile;
       RuntimeException rejected = runStep(step);
+      holdCurrentList();
       if (rejected != null) {
         if (nextFile - start >= REJECTED_STEP_NAMES) {
           throw new AssertionError("a rejected step named " + (nextFile - start) + " files");

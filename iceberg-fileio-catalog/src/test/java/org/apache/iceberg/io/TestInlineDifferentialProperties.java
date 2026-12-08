@@ -380,6 +380,23 @@ class TestInlineDifferentialProperties {
             + " STALE(0,0,0) EQUALITY_DELETE(11,0,0)"));
   }
 
+  /**
+   * The runner's own handle, left behind by a stale handle's append and expiry, scans as a handle
+   * that scanned does in both catalogs. Its fast append read nothing back, so the pointer catalog's
+   * handle had never read its snapshot's list, which the expiry then removed and deleted, where the
+   * inline catalog's handle holds its lists with the version it loaded: a delete by name planned
+   * on in the inline catalog and failed in the pointer catalog as a stale read (round p60-r0's
+   * diff.3, shrunk). The runner reads its handle's list at the end of each step, as {@code
+   * loadStale} reads a stale handle's (errata U7's fix), and both commit the delete.
+   */
+  @Example
+  void theRunnersHandleScansAsAHandleThatScannedDoes() {
+    inlineCatalogReadsLikeAPointerCatalog(
+        2, false, LocalCatalogMode.COMPACT_ML, 8192, false, LocalCatalogMode.COMPACT_ML, false,
+        schedule("FAST_APPEND(0,0,0) STALE(0,0,0) MERGE_APPEND(0,0,0) STALE(0,0,0)"
+            + " EXPIRE_SNAPSHOTS(0,0,2) DELETE_BY_NAME(0,0,0)"));
+  }
+
   /** A schedule as a trace prints it: {@code KIND(a,b,c)} for each command. */
   private static List<TableScript.Cmd> schedule(String trace) {
     List<TableScript.Cmd> schedule = new ArrayList<>();
