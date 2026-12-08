@@ -387,7 +387,12 @@ kafka-clients 3.9.2.
    testkit's, and calibration set `fuzz/mutants/stream.sh`
    breaks the log's own rules: a trim past the newest checkpoint, a fetch that skips a trimmed
    offset, a checkpoint over a newer one, a read through a write that stops before its offset, a
-   positional read of a trimmed tail that returns records.
+   positional read of a trimmed tail that returns records; and catching up's (K16): a reader that
+   replays the newer checkpoint but skips the records between it and the high watermark it found
+   (the fuzzer catches it as a replica that is not the log through its tail), a read through a
+   write that jumps past its record, and a look that holds off no later look (both caught by
+   `TestStreamLog`: the first leaves the outcome to the runtime's settling read, the second costs
+   only requests).
 5. **The catalog suites** in `LocalCatalogMode`s on the in-memory stream (`KAFLOG*`; the whole log
    checked after each test, `CheckpointRoundTrip.assertEveryStreamCheckpoint`), and the fault and
    race fuzzers draw it a fifth of the time beside the one object, the shared log and Append
