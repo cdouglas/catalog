@@ -185,8 +185,11 @@ whatever its own setting.
   cleanup starts with (MD1: the differential's files held catch it), and an expiry, a catalog
   transaction's expiry or a purge that keeps none of its sealed manifests' content (MD6: the
   fuzzers draw writers that keep one or two pages), an export that writes no file (MD4, MI2: the
-  fuzzers draw writers with budgets of 64 B and 512 B), and a replay that keeps exported content
-  (MD4). Not
+  fuzzers draw writers with budgets of 64 B and 512 B), a replay that keeps exported content
+  (MD4), a replay that takes a record renumbering a schema or spec at or below its table's last
+  assigned id (MI3: no writer sends one, so only `TestCatalogRegressions`' crafted records reach
+  it), and a replay that keeps only the highest schema id as the last (MI3: the native replay's
+  check sees the counter go at the removal). Not
   calibrated: a pooled path taking new content (MI1), which no writer reaches, since a manifest's
   path names its producer's commit.
 

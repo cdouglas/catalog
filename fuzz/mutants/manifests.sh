@@ -56,11 +56,20 @@
 #                pooled: its cleanup leaves the files only the manifests it dropped reach (MD1)
 #   mfschemagone a merge pools a manifest whose content's schema the table removed since its writer
 #                read it: no read regenerates it, and it has no file (MI2)
+#   mfcounter    replay takes a record that numbers a new schema or spec at or below its table's
+#                last assigned id, or lowers it (SPEC_TM.md "Schema and spec id counters"): no
+#                writer sends one, so no fuzzer reaches it; the crafted records of
+#                TestCatalogRegressions$AnIdAnExpiryRemoved catch it (MI3)
+#   mfcounterlost replay's table forgets its last schema id as a record's head updates apply,
+#                keeping only the highest id it has: once an expiry removes the highest schema,
+#                the next takes its id, and content written with the removed one regenerates
+#                with the other's header (MI3); the native replay's check against the builder
+#                sees the counter go, at the removal
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MANIFEST_CONTENT=${MANIFEST_CONTENT:-true}
-MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfcommitforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone"
+MUTANTS="mfbuffers mfflushlate mfnoexport mflistfiles mfnoschema mfpaged mfpageone mfheader mfretired mfdropall mfevictfirst mfsealedkeep mfpurgekeep mftxnkeep mftxnforget mfcommitforget mfbudgetnowrite mfbudgetkeep mfdropspec mfevictkeep mfschemagone mfcounter mfcounterlost"
 EQUIVALENT=""
-ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent
+ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestInlineManifestContent,TestCatalogRegressions\$AnIdAnExpiryRemoved
 
 prepare() {
   tries $1/$T/TestCatalogFaultProperties.java each 1500
@@ -132,6 +141,11 @@ mutant() { # name main-dir test-dir
     mfschemagone) mutate $M/Landing.java \
       "        if (content != null && table.schema(content.schemaId()) == null) {" \
       "        if (false && content != null && table.schema(content.schemaId()) == null) {" ;;
+    # replay takes a record that renumbers a schema or spec, or lowers a counter
+    mfcounter) mutate $M/ProtoCodec.java "      checkIdCounters(builder);" "" ;;
+    # replay's table keeps only its highest schema id as its last
+    mfcounterlost) mutate $M/TableFields.java "        head.lastSchemaId()," \
+      "        java.util.Collections.max(head.schemasById().keySet())," ;;
     # replay ignores exports
     mfbudgetkeep) mutate $M/CatalogState.java \
       "        if (entry != null && InlineManifests.contentOf(entry) != null) {" \
