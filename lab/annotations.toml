@@ -221,6 +221,18 @@ parent = "ingest"
 title = "u4: the checkpoint against history, 1k to 1M records committed, paging off (snapshot block 0, the committed set kept) and on (the catalog's defaults: block 256, window 1,024; the committed set paged at A 5 min, T 1 MiB); oracle traces of 4 writers on 16 inline-ML tables under partition-vector, u1's mix, no expiry; a compaction every 1,000 records, ids at 1,000/s"
 select = ["u4-paging-*"]
 
+[campaigns.u4-generator]
+parent = "ingest"
+title = "u4's log generator: the single writer (generator single) against the turns generator's four writers and one, at 10k and 100k entries of u4's workload, the writer paging or not; and the single writer's simulated clock and expiries (u4x: 1 commit a simulated second a table, expiring every 300 s what is older than 900 s but the last 50), at 100k and 1M"
+select = ["u4s-*", "u4sp-*", "u4old-*", "u4t1-*", "u4x-*"]
+compares = [{ campaign = "u4", note = "the same records' checkpoints, within 1% at 10k and 100k, from a generator no faster at 100k" }]
+finding = "The single writer is no faster than four writers taking turns (100k entries: 421 s against 442 s on the dev box, writer paging at the catalog's defaults; 518 s unpaged): an entry's cost is the writer's commit on a table whose history grows (2.2 ms at 10k, 5.8 ms at 100k), not the turns. With expiries bounding the history (about 16.6k live snapshots) it stays at 2.5 to 3.5 ms an entry to 1M entries (52 min), creeping only with what the trace itself accumulates (the writer never compacts), and its checkpoint plateaus at about 3.1 MB."
+
+[[annotate]]
+select = ["u4sp-prof-*", "u4sp-prof10-*"]
+tags = ["profiled"]
+note = "a 30 s (prof) or 12 s (prof10) JFR profile ran during generation, near 80k and 10k entries: the trace's timeline is perturbed there; its ingest is not"
+
 # d17-expiry rerun after Bug 117 (merged expiry cleans stale base): an expiry no longer merges
 # past another snapshot removal (fileio 6a4c762, havoc, 2026-11-18)
 [campaigns.d17-expiry-b117]
