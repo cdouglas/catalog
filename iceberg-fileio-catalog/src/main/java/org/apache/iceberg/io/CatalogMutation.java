@@ -1180,29 +1180,28 @@ public class CatalogMutation {
             continue;
           }
           actions.add(new ProtoCodec.SetNamespacePropertyAction(
-              nsId, -1, prop.getKey(), prop.getValue()));
+              nsId, prop.getKey(), prop.getValue()));
         }
       }
     }
 
-    // Process namespace property updates (for existing namespaces), each on the version of the
-    // namespace's properties this transaction read, not the version of its children.
-    // updateProperties merges into the same map for both
-    // sets and removes; a null value is the remove marker.
+    // Process namespace property updates (for existing namespaces), each conditioned on nothing
+    // but the namespace's existence: a key's set or removal applies where it lands, after any
+    // change since of the namespace or of its other keys (docs/SPEC.md "Property Changes").
+    // updateProperties merges into the same map for both sets and removes; a null value is the
+    // remove marker.
     for (Map.Entry<Namespace, Map<String, String>> entry : namespaceProperties.entrySet()) {
       Namespace ns = entry.getKey();
       if (!namespaces.containsKey(ns)) {
         // Properties for existing namespace
         Integer nsId = original.namespaceId(ns);
         if (nsId != null) {
-          int version = original.namespacePropertiesVersion(nsId);
           for (Map.Entry<String, String> prop : entry.getValue().entrySet()) {
             if (prop.getValue() == null) {
-              actions.add(new ProtoCodec.RemoveNamespacePropertyAction(
-                  nsId, version, prop.getKey()));
+              actions.add(new ProtoCodec.RemoveNamespacePropertyAction(nsId, prop.getKey()));
             } else {
               actions.add(new ProtoCodec.SetNamespacePropertyAction(
-                  nsId, version, prop.getKey(), prop.getValue()));
+                  nsId, prop.getKey(), prop.getValue()));
             }
           }
         }

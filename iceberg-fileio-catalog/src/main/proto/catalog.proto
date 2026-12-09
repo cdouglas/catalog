@@ -138,6 +138,8 @@ message SnapshotPaging {
 
 // Every checkpoint holds the root namespace as a row: id 0, parent 0, empty
 // name. Its version orders top-level creates and drops like any parent's.
+// Its properties (NamespaceProperty) have no version: a property change reads
+// nothing of the namespace but that it exists (SetNamespaceProperty).
 message Namespace {
   int32 id = 1;
   // The version of its children: each create, drop and rename (in or out) of
@@ -151,10 +153,6 @@ message Namespace {
   // there, adds one. It only grows, so a create by name
   // (CreateTable.namespace_removals) that failed stays failed. Absent while 0.
   int32 removals = 5;
-  // The version of its properties: each property set or removed adds one.
-  // Read by property changes alone, which read nothing else of it. Absent
-  // while 0.
-  int32 properties_version = 6;
 }
 
 message Table {
@@ -379,25 +377,25 @@ message CreateNamespace {
 }
 
 // Applies where the namespace's version (its children's) is the one read,
-// whatever its properties_version. Apply bumps the parent's version and
-// removals.
+// whatever its properties. Apply bumps the parent's version and removals.
 message DropNamespace {
   int32 id = 1;
   int32 version = 2;                // must match for commit
 }
 
-// Apply bumps the namespace's properties_version (not its version).
+// Applies wherever the namespace exists, after any change of it since its
+// writer read it (its children, its other properties, this key), so two sets
+// of one key apply in log order, the later one's value standing. A namespace
+// the same record creates is named by its late-bound id. Apply bumps nothing.
 message SetNamespaceProperty {
-  int32 namespace_id = 1;
-  int32 properties_version = 2;     // must match; -1 if namespace created in same txn
+  int32 namespace_id = 1;           // negative if created in this transaction
   string key = 3;
   string value = 4;
 }
 
 // As SetNamespaceProperty.
 message RemoveNamespaceProperty {
-  int32 namespace_id = 1;
-  int32 properties_version = 2;     // must match; -1 if namespace created in same txn
+  int32 namespace_id = 1;           // negative if created in this transaction
   string key = 3;
 }
 

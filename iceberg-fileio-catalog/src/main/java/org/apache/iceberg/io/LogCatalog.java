@@ -702,10 +702,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * Commits what {@code stage} stages on a fresh read of the catalog, and on another, after the
    * commit loop's wait after a lost race, if it conflicts with a concurrent change. A catalog
    * operation does not depend on what its caller read, but its record names what it read: the
-   * version of its namespace, or of the parent of one it drops, which any change there bumps (a
-   * table created in it, a sibling created, its properties set); of a table it renames; and, for
-   * a name it binds (a namespace created, a table's new name), the namespace's removals or its
-   * version, by the catalog's create condition. {@code stage} checks existence on each read.
+   * version of its namespace, or of the parent of one it drops, which any change of its children
+   * bumps (a table created in it, a sibling created); of a table it renames; and, for a name it
+   * binds (a namespace created, a table's new name), the namespace's removals or its version, by
+   * the catalog's create condition. A property change names only its namespace, which it needs to
+   * exist (docs/SPEC.md "Property Changes"). {@code stage} checks existence on each read.
    *
    * @throws ServiceUnavailableException if each of {@link #OPERATION_ATTEMPTS} commits conflicted
    *     (the callers of these operations expect no {@link CommitFailedException}): nothing was
@@ -4385,12 +4386,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    *       and which its updates and reads must find as the transaction read it;
    *   <li>a record rejected as a conflict only on conditions of its writes that read nothing
    *       ({@link CatalogMutation#failsOnBlindWritesAlone}: a drop's or a rename's table version,
-   *       a namespace's version, properties version or removals, a name's binding) is staged again
-   *       on the read it was rejected on, and sent under a new id. One that fails a table update's
-   *       or a read's condition is a real conflict, as is one rejected again, or staged on a
-   *       fresh read already; and one whose rejection that read explains by its names (a name
-   *       taken, a table gone: {@link CatalogMutation#explain}), which a staging there refuses as
-   *       well, fails as that.
+   *       a namespace's version or removals, or its existence for a property change, a name's
+   *       binding) is staged again on the read it was rejected on, and sent under a new id. One
+   *       that fails a table update's or a read's condition is a real conflict, as is one
+   *       rejected again, or staged on a fresh read already; and one whose rejection that read
+   *       explains by its names (a name taken, a table gone: {@link CatalogMutation#explain}),
+   *       which a staging there refuses as well, fails as that.
    * </ul>
    *
    * <p>The writes that read nothing bind to the versions of the newer read, as on any read the

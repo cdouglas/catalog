@@ -1,36 +1,35 @@
 # Namespace
 
 **A namespace's row** · `message Namespace`, `message NamespaceProperty` in [catalog.proto][proto]
-· in `Checkpoint.namespaces` and `.namespace_properties` · its name, parent, version, removals and
-properties' version; its properties apart
+· in `Checkpoint.namespaces` and `.namespace_properties` · its name, parent, version and removals;
+its properties apart
 
 A namespace is a row: its id, its parent's id, its own name (one level), its version (of its
-children), how many names it has freed, and the version of its properties. Its full name is the
-path of names up to the root. Its properties are rows of their own, by namespace and key. The
-records that bind a name read the namespace's removals (or its version), its drop reads its
-version, and those that change its properties read its properties' version.
+children), and how many names it has freed. Its full name is the path of names up to the root.
+Its properties are rows of their own, by namespace and key, with no version: the records that
+bind a name read the namespace's removals (or its version), its drop reads its version, and those
+that change its properties read only that it exists.
 
 ## At a glance
 
 | | |
 |---|---|
 | In | `Checkpoint.namespaces`, by id; `Checkpoint.namespace_properties`, by namespace id, then key |
-| Changed by | its version: a create in it (a child [namespace](../records/CreateNamespace.md), a [table](../records/CreateTable.md), an [inline table](../records/CreateTableInline.md), a [view](../records/CreateView.md)), a rename into or out of it, and a drop in it; its removals: a drop in it, and a rename out of a name in it; its properties' version: a change to its properties ([SetNamespaceProperty](../records/SetNamespaceProperty.md), [RemoveNamespaceProperty](../records/RemoveNamespaceProperty.md)) |
-| Read by | a create's or a rename's binding of a name in it (its removals, or its version: [CreateNamespace](../records/CreateNamespace.md#two-conditions)); [DropNamespace](../records/DropNamespace.md) (its version); [SetNamespaceProperty](../records/SetNamespaceProperty.md), [RemoveNamespaceProperty](../records/RemoveNamespaceProperty.md) (its properties' version) |
-| Fails the read | rows not by ascending id, or not starting with the root's; a namespace whose parent does not come before it; two namespaces of one name under one parent; a negative version, removals or properties' version; an id not below `next_namespace_id`; a property out of order (namespace id, then key), or of a namespace that does not come before it |
+| Changed by | its version: a create in it (a child [namespace](../records/CreateNamespace.md), a [table](../records/CreateTable.md), an [inline table](../records/CreateTableInline.md), a [view](../records/CreateView.md)), a rename into or out of it, and a drop in it; its removals: a drop in it, and a rename out of a name in it; its properties: [SetNamespaceProperty](../records/SetNamespaceProperty.md), [RemoveNamespaceProperty](../records/RemoveNamespaceProperty.md) |
+| Read by | a create's or a rename's binding of a name in it (its removals, or its version: [CreateNamespace](../records/CreateNamespace.md#two-conditions)); [DropNamespace](../records/DropNamespace.md) (its version); [SetNamespaceProperty](../records/SetNamespaceProperty.md), [RemoveNamespaceProperty](../records/RemoveNamespaceProperty.md) (that it exists) |
+| Fails the read | rows not by ascending id, or not starting with the root's; a namespace whose parent does not come before it; two namespaces of one name under one parent; a negative version or removals; an id not below `next_namespace_id`; a property out of order (namespace id, then key), or of a namespace that does not come before it |
 
 ### Fields
 
 <!-- generated: fields Namespace -->
 
-|   # | Field                | Type   | catalog.proto says                                                                                                                                                                                                                                                        |
-| --: | -------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-|   1 | `id`                 | int32  |                                                                                                                                                                                                                                                                           |
-|   2 | `version`            | int32  | The version of its children: each create, drop and rename (in or out) of a table, a view or a child namespace in it adds one. Read by its drop and by a binding by version (CreateTable.namespace_version).                                                               |
-|   3 | `parent_id`          | int32  | 0 = root                                                                                                                                                                                                                                                                  |
-|   4 | `name`               | string | single level name, not full path                                                                                                                                                                                                                                          |
-|   5 | `removals`           | int32  | The names the namespace has freed: each drop of a table, a view or a child namespace, and each rename of a table or a view out of its name there, adds one. It only grows, so a create by name (CreateTable.namespace_removals) that failed stays failed. Absent while 0. |
-|   6 | `properties_version` | int32  | The version of its properties: each property set or removed adds one. Read by property changes alone, which read nothing else of it. Absent while 0.                                                                                                                      |
+|   # | Field       | Type   | catalog.proto says                                                                                                                                                                                                                                                        |
+| --: | ----------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|   1 | `id`        | int32  |                                                                                                                                                                                                                                                                           |
+|   2 | `version`   | int32  | The version of its children: each create, drop and rename (in or out) of a table, a view or a child namespace in it adds one. Read by its drop and by a binding by version (CreateTable.namespace_version).                                                               |
+|   3 | `parent_id` | int32  | 0 = root                                                                                                                                                                                                                                                                  |
+|   4 | `name`      | string | single level name, not full path                                                                                                                                                                                                                                          |
+|   5 | `removals`  | int32  | The names the namespace has freed: each drop of a table, a view or a child namespace, and each rename of a table or a view out of its name there, adds one. It only grows, so a create by name (CreateTable.namespace_removals) that failed stays failed. Absent while 0. |
 
 <!-- end generated -->
 
@@ -45,15 +44,14 @@ version, and those that change its properties read its properties' version.
 <!-- end generated -->
 
 ProtoCodec writes `id`, `version`, `parent_id` and `name` for every namespace, the root's 0s and
-empty name included, and `removals` and `properties_version` when they are not 0; a property's
-three fields always.
+empty name included, and `removals` when it is not 0; a property's three fields always.
 
 ### Example
 
 Namespace `ns` of the example catalog ([Checkpoint](Checkpoint.md#example)), at version 5: it was
 created (1), then its child `ns.old`, tables `ns.t` and `ns.p` and view `ns.w` were created in it.
-It was created with a property, so its properties are at version 1. It has freed no name, so its
-removals are absent.
+It was created with a property, a row of its own (below). It has freed no name, so its removals
+are absent.
 
 <!-- generated: dump catalog Namespace 2 -->
 
@@ -63,10 +61,9 @@ offset  bytes                      field                              value
      2  10 05                      Namespace.version = 2              5
      4  18 00                      Namespace.parent_id = 3            0
      6  22 02 6e 73                Namespace.name = 4                 "ns"
-    10  30 01                      Namespace.properties_version = 6   1
 ```
 
-12 bytes. [Open in the explorer](../../format-explorer/index.html#build=Namespace:08011005180022026e733001)
+10 bytes. [Open in the explorer](../../format-explorer/index.html#build=Namespace:08011005180022026e73)
 
 <!-- end generated -->
 
@@ -101,14 +98,14 @@ Every checkpoint holds the root as a row: id 0, parent 0, an empty name. It is n
 caller can name, but its version orders top-level creates and drops as any parent's orders its
 children's, and its removals count the top-level names freed.
 
-### Version, removals and properties' version
+### Version and removals
 
 A namespace's version moves whenever its children change: a create, a rename into or out of it, a
-drop. A record that drops the namespace applies only on the version it read. Its properties'
-version moves whenever a property is set or removed, and a record that changes its properties
-applies only on the properties' version it read, whatever became of the children: the two are
-apart, as a table's concerns are stamped apart, so a property change and a create in the
-namespace never conflict. A record that binds a name in it reads the namespace's removals instead:
+drop. A record that drops the namespace applies only on the version it read. A record that
+changes its properties applies wherever the namespace exists, whatever became of its children or
+of its other properties, and after any change of its own keys since, in log order: its properties
+have no version, so a property change conflicts with nothing but the namespace's drop. A record
+that binds a name in it reads the namespace's removals instead:
 how many names it has freed, by drops and renames out. They only grow, so a create that failed
 because a name was taken stays failed, even once the name is free again, which keeps a late copy
 of a rejected create from binding it (the ABA,
@@ -128,7 +125,8 @@ namespace by id, and their rows come after the namespaces'.
 ### Properties
 
 A property is a row of its namespace's id, its key and its value, in the order of id, then key.
-A namespace's drop removes its properties with it.
+A namespace's drop removes its properties with it. Properties carry no version
+([SetNamespaceProperty](../records/SetNamespaceProperty.md#a-property-change-merges-by-key)).
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

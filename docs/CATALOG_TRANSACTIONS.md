@@ -132,8 +132,8 @@ read and the point the commit takes effect. A rejection then stays one, so a lat
 record never applies once the name is free again (SPEC.md, "Action Verification Rules"); a
 transaction whose read a sibling's drop overtook fails, as one that conflicts does. By
 `namespace`, it checks that the namespace's version is the one that read held, which any change
-of its children moves (a sibling created, dropped or renamed; not a property, which moves the
-namespace's properties' version alone): a stricter condition than the table states, under which
+of its children moves (a sibling created, dropped or renamed; not a property, which moves no
+version): a stricter condition than the table states, under which
 creates in one namespace land one at a time. A create or rename into a name the
 transaction frees, of a table or a view, binds by the namespace's version under either setting: the
 record drops or renames out what held the name before it takes it, but replay verifies each action
@@ -144,14 +144,15 @@ name of a free name would hold. (A table's create of a name its transaction drop
 stages, for every catalog: `BaseCatalogTransaction` creates through the origin's table builder,
 which still finds the table.)
 
-FileIOCatalog stages a namespace's property change on the version of the namespace's properties
-that read held (`Namespace.properties_version`), which only property changes move: another
-writer's property change since rejects the record (`namespace: properties`), and a change of the
-namespace's children (a table created there) does not. A namespace's drop reads the version of
-its children alone. The two are apart as a table's concerns are stamped apart, so a record staged
-on an old read, judged by the versions it read where it lands, is rejected only on what changed of
-what it read; and a property change or a drop, a write that reads nothing, rejected so is staged
-again on the read the rejection was judged on ("One read" below).
+FileIOCatalog stages a namespace's property change conditioned on nothing but the namespace's
+existence (SPEC.md "Property Changes"): another writer's property change since, of another key or
+of the same one (which the transaction's then follows, in log order), and a change of the
+namespace's children (a table created there) leave it alone; only the namespace's drop rejects it.
+A namespace's drop reads the version of its children alone, so a record staged on an old read,
+judged by what it read where it lands, is rejected only on what changed of what it read; and a
+drop, a write that reads nothing, rejected so is staged again on the read the rejection was judged
+on ("One read" below), as is a property change whose namespace is gone there (which that staging
+then finds gone).
 
 **Staging checks.** `BaseCatalogTransaction` checks what it stages as it stages it, as early
 failures: a create's name free and its namespace present, a rename's target free, a namespace
@@ -213,7 +214,8 @@ the commit and bind to the versions of the read it stages on; its table updates,
 reads stay bound to the transaction's read, which that read must still hold as it does
 (`TableRead.unchangedIn`). So a
 record the log rejects as a conflict only on the conditions of those writes (a drop's or rename's
-table version, a namespace's version, properties version or removals, a name's binding:
+table version, a namespace's version or removals, or its existence for a property change, a name's
+binding:
 `CatalogIntention.failsOnBlindWritesAlone`, which asks each failing action), where a newer read
 binds them to versions that hold, is staged again on the read it was rejected on, with no read of
 its own, and sent under a new id: the same drop lands past an append its own catalog made, which

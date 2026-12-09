@@ -4063,7 +4063,7 @@ class TestCatalogFaultProperties {
             }
           });
           // The counters of namespaces its record conditions on (the namespace witness): the
-          // properties' version of each namespace whose properties it changes; the version (its
+          // existence of each namespace whose properties it changes; the version (its
           // children's) of each it drops; and where it binds a name (a namespace's, a table's or
           // a view's create, a rename's new name), in a namespace it does not create, the
           // namespace's version if its catalog binds by it or the name is one the read holds (one
@@ -5000,8 +5000,8 @@ class TestCatalogFaultProperties {
     /**
      * The reasons of the counters of namespaces a catalog transaction's record conditions on that
      * moved between {@code stagedOn}, the read its commit staged it on, and {@code now}, the read
-     * it was rejected on. The counters: the version of the properties of each of {@code
-     * propertyNamespaces} ({@code namespace: properties}); the version (its children's) of each of
+     * it was rejected on. The counters: the existence of each of {@code propertyNamespaces}, whose
+     * properties it changes ({@code namespace: gone}); the version (its children's) of each of
      * {@code droppedNamespaces} ({@code namespace: version}); and for each name it binds (each of
      * {@code bound}, and each namespace it creates, which it binds under its parent), in a
      * namespace it does not create, the namespace's version if {@code byVersion} or the read holds
@@ -5020,8 +5020,6 @@ class TestCatalogFaultProperties {
         }
         if (now.namespaceEntry(id) == null) {
           moved.add("namespace: gone");
-        } else if (now.namespacePropertiesVersion(id) != stagedOn.namespacePropertiesVersion(id)) {
-          moved.add("namespace: properties");
         }
       }
       for (Namespace ns : droppedNamespaces) {

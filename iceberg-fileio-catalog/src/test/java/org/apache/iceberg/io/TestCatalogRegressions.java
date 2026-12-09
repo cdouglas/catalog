@@ -2379,17 +2379,16 @@ public class TestCatalogRegressions {
       CatalogLog log = log(io, 0);
       Replica<CatalogState> snap = seed(log, "a", "b");
 
-      new CatalogMutation(snap).updateProperties(Namespace.of("a"), new HashMap<>(Map.of("k", "1"))).commit(log);
+      // a table created in a moves its children's version, which a's drop read
+      TableIdentifier t = TableIdentifier.of("a", "t");
+      new CatalogMutation(snap).createTable(t, "mem:///a/t/v1.metadata.json").commit(log);
       int writes = io.history().size();
       assertThatThrownBy(
-              () ->
-                  new CatalogMutation(snap)
-                      .updateProperties(Namespace.of("a"), new HashMap<>(Map.of("k", "2")))
-                      .commit(log))
+              () -> new CatalogMutation(snap).dropNamespace(Namespace.of("a")).commit(log))
           .isInstanceOf(CommitFailedException.class);
 
       assertThat(io.history()).hasSize(writes);
-      assertThat(log.read().state().namespaceProperties(Namespace.of("a"))).containsEntry("k", "1");
+      assertThat(log.read().state().namespaces()).contains(Namespace.of("a"));
     }
 
     @Test
@@ -5165,10 +5164,7 @@ public class TestCatalogRegressions {
           new ProtoCodec.Transaction(
               UuidV7.newUuidV7(horizon, new java.util.Random(64)),
               List.of(new ProtoCodec.SetNamespacePropertyAction(
-                  compacted.state().namespaceId(Namespace.of("y")),
-                  compacted.state().namespacePropertiesVersion(
-                      compacted.state().namespaceId(Namespace.of("y"))),
-                  "late", "v")));
+                  compacted.state().namespaceId(Namespace.of("y")), "late", "v")));
       byte[] record = ProtoCodec.encodeTransaction(late);
       byte[] file;
       try (InputStream in = io.newInputFile(location).newStream()) {
@@ -8008,9 +8004,13 @@ public class TestCatalogRegressions {
       assertThat(catalog.namespaceExists(ns)).isFalse();
     }
 
-    /** A property change that each attempt finds another landed before. */
+    /**
+     * A property change that each attempt finds another of its key landed before lands at its
+     * first: it reads nothing of its namespace but that it exists (docs/SPEC.md "Property
+     * Changes"), and applies after the other, in log order.
+     */
     @Test
-    void aPropertyChangeThatKeepsLosingIsUnavailable() {
+    void aPropertyChangeRacedByPropertyChangesLands() {
       LogCatalog catalog = memlog(LocalCatalogMode.MEMLOG);
       catalog.createNamespace(ns);
       LogCatalog other = memlog(LocalCatalogMode.MEMLOG);
@@ -8020,8 +8020,9 @@ public class TestCatalogRegressions {
           () -> other.setProperties(ns, Map.of("k", "v" + changes[0]++)),
           () -> catalog.removeProperties(ns, Set.of("k")));
 
-      assertThat(thrown).isInstanceOf(org.apache.iceberg.exceptions.ServiceUnavailableException.class);
-      assertThat(catalog.loadNamespaceMetadata(ns)).containsKey("k");
+      assertThat(thrown).isNull();
+      assertThat(changes[0]).isEqualTo(1);
+      assertThat(catalog.loadNamespaceMetadata(ns)).doesNotContainKey("k");
     }
 
     /** A rename, and a drop, of a table that each attempt finds changed. */
@@ -11173,16 +11174,16 @@ public class TestCatalogRegressions {
   }
 
   /**
-   * Bug 141 (namespace at -1 unchecked): a property change, and a create or rename bound by the
-   * namespace's version, gives the version its writer read of the namespace, or -1 for a
-   * namespace its own record creates, which it names by that create's late-bound id. Replay
-   * skipped the check for any -1, whatever the id: one that named a namespace that exists applied
-   * over every change to it, and one that named a namespace that is gone stored a property, or
-   * put a table, under an id no namespace has, or threw as it applied. A writer sends -1 only with
-   * a late-bound id, and a late-bound id only with -1; any other pairing, by version or by name,
-   * now fails the read, naming the record, as a value no writer sends and a later implementation
-   * might give a meaning; an operator may skip it by its id. Found writing the manual's
-   * SetNamespaceProperty page.
+   * Bug 141 (namespace at -1 unchecked): a create or rename bound by the namespace's version
+   * gives the version its writer read of the namespace, or -1 for a namespace its own record
+   * creates, which it names by that create's late-bound id (a property change, then, gave its
+   * namespace's properties' version the same way). Replay skipped the check for any -1, whatever
+   * the id: one that named a namespace that exists applied over every change to it, and one that
+   * named a namespace that is gone put a table under an id no namespace has, or threw as it
+   * applied. A writer sends -1 only with a late-bound id, and a late-bound id only with -1; any
+   * other pairing, by version or by name, now fails the read, naming the record, as a value no
+   * writer sends and a later implementation might give a meaning; an operator may skip it by its
+   * id. Found writing the manual's SetNamespaceProperty page.
    */
   @Nested
   class ANamespaceNamedWithoutItsVersion {
@@ -11191,32 +11192,6 @@ public class TestCatalogRegressions {
         .ns(1, 0, "db", 2)
         .prop(1, "owner", "alice")
         .build();
-
-    @Test
-    void aSetOnANamespaceThatIsThere() {
-      undefined(file, new ProtoCodec.SetNamespacePropertyAction(1, -1, "owner", "bob"));
-    }
-
-    @Test
-    void aRemovalOnANamespaceThatIsThere() {
-      undefined(file, new ProtoCodec.RemoveNamespacePropertyAction(1, -1, "owner"));
-    }
-
-    @Test
-    void aSetOnANamespaceThatIsGone() {
-      undefined(file, new ProtoCodec.SetNamespacePropertyAction(9, -1, "k", "v"));
-    }
-
-    @Test
-    void aLateBoundNamespaceWithAVersion() {
-      CatalogState state = TestProtoActions.apply(file).state();
-      assertThatThrownBy(() -> new ProtoCodec.SetNamespacePropertyAction(-1, 0, "k", "v")
-              .verify(state.toBuilder()))
-          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
-      assertThatThrownBy(() -> new ProtoCodec.RemoveNamespacePropertyAction(-1, 0, "k")
-              .verify(state.toBuilder()))
-          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
-    }
 
     @Test
     void aCreateByVersionInANamespaceThatIsThere() {
@@ -11251,7 +11226,7 @@ public class TestCatalogRegressions {
       // x (namespace 2) created under the root (version 0), late-bound, with a property
       ProtoCodec.Transaction txn = TestProtoActions.txn(
           TestProtoActions.createNs(2, 0, "x", 0),
-          TestProtoActions.setNsProp(2, -1, "k", "v"));
+          TestProtoActions.setNsProp(2, "k", "v"));
       Replica<CatalogState> after = TestProtoActions.apply(file, txn);
       assertThat(after.committed().contains(txn.id())).as("landed").isTrue();
       assertThat(after.state().namespaceProperties(Namespace.of("x"))).containsEntry("k", "v");
@@ -11259,7 +11234,7 @@ public class TestCatalogRegressions {
   }
 
   /**
-   * Replays {@code file} (namespace 1, its properties at version 0) with a record of {@code
+   * Replays {@code file} (namespace 1) with a record of {@code
    * intention}, then a well-formed one: the read fails, naming the record; skipping it, replay
    * rejects it unread and applies the next.
    */
@@ -11268,7 +11243,7 @@ public class TestCatalogRegressions {
     List<byte[]> records = new ArrayList<>(view.records());
     java.util.UUID bad = UuidV7.newUuidV7();
     records.add(org.intentlog.wire.LogEnvelope.encodeRecord(bad, intention));
-    ProtoCodec.Transaction after = TestProtoActions.txn(TestProtoActions.setNsProp(1, 0, "k", "v"));
+    ProtoCodec.Transaction after = TestProtoActions.txn(TestProtoActions.setNsProp(1, "k", "v"));
     records.add(ProtoCodec.encodeTransaction(after));
     byte[] checkpoint = view.checkpoint().orElseThrow();
 
@@ -11779,7 +11754,7 @@ public class TestCatalogRegressions {
       List<byte[]> records = new ArrayList<>(view.records());
       java.util.UUID v4 = java.util.UUID.randomUUID();
       records.add(ProtoCodec.encodeTransaction(
-          new ProtoCodec.Transaction(v4, List.of(TestProtoActions.setNsProp(1, 0, "k", "v")))));
+          new ProtoCodec.Transaction(v4, List.of(TestProtoActions.setNsProp(1, "k", "v")))));
       byte[] checkpoint = view.checkpoint().orElseThrow();
 
       assertThatThrownBy(() -> CatalogTestSupport.replay(AtomicFileLog.encode(checkpoint, records)))
@@ -12268,10 +12243,10 @@ public class TestCatalogRegressions {
    */
   @Nested
   class AReadAheadOfTheState {
-    // db (namespace 1) at version 2 with removals 0 and its properties at version 2, holding table
-    // t (1) at version 3, inline table i (2) at version 3 and view v (1) at version 1
+    // db (namespace 1) at version 2 with removals 0, holding table t (1) at version 3, inline
+    // table i (2) at version 3 and view v (1) at version 1
     private final byte[] file = TestProtoActions.catalog()
-        .ns(1, 0, "db", 2, 2)
+        .ns(1, 0, "db", 2)
         .prop(1, "k", "v")
         .tbl(1, 1, "t", 3, "s3://bucket/t/v3.metadata.json")
         .inlineTbl(2, 1, "i", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/i"),
@@ -12282,8 +12257,6 @@ public class TestCatalogRegressions {
     @Test
     void aNamespacesVersion() {
       undefined(file, new ProtoCodec.DropNamespaceAction(1, 3));
-      undefined(file, new ProtoCodec.SetNamespacePropertyAction(1, 3, "k", "w"));
-      undefined(file, new ProtoCodec.RemoveNamespacePropertyAction(1, 3, "k"));
       undefined(file, new ProtoCodec.CreateNamespaceAction(-1, 1, false, 3, "x"));
       undefined(file, new ProtoCodec.CreateTableAction(-1, 1, false, 3, "u", "s3://bucket/u/m.json"));
       undefined(file, new ProtoCodec.RenameTableAction(1, 3, 1, false, 3, "u"));
@@ -12782,10 +12755,11 @@ public class TestCatalogRegressions {
    * version, which every create, drop or rename in it moved, and every property change too, and a
    * property change read it. A record is staged on the versions its writer read and judged by
    * them where it lands, never restaged (docs/CATALOG_TRANSACTIONS.md "One read"), so the
-   * rejection was sound but spurious. A namespace now keeps the version of its children (which
-   * creates, drops and renames move, and which its drop and a binding by version read) and the
-   * version of its properties (which property changes move, and read alone), as a table's
-   * concerns are stamped apart.
+   * rejection was sound but spurious. A namespace then kept the version of its children (which
+   * creates, drops and renames move, and which its drop and a binding by version read) apart from
+   * a version of its properties, which property changes moved and read; now its properties have no
+   * version, and a property change reads nothing but that the namespace exists (docs/SPEC.md
+   * "Property Changes").
    */
   @Nested
   class APropertyChangeOfANamespaceAnotherWriterCreatesIn {
@@ -12848,14 +12822,14 @@ public class TestCatalogRegressions {
     }
 
     /**
-     * A property change another writer made since the read rejects the transaction's record (the
-     * namespace's properties version), which a property change, a write that reads nothing, takes
-     * at its commit: it is staged again on the read it was rejected on, and lands there (Bug 177's
-     * second case).
+     * A property change another writer made since the read, of another key, leaves the
+     * transaction's record alone: it lands, staged once, where it was staged (docs/SPEC.md
+     * "Property Changes"; it was rejected, and staged again, while a namespace's properties had a
+     * version).
      */
     @ParameterizedTest
     @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
-    void aTransactionsPropertyChangeConflictsWithAnotherPropertyChange(LocalCatalogMode mode) {
+    void aTransactionsPropertyChangeLandsPastAnotherPropertyChange(LocalCatalogMode mode) {
       LogCatalog w0 = writer(mode);
       LogCatalog w1 = writer(mode);
       w0.createNamespace(ns, Map.of("fz.k1", "v0"));
@@ -12865,8 +12839,8 @@ public class TestCatalogRegressions {
 
       txn.commitTransaction();
 
-      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("namespace: properties");
-      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      assertThat(w0.log().counts().conflictReasons()).isEmpty();
+      assertThat(w0.log().counts().restaged()).isEqualTo(0);
       assertThat(writer(mode).loadNamespaceMetadata(ns))
           .doesNotContainKey("fz.k1").containsEntry("fz.k2", "v1");
     }
@@ -14631,6 +14605,91 @@ public class TestCatalogRegressions {
       // lamport lets an append pass
       assertThat(outcome(encoding, First.INLINE, true)).as("no eviction")
           .isEqualTo(encoding.equals("lamport") ? "rejected, sent 1" : "committed, sent 1");
+    }
+  }
+
+  /**
+   * A namespace's property changes merge by key (docs/SPEC.md "Property Changes"). w3 (Polaris'
+   * read and update workload) at 10 times its rate kept writers asleep in retry backoff on
+   * namespace property sets (997 thread-seconds over 120 s, catalog-bench hs0-w3m-96), and 7% of
+   * them failed outright: a set read the version of the namespace's properties, which every other
+   * set or removal moved. A set or removal now reads only that its namespace exists, and applies
+   * where it lands; two of one key apply in log order.
+   */
+  @Nested
+  class PropertyChangesOfANamespaceRacing {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final Namespace ns = Namespace.of("ns");
+
+    private LogCatalog writer(LocalCatalogMode mode) {
+      return mode.catalog(io, "mem:///warehouse", "c", Map.of());
+    }
+
+    /** {@code w}'s change of {@code ns}'s properties ({@code null} removes), staged on {@code read}. */
+    private void change(LogCatalog w, Replica<CatalogState> read, Map<String, String> properties) {
+      new CatalogMutation(read).updateProperties(ns, properties).commit(w.log());
+    }
+
+    private static Map<String, String> removal(String key) {
+      Map<String, String> removed = new HashMap<>();
+      removed.put(key, null);
+      return removed;
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
+    void twoWritersChangesOfDifferentKeysBothLand(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns, Map.of("k0", "v0"));
+      Replica<CatalogState> read0 = w0.log().read();
+      Replica<CatalogState> read1 = w1.log().read();
+
+      change(w1, read1, Map.of("k1", "w1"));
+      change(w0, read0, removal("k0"));
+      change(w0, read0, Map.of("k2", "w0"));
+
+      assertThat(w0.log().counts().conflicts()).isZero();
+      assertThat(writer(mode).loadNamespaceMetadata(ns))
+          .doesNotContainKey("k0").containsEntry("k1", "w1").containsEntry("k2", "w0");
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
+    void twoWritersChangesOfOneKeyApplyInLogOrder(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns, Map.of("k", "v0"));
+      Replica<CatalogState> read0 = w0.log().read();
+      Replica<CatalogState> read1 = w1.log().read();
+
+      change(w0, read0, Map.of("k", "w0"));
+      change(w1, read1, Map.of("k", "w1"));
+      assertThat(writer(mode).loadNamespaceMetadata(ns)).containsEntry("k", "w1");
+
+      Replica<CatalogState> again0 = w0.log().read();
+      Replica<CatalogState> again1 = w1.log().read();
+      change(w1, again1, removal("k"));
+      change(w0, again0, Map.of("k", "w0"));
+      assertThat(writer(mode).loadNamespaceMetadata(ns)).containsEntry("k", "w0");
+      assertThat(w0.log().counts().conflicts() + w1.log().counts().conflicts()).isZero();
+    }
+
+    /** The one change a property change still loses to: its namespace's drop. */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "MEMLOG"})
+    void aChangeOfANamespaceDroppedSinceIsRejected(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns);
+      Replica<CatalogState> read0 = w0.log().read();
+      w1.dropNamespace(ns);
+      w1.createNamespace(ns); // another namespace of the name, with another id
+
+      assertThatThrownBy(() -> change(w0, read0, Map.of("k", "w0")))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("namespace: gone");
+      assertThat(writer(mode).loadNamespaceMetadata(ns)).doesNotContainKey("k");
     }
   }
 }

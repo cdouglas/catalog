@@ -108,8 +108,8 @@ copy of a rejected record that lands later is rejected too (S2). That is what le
 report a rejection as a definite failure.
 
 - **By version** fails on any change to the parent's children: a sibling created, dropped or
-  renamed. Creates in one namespace land one at a time. A property set or removed moves the
-  parent's `properties_version` alone, which no binding reads.
+  renamed. Creates in one namespace land one at a time. A property set or removed moves nothing
+  of the parent that a binding reads.
 - **By name** fails only when the parent is gone, the name is taken, or the parent has freed a
   name since the read. Creates of different names land together. The removals clause is what
   keeps the condition stable: without it, a name taken and then freed again (a create and a drop

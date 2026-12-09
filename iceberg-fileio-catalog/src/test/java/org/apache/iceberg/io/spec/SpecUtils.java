@@ -58,8 +58,7 @@ final class SpecUtils {
 
     // The root namespace row (id 0) is not listed by namespaces(); carry its
     // version and removals so top-level creates verify against the right values.
-    builder.addNamespace(0, 0, "", pcf.namespaceVersion(0), pcf.namespaceRemovals(0),
-        pcf.namespacePropertiesVersion(0));
+    builder.addNamespace(0, 0, "", pcf.namespaceVersion(0), pcf.namespaceRemovals(0));
 
     // Namespaces
     for (Namespace ns : pcf.namespaces()) {
@@ -67,8 +66,7 @@ final class SpecUtils {
       if (nsId == null) continue;
       CatalogState.NsEntry entry = pcf.namespaceEntry(nsId);
       if (entry == null) continue;
-      builder.addNamespace(nsId, entry.parentId, entry.name, entry.version, entry.removals,
-          entry.propertiesVersion);
+      builder.addNamespace(nsId, entry.parentId, entry.name, entry.version, entry.removals);
 
       Map<String, String> props = pcf.namespaceProperties(ns);
       if (props != null) {
