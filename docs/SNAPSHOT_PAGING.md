@@ -31,8 +31,8 @@ So the checkpoint grows with every snapshot a table keeps:
 
 | Measured | Per snapshot | Source |
 |---|---|---|
-| inline TM, structural | about 65-73 B | FORMAT.md; TM_ENCODING_BENCH_RESULTS.md |
-| lists, merge appends | about 137 B, plus 59 B per manifest in the pool | FORMAT.md (ingest capture) |
+| inline TM, structural | about 45 B | FORMAT.md (ingest capture) |
+| lists, merge appends | about 19 B, plus 59 B per manifest in the pool | FORMAT.md (ingest capture) |
 | lists, fast appends | grows with the snapshots: 12.8 MB at 3,000 | REPLAY_BENCH_RESULTS.md |
 | an ML table, merge appends | about 330 B: 2.4 MB at 7,200 | catalog-bench E3 (D19) |
 

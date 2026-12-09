@@ -113,20 +113,23 @@ the others); on generated logs with production-sized totals (1.5 TB a table), 31
 ## What a checkpoint holds
 
 The checkpoint at the end of the capture, from the ingest benchmark's breakdown
-(`compactions.jsonl`; campaign `i10-format`, 139,100 records in):
+(`compactions.jsonl`; campaign `i14-summary`, the baseline workload's capture made again on this
+build, 184,300 records in):
 
 | Part | Bytes | Share of the state |
 |---|---|---|
-| Manifest pools (3,727 manifests, about 59 B each: a name is its UUID and number under its table's prefix) | 218 KB | 30% |
-| Manifest lists (2,477 snapshots, about 137 B each: one index per manifest, each with its own tag, `pool_indices` being unpacked) | 339 KB | 46% |
-| Inline table metadata (16 tables, about 10 KB each at about 155 snapshots each) | 160 KB | 22% |
-| Conflict state, namespaces, pointer tables, the rest | 17 KB | 2% |
-| **The state** | **735 KB** | |
+| Manifest pools (4,130 manifests, about 59 B each: a name is its UUID and number under its table's prefix) | 242 KB | 54% |
+| Manifest lists (2,890 snapshots, about 19 B each: a list as its changes from its parent's, by pool ordinal) | 55 KB | 12% |
+| Inline table metadata (16 tables, about 8 KB each at about 181 snapshots each: about 45 B a snapshot) | 129 KB | 29% |
+| Conflict state, namespaces, pointer tables, the rest | 24 KB | 5% |
+| **The state** | **449 KB** | |
 | The committed set: rate × retention ids at about 11 B each | 2 MB at 100 records/s, 20 MB at 1,000 (30 minutes) | |
 
 A pool entry was about 108 B (i8-shapes, i9-format), mostly its path; named under its table's
-prefix it is about 59 B, in every workload. At 1,000 records/s the committed set is 96% of the
-checkpoint; without it, the pools and lists are 76%.
+prefix it is about 59 B, in every workload. A table's inline metadata was about 65 B a snapshot
+before the structural codec wrote snapshot summaries as a block's keys, shapes and columns
+(`SummaryBlock`): 176 KB for 2,729 snapshots on a capture of the same workload. At 1,000
+records/s the committed set is 98% of the checkpoint; without it, the pools and lists are 66%.
 
 ## What replay costs
 
@@ -182,8 +185,8 @@ Where an encode's time goes:
 | A record | the commit's changes: the manifests it adds, its snapshot's summary | 241 B on average (744 B before records referred to their parents, 333 B before they named manifests by number) |
 | The committed set | rate × retention | about 11 B per id |
 | A table's manifest pool | its live manifests | about 59 B per manifest (108 B with paths as text) |
-| A table's lists | its retained snapshots × manifests per list | about 137 B per snapshot here |
-| A table's inline metadata | its retained snapshots, schemas and specs | about 65 B per snapshot |
+| A table's lists | its retained snapshots × the manifests they change | about 19 B per snapshot here |
+| A table's inline metadata | its retained snapshots, schemas and specs | about 45 B per snapshot |
 | A fold | the records folded | 40–65 µs per record |
 | A fresh read | the checkpoint, plus the records after it | decode 6.6–10 ms here, plus the tail's fold |
 
