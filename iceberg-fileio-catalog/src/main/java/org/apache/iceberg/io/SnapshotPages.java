@@ -368,13 +368,22 @@ final class SnapshotPages {
     Map<String, Integer> index = new HashMap<>();
     List<ManifestFile> pooled = new ArrayList<>();
     int[][] listedOf = new int[snapshots.size()][];
+    // where each snapshot of the block with a list is in it
+    Map<Long, Integer> sealing = new HashMap<>();
     for (int s = 0; s < snapshots.size(); s++) {
-      List<String> list = lists.get(snapshots.get(s).snapshotId());
+      Snapshot snapshot = snapshots.get(s);
+      List<String> list = lists.get(snapshot.snapshotId());
       if (list == null) {
         continue;
       }
+      // A fast append's list is its new manifests, then its parent's whole list, the same
+      // objects: those are indexed as the parent's were, without a lookup
+      Integer parent = snapshot.parentId() != null ? sealing.get(snapshot.parentId()) : null;
+      List<String> parentList = parent != null ? lists.get(snapshot.parentId()) : null;
+      int kept = parentList != null && endsWith(list, parentList) ? parentList.size() : 0;
+      int fresh = list.size() - kept;
       int[] listed = new int[list.size()];
-      for (int i = 0; i < listed.length; i++) {
+      for (int i = 0; i < fresh; i++) {
         String path = list.get(i);
         Integer at = index.get(path);
         if (at == null) {
@@ -387,7 +396,11 @@ final class SnapshotPages {
         }
         listed[i] = at;
       }
+      if (kept > 0) {
+        System.arraycopy(listedOf[parent], 0, listed, fresh, kept);
+      }
       listedOf[s] = listed;
+      sealing.put(snapshot.snapshotId(), s);
     }
     if (named != null) {
       named.addAll(index.keySet());
@@ -492,6 +505,23 @@ final class SnapshotPages {
       manifests.add(pool.get(path));
     }
     return manifests;
+  }
+
+  /**
+   * Whether {@code list} ends with {@code tail}'s entries, the same objects in the same order: a
+   * comparison of references, which reads none of the strings.
+   */
+  private static boolean endsWith(List<String> list, List<String> tail) {
+    int from = list.size() - tail.size();
+    if (from < 0) {
+      return false;
+    }
+    for (int i = 0; i < tail.size(); i++) {
+      if (list.get(from + i) != tail.get(i)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static byte[] encodeWhole(long snapshotId, int[] indices) throws IOException {

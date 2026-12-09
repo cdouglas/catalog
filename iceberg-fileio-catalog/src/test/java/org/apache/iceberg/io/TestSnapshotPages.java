@@ -171,6 +171,42 @@ class TestSnapshotPages {
   }
 
   @Test
+  void aListIndexedFromItsParentsMakesThePageOneLookedUpWhole() {
+    // The state's lists of fast appends end with their parents' lists, the same strings; copies
+    // of the strings are looked up one by one, and make the same page
+    Map<Long, List<String>> copies = new java.util.HashMap<>();
+    for (Map.Entry<Long, List<String>> list : state.snapshotManifests(tblId).entrySet()) {
+      List<String> paths = new ArrayList<>();
+      for (String path : list.getValue()) {
+        paths.add(new String(path));
+      }
+      copies.put(list.getKey(), paths);
+    }
+    Snapshot last = snapshots.get(snapshots.size() - 1);
+    List<String> parentList =
+        state.snapshotManifests(tblId).get(last.parentId());
+    List<String> list = state.snapshotManifests(tblId).get(last.snapshotId());
+    assertThat(list.get(list.size() - 1)).isSameAs(parentList.get(parentList.size() - 1));
+
+    byte[] page = seal(snapshots).pending.bytes();
+    assertThat(SnapshotPages.seal("uuid", tblId, 9, 0, snapshots, copies,
+            state.manifestPool(tblId), prefix).pending.bytes())
+        .isEqualTo(page);
+    // A list that reorders its parent's, the same strings, is looked up too
+    Map<Long, List<String>> reordered = new java.util.HashMap<>(state.snapshotManifests(tblId));
+    List<String> swapped = new ArrayList<>(list);
+    java.util.Collections.swap(swapped, swapped.size() - 1, swapped.size() - 2);
+    reordered.put(last.snapshotId(), swapped);
+    SnapshotPages.SealedBlock block = SnapshotPages.seal(
+        "uuid", tblId, 9, 0, snapshots, reordered, state.manifestPool(tblId), prefix);
+    SnapshotPages.Page decoded =
+        SnapshotPages.decode(block.pageName(tblId), tblId, 0, block.pending.bytes(), prefix);
+    assertThat(decoded.lists.get(last.snapshotId()))
+        .extracting(ManifestFile::path)
+        .containsExactlyElementsOf(swapped);
+  }
+
+  @Test
   void aSealNamesEachManifestItsListsNameOnceAndMakesThePageItWouldWithout() {
     // A list that names a manifest twice and one that is a file (none inline)
     Map<Long, List<String>> lists = new java.util.HashMap<>(state.snapshotManifests(tblId));
