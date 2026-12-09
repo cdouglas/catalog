@@ -143,7 +143,10 @@ a writer whose record landed past the limit knows it with no read.
   over the bound sends its inline table updates to metadata files, largest first, until it fits
   (SPEC_TM.md "Size Budget"); one that still does not fit fails (`RecordTooLargeException`).
 
-A read is two requests (the catalog object, then the segment), a refresh one.
+A read is two requests (the catalog object, then the segment), a refresh one. A compaction
+after a commit is its GC record's append, the checkpoint's replace of the catalog object and the
+sweep's listing, with no read of the catalog object where its writer holds the current one
+(LOG_SEGMENTS.md "Compaction, retirement and the sweep").
 
 ## The store's requests
 

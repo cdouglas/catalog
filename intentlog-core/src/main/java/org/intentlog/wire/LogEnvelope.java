@@ -451,6 +451,16 @@ public final class LogEnvelope {
     }
   }
 
+  /**
+   * Whether {@code record}, an encoded {@code LogRecord}, is a GC record ({@link
+   * #encodeAdvanceHorizon}), by its first byte alone: the tag of the one field a GC record holds,
+   * which no record of another kind begins with. A peek for a provider's bookkeeping, which a
+   * record written otherwise may mislead; replay decodes records whole ({@link #decodeRecord}).
+   */
+  public static boolean isAdvanceHorizon(byte[] record) {
+    return record.length > 0 && record[0] == (byte) ((LOG_RECORD_ADVANCE_HORIZON << 3) | 2);
+  }
+
   /** Encodes a {@code LogRecord} that carries a GC of the committed set at {@code watermarkMs}. */
   public static byte[] encodeAdvanceHorizon(long watermarkMs) {
     try {

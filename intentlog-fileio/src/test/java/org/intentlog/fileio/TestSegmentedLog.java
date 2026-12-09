@@ -474,6 +474,85 @@ class TestSegmentedLog {
   }
 
   /**
+   * A compaction reads no catalog object: its checkpoint's replace is built from the object the
+   * log holds and conditioned on that version, and the trim after it sweeps from the object the
+   * replace wrote. It was three reads: the checkpoint's, the trim's and the sweep's.
+   */
+  @Test
+  void aCheckpointAndItsTrimReadNoCatalogObject() {
+    SegmentedLog log = created(1);
+    for (int i = 0; i < 3; i++) {
+      log.readThrough(log.append(record(), null), Duration.ZERO);
+    }
+    LogTail through = log.read().tail(); // in segment 2
+    try (ObjectRequests requests = new ObjectRequests()) {
+      log.putCheckpoint(through, checkpoint(1, through));
+      log.trim(through);
+      assertThat(requests.all).containsExactly("CAS");
+    }
+    assertThat(store.names()).hasSize(2); // 0 and 1 retired and swept: 2, and 3 installed ahead
+    assertThat(retired()).containsExactly(0L, 1L);
+    assertThat(log(1).read().records()).isEmpty();
+  }
+
+  /**
+   * A checkpoint built from a catalog object that an Install changed since the log read it loses
+   * its replace (conditioned on the version it was built from), reads the object, and lands with
+   * the Install in it: the segment another writer installed stays named.
+   */
+  @Test
+  void aCheckpointFromAnObjectAnInstallChangedReadsAgainAndKeepsTheInstall() {
+    SegmentedLog writer = created(2);
+    writer.readThrough(writer.append(record(), null), Duration.ZERO);
+    writer.readThrough(writer.append(record(), null), Duration.ZERO); // installs 1 ahead
+    LogTail through = writer.read().tail(); // the end of segment 0, which has ended
+    SegmentedLog other = log(2);
+    other.read();
+    other.readThrough(other.append(record(), null), Duration.ZERO);
+    other.readThrough(other.append(record(), null), Duration.ZERO); // installs 2 ahead
+    String two = segment(2);
+    List<String> sent;
+    try (ObjectRequests requests = new ObjectRequests()) {
+      writer.putCheckpoint(through, checkpoint(1, through));
+      sent = List.copyOf(requests.all);
+    }
+    SegmentedLog.Cat cat = SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION)));
+    assertThat(cat.segs()).extracting(SegmentedLog.Seg::ordinal).containsExactly(0L, 1L, 2L);
+    assertThat(SegmentedLog.path("segs", LOG_ID, cat.seg(2).name())).isEqualTo(two);
+    assertThat(log(2).read().records()).hasSize(2); // other's, in segment 1, after the checkpoint
+    assertThat(sent).as("a replace that lost, a read, a replace")
+        .containsExactly("CAS", "read", "CAS");
+  }
+
+  /**
+   * A checkpoint whose log read another writer's GC record after the checkpoint of the catalog
+   * object it holds reads the object first: that writer's compaction may have replaced it, and a
+   * replace built from the one held would lose, its checkpoint uploaded for nothing.
+   */
+  @Test
+  void aCheckpointAfterAnotherWritersCompactionReadsTheCatalogObjectFirst() {
+    SegmentedLog writer = created(8);
+    SegmentedLog other = log(8);
+    writer.readThrough(writer.append(record(), null), Duration.ZERO);
+    LogTail mine = writer.read().tail();
+    other.read();
+    other.readThrough(other.append(LogEnvelope.encodeAdvanceHorizon(1L), null), Duration.ZERO);
+    LogTail theirs = other.read().tail();
+    other.putCheckpoint(theirs, checkpoint(1, theirs));
+    writer.readAfter(mine); // the other's GC record, and no read of the catalog object
+    LogView own = writer.readThrough(
+        writer.append(LogEnvelope.encodeAdvanceHorizon(2L), null), mine, Duration.ZERO);
+    LogTail through = own.tail();
+    try (ObjectRequests requests = new ObjectRequests()) {
+      writer.putCheckpoint(through, checkpoint(2, through));
+      assertThat(requests.all).as("a read, then the replace that lands").endsWith("CAS")
+          .containsOnlyOnce("CAS").contains("read");
+    }
+    assertThat(SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).ck().encode())
+        .isEqualTo(((LogTail) through).position());
+  }
+
+  /**
    * A trim sweeps from the catalog object its log holds where that one's checkpoint covers the
    * trim: one older than the newest deletes no segment the newest names, and no blob of an
    * ordinal past its own newest Install's. A trim past the checkpoint held reads the object.

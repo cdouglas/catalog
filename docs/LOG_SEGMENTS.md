@@ -342,9 +342,16 @@ that.
 The runtime's separate-checkpoint compaction (`LogRuntime.compact`) runs unchanged:
 GC record, read through it, PageOuts, `putCheckpoint`, `trim`.
 
-- **`putCheckpoint(through, checkpoint)`** reads the catalog object. If its
-  checkpoint's position is at or after `through`, it is done: every checkpoint at one
-  position is the same (I11). Otherwise it CAS-replaces the object with:
+- **`putCheckpoint(through, checkpoint)`** takes the catalog object the log holds, with
+  no read, where that one is likely current, and reads it otherwise: where the log has
+  read another writer's GC record after the held object's checkpoint (that writer's
+  compaction, whose replace may have landed), or `through` is within its segment's
+  install-ahead margin and the held object names no next segment, or it names no segment
+  `through` is in. The replace is conditioned on the version it was built from, so either
+  is safe, and a guess that the held object is current costs, when wrong, only a replace
+  that loses (its checkpoint's upload) before the read. If the object's checkpoint's
+  position is at or after `through`, it is done: every checkpoint at one position is the
+  same (I11). Otherwise it CAS-replaces the object with:
   - the header (format 4);
   - the checkpoint frame;
   - the object's `segment_prefix`, if it records one: its creator's, whatever prefix the
@@ -360,8 +367,8 @@ GC record, read through it, PageOuts, `putCheckpoint`, `trim`.
     delete failed: an entry is its segment's only reference that needs no listing to
     follow.
 
-  A CAS that loses (an Install landed) reads again and retries. The replace never
-  carries records, so appends to segments never race a compaction.
+  A CAS that loses (an Install or another checkpoint landed) reads again and retries. The
+  replace never carries records, so appends to segments never race a compaction.
 - **`trim(through)`** is the sweep. It acts on the catalog object the log holds where
   that one's checkpoint covers `through`, with no read (the checkpoint the log just stored
   left it so), and on a fresh read otherwise. A sweep from a version older than the newest

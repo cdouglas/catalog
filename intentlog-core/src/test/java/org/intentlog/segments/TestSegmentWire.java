@@ -69,6 +69,25 @@ class TestSegmentWire {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
+  /**
+   * A GC record is told from every other record by its first byte alone (LogEnvelope's peek,
+   * which a segmented log keeps its bookkeeping by): an intention, a PageOut, the catalog
+   * object's records, and records of any length.
+   */
+  @Test
+  void aGcRecordIsToldByItsFirstByte() {
+    assertThat(LogEnvelope.isAdvanceHorizon(LogEnvelope.encodeAdvanceHorizon(0L))).isTrue();
+    assertThat(LogEnvelope.isAdvanceHorizon(LogEnvelope.encodeAdvanceHorizon(Long.MAX_VALUE)))
+        .isTrue();
+    assertThat(LogEnvelope.isAdvanceHorizon(LogEnvelope.encodeRecord(
+        org.intentlog.wire.UuidV7.newUuidV7(), new byte[] {26, 26}))).isFalse();
+    assertThat(LogEnvelope.isAdvanceHorizon(LogEnvelope.encodeInstallSegment(
+        new InstallSegment(1, "seg-1", "", 5)))).isFalse();
+    assertThat(LogEnvelope.isAdvanceHorizon(LogEnvelope.encodeCheckpointThrough(
+        SegmentPosition.START.encode()))).isFalse();
+    assertThat(LogEnvelope.isAdvanceHorizon(new byte[0])).isFalse();
+  }
+
   @Test
   void positionsEncodeAndOrderByOrdinalThenRecords() {
     SegmentPosition p = new SegmentPosition(2, 7, 1234);

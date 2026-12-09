@@ -186,6 +186,16 @@ public final class SegmentedLog implements SharedLog {
   /** Segments this log sends no more appends to (ended, or full), by name. */
   private final Set<String> skip = ConcurrentHashMap.newKeySet();
 
+  /**
+   * Where the newest GC record this log read that it did not append ends: another writer's
+   * compaction began there, and its checkpoint may since have replaced the catalog object held.
+   * Null if none.
+   */
+  private volatile SegmentPosition foreignGc = null;
+
+  /** Where the newest GC record this log appended ends, where its reply said; null if none. */
+  private volatile SegmentPosition ownGc = null;
+
   /** Whether a read through an append of this log found it void: the log is behind. */
   private volatile boolean behind = false;
 
@@ -590,6 +600,9 @@ public final class SegmentedLog implements SharedLog {
           count++;
           segEnd = new SegmentPosition(o, count, f.end());
           w.end = segEnd;
+          if (LogEnvelope.isAdvanceHorizon(f.body()) && !segEnd.equals(ownGc)) {
+            foreignGcAt(segEnd);
+          }
         }
         ended |= count >= seg.limit();
         if (!ended && s.blocks() >= store.maxBlocks()) {
@@ -818,6 +831,9 @@ public final class SegmentedLog implements SharedLog {
       List<Copy> copies = new ArrayList<>();
       copies.add(new Copy(o, seg.name(), a.offset(), a.blocks(), frame.length,
           SegmentFrames.crcOf(frame)));
+      if (a.blocks() > 0 && LogEnvelope.isAdvanceHorizon(record)) {
+        ownGc = new SegmentPosition(o, a.blocks(), a.offset() + frame.length);
+      }
       long margin = margin(seg);
       if (a.blocks() + margin > seg.limit()) {
         Cat next = c;
@@ -1113,7 +1129,12 @@ public final class SegmentedLog implements SharedLog {
     Seg endless = null;
     for (int attempt = 0; attempt < options.sendAttempts(); attempt++) {
       endless = null;
-      Cat c = existing();
+      // The first attempt is built from the catalog object this log holds, with no read, where
+      // that one is likely current (heldFor): the replace is conditioned on the version it was
+      // built from, so it lands only where the object is still that one, as a read would have
+      // found it, and one that loses (an Install or another checkpoint landed since) reads and
+      // tries again
+      Cat c = attempt == 0 ? heldFor(t) : existing();
       if (c.logId().equals(t.logId) && t.position.equals(c.ck())) {
         if (!Arrays.equals(c.checkpoint(), checkpoint)) {
           throw new IllegalStateException("I11: two checkpoints at " + t.position + " of " + this
@@ -1174,6 +1195,46 @@ public final class SegmentedLog implements SharedLog {
     }
     throw new LogNotSentException(this + " could not store a checkpoint in "
         + options.sendAttempts() + " attempts", null);
+  }
+
+  /** Keeps {@code end} as where the newest GC record of another writer this log read ends. */
+  private synchronized void foreignGcAt(SegmentPosition end) {
+    SegmentPosition was = foreignGc;
+    if (was == null || was.compareTo(end) < 0) {
+      foreignGc = end;
+    }
+  }
+
+  /**
+   * The catalog object a checkpoint through {@code t} is built from: the one this log holds, with
+   * no read, where it is likely the object's current version; else a fresh read. The replace is
+   * conditioned on the version it was built from, so either is safe; a guess that the one held is
+   * current costs, when wrong, a replace that loses (its checkpoint's upload) before the read. So
+   * the object is read first where the log has seen it may have changed: another writer's GC
+   * record after the held object's checkpoint (that writer's compaction, whose replace may have
+   * landed), or {@code t} within its segment's install-ahead margin with no next segment held (an
+   * append there installs one ahead). It is also read where the one held is another log's, or
+   * names no segment {@code t} is in. A compaction's read through its GC record read the object
+   * wherever it met a segment the one held did not name, so the one held names the tail's.
+   */
+  private Cat heldFor(SegTail t) {
+    Cat c = cached;
+    if (c == null || !c.logId().equals(t.logId)) {
+      return existing();
+    }
+    Seg seg = c.seg(t.position.ordinal());
+    if (seg == null) {
+      return existing();
+    }
+    SegmentPosition gc = foreignGc;
+    if (gc != null && gc.compareTo(c.ck()) > 0) {
+      return existing(); // another writer's compaction began since the held checkpoint
+    }
+    if (c.seg(seg.ordinal() + 1) == null
+        && t.position.records() > seg.limit() - margin(seg)) {
+      return existing(); // the next segment is likely installed ahead
+    }
+    return c;
   }
 
   /**

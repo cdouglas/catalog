@@ -111,8 +111,13 @@ each starts; `start()` is the checkpoint's position or the tail the records foll
 | `append` | Append Block; on a void reply or a full segment, the next segment's; an Install when none is next |
 | install | Put Blob (Append Blob) if absent; the catalog object's conditional append |
 | `readThrough` | none, if the reply put the copy at the kept view's end; else ranged GETs; a seal frame (Append Block) for each earlier segment that hasn't ended |
-| `putCheckpoint` | the catalog object (a GET); Delete Blob for each Retired entry past its TTL; its CAS replace |
-| `trim` (the sweep) | the catalog object (a GET); Delete Blob for each Retired entry past its TTL; List Blobs under `<prefix>/<log id>/seg-`; Delete Blob for each unnamed blob at or below the newest Install's ordinal |
+| `putCheckpoint` | the catalog object (a GET) only where the one held may not be current (below); Delete Blob for each Retired entry past its TTL; its CAS replace (again after a GET, if it lost) |
+| `trim` (the sweep) | the catalog object (a GET) only where the one held does not cover the trim; Delete Blob for each Retired entry past its TTL; List Blobs under `<prefix>/<log id>/seg-`; Delete Blob for each unnamed blob at or below the newest Install's ordinal |
+
+A compaction after a commit (its GC record, `putCheckpoint`, `trim`) reads no catalog object
+where its writer holds the current one: its GC record's Append Block, the CAS replace and the
+listing (`TestSegmentedCommitRequests`). It read the object three times, for the checkpoint, the
+trim and the sweep, each a GET (two where another writer had replaced it).
 
 ## 5. Algorithms
 
@@ -139,8 +144,15 @@ sweep" are the algorithms; the code follows them, with these particulars:
   bytes is refused (I11).
 - **An Install that lost** to another Install of its ordinal, or to a catalog object of
   another log, deletes its blob.
-- **A trim** first checks that the catalog object's checkpoint covers it (P5), then sweeps. The
-  sweep lists its log's segments alone, and a listed name that is not one of them (another
+- **A checkpoint's catalog object** is the one the instance holds, with no read, unless the
+  instance read another writer's GC record (by its first byte, `LogEnvelope.isAdvanceHorizon`)
+  after that object's checkpoint, or the checkpoint's position is within its segment's
+  install-ahead margin with no next segment held, or the object names no segment the position
+  is in; then a read. The replace is conditioned on the version it was built from; one that
+  loses reads and is sent again.
+- **A trim** first checks that the catalog object's checkpoint covers it (P5), then sweeps, from
+  the object the instance holds where that one's checkpoint covers the trim, else from a read.
+  The sweep lists its log's segments alone, and a listed name that is not one of them (another
   log's, or no segment's) is ignored.
 - **Creation** creates segment 0 under the new log's id and the prefix the creator was given (or
   the default; given none and deriving none, it fails before any request), then the catalog

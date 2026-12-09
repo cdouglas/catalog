@@ -477,7 +477,10 @@ PutCk ==
 
 \* The replace: the checkpoint, the Installs from its segment on, and the
 \* segments before it retired. Done already if the object's checkpoint is at
-\* or past it.
+\* or past it. It acts on the object as it is. The Java builds it from the
+\* object its log holds, unread where that one is likely current, and
+\* conditions the replace on that version: one that lands lands on the object
+\* as it is, this step; one that loses reads and is sent again.
 CasCk ==
   /\ pendCk # None
   /\ pendCk' = None
@@ -495,6 +498,9 @@ CasCk ==
 \* below the newest Install's ordinal: no Install of it can land any more. It
 \* lists only this log's blobs. "sweepinflight": an unnamed blob of any
 \* ordinal. "sweepearly": a named one. "sweepothers": it lists every log's.
+\* The Java sweeps from the object its log holds where that one covers the
+\* trim: an older version retires a subset of what the object retires, and
+\* leaves unnamed only blobs it does, so each of its deletions is this step.
 Sweep ==
   /\ comp.sw < MaxSweep
   /\ \E nm \in Names :

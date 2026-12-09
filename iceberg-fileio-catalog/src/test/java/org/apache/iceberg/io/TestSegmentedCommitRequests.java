@@ -488,6 +488,92 @@ class TestSegmentedCommitRequests {
     assertThat(snapshots(b, T0)).isEqualTo(4);
   }
 
+  /**
+   * The requests of each of {@code writers}' fast appends to T0, in turn, for {@code commits}
+   * commits, that its writer compacted the log after (inside the commit).
+   */
+  private static List<Requests> compactingCommits(World w, List<LogCatalog> writers, int commits) {
+    List<Requests> compacting = new ArrayList<>();
+    org.intentlog.CommitTrace.open();
+    try {
+      for (int i = 0; i < commits; i++) {
+        LogCatalog writer = writers.get(i % writers.size());
+        org.intentlog.CommitTrace.drain();
+        Requests requests = w.measure(() -> fastAppend(writer, T0));
+        if (org.intentlog.CommitTrace.drain().stream()
+            .anyMatch(e -> e.kind() == org.intentlog.CommitTrace.Kind.COMPACT)) {
+          compacting.add(requests);
+        }
+      }
+    } finally {
+      org.intentlog.CommitTrace.close();
+    }
+    return compacting;
+  }
+
+  /** {@code requests}' reads of the catalog object, and its conditional replaces (checkpoints). */
+  private static long[] objectReadsAndReplaces(Requests requests) {
+    long reads = requests.all().stream().filter(r -> r.object().equals("catalog object")
+        && (r.kind().equals("GET") || r.kind().equals("HEAD"))).count();
+    long replaces = requests.all().stream()
+        .filter(r -> r.object().equals("catalog object") && r.kind().equals("CAS")).count();
+    return new long[] {reads, replaces};
+  }
+
+  /**
+   * A writer's fast appends past the commit knobs (here every 6 records), after which it compacts
+   * the log inside the commit: what the commit and its compaction ask of the catalog object. On
+   * the segmented log no read: its checkpoint's replace is built from the catalog object the log
+   * holds and conditioned on that version, and the trim's sweep acts on the object the replace
+   * wrote (it read three times: for the checkpoint, the trim and the sweep). On the stream log
+   * one, whole: the version its replace is conditioned on. On one object one, the load's: its
+   * replace is of the version the commit landed in. Each replaces the object once.
+   */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void aCommitsCompactionReadsTheCatalogObjectAtMostOnce(Log log) {
+    LogCatalog[] ws = new LogCatalog[2];
+    World w = setUp(log, ws, Map.of(LogCatalogProperties.LOG_CHECKPOINT_RECORDS, "6",
+        LogCatalogProperties.MAX_APPEND_COUNT, "6"));
+    // the writer's first compaction may follow the other's, in the setup; its later ones, its own
+    List<Requests> compacting = compactingCommits(w, List.of(ws[0]), 40);
+    assertThat(compacting).as("commits past the knobs compact after them").hasSizeGreaterThan(2);
+    for (Requests requests : compacting.subList(1, compacting.size())) {
+      System.out.printf("COMPACTING-COMMIT %s: %s%n", log, requests);
+      long[] counts = objectReadsAndReplaces(requests);
+      assertThat(counts[0]).as("%s: %s", log, requests).isEqualTo(log == Log.SEGMENTED ? 0 : 1);
+      assertThat(counts[1]).as("%s: %s", log, requests).isEqualTo(1);
+    }
+  }
+
+  /**
+   * Writers committing in turn, each compacting after its commits past the knobs, most often after
+   * another's compaction: on the segmented log, a writer that read the other's GC record since the
+   * checkpoint of the catalog object it holds reads the object before its replace, which so never
+   * loses to that compaction's (its checkpoint uploaded for nothing); one that read none sends it
+   * from the object held.
+   */
+  @org.junit.jupiter.api.Test
+  void onTheSegmentedLogACompactionAfterAnothersReadsTheCatalogObjectFirst() {
+    LogCatalog[] ws = new LogCatalog[2];
+    World w = setUp(Log.SEGMENTED, ws, Map.of(LogCatalogProperties.LOG_CHECKPOINT_RECORDS, "6"));
+    List<Requests> compacting = compactingCommits(w, List.of(ws[0], ws[1]), 60);
+    long read = 0;
+    long fromHeld = 0;
+    for (Requests requests : compacting) {
+      long[] counts = objectReadsAndReplaces(requests);
+      assertThat(counts[1]).as("one replace, never one that lost: %s", requests).isEqualTo(1);
+      if (counts[0] > 0) {
+        read++;
+      } else {
+        fromHeld++;
+      }
+    }
+    System.out.printf("ALTERNATING-COMPACTIONS SEGMENTED: %d compactions, %d read the catalog"
+        + " object first, %d sent from the one held%n", compacting.size(), read, fromHeld);
+    assertThat(compacting).hasSizeGreaterThan(4);
+  }
+
   /** An explicit refresh of a table reads the log, however recently the table was read. */
   @ParameterizedTest
   @EnumSource(Log.class)
