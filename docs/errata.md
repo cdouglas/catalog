@@ -674,7 +674,7 @@ the writer's Iceberg assigns them, past the table's last-assigned ids (`last-sch
 `last-spec-id`), before its commit is sent, because the files it writes first name them. A
 manifest list's entries name each manifest's spec id, and a manifest's header holds its schema
 (with its id) and its spec id. So replay can only check a writer's choice: it fails the read on
-a new id at or below the table's counter ([SPEC_TM.md](SPEC_TM.md)). This project questions the
+a new id at or below the table's counter ([SPEC_TM.md](SPEC_TM.md#schema-and-spec-id-counters)). This project questions the
 design that lets a client write objects naming an id that a later commit defines, but the files
 it writes leave no other choice.
 

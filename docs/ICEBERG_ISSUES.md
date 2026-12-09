@@ -1399,9 +1399,10 @@ takes its id. The id then names two definitions in the view's life:
   assigns past it; expiry is #12067's. A spec change: the field is
   written only once the highest expired, and reads as the highest
   present when absent. Published 2026-12-08 (`atomicio` 992b999415).
-- **In fileio-catalog:** the reuse happens in its views (its writers build
-  view metadata through Iceberg's builder), but nothing in the catalog
-  compares Iceberg view version ids: a view update applies only on the
+- **In fileio-catalog:** a view's every commit carries its whole view
+  metadata (VIEWS.md V2), so `last-version-id` travels with it and its
+  writers, building through the fork's builder, assign no expired id; and
+  nothing in the catalog compares Iceberg view version ids: a view update applies only on the
   catalog's own version of the view (VIEWS.md V6), and a writer's base is
   checked by its metadata location, which for an inline view names that
   version. A stale revert fails as a conflict, and Iceberg's retry
