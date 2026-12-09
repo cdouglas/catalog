@@ -720,8 +720,11 @@ on main's head, after such a reset. The condition changes over later
 versions only by the branch's own reset, which the commit reads, so a
 rejection stays one (S2). A branch whose head is still the chain's parent
 reads nothing of main; a new branch's first commit past main's advances
-merges onto main's head. A property change reads properties, a location change
-the table, a sort-order change the sort orders and schema. Of snapshot
+merges onto main's head. A change of properties alone reads the table itself,
+and the schema if it sets a column's metrics mode ([Property
+Changes](#property-changes)); a property change with other changes reads
+properties, a location change the table, a sort-order change the sort orders
+and schema. Of snapshot
 removal, a blind data commit (every new snapshot's producer `BLIND`: its
 retry validates nothing), under every encoding that merges or stamps
 concerns, reads only what it builds on: where the removal stamp moved
@@ -996,15 +999,18 @@ applies only at the version read: replay cannot change a file.
 
 ### Tables
 
-Tables already carry the keys they set and remove (`SetTableProperties`).
-What changes is what a delta of properties alone (`TableChange.onlyProperties`)
-reads:
+An inline table's delta carries the keys it sets and removes
+(`SetTableProperties`). A delta of properties alone
+(`TableChange.onlyProperties`) reads, where it lands:
 
-| Encoding | Reads now | Reads |
-|---|---|---|
-| `concern-vector`, `blind-append`, `partition-vector`, `manifest-window` | properties | the table itself, and the schema if it sets a column's metrics mode |
-| `lamport-minus-properties` | the version (it touches properties) | its one stamp: anything other than properties |
-| `lamport` | the version | the version |
+| Encoding | It reads |
+|---|---|
+| `concern-vector`, `blind-append`, `partition-vector`, `manifest-window` | the table itself, and the schema if it sets a column's metrics mode (`ConcernVectorEncoding.propertiesAlone`) |
+| `lamport-minus-properties` | its one stamp: anything other than properties |
+| `lamport` | the version |
+
+A delta that changes properties and more (a table transaction's append and
+property set) reads properties too, as it did.
 
 - **The table itself** (`TABLE`): a rename, a move between pointer and
   inline storage, a location or format change, and anything an encoding
@@ -1026,7 +1032,7 @@ reads:
   gone, and the restaging that follows finds it gone.
 - A view's change of its properties alone goes as a delta from the version
   the transaction read.
-- A table's goes as a delta judged by the encoding, as now.
+- A table's goes as a delta judged by the encoding, as a table commit's does.
 
 ### Invariants
 

@@ -151,6 +151,11 @@ final class TableScript {
     ADD_PARTITION_FIELD,
     REMOVE_PARTITION_FIELD,
     SORT_ORDER,
+    /**
+     * Sets property {@code k<b % 3>}; or, if {@code b % 6} is 5 (outside transactions), the
+     * metadata log's bound; or, if it is 4, a column's metrics mode, which Iceberg's update checks
+     * against the schema it applies to.
+     */
     SET_PROPERTY,
     REMOVE_PROPERTY,
     CREATE_BRANCH,
@@ -1054,6 +1059,18 @@ final class TableScript {
           if (cmd.b % 6 == 5 && !inTransaction) { // the metadata log's bound (replay's Window)
             target.updateProperties()
                 .set(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, String.valueOf(cmd.c % 4))
+                .commit();
+          } else if (cmd.b % 6 == 4) {
+            // a column's metrics mode, which Iceberg's update checks against the schema it applies
+            // to: one of the added columns (which schema changes drop and rename) if there are
+            // any and c is even, else one of the table's
+            List<String> columns = new ArrayList<>();
+            target.schema().columns().forEach(c -> columns.add(c.name()));
+            String column = cmd.c % 2 == 0 && columns.size() > 3
+                ? addedColumn(target, cmd.c / 2) : columns.get(cmd.c % columns.size());
+            target.updateProperties()
+                .set(TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + column,
+                    cmd.c % 4 < 2 ? "counts" : "full")
                 .commit();
           } else {
             target.updateProperties().set("k" + cmd.b % 3, "v" + nextValue++).commit();

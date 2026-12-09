@@ -792,6 +792,9 @@ no data or deletes were added in it.
 |---|---|---|---|---|---|---|
 | property change, append | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | append, property change | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
+| property change, property change (another key or the same) | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| added column renamed, its metrics mode set | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| added column renamed, another column's metrics mode set | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
 | sort-order change, append | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
 | statistics, append | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
 | append to a branch, append to main | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |

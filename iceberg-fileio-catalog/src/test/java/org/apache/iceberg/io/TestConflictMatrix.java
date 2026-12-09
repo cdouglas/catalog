@@ -53,6 +53,11 @@ class TestConflictMatrix {
             cmd(Kind.SET_PROPERTY, 0, 0), cmd(Kind.FAST_APPEND, 0, 2)),
         row("append", "property change", "RRMMMM",
             cmd(Kind.FAST_APPEND, 0, 2), cmd(Kind.SET_PROPERTY, 1, 0)),
+        row("property change", "property change of another key", "RMMMMM",
+            cmd(Kind.SET_PROPERTY, 0, 0), cmd(Kind.SET_PROPERTY, 1, 0)),
+        row("property change", "property change of the same key", "RMMMMM",
+            cmd(Kind.SET_PROPERTY, 0, 0), cmd(Kind.SET_PROPERTY, 3, 0)),
+
         row("sort-order change", "append", "RRMMMM",
             cmd(Kind.SORT_ORDER, 0, 0), cmd(Kind.FAST_APPEND, 0, 2)),
         row("statistics", "append", "RRMMMM",
@@ -173,6 +178,30 @@ class TestConflictMatrix {
     assertThat(String.join("", actual))
         .as("%s then %s, under %s", w, r, LocalCatalogMode.ENCODINGS)
         .isEqualTo(expected);
+  }
+
+  /**
+   * A change of properties alone that sets a column's metrics mode, on a table with a column added
+   * after the prefix: Iceberg's update checks the key against the schema it applies to, so where a
+   * schema change since renamed the column its retry fails, and every encoding reads the schema
+   * for it (docs/SPEC.md "Property Changes"), the false positive of another column's included.
+   */
+  static Stream<Arguments> metricsModes() {
+    return Stream.of(
+        row("added column renamed", "its metrics mode set", "FFFFFF",
+            cmd(Kind.RENAME_COLUMN, 0, 0), cmd(Kind.SET_PROPERTY, 4, 0)),
+        row("added column renamed", "another column's metrics mode set", "RRRRRR",
+            cmd(Kind.RENAME_COLUMN, 0, 0), cmd(Kind.SET_PROPERTY, 4, 1)),
+        row("property change", "a column's metrics mode set", "RMMMMM",
+            cmd(Kind.SET_PROPERTY, 0, 0), cmd(Kind.SET_PROPERTY, 4, 1)));
+  }
+
+  @ParameterizedTest(name = "{0} then {1}")
+  @MethodSource("metricsModes")
+  void metricsModeOutcomes(String w, String r, String expected, Cmd landed, Cmd stale) {
+    List<Cmd> prefix = new ArrayList<>(PREFIX);
+    prefix.add(cmd(Kind.ADD_COLUMN, 0, 0));
+    assertOutcomes(prefix, w, r, expected, landed, stale);
   }
 
   /**

@@ -66,6 +66,7 @@ import org.intentlog.wire.UuidV7;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -12931,11 +12932,13 @@ public class TestCatalogRegressions {
     }
 
     /**
-     * Staged again on the fresh read, a table update stays bound to the transaction's read: one
-     * whose table another writer changed since fails, as it would have staged on the newest read.
+     * Staged again on the fresh read, a table update stays bound to the transaction's read: a
+     * pointer table's, whose table another writer changed since, fails, as it would have staged on
+     * the newest read. (An inline table's change of its properties alone lands where it lands:
+     * {@link #anInlineTablesPropertyChangeLandsPastAnotherWritersSince}.)
      */
     @ParameterizedTest
-    @EnumSource(names = {"CAS", "APPEND", "APPEND_TM", "MEMLOG", "AZLOG_TM"})
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG"})
     void aTableUpdateStaysBoundToTheTransactionsRead(LocalCatalogMode mode) {
       LogCatalog w0 = writer(mode);
       LogCatalog w1 = writer(mode);
@@ -12952,16 +12955,45 @@ public class TestCatalogRegressions {
       w1.dropView(t2);
       w1.loadTable(t0).updateProperties().set("fz.k3", "w1").commit();
 
-      // A pinned update fails as the commit stages it there; an inline table's delta is sent, and
-      // judged where it lands (a property another writer set since)
+      // A pinned update fails as the commit stages it there
       assertThatThrownBy(txn::commitTransaction)
           .isInstanceOf(CommitFailedException.class)
-          .hasMessageMatching("(?s).*(table ns.t0 changed since the transaction read it"
-              + "|\\(concern: properties\\)).*");
+          .hasMessageContaining("table ns.t0 changed since the transaction read it");
       assertThat(w0.log().counts().restaged()).isEqualTo(1);
       LogCatalog reader = writer(mode);
       assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t0, t1);
       assertThat(reader.loadTable(t0).properties()).doesNotContainKey("fz.k2");
+    }
+
+    /**
+     * An inline table's delta is sent, and judged where it lands: a change of its properties alone
+     * lands past another writer's property set since (docs/SPEC.md "Property Changes").
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "AZLOG_TM", "MEMLOG_ML"})
+    void anInlineTablesPropertyChangeLandsPastAnotherWritersSince(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns);
+      w0.createTable(t0, SCHEMA);
+      w0.createTable(t1, SCHEMA);
+      w0.buildView(v0).withSchema(SCHEMA).withDefaultNamespace(ns)
+          .withQuery("spark", "select 'seed'").create();
+
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().renameTable(t1, t2);
+      txn.asCatalog().loadTable(t0).updateProperties().set("fz.k2", "txn").commit();
+      w0.renameView(v0, t2);
+      w1.dropView(t2);
+      w1.loadTable(t0).updateProperties().set("fz.k3", "w1").commit();
+
+      txn.commitTransaction();
+
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      LogCatalog reader = writer(mode);
+      assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t0, t2);
+      assertThat(reader.loadTable(t0).properties())
+          .containsEntry("fz.k2", "txn").containsEntry("fz.k3", "w1");
     }
 
     /** A name the catalog holds as it commits is refused on the fresh read too. */
@@ -14690,6 +14722,131 @@ public class TestCatalogRegressions {
           .isInstanceOf(CommitFailedException.class);
       assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("namespace: gone");
       assertThat(writer(mode).loadNamespaceMetadata(ns)).doesNotContainKey("k");
+    }
+  }
+
+  /** The inline modes and the merging encodings {@link PropertyChangesOfATableRacing} runs in. */
+  static java.util.stream.Stream<Arguments> inlinePropertyRaces() {
+    return java.util.stream.Stream.of("APPEND_TM", "APPEND_ML", "CAS_TM", "MEMLOG_ML", "AZLOG_TM")
+        .flatMap(mode -> java.util.stream.Stream.of(
+                "lamport-minus-properties", "concern-vector", "partition-vector")
+            .map(encoding -> Arguments.of(LocalCatalogMode.valueOf(mode), encoding)));
+  }
+
+  /**
+   * An inline table's changes of its properties alone merge by key (docs/SPEC.md "Property
+   * Changes"): under every encoding but lamport, a change staged on a version another writer's
+   * property change has passed lands there, applying its keys, two changes of one key in log
+   * order. Under concern-vector and the encodings built on it such a change read the properties
+   * concern, which every property change moved; under lamport-minus-properties it had the Lamport
+   * witness. w3 at 10 times its rate spent 213 thread-seconds over 120 s in retry backoff on table
+   * property sets (catalog-bench hs0-w3m-96). It still reads the table itself, which a rename
+   * moves, and a pointer table's change carries the whole table.
+   */
+  @Nested
+  class PropertyChangesOfATableRacing {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier t = TableIdentifier.of(ns, "t");
+
+    private LogCatalog writer(LocalCatalogMode mode, String encoding) {
+      return mode.catalog(io, "mem:///warehouse", "c",
+          Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding));
+    }
+
+    /** A handle to {@code t} that stages its commits on the read it loaded the table from. */
+    private org.apache.iceberg.TableOperations handle(LogCatalog w) {
+      return ((org.apache.iceberg.HasTableOperations) w.loadTable(t)).operations();
+    }
+
+    /** Commits {@code sets} and {@code removals} through {@code ops}, on the table it holds. */
+    private void change(org.apache.iceberg.TableOperations ops, Map<String, String> sets,
+        Set<String> removals) {
+      org.apache.iceberg.TableMetadata base = ops.current();
+      Map<String, String> next = new HashMap<>(base.properties());
+      next.keySet().removeAll(removals);
+      next.putAll(sets);
+      ops.commit(base, base.replaceProperties(next));
+    }
+
+    private Map<String, String> properties(LocalCatalogMode mode, String encoding) {
+      return writer(mode, encoding).loadTable(t).properties();
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#inlinePropertyRaces")
+    void twoWritersChangesOfDifferentKeysBothLand(LocalCatalogMode mode, String encoding) {
+      LogCatalog w0 = writer(mode, encoding);
+      LogCatalog w1 = writer(mode, encoding);
+      w0.createNamespace(ns);
+      w0.buildTable(t, SCHEMA).withProperty("k0", "v0").create();
+      org.apache.iceberg.TableOperations ops0 = handle(w0);
+      org.apache.iceberg.TableOperations ops1 = handle(w1);
+
+      change(ops1, Map.of("k1", "w1"), Set.of());
+      change(ops0, Map.of("k2", "w0"), Set.of("k0"));
+
+      assertThat(w0.log().counts().conflicts()).isZero();
+      assertThat(properties(mode, encoding))
+          .doesNotContainKey("k0").containsEntry("k1", "w1").containsEntry("k2", "w0");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#inlinePropertyRaces")
+    void twoWritersChangesOfOneKeyApplyInLogOrder(LocalCatalogMode mode, String encoding) {
+      LogCatalog w0 = writer(mode, encoding);
+      LogCatalog w1 = writer(mode, encoding);
+      w0.createNamespace(ns);
+      w0.buildTable(t, SCHEMA).withProperty("k", "v0").create();
+      org.apache.iceberg.TableOperations ops0 = handle(w0);
+      org.apache.iceberg.TableOperations ops1 = handle(w1);
+
+      change(ops0, Map.of("k", "w0"), Set.of());
+      change(ops1, Map.of("k", "w1"), Set.of());
+      assertThat(properties(mode, encoding)).containsEntry("k", "w1");
+
+      org.apache.iceberg.TableOperations again0 = handle(w0);
+      org.apache.iceberg.TableOperations again1 = handle(w1);
+      change(again1, Map.of(), Set.of("k"));
+      change(again0, Map.of("k", "w0"), Set.of());
+      assertThat(properties(mode, encoding)).containsEntry("k", "w0");
+      assertThat(w0.log().counts().conflicts() + w1.log().counts().conflicts()).isZero();
+    }
+
+    /** Under lamport, the strict arm, it still conflicts on the table's version. */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "APPEND_ML"})
+    void underLamportItConflicts(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode, "lamport");
+      LogCatalog w1 = writer(mode, "lamport");
+      w0.createNamespace(ns);
+      w0.createTable(t, SCHEMA);
+      org.apache.iceberg.TableOperations ops0 = handle(w0);
+      change(handle(w1), Map.of("k1", "w1"), Set.of());
+
+      assertThatThrownBy(() -> change(ops0, Map.of("k2", "w0"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("whole: lamport");
+    }
+
+    /**
+     * A handle to the table's old name does not commit to the renamed table: the change reads the
+     * table itself, which a rename moves, as Iceberg's retry would find no table of its name.
+     */
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#inlinePropertyRaces")
+    void aRenameSinceRejectsIt(LocalCatalogMode mode, String encoding) {
+      LogCatalog w0 = writer(mode, encoding);
+      LogCatalog w1 = writer(mode, encoding);
+      w0.createNamespace(ns);
+      w0.createTable(t, SCHEMA);
+      org.apache.iceberg.TableOperations ops0 = handle(w0);
+      TableIdentifier renamed = TableIdentifier.of(ns, "u");
+      w1.renameTable(t, renamed);
+
+      assertThatThrownBy(() -> change(ops0, Map.of("k", "w0"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(writer(mode, encoding).loadTable(renamed).properties()).doesNotContainKey("k");
     }
   }
 }

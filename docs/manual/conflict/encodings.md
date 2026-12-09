@@ -160,7 +160,11 @@ has three stamps, one per kind of change to a ref in it:
   its parent and every snapshot added since must still be in the table; a validated commit, whose
   retry validates the history from a snapshot its record does not name, and an opaque one read
   any removal. It does not read properties, sort orders or other refs;
-- a property change reads properties; a sort-order change reads sort orders and the schema;
+- a change of properties alone reads the table, and the schema if it sets a column's metrics
+  mode (`write.metadata.metrics.column.*`, which Iceberg's update checks against the schema it
+  applies to): its keys apply where it lands, after any change of them since, in log order
+  (docs/SPEC.md "Property Changes"); a property change with other changes reads properties; a
+  sort-order change reads sort orders and the schema;
 - an expiry reads the table, the schema, the specs, snapshot removal, and `RESET` of every ref
   bucket: it lands after commits that only add snapshots, and removes what it chose on the table
   it read;

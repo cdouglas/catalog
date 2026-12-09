@@ -140,11 +140,26 @@ class TestConflictAttribution {
     assertThat(rejectedInTheLog()).containsExactly(Map.entry("whole: lamport", 1L));
   }
 
+  /** Two changes of properties alone merge by key (docs/SPEC.md "Property Changes"). */
   @Test
-  void twoPropertyChangesShareOneConcern() {
+  void twoPropertyChangesMerge() {
     LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
     beforeAsWrite(() -> w[1].loadTable(ID).updateProperties().set("k1", "b").commit());
     w[0].loadTable(ID).updateProperties().set("k2", "a").commit();
+
+    assertThat(reasons(w[0])).isEmpty();
+    assertThat(w[1].loadTable(ID).properties()).containsEntry("k1", "b").containsEntry("k2", "a");
+  }
+
+  /** ... but a record that changes properties and more reads them. */
+  @Test
+  void aTransactionThatChangesPropertiesAndAppendsReadsProperties() {
+    LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
+    beforeAsWrite(() -> w[1].loadTable(ID).updateProperties().set("k1", "b").commit());
+    org.apache.iceberg.Transaction txn = w[0].loadTable(ID).newTransaction();
+    txn.updateProperties().set("k2", "a").commit();
+    txn.newFastAppend().appendFile(file("a")).commit();
+    txn.commitTransaction(); // Iceberg's retry commits
 
     assertThat(reasons(w[0])).containsExactly(Map.entry("concern: properties", 1L));
   }

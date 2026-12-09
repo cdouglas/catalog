@@ -40,13 +40,15 @@ import org.apache.iceberg.SnapshotRef;
  *       parents and the snapshots added since its base are still in the table ({@link
  *       ConcernEncoding.Kept}), else any removal since ({@link #keeps}); it does not read
  *       properties, statistics or sort orders, nor other refs;
- *   <li>a property change reads properties, a location change the table, a sort-order change the
- *       sort orders and the schema.
+ *   <li>a change of properties alone reads the table itself, and the schema if it sets a column's
+ *       metrics mode ({@link #propertiesAlone}): its keys apply where it lands, last writer
+ *       winning; a property change with other changes reads properties, a location change the
+ *       table, a sort-order change the sort orders and the schema.
  * </ul>
  *
  * So it admits a commit racing property, statistics and sort-order changes and commits and tags on
- * other refs (WAP), and a blind one racing an expiry that keeps its parent and the snapshots added
- * since its base. A serializable catalog transaction's read witness reads the refs it read and the
+ * other refs (WAP), a change of properties alone racing anything but a change of the table itself,
+ * and a blind one racing an expiry that keeps its parent and the snapshots added since its base. A serializable catalog transaction's read witness reads the refs it read and the
  * schema ({@link #readWitness}). An expiry (snapshots removed, and nothing else) reads every ref's
  * resets, the table, the schemas, the specs and snapshot removal: it lands after commits that only
  * add snapshots and move branches to them, and removes the snapshots it chose on the table it read,
@@ -108,6 +110,9 @@ class ConcernVectorEncoding extends ConcernEncoding {
           .concern(TableChange.Concern.REMOVAL)
           .anyRef(ConcernStamps.Ref.RESET);
     }
+    if (change.onlyProperties()) {
+      return propertiesAlone(base, change);
+    }
     if (change.concerns.contains(TableChange.Concern.REMOVAL)
         || change.concerns.contains(TableChange.Concern.SCHEMA)
         || change.concerns.contains(TableChange.Concern.SPECS)
@@ -132,6 +137,7 @@ class ConcernVectorEncoding extends ConcernEncoding {
           ConcernStamps.Ref.DROP);
     }
     if (change.concerns.contains(TableChange.Concern.PROPERTIES)) {
+      // a record that changes more than properties (a transaction's append and property set)
       witness.concern(TableChange.Concern.PROPERTIES);
     }
     if (change.concerns.contains(TableChange.Concern.TABLE)) {
@@ -139,6 +145,23 @@ class ConcernVectorEncoding extends ConcernEncoding {
     }
     if (change.concerns.contains(TableChange.Concern.SORT)) {
       witness.concern(TableChange.Concern.SORT).concern(TableChange.Concern.SCHEMA);
+    }
+    return witness;
+  }
+
+  /**
+   * What a change of properties alone reads (docs/SPEC.md "Property Changes"): not properties, since
+   * its keys apply where it lands, after any change of them since, in log order (last writer wins),
+   * as Iceberg's retry of the update and a REST server apply them. It reads the table itself, which
+   * a rename stamps (Iceberg's retry looks the table up by its old name), as do a move between
+   * pointer and inline storage, a location or format change and anything an encoding cannot see
+   * into; and, if it sets a column's metrics mode, the schema ({@link
+   * TableChange#setsMetricsModes}).
+   */
+  static Witness propertiesAlone(int base, TableChange change) {
+    Witness witness = Witness.of(base).concern(TableChange.Concern.TABLE);
+    if (change.setsMetricsModes()) {
+      witness.concern(TableChange.Concern.SCHEMA);
     }
     return witness;
   }

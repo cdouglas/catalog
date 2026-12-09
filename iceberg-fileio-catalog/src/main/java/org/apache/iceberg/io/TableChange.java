@@ -65,6 +65,8 @@ final class TableChange {
   }
 
   final EnumSet<Concern> concerns;
+  /** The property keys it sets (not those it removes). */
+  final Set<String> propertiesSet;
   final Set<String> advanced;
   final Set<String> reset;
   /** The refs it gives new retention, on the snapshot each had. */
@@ -107,6 +109,7 @@ final class TableChange {
 
   private TableChange(
       EnumSet<Concern> concerns,
+      Set<String> propertiesSet,
       Set<String> advanced,
       Set<String> reset,
       Set<String> retained,
@@ -122,6 +125,7 @@ final class TableChange {
       Long baseLastSequenceNumber,
       Map<String, Long> chainParents) {
     this.concerns = concerns;
+    this.propertiesSet = propertiesSet;
     this.advanced = advanced;
     this.reset = reset;
     this.retained = retained;
@@ -154,6 +158,7 @@ final class TableChange {
       table = metadata.get();
     }
     EnumSet<Concern> concerns = EnumSet.noneOf(Concern.class);
+    Set<String> propertiesSet = new HashSet<>();
     Set<String> advanced = new HashSet<>();
     Set<String> reset = new HashSet<>();
     Set<String> retained = new HashSet<>();
@@ -198,6 +203,7 @@ final class TableChange {
       }
       if (update instanceof InlineDeltaCodec.SetPropertiesUpdate) {
         concerns.add(Concern.PROPERTIES);
+        propertiesSet.addAll(((InlineDeltaCodec.SetPropertiesUpdate) update).updated.keySet());
       } else if (update instanceof InlineDeltaCodec.SetStatisticsUpdate
           || update instanceof InlineDeltaCodec.RemoveStatisticsUpdate
           || update instanceof InlineDeltaCodec.SetPartitionStatisticsUpdate
@@ -277,7 +283,8 @@ final class TableChange {
             chainParents.put(ref, s);
           }
         });
-    return new TableChange(concerns, advanced, reset, retained, !added.isEmpty(), stages,
+    return new TableChange(concerns, propertiesSet, advanced, reset, retained, !added.isEmpty(),
+        stages,
         commitOnce, drops, written, blind, validated, checks, action.addedSnapshots(),
         action.delta().baseLastSequenceNumber, chainParents);
   }
@@ -307,8 +314,8 @@ final class TableChange {
       return null;
     }
     return new TableChange(
-        concerns, Set.of(), Set.of(), Set.of(), false, false, false, Set.of(), List.of(), false,
-        false, List.of(), List.of(), null, Map.of());
+        concerns, Set.of(), Set.of(), Set.of(), Set.of(), false, false, false, Set.of(), List.of(),
+        false, false, List.of(), List.of(), null, Map.of());
   }
 
   private static com.fasterxml.jackson.databind.node.ObjectNode json(TableMetadata metadata) {
@@ -380,6 +387,20 @@ final class TableChange {
   boolean landsOffItsParent(String ref, MetadataView table) {
     SnapshotRef current = table.ref(ref);
     return current == null || !Objects.equals(current.snapshotId(), chainParents.get(ref));
+  }
+
+  /**
+   * Whether it sets a column's metrics mode ({@code write.metadata.metrics.column.<name>}), a key
+   * Iceberg's property update checks against the schema it applies to ({@code
+   * MetricsConfig.validate}): a schema change since may have dropped or renamed the column.
+   */
+  boolean setsMetricsModes() {
+    for (String key : propertiesSet) {
+      if (key.startsWith(org.apache.iceberg.TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Whether it changes nothing but properties. */

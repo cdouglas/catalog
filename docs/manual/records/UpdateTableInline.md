@@ -171,16 +171,16 @@ cell is a real replay):
 
 <!-- generated: judge property-delta -->
 
-| Lands first                        | `lamport`        | `lamport-minus-properties`  | `concern-vector`      | `blind-append`        | `partition-vector`    | `manifest-window`     |
-| ---------------------------------- | ---------------- | --------------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
-| nothing                            | ✓                | ✓                           | ✓                     | ✓                     | ✓                     | ✓                     |
-| a property set                     | `whole: lamport` | `whole: touches properties` | `concern: properties` | `concern: properties` | `concern: properties` | `concern: properties` |
-| an append to main in `books`       | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
-| an append to main in `music`       | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
-| an append to branch `b` in `books` | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
-| an expiry of main's first snapshot | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
-| main rolled back                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
-| a column renamed                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| Lands first                        | `lamport`        | `lamport-minus-properties`       | `concern-vector` | `blind-append` | `partition-vector` | `manifest-window` |
+| ---------------------------------- | ---------------- | -------------------------------- | ---------------- | -------------- | ------------------ | ----------------- |
+| nothing                            | ✓                | ✓                                | ✓                | ✓              | ✓                  | ✓                 |
+| a property set                     | `whole: lamport` | ✓                                | ✓                | ✓              | ✓                  | ✓                 |
+| an append to main in `books`       | `whole: lamport` | `concern: other than properties` | ✓                | ✓              | ✓                  | ✓                 |
+| an append to main in `music`       | `whole: lamport` | `concern: other than properties` | ✓                | ✓              | ✓                  | ✓                 |
+| an append to branch `b` in `books` | `whole: lamport` | `concern: other than properties` | ✓                | ✓              | ✓                  | ✓                 |
+| an expiry of main's first snapshot | `whole: lamport` | `concern: other than properties` | ✓                | ✓              | ✓                  | ✓                 |
+| main rolled back                   | `whole: lamport` | `concern: other than properties` | ✓                | ✓              | ✓                  | ✓                 |
+| a column renamed                   | `whole: lamport` | `concern: other than properties` | ✓                | ✓              | ✓                  | ✓                 |
 
 <!-- end generated -->
 
