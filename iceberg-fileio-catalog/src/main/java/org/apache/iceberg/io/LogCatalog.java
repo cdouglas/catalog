@@ -4771,7 +4771,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * "Stage 2"), but their renames, which it returns, to stage with the tables' (a view's create is
    * staged with the tables' creates): each applies only to the view at the version the transaction
    * read, which must be the view {@code current} has (a view's metadata is replaced whole, V6), and
-   * the record holds it until it lands. A drop of an inline view whose {@code gc.enabled} is false
+   * the record holds it until it lands; but a change of an inline view's properties alone (and no
+   * rename) goes as one, read at the version the transaction read, whatever {@code current} has
+   * of the view since, as a commit of the view sends it (V13). A drop of an inline view whose {@code gc.enabled} is false
    * writes it to a file first, as {@link #dropView} does; a pointer view's file is deleted once the
    * drop lands ({@code droppedViews}). An update goes inline, or to a metadata file written ahead,
    * as a view's commit sends it.
@@ -4787,6 +4789,18 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       CatalogState.ViewEntry entry = current.state().viewEntry(viewId);
       if (entry == null) {
         throw new NoSuchViewException("View does not exist: %s", viewId);
+      }
+      int[] read = CatalogState.inlineViewVersion(change.base().metadataFileLocation());
+      if (!change.dropped() && change.updated() != null && change.renamedTo() == null
+          && read != null && read[0] == current.state().viewId(viewId)) {
+        // A change of an inline view's properties alone goes as one, read at the version the
+        // transaction read, which replay judges where it lands
+        ViewPropertyChange properties = ((LogViewOperations) newViewOps(viewId))
+            .propertyChange(current.state(), change.base(), change.updated());
+        if (properties != null) {
+          newCatalog.changeViewProperties(viewId, read[1], properties);
+          continue;
+        }
       }
       if (!java.util.Objects.equals(
           LogViewOperations.location(current.state(), viewId),

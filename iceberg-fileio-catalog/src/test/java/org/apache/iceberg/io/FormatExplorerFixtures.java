@@ -678,8 +678,9 @@ public class FormatExplorerFixtures {
             "s3://lake/sales/daily_revenue/metadata/00002-4f1d2c3b.gz.metadata.json")),
         "UpdateView (Action field 15; id = 2, version = 1): a pointer writer's replace sends "
             + "the view's whole next metadata as a file's location. A view carries its whole "
-            + "metadata on every commit, never a delta, so it changes form here: inline to "
-            + "pointer. It applies only on the version read, under any conflict encoding.");
+            + "metadata on every commit but a change of an inline view's properties alone, so "
+            + "it changes form here: inline to pointer, which sets its identity_version. It "
+            + "applies only on the version read, under any conflict encoding.");
     log.append(txn(124), mut -> mut.renameView(view, renamed),
         "RenameView (Action field 17; id = 2, version = 2, new_namespace_removals = 0): the "
             + "new name binds as a create's, across tables and views; the view keeps its id and "

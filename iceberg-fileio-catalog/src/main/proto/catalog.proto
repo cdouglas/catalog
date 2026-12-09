@@ -190,7 +190,11 @@ message Table {
 // A namespace's tables and views share one set of names: no namespace holds a
 // table and a view of one name. Its metadata is whole in every version, a
 // metadata file's location or the metadata inline, so a view may change form
-// on any commit.
+// on any commit. Its identity_version is its version when it last took its
+// name (a rename) or its form (a whole update or create that moved it between
+// a metadata file and inline), absent while 0, never past its version: a
+// change of its properties alone read at an earlier version does not apply
+// (UpdateView).
 message View {
   int32 id = 1;
   int32 version = 2;
@@ -204,6 +208,7 @@ message View {
   // With inline_metadata, required (written even when 0): CODEC_JSON_GZIP,
   // the only codec a view takes (the structural codec is a table codec)
   InlineMetadataCodec codec = 7;
+  int32 identity_version = 8;
 }
 
 message NamespaceProperty {
@@ -456,8 +461,9 @@ message RenameTable {
 
 // A view's metadata in every view action is whole: inline_metadata (with its
 // codec, required, CODEC_JSON_GZIP only) or metadata_location; an action with
-// neither, or with another codec, never applies. A view applies only on the
-// version its writer read, under every conflict encoding.
+// neither, or with another codec, fails the read. A view action applies only
+// on the version its writer read, under every conflict encoding, but an
+// UpdateView that changes the view's properties alone.
 
 // Binds its name as CreateTable does, across tables and views. Apply bumps
 // its namespace's version.
@@ -476,15 +482,31 @@ message CreateView {
   InlineMetadataCodec codec = 9;     // with inline_metadata
 }
 
-// The view's whole next metadata (a replace, a property or location change).
+// The view's whole next metadata (a replace, a location change), which
+// applies only at the version read; or a change of an inline view's properties
+// alone, which applies at that version or a later one where the view is inline
+// and its identity_version is at most the version read, its keys after any
+// change of them since, in log order, the view moving to one past its version
+// there (docs/SPEC.md "Property Changes").
 message UpdateView {
   int32 id = 1;
-  int32 version = 2;                 // must match current
+  int32 version = 2;                 // the view's, as read
   oneof metadata {
     bytes  inline_metadata   = 3;
     string metadata_location = 4;
+    SetViewProperties properties = 6;
   }
   InlineMetadataCodec codec = 5;     // with inline_metadata
+}
+
+// The keys an UpdateView sets, with their values, and the keys it removes,
+// applied through Iceberg's view builder (ViewMetadata.buildFrom), which also
+// expires versions past version.history.num-entries. It names a key, sets no
+// key it removes, and sets version.history.num-entries, if at all, to a
+// positive integer; any other fails the read.
+message SetViewProperties {
+  map<string,string> updated = 1;
+  repeated string    removed = 2;
 }
 
 // Apply bumps its namespace's version and removals.

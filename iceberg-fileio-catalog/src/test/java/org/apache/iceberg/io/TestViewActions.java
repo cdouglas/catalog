@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
+import java.util.Map;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -307,6 +308,154 @@ public class TestViewActions {
       ProtoCodec.Transaction update = txn(new ProtoCodec.UpdateViewAction(1, 1, inline("SELECT 2")));
 
       assertThat(landed(apply(file, drop, update), update)).isFalse();
+    }
+  }
+
+  /** A change of a view's properties alone (docs/SPEC.md "Property Changes"). */
+  @Nested
+  class PropertyChanges {
+    private ProtoCodec.Transaction set(int version, String key, String value) {
+      return txn(ProtoCodec.UpdateViewAction.ofProperties(
+          1, version, new ViewPropertyChange(Map.of(key, value), List.of())));
+    }
+
+    private ProtoCodec.Transaction remove(int version, String key) {
+      return txn(ProtoCodec.UpdateViewAction.ofProperties(
+          1, version, new ViewPropertyChange(Map.of(), List.of(key))));
+    }
+
+    private Map<String, String> properties(Replica<CatalogState> result) {
+      CatalogState.ViewEntry entry = result.state().viewEntry(V);
+      return InlineViewMetadata.decode(entry.inlineMetadata(), entry.codec, null).properties();
+    }
+
+    private byte[] view() {
+      return catalog().ns(1, 0, "db", 1).view(1, 1, "v", 1, inline("SELECT 1")).build();
+    }
+
+    @Test
+    void itAppliesOnTheVersionItReadAndOnLaterOnes() {
+      ProtoCodec.Transaction a = set(1, "a", "1");
+      ProtoCodec.Transaction b = set(1, "b", "2");
+      ProtoCodec.Transaction c = remove(1, "a");
+      Replica<CatalogState> result = apply(view(), a, b, c);
+
+      assertThat(landed(result, a) && landed(result, b) && landed(result, c)).isTrue();
+      assertThat(properties(result)).containsExactly(Map.entry("b", "2"));
+      assertThat(result.state().viewVersion(1)).isEqualTo(4);
+      // the view's own: its namespace's version stays
+      assertThat(result.state().namespaceVersion(1)).isEqualTo(1);
+    }
+
+    @Test
+    void twoChangesOfOneKeyApplyInLogOrder() {
+      Replica<CatalogState> result = apply(view(), set(1, "k", "first"), set(1, "k", "second"));
+
+      assertThat(properties(result)).containsEntry("k", "second");
+    }
+
+    @Test
+    void itLandsPastAReplace() {
+      ProtoCodec.Transaction replace =
+          txn(new ProtoCodec.UpdateViewAction(1, 1, inline("SELECT 2")));
+      ProtoCodec.Transaction change = set(1, "k", "v");
+      Replica<CatalogState> result = apply(view(), replace, change);
+
+      assertThat(landed(result, change)).isTrue();
+      CatalogState.ViewEntry entry = result.state().viewEntry(V);
+      ViewMetadata metadata = InlineViewMetadata.decode(entry.inlineMetadata(), entry.codec, null);
+      assertThat(((org.apache.iceberg.view.SQLViewRepresentation)
+              metadata.currentVersion().representations().get(0)).sql())
+          .isEqualTo("SELECT 2");
+      assertThat(metadata.properties()).containsEntry("k", "v");
+    }
+
+    @Test
+    void itIsRejectedOnAViewGoneRenamedOrMoved() {
+      ProtoCodec.Transaction drop = txn(new ProtoCodec.DropViewAction(1, 1));
+      ProtoCodec.Transaction rename = txn(new ProtoCodec.RenameViewAction(1, 1, 1, true, 0, "w"));
+      ProtoCodec.Transaction toFile = txn(new ProtoCodec.UpdateViewAction(1, 1, pointer("s3://m")));
+      ProtoCodec.Transaction back = txn(new ProtoCodec.UpdateViewAction(1, 2, inline("SELECT 2")));
+      ProtoCodec.Transaction change = set(1, "k", "v");
+
+      assertThat(change.intention().explain(apply(view(), drop).state().toBuilder()))
+          .isEqualTo("view: gone");
+      Replica<CatalogState> renamed = apply(view(), rename);
+      assertThat(change.intention().explain(renamed.state().toBuilder()))
+          .isEqualTo("view: renamed or moved");
+      Replica<CatalogState> inFile = apply(view(), toFile);
+      assertThat(change.intention().explain(inFile.state().toBuilder()))
+          .isEqualTo("view: in a metadata file");
+      Replica<CatalogState> movedBack = apply(view(), toFile, back);
+      assertThat(movedBack.state().viewEntry(V).identityVersion).isEqualTo(3);
+      assertThat(change.intention().explain(movedBack.state().toBuilder()))
+          .isEqualTo("view: renamed or moved");
+      // read at the version it took its form at, it applies
+      assertThat(set(3, "k", "v").intention().explain(movedBack.state().toBuilder())).isNull();
+      assertThat(set(2, "k", "v").intention().explain(renamed.state().toBuilder())).isNull();
+    }
+
+    @Test
+    void anIdentityVersionGoesThroughACheckpoint() {
+      ProtoCodec.Transaction rename = txn(new ProtoCodec.RenameViewAction(1, 1, 1, true, 0, "w"));
+      Replica<CatalogState> renamed = apply(view(), rename);
+      byte[] checkpoint = CatalogStateMachine.INSTANCE.encodeCheckpoint(renamed.state());
+
+      assertThat(CatalogStateMachine.INSTANCE.decodeCheckpoint(checkpoint).viewEntry(1)
+              .identityVersion)
+          .isEqualTo(2);
+    }
+
+    @Test
+    void changesGatherUntilReadAndMakeWhatOneAtATimeMakes() {
+      ProtoCodec.Transaction[] changes = new ProtoCodec.Transaction[ViewPropertyChange.DEFERRED + 3];
+      for (int i = 0; i < changes.length; i++) {
+        changes[i] = i % 5 == 4 ? remove(1, "k" + (i - 1)) : set(1, "k" + i, "v" + i);
+      }
+      Replica<CatalogState> result = apply(view(), changes);
+      CatalogState.ViewEntry entry = result.state().viewEntry(V);
+
+      // made at DEFERRED, three gathered since
+      assertThat(entry.pendingChanges()).isEqualTo(3);
+      byte[] stepped = inline("SELECT 1").inline();
+      for (ProtoCodec.Transaction t : changes) {
+        ViewPropertyChange change = ((ProtoCodec.UpdateViewAction) t.intention().actions().get(0))
+            .properties;
+        stepped = InlineViewMetadata.encode(
+            change.applyTo(InlineViewMetadata.decode(stepped, entry.codec, null))).inline();
+      }
+      assertThat(entry.inlineMetadata()).isEqualTo(stepped);
+      assertThat(entry.pendingChanges()).isZero();
+    }
+
+    @Test
+    void aShorterVersionHistoryExpiresVersionsAsIcebergsUpdateDoes() {
+      ProtoCodec.Transaction replace =
+          txn(new ProtoCodec.UpdateViewAction(1, 1, inline("SELECT 2")));
+      Replica<CatalogState> result = apply(view(), replace,
+          set(2, org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "1"));
+      CatalogState.ViewEntry entry = result.state().viewEntry(V);
+
+      assertThat(InlineViewMetadata.decode(entry.inlineMetadata(), entry.codec, null).versions())
+          .hasSize(1);
+    }
+
+    @Test
+    void aChangeNoWriterSendsFailsTheRead() {
+      List<ProtoCodec.Transaction> undefined = List.of(
+          set(1, org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "0"),
+          set(1, org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "ten"),
+          txn(ProtoCodec.UpdateViewAction.ofProperties(
+              1, 1, new ViewPropertyChange(Map.of(), List.of()))),
+          txn(ProtoCodec.UpdateViewAction.ofProperties(
+              1, 1, new ViewPropertyChange(Map.of("k", "v"), List.of("k")))),
+          set(0, "k", "v"),
+          set(2, "k", "v"));
+      for (ProtoCodec.Transaction t : undefined) {
+        assertThatThrownBy(() -> apply(view(), t))
+            .as("%s", t.intention().actions())
+            .isInstanceOf(UnreadableRecordException.class);
+      }
     }
   }
 

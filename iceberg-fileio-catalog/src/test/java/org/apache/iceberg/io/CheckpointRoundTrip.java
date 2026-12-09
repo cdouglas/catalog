@@ -848,8 +848,8 @@ public final class CheckpointRoundTrip {
       items.put(
           "view " + e.getKey(),
           String.format(
-              "namespace=%d name=%s version=%d location=%s inline=%s",
-              v.namespaceId, v.name, v.version, v.metadataLocation,
+              "namespace=%d name=%s version=%d identity=%d location=%s inline=%s",
+              v.namespaceId, v.name, v.version, v.identityVersion, v.metadataLocation,
               v.isInline() ? "codec=" + v.codec + " " + fingerprint(v.inlineMetadata()) : null));
     }
     for (TableIdentifier v : file.views()) {

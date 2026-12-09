@@ -88,9 +88,10 @@ operations and E7's tree (M2), not yet run.
 
 **V2. A view's version is whole.**
 - Every view commit carries the whole `ViewMetadata`, inline, or a pointer to a file holding
-  it. A create, a replace (a new version) and a property change are all the same action.
-- No deltas. Whole metadata is 0.8-4.7 KB gzipped, 13 KB at most at 10 distinct versions of
-  10 KB of SQL ([Sizes](#sizes)), and views are written rarely.
+  it, but an inline view's change of its properties alone (V13). A create and a replace (a new
+  version) carry it whole.
+- No other deltas. Whole metadata is 0.8-4.7 KB gzipped, 13 KB at most at 10 distinct versions
+  of 10 KB of SQL ([Sizes](#sizes)), and views are replaced rarely.
 - So a view can move between pointer and inline on any commit, as its writers' modes differ.
   Tables, by contrast, return inline through import pages.
 
@@ -112,9 +113,9 @@ any other codec fails the read.
 for tables and views alike, are errata D28 (pointer locations are full strings).
 
 **V6. Views conflict on their version.** A view update applies only at the version its writer
-read, under every conflict encoding. Views keep no conflict state. Two replaces of one view:
-the second fails with `CommitFailedException`. Iceberg's retry then reapplies its change on a
-fresh read, as JDBC's does.
+read, under every conflict encoding, but a change of its properties alone (V13). Views keep no
+conflict state. Two replaces of one view: the second fails with `CommitFailedException`.
+Iceberg's retry then reapplies its change on a fresh read, as JDBC's does.
 
 **V7. Names bind by the writer's create condition, across both kinds.**
 - View creates, `registerView` and renames into a namespace send the oneof table creates send
@@ -164,10 +165,10 @@ table's is. Its shape must be one that the table sentinel's parser refuses
 - Records of which tables a view reads: errata D27 (view names tables only in SQL;
   [Identity](#identity-what-by-name-means-here)).
 
-**V13. A change of its properties alone is a delta** (designed 2026-12-09, being built:
-[SPEC.md](SPEC.md) "Property Changes"; it amends V2 and V6).
+**V13. A change of its properties alone is a delta** ([SPEC.md](SPEC.md) "Property Changes";
+it amends V2 and V6).
 - An inline writer's change of an inline view's properties alone sends the keys it sets and
-  removes (`UpdateView.properties`), not the whole view: 46 B for w3's update, against 610 B.
+  removes (`UpdateView.properties`), not the whole view: 46 B for w3's update, against 611 B.
 - It applies on the version read or any later one where the view is still inline and has kept
   its name and form since (`View.identity_version`), last writer winning on a key, as Iceberg's
   retry of the update and a REST server apply it. Replay builds the new metadata through
@@ -198,6 +199,7 @@ message View {
     string metadata_location = 6;    // a view metadata file
   }
   InlineMetadataCodec codec = 7;     // with inline_metadata: CODEC_JSON_GZIP only
+  int32 identity_version = 8;        // when it last took its name or form (V13); absent while 0
 }
 
 // Action's oneof gains:
@@ -221,13 +223,15 @@ message CreateView {
   InlineMetadataCodec codec = 9;
 }
 
-// The view's whole next metadata (a replace or a property change).
+// The view's whole next metadata (a replace, a location change), or a change of
+// an inline view's properties alone (V13).
 message UpdateView {
   int32 id = 1;
-  int32 version = 2;                 // must match current
+  int32 version = 2;                 // must match current, but for properties
   oneof metadata {
     bytes  inline_metadata   = 3;
     string metadata_location = 4;
+    SetViewProperties properties = 6;  // { map<string,string> updated = 1; repeated string removed = 2; }
   }
   InlineMetadataCodec codec = 5;
 }
@@ -286,11 +290,13 @@ predicate changed (edited). gzip is at the default level, as a pointer view's fi
   pointer. A replace or a property change sends the whole view: 1.1-1.5 KB inline at 10 columns,
   1 KB of SQL and 10 versions, and 13 KB at most (10 distinct versions of 10 KB). A pointer sends
   145 B, and a compact one would send 29 B. That is far below the inline bound (~4 MiB) and
-  small beside a table commit's record, so V2 (no deltas) holds.
+  small beside a table commit's record, so V2 (whole versions) holds for replaces. A change of
+  an inline view's properties alone sends its keys (V13): 46 B for w3's, against 611 B whole.
 - **The level.** gzip's fastest level, which tables' inline codec uses because a checkpoint
   re-encodes changed tables, makes a view 5-130% larger (10 KB of SQL edited over 10 versions:
-  8.1 KB against 3.5 KB). A checkpoint never re-encodes a view, so a view is gzipped at
-  the default level, once, by its writer.
+  8.1 KB against 3.5 KB). A view is gzipped at the default level by its writer, and by replay
+  when a change of its properties alone makes its next version (V13), which a checkpoint then
+  holds.
 - **Pointers.** A full pointer is 129 B here
   (`s3://analytics-prod-lake/warehouse/sales_db/daily_revenue_v0/metadata/00003-<uuid>.gz.metadata.json`),
   a checkpoint row 161 B. A compact one (errata D28) would be 17 B, a row 46 B.
@@ -472,7 +478,8 @@ and a view's metadata carries its own uuid. What Batavia could add, outside Iceb
   - `RESTCatalog`'s transaction throws, since its request has no view changes.
   - FileIOCatalog stages `CreateView`, `UpdateView`, `DropView` and `RenameView` into the
     transaction's record (`LogCatalog.stageViewChanges`). Each view must be at the version the
-    transaction read. A drop treats files as `dropView` does (V9). An update or create goes
+    transaction read, but for a change of an inline view's properties alone (and no rename),
+    which lands on a later version too (V13). A drop treats files as `dropView` does (V9). An update or create goes
     inline or to a metadata file, as a view's commit sends it. A view's create or rename may
     take a name the transaction frees, of a table or a view, and a table's a name a view held:
     the record frees a name before it takes it, binding what takes it by the namespace's version
@@ -482,7 +489,7 @@ and a view's metadata carries its own uuid. What Batavia could add, outside Iceb
   by the other kind (`TestCatalogRegressions$TransactionsTakeNamesTheyFree` has the rest). The
   fault fuzzer's transactions create, replace, set properties on, rename and drop views
   (`TXN_*_VIEW`), which its model applies net at the commit, each on the version the transaction
-  loaded, renames of both kinds each out of a name before any into it; the race fuzzer's
+  loaded (a change of an inline view's properties alone on the view as it is, V13), renames of both kinds each out of a name before any into it; the race fuzzer's
   `CATALOG_TXN` changes a view against racers on that view and on the name it renames it to.
 - **Cost.** The baselines' classpath digest changed with `core-perf`, so their packs age again.
   No table commit path changed.

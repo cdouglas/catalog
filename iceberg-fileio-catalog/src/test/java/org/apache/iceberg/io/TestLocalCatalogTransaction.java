@@ -99,6 +99,42 @@ public class TestLocalCatalogTransaction {
     }
 
     /**
+     * A transaction's change of an inline view's properties alone goes as one, read at the
+     * version the transaction read (docs/SPEC.md "Property Changes"): where the catalog inlines,
+     * it lands past another writer's property change since, both keys standing, as Iceberg's
+     * retry of the update and a REST server would commit it, with the transaction's other
+     * changes. A pointer catalog sends the view's whole metadata, which applies only on that
+     * version: the fork's case.
+     */
+    @Override
+    @ParameterizedTest
+    @EnumSource(CatalogTransaction.IsolationLevel.class)
+    public void aViewChangeFailsWhereTheViewChangedSince(
+        CatalogTransaction.IsolationLevel isolation) {
+      if (!mode().inlineTM) {
+        super.aViewChangeFailsWhereTheViewChangedSince(isolation);
+        return;
+      }
+      TableIdentifier table = TableIdentifier.of("ns", "a");
+      TableIdentifier view = TableIdentifier.of("ns", "v");
+      catalog.createNamespace(Namespace.of("ns"));
+      catalog.buildTable(table, SCHEMA).withPartitionSpec(SPEC).create();
+      catalog.buildView(view).withSchema(SCHEMA).withDefaultNamespace(Namespace.of("ns"))
+          .withQuery("spark", "SELECT * FROM a").create();
+      CatalogTransaction txn = catalog.createTransaction(isolation);
+      txn.asViewCatalog().loadView(view).updateProperties().set("k", "tx").commit();
+      txn.asCatalog().loadTable(table).newFastAppend().appendFile(FILE_A).commit();
+
+      catalog.loadView(view).updateProperties().set("other", "1").commit();
+
+      txn.commitTransaction();
+      assertThat(catalog.loadView(view).properties())
+          .containsEntry("k", "tx")
+          .containsEntry("other", "1");
+      assertThat(files(table)).containsExactly(FILE_A.location());
+    }
+
+    /**
      * A transaction's snapshot changes to an inline table are judged where its record lands
      * (errata D12): a snapshot isolation transaction's appends to two inline-ML tables, one of
      * which another writer appended to first, commit together, as a retry of them would. Iceberg's

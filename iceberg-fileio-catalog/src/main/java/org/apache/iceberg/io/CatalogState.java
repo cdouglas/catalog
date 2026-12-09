@@ -287,6 +287,29 @@ public class CatalogState {
   /** The scheme of an inline view's metadata location ({@link #inlineViewLocation}). */
   static final String INLINE_VIEW_SCHEME = "inline-view://";
 
+  /**
+   * The view id and version an inline view's metadata location names ({@link
+   * #inlineViewLocation}); null for any other location, a metadata file's.
+   */
+  static int[] inlineViewVersion(String location) {
+    if (location == null || !location.startsWith(INLINE_VIEW_SCHEME)) {
+      return null;
+    }
+    int hash = location.lastIndexOf('#');
+    int dot = location.lastIndexOf('.');
+    if (hash < 0 || dot < hash) {
+      return null;
+    }
+    try {
+      return new int[] {
+        Integer.parseInt(location.substring(hash + 1, dot)),
+        Integer.parseInt(location.substring(dot + 1))
+      };
+    } catch (NumberFormatException e) {
+      return null;
+    }
+  }
+
   // ============================================================
   // Ids, versions and inline storage
   // ============================================================
@@ -618,39 +641,108 @@ public class CatalogState {
    * A view's row: its namespace, name and version, and its metadata, which is whole in every
    * version (docs/VIEWS.md V2): a metadata file's location, or the metadata inline, Iceberg's view
    * JSON encoded by {@code codec} (only {@link InlineMetadataCodecs#TAG_JSON_GZIP}). Exactly one of
-   * the two is set.
+   * the two is set. An inline view's metadata is held as the bytes some version had and the
+   * changes of its properties alone since, in log order ({@link ViewPropertyChange}), which replay
+   * applies when something reads the metadata, or once {@link ViewPropertyChange#DEFERRED} have
+   * gathered (docs/SPEC.md "Property Changes").
    */
   public static class ViewEntry {
     public final int namespaceId;
     public final String name;
     public final int version;
     public final String metadataLocation;
-    private final byte[] inlineMetadata;
+    // The bytes some version had, which pending changes, if any, change
+    private final byte[] baseMetadata;
     public final byte codec;
+    /**
+     * The view's version when it last took its name or the form of its metadata (a rename; a
+     * whole update or create that moved it between a metadata file and inline); 0 if neither
+     * since its create. A change of its properties alone read at an earlier version is rejected.
+     */
+    public final int identityVersion;
+    private final List<ViewPropertyChange> pending;
+    // The metadata the pending changes make, once something read it
+    private volatile byte[] made;
 
     ViewEntry(int namespaceId, String name, int version, ViewMetadataRef metadata) {
+      this(namespaceId, name, version, metadata, 0);
+    }
+
+    ViewEntry(
+        int namespaceId, String name, int version, ViewMetadataRef metadata, int identityVersion) {
+      this(namespaceId, name, version, metadata.location(), metadata.inline(), metadata.codec(),
+          identityVersion, List.of());
+    }
+
+    private ViewEntry(int namespaceId, String name, int version, String metadataLocation,
+        byte[] baseMetadata, byte codec, int identityVersion, List<ViewPropertyChange> pending) {
       this.namespaceId = namespaceId;
       this.name = name;
       this.version = version;
-      this.metadataLocation = metadata.location();
-      this.inlineMetadata = metadata.inline();
-      this.codec = metadata.codec();
+      this.metadataLocation = metadataLocation;
+      this.baseMetadata = baseMetadata;
+      this.codec = codec;
+      this.identityVersion = identityVersion;
+      this.pending = pending;
     }
 
     /** Whether the view's metadata is inline. */
     public boolean isInline() {
-      return inlineMetadata != null;
+      return baseMetadata != null;
     }
 
-    /** The view's inline metadata, by {@link #codec}; null for a view with a metadata file. */
+    /**
+     * The view's inline metadata, by {@link #codec}, its pending property changes applied; null
+     * for a view with a metadata file.
+     */
     public byte[] inlineMetadata() {
-      return inlineMetadata;
+      if (pending.isEmpty()) {
+        return baseMetadata;
+      }
+      byte[] metadata = made;
+      if (metadata == null) {
+        metadata = ViewPropertyChange.make(baseMetadata, codec, pending);
+        made = metadata;
+      }
+      return metadata;
+    }
+
+    /** The property changes it holds unapplied (for tests). */
+    int pendingChanges() {
+      return made != null ? 0 : pending.size();
+    }
+
+    /** This inline view at {@code newVersion}, with {@code change} of its properties. */
+    ViewEntry withPropertyChange(int newVersion, ViewPropertyChange change) {
+      byte[] metadata = made;
+      List<ViewPropertyChange> changes = new ArrayList<>(metadata != null ? 1 : pending.size() + 1);
+      if (metadata == null) {
+        changes.addAll(pending);
+        metadata = baseMetadata;
+      }
+      changes.add(change);
+      if (changes.size() >= ViewPropertyChange.DEFERRED) {
+        return new ViewEntry(namespaceId, name, newVersion, null,
+            ViewPropertyChange.make(metadata, codec, changes), codec, identityVersion, List.of());
+      }
+      return new ViewEntry(namespaceId, name, newVersion, null, metadata, codec, identityVersion,
+          List.copyOf(changes));
+    }
+
+    /** This view under a new name at {@code newVersion}, which it took its name at. */
+    ViewEntry renamed(int newNamespaceId, String newName, int newVersion) {
+      byte[] metadata = made;
+      return metadata != null
+          ? new ViewEntry(newNamespaceId, newName, newVersion, metadataLocation, metadata, codec,
+              newVersion, List.of())
+          : new ViewEntry(newNamespaceId, newName, newVersion, metadataLocation, baseMetadata,
+              codec, newVersion, pending);
     }
 
     /** The view's metadata, as a record carries it. */
     ViewMetadataRef metadata() {
       return isInline()
-          ? ViewMetadataRef.inline(inlineMetadata, codec)
+          ? ViewMetadataRef.inline(inlineMetadata(), codec)
           : ViewMetadataRef.location(metadataLocation);
     }
   }
@@ -964,11 +1056,37 @@ public class CatalogState {
       return this;
     }
 
-    /** Sets view {@code id}'s metadata, whole, at {@code newVersion}. */
+    /**
+     * Adds view {@code id} as a checkpoint's row holds it: with {@code identityVersion}, its
+     * version when it last took its name or its form.
+     */
+    Builder addView(int id, int namespaceId, String name, int version, ViewMetadataRef metadata,
+        int identityVersion) {
+      addView(id, namespaceId, name, version, metadata);
+      viewById.put(id, new ViewEntry(namespaceId, name, version, metadata, identityVersion));
+      return this;
+    }
+
+    /**
+     * Sets view {@code id}'s metadata, whole, at {@code newVersion}: the version it takes its form
+     * at, if it moves between a metadata file and inline.
+     */
     Builder updateView(int id, int newVersion, ViewMetadataRef metadata) {
       ViewEntry old = viewById.get(id);
       if (old != null) {
-        viewById.put(id, new ViewEntry(old.namespaceId, old.name, newVersion, metadata));
+        int identity = old.isInline() == (metadata.inline() != null)
+            ? old.identityVersion : newVersion;
+        viewById.put(id,
+            new ViewEntry(old.namespaceId, old.name, newVersion, metadata, identity));
+      }
+      return this;
+    }
+
+    /** Changes inline view {@code id}'s properties alone, moving it to {@code newVersion}. */
+    Builder changeViewProperties(int id, int newVersion, ViewPropertyChange change) {
+      ViewEntry old = viewById.get(id);
+      if (old != null) {
+        viewById.put(id, old.withPropertyChange(newVersion, change));
       }
       return this;
     }
@@ -980,7 +1098,7 @@ public class CatalogState {
         return this;
       }
       removeLookup(viewLookup, viewKeyOrNull(old), id);
-      viewById.put(id, new ViewEntry(newNamespaceId, newName, newVersion, old.metadata()));
+      viewById.put(id, old.renamed(newNamespaceId, newName, newVersion));
       viewLookup.put(TableIdentifier.of(buildNamespace(newNamespaceId), newName), id);
       return this;
     }

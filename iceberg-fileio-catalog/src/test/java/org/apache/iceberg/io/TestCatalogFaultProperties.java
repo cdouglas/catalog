@@ -1257,6 +1257,8 @@ class TestCatalogFaultProperties {
     // view's location, where its metadata files go
     String metadataLocation = null;
     String location = null;
+    // Observed: the view's version when it last took its name or form (View.identity_version)
+    int identityVersion = 0;
 
     ViewState(String sql, int versionId, boolean kept) {
       this.sql = sql;
@@ -1269,6 +1271,7 @@ class TestCatalogFaultProperties {
       copy.props.putAll(props);
       copy.metadataLocation = metadataLocation;
       copy.location = location;
+      copy.identityVersion = identityVersion;
       return copy;
     }
 
@@ -1649,23 +1652,38 @@ class TestCatalogFaultProperties {
   private static final class TxnView {
     final TableIdentifier start; // null for a view it created
     final String baseLocation;
+    // its properties as the transaction loaded it
+    final Map<String, String> baseProps;
     ViewState current;
     TableIdentifier name;
     boolean updated = false;
+    boolean replaced = false;
     boolean dropped = false;
 
     TxnView(TableIdentifier name, org.apache.iceberg.view.ViewMetadata base) {
       this.start = name;
       this.baseLocation = base.metadataFileLocation();
       this.current = Run.viewState(base);
+      this.baseProps = new TreeMap<>(current.props);
       this.name = name;
     }
 
     TxnView(TableIdentifier name, ViewState created) {
       this.start = null;
       this.baseLocation = null;
+      this.baseProps = Map.of();
       this.current = created;
       this.name = name;
+    }
+
+    /**
+     * Whether the commit sends it as a change of the view's properties alone (LogCatalog's
+     * stageViewChanges, docs/SPEC.md "Property Changes"): by a writer that inlines, of a view
+     * inline as the transaction loaded it, changed by property sets alone, kept and not renamed.
+     */
+    boolean asProperties(boolean inline) {
+      return inline && start != null && updated && !replaced && !dropped && name.equals(start)
+          && CatalogState.inlineViewVersion(baseLocation) != null;
     }
 
     /** Whether the commit changes the view: a create, or a change to one it had. */
@@ -4035,7 +4053,7 @@ class TestCatalogFaultProperties {
               (m, actual) -> renameAll(m, renames, viewRenames)));
           if (!viewChanges.isEmpty()) {
             effects.add(new Staged("views " + viewChanges, Staged.VIEWS,
-                (m, actual) -> changeViews(m, viewChanges)));
+                (m, actual) -> changeViews(m, viewChanges, w.inline)));
             effects.add(new Staged("views created", Staged.VIEW_CREATES,
                 (m, actual) -> createViews(m, viewChanges)));
           }
@@ -4350,6 +4368,7 @@ class TestCatalogFaultProperties {
                 .commit();
             at.current = at.current.with(sql, at.current.versionId + 1);
             at.updated = true;
+            at.replaced = true;
             return null;
           });
         }
@@ -4402,12 +4421,30 @@ class TestCatalogFaultProperties {
      * Applies a catalog transaction's changes to the views it had, net, to {@code m}, as LogCatalog
      * stages them (stageViewChanges), but their renames ({@link #renameAll}): each only on the
      * version it first loaded (VIEWS.md V6), or none of the transaction applies; drops and
-     * updates. A kept view's drop ({@code gc.enabled} false) leaves a metadata file to register,
-     * which {@link #resolve} finds once the commit took effect.
+     * updates. A change of a view's properties alone ({@link TxnView#asProperties}, by a writer
+     * that inlines, {@code inline}) applies instead to the view as it is, inline, of the id the
+     * transaction loaded, which has had its name and form since (its identity version at most the
+     * version loaded; docs/SPEC.md "Property Changes"). A kept view's drop ({@code gc.enabled}
+     * false) leaves a metadata file to register, which {@link #resolve} finds once the commit
+     * took effect.
      */
-    private void changeViews(Model m, List<TxnView> changes) {
+    private void changeViews(Model m, List<TxnView> changes, boolean inline) {
       for (TxnView v : changes) {
-        if (v.start != null) {
+        if (v.start != null && v.asProperties(inline)) {
+          ViewState now = existingView(m, v.start);
+          int[] read = CatalogState.inlineViewVersion(v.baseLocation);
+          int[] at = CatalogState.inlineViewVersion(now.metadataLocation);
+          if (at == null || at[0] != read[0]) {
+            throw new IllegalStateException(String.format(
+                "view %s is not the inline view the transaction loaded (%s -> %s)", v.start,
+                v.baseLocation, now.metadataLocation));
+          }
+          if (now.identityVersion > read[1]) {
+            throw new IllegalStateException(String.format(
+                "view %s was renamed or moved at version %d, after the transaction loaded it at"
+                    + " %d", v.start, now.identityVersion, read[1]));
+          }
+        } else if (v.start != null) {
           ViewState now = existingView(m, v.start);
           if (!Objects.equals(now.metadataLocation, v.baseLocation)) {
             throw new IllegalStateException(String.format(
@@ -4420,7 +4457,15 @@ class TestCatalogFaultProperties {
         if (v.start == null) {
           continue;
         }
-        if (v.dropped) {
+        if (v.asProperties(inline)) {
+          ViewState next = existingView(m, v.start).copy();
+          v.current.props.forEach((key, value) -> {
+            if (!value.equals(v.baseProps.get(key))) {
+              next.props.put(key, value);
+            }
+          });
+          m.views.put(v.start, next);
+        } else if (v.dropped) {
           ViewState now = m.views.remove(v.start);
           if (now.kept) {
             m.keptViews.put(KEPT_BY_A_TRANSACTION + v.start, now.copy());
@@ -5338,6 +5383,7 @@ class TestCatalogFaultProperties {
         ViewState now = actual.views.get(id);
         state.metadataLocation = now.metadataLocation;
         state.location = now.location;
+        state.identityVersion = now.identityVersion;
       });
       // and a table's
       model.forEach(
@@ -5932,7 +5978,9 @@ class TestCatalogFaultProperties {
                   org.apache.iceberg.view.ViewMetadataParser.toJson(coldMetadata)),
               "view %s loads differently through a fresh reader", id);
           check(!tables.containsKey(id), "%s is a table and a view", id);
-          tables.views.put(id, viewState(metadata));
+          ViewState state = viewState(metadata);
+          state.identityVersion = file.viewEntry(id).identityVersion;
+          tables.views.put(id, state);
           Statistics.label("views read").collect(
               metadata.metadataFileLocation().startsWith("inline-view://") ? "inline" : "file");
         } catch (RuntimeException e) {

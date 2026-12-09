@@ -40,6 +40,8 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -144,6 +146,7 @@ public class ProtoCodec {
   private static final int VIEW_INLINE_METADATA = 5;
   private static final int VIEW_METADATA_LOCATION = 6;
   private static final int VIEW_CODEC = 7;
+  private static final int VIEW_IDENTITY_VERSION = 8;
 
   // NamespaceProperty field numbers
   private static final int NSPROP_NAMESPACE_ID = 1;
@@ -347,6 +350,14 @@ public class ProtoCodec {
   private static final int UPDATE_VIEW_INLINE_METADATA = 3;
   private static final int UPDATE_VIEW_METADATA_LOCATION = 4;
   private static final int UPDATE_VIEW_CODEC = 5;
+  private static final int UPDATE_VIEW_PROPERTIES = 6;
+
+  // SetViewProperties: an UpdateView's change of the view's properties alone
+  private static final int SET_VIEW_PROPERTIES_UPDATED = 1;
+  private static final int SET_VIEW_PROPERTIES_REMOVED = 2;
+  // A map field's entry (SetViewProperties.updated)
+  private static final int VIEW_PROPERTY_ENTRY_KEY = 1;
+  private static final int VIEW_PROPERTY_ENTRY_VALUE = 2;
 
   // DropView field numbers
   private static final int DROP_VIEW_ID = 1;
@@ -878,6 +889,9 @@ public class ProtoCodec {
     writeString(out, VIEW_NAME, entry.name);
     writeViewMetadata(
         out, entry.metadata(), VIEW_INLINE_METADATA, VIEW_METADATA_LOCATION, VIEW_CODEC);
+    if (entry.identityVersion > 0) {
+      writeVarint(out, VIEW_IDENTITY_VERSION, entry.identityVersion);
+    }
     return out.toByteArray();
   }
 
@@ -937,7 +951,7 @@ public class ProtoCodec {
   private static void decodeView(
       byte[] bytes, CatalogState.Builder builder, CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int id = 0, version = 0, nsId = 0;
+    int id = 0, version = 0, nsId = 0, identity = 0;
     String name = "";
     byte[] inline = null;
     String location = null;
@@ -945,6 +959,9 @@ public class ProtoCodec {
     while (in.available() > 0) {
       int tag = readVarint(in);
       switch (tag >>> 3) {
+        case VIEW_IDENTITY_VERSION:
+          identity = readVarint(in);
+          break;
         case VIEW_ID:
           id = readVarint(in);
           break;
@@ -974,7 +991,11 @@ public class ProtoCodec {
     }
     CatalogState.ViewMetadataRef metadata = viewMetadata(inline, location, codec, "View " + id);
     rows.view(builder, id, nsId, name, version);
-    builder.addView(id, nsId, name, version, metadata);
+    if (identity < 0 || identity > version) {
+      throw new UndefinedValueException("View " + id + ": identity version " + identity
+          + " outside its versions (0 to " + version + ")");
+    }
+    builder.addView(id, nsId, name, version, metadata, identity);
   }
 
   private static byte[] encodeNamespaceProperty(int nsId, String key, String value) throws IOException {
@@ -1684,8 +1705,12 @@ public class ProtoCodec {
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, UPDATE_VIEW_ID, a.id);
       writeVarint(inner, UPDATE_VIEW_VERSION, a.version);
-      writeViewMetadata(inner, a.metadata, UPDATE_VIEW_INLINE_METADATA,
-          UPDATE_VIEW_METADATA_LOCATION, UPDATE_VIEW_CODEC);
+      if (a.properties != null) {
+        writeBytes(inner, UPDATE_VIEW_PROPERTIES, encodeViewProperties(a.properties));
+      } else {
+        writeViewMetadata(inner, a.metadata, UPDATE_VIEW_INLINE_METADATA,
+            UPDATE_VIEW_METADATA_LOCATION, UPDATE_VIEW_CODEC);
+      }
       writeLengthDelimited(out, ACTION_UPDATE_VIEW, inner.toByteArray());
     } else if (action instanceof DropViewAction) {
       DropViewAction a = (DropViewAction) action;
@@ -1932,6 +1957,7 @@ public class ProtoCodec {
     int id = 0, version = 0;
     byte[] inline = null;
     String location = null;
+    ViewPropertyChange properties = null;
     Integer codec = null;
     while (in.available() > 0) {
       int tag = readVarint(in);
@@ -1945,10 +1971,17 @@ public class ProtoCodec {
         case UPDATE_VIEW_INLINE_METADATA:
           inline = readLengthDelimitedBytes(in);
           location = null;
+          properties = null;
           break;
         case UPDATE_VIEW_METADATA_LOCATION:
           location = readString(in);
           inline = null;
+          properties = null;
+          break;
+        case UPDATE_VIEW_PROPERTIES:
+          properties = decodeViewProperties(readLengthDelimitedBytes(in));
+          inline = null;
+          location = null;
           break;
         case UPDATE_VIEW_CODEC:
           codec = readVarint(in);
@@ -1957,8 +1990,66 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
+    if (properties != null) {
+      return UpdateViewAction.ofProperties(id, version, properties);
+    }
     return new UpdateViewAction(
         id, version, viewMetadata(inline, location, codec, "UpdateView action (view " + id + ")"));
+  }
+
+  /** A SetViewProperties message: the keys set, in order, then the keys removed. */
+  private static byte[] encodeViewProperties(ViewPropertyChange change) throws IOException {
+    ByteArrayOutputStream out = new BytesOut();
+    for (Map.Entry<String, String> entry : change.updated.entrySet()) {
+      ByteArrayOutputStream pair = new BytesOut();
+      writeString(pair, VIEW_PROPERTY_ENTRY_KEY, entry.getKey());
+      writeString(pair, VIEW_PROPERTY_ENTRY_VALUE, entry.getValue());
+      writeBytes(out, SET_VIEW_PROPERTIES_UPDATED, pair.toByteArray());
+    }
+    for (String key : change.removed) {
+      writeString(out, SET_VIEW_PROPERTIES_REMOVED, key);
+    }
+    return out.toByteArray();
+  }
+
+  /**
+   * A SetViewProperties message, as protobuf reads one: a key set twice takes its last value, and
+   * a key removed twice is removed once.
+   */
+  private static ViewPropertyChange decodeViewProperties(byte[] bytes) throws IOException {
+    ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+    Map<String, String> updated = new LinkedHashMap<>();
+    Set<String> removed = new LinkedHashSet<>();
+    while (in.available() > 0) {
+      int tag = readVarint(in);
+      switch (tag >>> 3) {
+        case SET_VIEW_PROPERTIES_UPDATED: {
+          ByteArrayInputStream pair = new ByteArrayInputStream(readLengthDelimitedBytes(in));
+          String key = "", value = "";
+          while (pair.available() > 0) {
+            int pairTag = readVarint(pair);
+            switch (pairTag >>> 3) {
+              case VIEW_PROPERTY_ENTRY_KEY:
+                key = readString(pair);
+                break;
+              case VIEW_PROPERTY_ENTRY_VALUE:
+                value = readString(pair);
+                break;
+              default:
+                skipField(pair, pairTag & 0x7);
+            }
+          }
+          updated.put(key, value);
+          break;
+        }
+        case SET_VIEW_PROPERTIES_REMOVED:
+          removed.add(readString(in));
+          break;
+        default:
+          skipField(in, tag & 0x7);
+      }
+    }
+    return new ViewPropertyChange(updated, new ArrayList<>(removed));
   }
 
   private static DropViewAction decodeDropView(byte[] bytes) throws IOException {
@@ -4691,19 +4782,37 @@ public class ProtoCodec {
   }
 
   /**
-   * Sets a view's whole next metadata (a replace, a property change, a location change), a file's
-   * location or inline, so the view may change form on any commit (docs/VIEWS.md V2). It applies
-   * only on the version its writer read, under every conflict encoding (V6).
+   * Sets a view's whole next metadata (a replace, a location change), a file's location or
+   * inline, so the view may change form on any commit (docs/VIEWS.md V2), which applies only on
+   * the version its writer read, under every conflict encoding (V6); or changes an inline view's
+   * properties alone ({@link ViewPropertyChange}; docs/SPEC.md "Property Changes"), which applies
+   * on the version its writer read or a later one, where the view has had its name and its form
+   * since that version ({@link CatalogState.ViewEntry#identityVersion}), its keys after any change
+   * of them since, in log order.
    */
   public static class UpdateViewAction implements Action {
     final int id;
     final int version;
+    /** The whole metadata; null for a change of properties alone. */
     final CatalogState.ViewMetadataRef metadata;
+    /** A change of properties alone; null for whole metadata. */
+    final ViewPropertyChange properties;
 
     public UpdateViewAction(int id, int version, CatalogState.ViewMetadataRef metadata) {
+      this(id, version, metadata, null);
+    }
+
+    private UpdateViewAction(int id, int version, CatalogState.ViewMetadataRef metadata,
+        ViewPropertyChange properties) {
       this.id = id;
       this.version = version;
       this.metadata = metadata;
+      this.properties = properties;
+    }
+
+    /** A change of view {@code id}'s properties alone, read at {@code version}. */
+    static UpdateViewAction ofProperties(int id, int version, ViewPropertyChange properties) {
+      return new UpdateViewAction(id, version, null, properties);
     }
 
     @Override
@@ -4714,13 +4823,36 @@ public class ProtoCodec {
     @Override
     public String explain(CatalogState.Builder builder) {
       checkRead("view", version);
-      checkViewMetadata(metadata);
-      return versionProblem("view", builder.viewVersion(id), version);
+      if (properties == null) {
+        checkViewMetadata(metadata);
+        return versionProblem("view", builder.viewVersion(id), version);
+      }
+      if (version < CatalogState.FIRST_VERSION) {
+        throw new UndefinedValueException(
+            "view: a property change read at version " + version + ", which no view has");
+      }
+      properties.checkWellFormed();
+      CatalogState.ViewEntry entry = builder.viewEntry(id);
+      if (entry == null) {
+        return "view: gone";
+      }
+      checkNotAhead("view", "version", entry.version, version);
+      if (!entry.isInline()) {
+        return "view: in a metadata file";
+      }
+      if (entry.identityVersion > version) {
+        return "view: renamed or moved";
+      }
+      return null;
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
-      builder.updateView(id, version + 1, metadata);
+      if (properties == null) {
+        builder.updateView(id, version + 1, metadata);
+      } else {
+        builder.changeViewProperties(id, builder.viewVersion(id) + 1, properties);
+      }
     }
   }
 

@@ -14849,4 +14849,170 @@ public class TestCatalogRegressions {
       assertThat(writer(mode, encoding).loadTable(renamed).properties()).doesNotContainKey("k");
     }
   }
+
+  /**
+   * An inline view's changes of its properties alone merge by key (docs/SPEC.md "Property
+   * Changes"; VIEWS.md V13): a change staged on a version another writer has passed since lands
+   * there, applying its keys, two changes of one key in log order. A view's update carried its
+   * whole metadata and applied only on the version its writer read, so two writers' property sets
+   * of one view landed one at a time: w3 at 10 times its rate spent 5,731 thread-seconds over 120
+   * s in Iceberg's view commit retries, and 19% of its view property updates failed (catalog-bench
+   * hs0-w3m-96). A view renamed, or moved to a metadata file, since still rejects it.
+   */
+  @Nested
+  class PropertyChangesOfAViewRacing {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier v = TableIdentifier.of(ns, "v");
+
+    private LogCatalog writer(LocalCatalogMode mode) {
+      return mode.catalog(io, "mem:///warehouse", "c", Map.of());
+    }
+
+    private void create(LogCatalog w) {
+      w.createNamespace(ns);
+      w.buildView(v).withSchema(SCHEMA).withDefaultNamespace(ns)
+          .withQuery("spark", "select 1").withProperty("k0", "v0").create();
+    }
+
+    /** A handle to {@code v} that stages its commits on the read it loaded the view from. */
+    private org.apache.iceberg.view.ViewOperations handle(LogCatalog w) {
+      return ((org.apache.iceberg.view.BaseView) w.loadView(v)).operations();
+    }
+
+    /** Commits {@code sets} and {@code removals} through {@code ops}, on the view it holds. */
+    private void change(org.apache.iceberg.view.ViewOperations ops, Map<String, String> sets,
+        Set<String> removals) {
+      org.apache.iceberg.view.ViewMetadata base = ops.current();
+      ops.commit(base, org.apache.iceberg.view.ViewMetadata.buildFrom(base)
+          .setProperties(sets).removeProperties(removals).build());
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "CAS_ML", "MEMLOG_TM", "AZLOG_TM", "KAFLOG_ML"})
+    void twoWritersChangesOfDifferentKeysBothLand(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      create(w0);
+      org.apache.iceberg.view.ViewOperations ops0 = handle(w0);
+      org.apache.iceberg.view.ViewOperations ops1 = handle(w1);
+
+      change(ops1, Map.of("k1", "w1"), Set.of());
+      change(ops0, Map.of("k2", "w0"), Set.of("k0"));
+
+      assertThat(w0.log().counts().conflicts()).isZero();
+      assertThat(writer(mode).loadView(v).properties())
+          .doesNotContainKey("k0").containsEntry("k1", "w1").containsEntry("k2", "w0");
+      // the change's own handle loads the view the record made
+      assertThat(ops0.current().properties()).containsEntry("k1", "w1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "MEMLOG_TM", "AZLOG_TM"})
+    void twoWritersChangesOfOneKeyApplyInLogOrder(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      create(w0);
+      org.apache.iceberg.view.ViewOperations ops0 = handle(w0);
+      org.apache.iceberg.view.ViewOperations ops1 = handle(w1);
+
+      change(ops0, Map.of("k", "w0"), Set.of());
+      change(ops1, Map.of("k", "w1"), Set.of());
+      assertThat(writer(mode).loadView(v).properties()).containsEntry("k", "w1");
+
+      org.apache.iceberg.view.ViewOperations again0 = handle(w0);
+      org.apache.iceberg.view.ViewOperations again1 = handle(w1);
+      change(again1, Map.of(), Set.of("k"));
+      change(again0, Map.of("k", "w0"), Set.of());
+      assertThat(writer(mode).loadView(v).properties()).containsEntry("k", "w0");
+      assertThat(w0.log().counts().conflicts() + w1.log().counts().conflicts()).isZero();
+    }
+
+    /** A change read before a replace lands past it, on the replaced view. */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "MEMLOG_TM"})
+    void itLandsPastAReplace(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      create(w0);
+      org.apache.iceberg.view.ViewOperations ops0 = handle(w0);
+      w1.loadView(v).replaceVersion().withSchema(SCHEMA).withDefaultNamespace(ns)
+          .withQuery("spark", "select 2").commit();
+
+      change(ops0, Map.of("k", "w0"), Set.of());
+
+      org.apache.iceberg.view.View now = writer(mode).loadView(v);
+      assertThat(now.properties()).containsEntry("k", "w0");
+      assertThat(((org.apache.iceberg.view.SQLViewRepresentation)
+              now.currentVersion().representations().get(0)).sql())
+          .isEqualTo("select 2");
+    }
+
+    /**
+     * A handle to the view's old name does not commit to the renamed view, as Iceberg's retry
+     * would find no view of its name; nor to a view another writer moved to a metadata file, or
+     * moved there and back, which replay holds no metadata of to change.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "MEMLOG_TM"})
+    void aRenameOrAMoveSinceRejectsIt(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      LogCatalog pointer = writer(mode == LocalCatalogMode.APPEND_TM
+          ? LocalCatalogMode.APPEND : LocalCatalogMode.MEMLOG);
+      create(w0);
+      org.apache.iceberg.view.ViewOperations beforeRename = handle(w0);
+      TableIdentifier renamed = TableIdentifier.of(ns, "u");
+      w1.renameView(v, renamed);
+      assertThatThrownBy(() -> change(beforeRename, Map.of("k", "w0"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(writer(mode).loadView(renamed).properties()).doesNotContainKey("k");
+      w1.renameView(renamed, v);
+
+      org.apache.iceberg.view.ViewOperations beforeMove = handle(w0);
+      pointer.loadView(v).updateProperties().set("p", "pointer").commit(); // to a metadata file
+      assertThatThrownBy(() -> change(beforeMove, Map.of("k", "w0"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+
+      org.apache.iceberg.view.ViewOperations inFile = handle(w0);
+      w1.loadView(v).updateProperties().set("q", "inline").commit(); // back inline
+      assertThatThrownBy(() -> change(inFile, Map.of("k", "w0"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(w0.log().counts().conflictReasons())
+          .containsOnlyKeys("view: renamed or moved", "view: in a metadata file", "view: version");
+      assertThat(writer(mode).loadView(v).properties()).doesNotContainKey("k");
+    }
+
+    /** A catalog transaction's change of a view's properties alone lands past another's since. */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "MEMLOG_TM", "AZLOG_TM"})
+    void aTransactionsChangeLandsPastAnotherWritersSince(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      create(w0);
+
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asViewCatalog().loadView(v).updateProperties().set("k2", "txn").commit();
+      w1.loadView(v).updateProperties().set("k3", "w1").commit();
+      txn.commitTransaction();
+
+      assertThat(w0.log().counts().conflicts()).isZero();
+      assertThat(writer(mode).loadView(v).properties())
+          .containsEntry("k2", "txn").containsEntry("k3", "w1");
+    }
+
+    /** A pointer writer's change goes whole, and still applies only on the version it read. */
+    @Test
+    void aPointerWritersChangeConflicts() {
+      LogCatalog w0 = writer(LocalCatalogMode.APPEND);
+      LogCatalog w1 = writer(LocalCatalogMode.APPEND);
+      create(w0);
+      org.apache.iceberg.view.ViewOperations ops0 = handle(w0);
+      change(handle(w1), Map.of("k1", "w1"), Set.of());
+
+      assertThatThrownBy(() -> change(ops0, Map.of("k2", "w0"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("view: version");
+    }
+  }
 }

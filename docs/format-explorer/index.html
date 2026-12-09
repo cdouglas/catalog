@@ -720,7 +720,8 @@
           {"number": 4, "name": "name", "type": "string", "repeated": false, "packed": false, "oneof": null, "comment": ""},
           {"number": 5, "name": "inline_metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": "metadata", "comment": "Iceberg's view metadata JSON (ViewMetadataParser), by codec"},
           {"number": 6, "name": "metadata_location", "type": "string", "repeated": false, "packed": false, "oneof": "metadata", "comment": "a view metadata file"},
-          {"number": 7, "name": "codec", "type": "InlineMetadataCodec", "repeated": false, "packed": false, "oneof": null, "comment": "With inline_metadata, required (written even when 0): CODEC_JSON_GZIP, the only codec a view takes (the structural codec is a table codec)"}
+          {"number": 7, "name": "codec", "type": "InlineMetadataCodec", "repeated": false, "packed": false, "oneof": null, "comment": "With inline_metadata, required (written even when 0): CODEC_JSON_GZIP, the only codec a view takes (the structural codec is a table codec)"},
+          {"number": 8, "name": "identity_version", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": ""}
         ]
       },
       "NamespaceProperty": {
@@ -887,10 +888,17 @@
       "UpdateView": {
         "fields": [
           {"number": 1, "name": "id", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": ""},
-          {"number": 2, "name": "version", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "must match current"},
+          {"number": 2, "name": "version", "type": "int32", "repeated": false, "packed": false, "oneof": null, "comment": "the view's, as read"},
           {"number": 3, "name": "inline_metadata", "type": "bytes", "repeated": false, "packed": false, "oneof": "metadata", "comment": ""},
           {"number": 4, "name": "metadata_location", "type": "string", "repeated": false, "packed": false, "oneof": "metadata", "comment": ""},
+          {"number": 6, "name": "properties", "type": "SetViewProperties", "repeated": false, "packed": false, "oneof": "metadata", "comment": ""},
           {"number": 5, "name": "codec", "type": "InlineMetadataCodec", "repeated": false, "packed": false, "oneof": null, "comment": "with inline_metadata"}
+        ]
+      },
+      "SetViewProperties": {
+        "fields": [
+          {"number": 1, "name": "updated", "type": "map\u003cstring,string>", "repeated": true, "packed": false, "oneof": null, "comment": ""},
+          {"number": 2, "name": "removed", "type": "string", "repeated": true, "packed": true, "oneof": null, "comment": ""}
         ]
       },
       "DropView": {
@@ -1466,7 +1474,7 @@
       "notes": [
         {"start": 208, "end": 650, "label": "CreateView (Action field 14; id = -1, namespace_removals = 0, name = \"daily_revenue\"), its metadata inline: Iceberg's view JSON, gzipped (inline_metadata, codec = CODEC_JSON_GZIP, the only codec a view takes). Views have ids of their own: replay binds -1 to the checkpoint's next_view_id, 2. The name binds as a table's would, and a table's name is one it may not take."},
         {"start": 650, "end": 768, "label": "A writer that read the catalog before the view creates a table of its name: CreateTable(namespace_removals = 0). Rejected: tables and views share a namespace's names, and a view holds it."},
-        {"start": 768, "end": 889, "label": "UpdateView (Action field 15; id = 2, version = 1): a pointer writer's replace sends the view's whole next metadata as a file's location. A view carries its whole metadata on every commit, never a delta, so it changes form here: inline to pointer. It applies only on the version read, under any conflict encoding."},
+        {"start": 768, "end": 889, "label": "UpdateView (Action field 15; id = 2, version = 1): a pointer writer's replace sends the view's whole next metadata as a file's location. A view carries its whole metadata on every commit but a change of an inline view's properties alone, so it changes form here: inline to pointer, which sets its identity_version. It applies only on the version read, under any conflict encoding."},
         {"start": 889, "end": 959, "label": "RenameView (Action field 17; id = 2, version = 2, new_namespace_removals = 0): the new name binds as a create's, across tables and views; the view keeps its id and metadata, and sales counts the name it freed."},
         {"start": -1, "end": -1, "label": "The checkpoint holds weekly_revenue as a View row (Checkpoint.views, field 14), with next_view_id (field 7), and says min_reader_version 2, as every checkpoint holding a view does: a reader before views would drop it."},
         {"start": -1, "end": -1, "label": "Views are their own kind under a namespace, with their own ids, sharing the namespace's names with its tables."}

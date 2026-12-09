@@ -39,8 +39,11 @@ import org.intentlog.Replica;
  * {@code fileio.catalog.inline.max.update.size}; else a metadata file it writes first, whose
  * location the record names. A registered view always names its file (V3). A create is staged on a
  * fresh read again after a conflict, as a table's is; an update applies only on the version it read
- * (V6), and its conflict fails the commit, which Iceberg's view updates retry on a fresh read. What
- * a commit that definitely failed wrote goes to the catalog's cleanup ({@link CommitCleanup}).
+ * (V6), and its conflict fails the commit, which Iceberg's view updates retry on a fresh read. But
+ * a commit of an inline view that changes its properties alone, by a catalog that inlines, sends
+ * that change, which applies on the view as it is where it lands ({@link #propertyChange}; V13).
+ * What a commit that definitely failed wrote goes to the catalog's cleanup ({@link
+ * CommitCleanup}).
  */
 final class LogViewOperations extends BaseViewOperations {
   private final TableIdentifier view;
@@ -175,9 +178,16 @@ final class LogViewOperations extends BaseViewOperations {
     }
     CatalogMutation mut = new CatalogMutation(read, createCondition);
     try {
-      CatalogState.ViewMetadataRef staged = stage(metadata, mut::wroteAhead);
-      mut.updateView(view, staged);
-      evictable(mut, staged, metadata);
+      ViewPropertyChange change = propertyChange(read.state(), base, metadata);
+      if (change != null) {
+        sent = metadata;
+        sentLocation = null;
+        mut.changeViewProperties(view, read.state().viewVersion(read.state().viewId(view)), change);
+      } else {
+        CatalogState.ViewMetadataRef staged = stage(metadata, mut::wroteAhead);
+        mut.updateView(view, staged);
+        evictable(mut, staged, metadata);
+      }
       landed = mut.commit(log);
     } catch (RuntimeException e) {
       // What it wrote ahead of a record that never takes effect: Iceberg's retry writes anew
@@ -223,6 +233,20 @@ final class LogViewOperations extends BaseViewOperations {
       }
       throw e;
     }
+  }
+
+  /**
+   * The change of properties alone that makes {@code metadata} of {@code base}, the view as {@code
+   * state} holds it, if a commit sends it as one: where the catalog inlines and {@code base} is
+   * inline, and {@code metadata} names no file (a registered view's); else null, and the commit
+   * sends the metadata whole (docs/SPEC.md "Property Changes").
+   */
+  ViewPropertyChange propertyChange(CatalogState state, ViewMetadata base, ViewMetadata metadata) {
+    CatalogState.ViewEntry entry = state.viewEntry(view);
+    if (!inline || entry == null || !entry.isInline() || metadata.metadataFileLocation() != null) {
+      return null;
+    }
+    return ViewPropertyChange.between(base, metadata);
   }
 
   /**

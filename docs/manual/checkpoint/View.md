@@ -13,9 +13,9 @@ tables and views share one set of names.
 | | |
 |---|---|
 | In | `Checkpoint.views`, by id |
-| Changed by | [CreateView](../records/CreateView.md) (adds it at version 1); [UpdateView](../records/UpdateView.md) (its metadata, whole); [RenameView](../records/RenameView.md); [DropView](../records/DropView.md) (removes it) |
-| Read by | [UpdateView](../records/UpdateView.md), [RenameView](../records/RenameView.md), [DropView](../records/DropView.md), by its version; a binding of a name in its namespace, of either kind, by its name |
-| Fails the read | neither `inline_metadata` nor `metadata_location`; inline metadata without its codec, or in another codec than `CODEC_JSON_GZIP`; rows not by ascending id; an id not below `next_view_id`; a namespace the checkpoint lacks; a name a table or a view of its namespace holds already; a negative version |
+| Changed by | [CreateView](../records/CreateView.md) (adds it at version 1); [UpdateView](../records/UpdateView.md) (its metadata, whole, or its properties); [RenameView](../records/RenameView.md); [DropView](../records/DropView.md) (removes it) |
+| Read by | [UpdateView](../records/UpdateView.md), [RenameView](../records/RenameView.md), [DropView](../records/DropView.md), by its version (a change of its properties alone by its `identity_version`); a binding of a name in its namespace, of either kind, by its name |
+| Fails the read | neither `inline_metadata` nor `metadata_location`; inline metadata without its codec, or in another codec than `CODEC_JSON_GZIP`; rows not by ascending id; an id not below `next_view_id`; a namespace the checkpoint lacks; a name a table or a view of its namespace holds already; a negative version; an `identity_version` below 0 or past its version |
 
 ### Fields
 
@@ -30,12 +30,13 @@ tables and views share one set of names.
 |   5 | `inline_metadata`   | bytes, oneof `metadata`  | Iceberg's view metadata JSON (ViewMetadataParser), by codec                                                                                |
 |   6 | `metadata_location` | string, oneof `metadata` | a view metadata file                                                                                                                       |
 |   7 | `codec`             | InlineMetadataCodec      | With inline_metadata, required (written even when 0): CODEC_JSON_GZIP, the only codec a view takes (the structural codec is a table codec) |
+|   8 | `identity_version`  | int32                    |                                                                                                                                            |
 
 <!-- end generated -->
 
 ProtoCodec writes `id`, `version`, `namespace_id` and `name`, then `inline_metadata` with its
-`codec` (written even when 0), or `metadata_location`. Of two cases of the oneof, the last a
-reader meets is the view's (protobuf's rule).
+`codec` (written even when 0), or `metadata_location`, then `identity_version` unless it is 0. Of
+two cases of the oneof, the last a reader meets is the view's (protobuf's rule).
 
 ### Example
 
@@ -64,7 +65,7 @@ offset  bytes                      field                              value
 |---|---|
 | Encode, decode | [`ProtoCodec#encodeView`][ProtoCodec], [`ProtoCodec#decodeView`][ProtoCodec], [`ProtoCodec#checkViewMetadata`][ProtoCodec] |
 | Operations | [`LogViewOperations`][LogViewOperations], [`InlineViewMetadata`][InlineViewMetadata] |
-| Tests | [`TestLocalViewCatalog`][TestLocalViewCatalog] |
+| Tests | [`TestLocalViewCatalog`][TestLocalViewCatalog], [`TestViewActions`][TestViewActions] |
 
 ## Full description
 
@@ -72,9 +73,22 @@ offset  bytes                      field                              value
 
 A commit to a view carries its whole metadata: inline if the writer inlines
 (`fileio.catalog.inline`) and it fits the update size, else in a metadata file whose location the
-record names. A view's whole metadata is a few KB gzipped and views are written rarely, so there
-are no deltas, and every version reads without the ones before it. The only codec a view takes is
+record names. A view's whole metadata is a few KB gzipped and views are replaced rarely, so a
+replace sends it whole, and every version a checkpoint holds reads without the ones before it.
+But an inline writer's change of an inline view's properties alone sends only its keys, which
+replay applies to the view where it lands ([UpdateView](../records/UpdateView.md#a-property-change-merges-by-key)),
+and the checkpoint holds the metadata that makes. The only codec a view takes is
 `CODEC_JSON_GZIP`, Iceberg's view JSON gzipped: the structural codec is a table's.
+
+### Its identity version
+
+`identity_version` is the view's version when it last took its name (a
+[RenameView](../records/RenameView.md)) or the form of its metadata (an
+[UpdateView](../records/UpdateView.md) with whole metadata that moved it between a metadata file
+and inline), absent while 0: a view inline since its create, never renamed. A change of its
+properties alone read at an earlier version is rejected (`view: renamed or moved`): Iceberg's
+retry would look the view up by its old name, and a view moved to a file and back is judged as
+one that left. It only grows, so the rejection is stable.
 
 A dropped pointer view's metadata file is deleted once the drop is acknowledged, under
 `gc.enabled`. With `gc.enabled` false a dropped view's file is kept, for `registerView`; an inline
@@ -95,3 +109,4 @@ A checkpoint that holds a view needs reader version 2
 [LogViewOperations]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/LogViewOperations.java
 [InlineViewMetadata]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/InlineViewMetadata.java
 [TestLocalViewCatalog]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestLocalViewCatalog.java
+[TestViewActions]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestViewActions.java

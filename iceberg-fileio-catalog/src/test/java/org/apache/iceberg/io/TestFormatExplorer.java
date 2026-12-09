@@ -90,6 +90,8 @@ public class TestFormatExplorer {
     codec.put("VIEW_", "View");
     codec.put("CREATE_VIEW_", "CreateView");
     codec.put("UPDATE_VIEW_", "UpdateView");
+    codec.put("SET_VIEW_PROPERTIES_", "SetViewProperties");
+    codec.put("VIEW_PROPERTY_ENTRY_", null); // SetViewProperties.updated's entry: key 1, value 2
     codec.put("DROP_VIEW_", "DropView");
     codec.put("RENAME_VIEW_", "RenameView");
     PREFIXES.put("ProtoCodec", codec);

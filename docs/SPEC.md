@@ -165,6 +165,8 @@ message View {
   }
   InlineMetadataCodec codec   = 7;  // with inline_metadata, required:
                                     //   CODEC_JSON_GZIP only
+  int32  identity_version     = 8;  // when it last took its name or form
+                                    //   ("Property Changes"); absent while 0
 }
 ```
 
@@ -364,10 +366,12 @@ manifest-list delta updates live in [SPEC_ML.md](SPEC_ML.md).
 
 A view's metadata is whole in every action (VIEWS.md V2): `inline_metadata`
 (Iceberg's view JSON, gzipped at the default level, its `codec` required and
-`CODEC_JSON_GZIP` only) or `metadata_location`. An action with neither, or
-with another codec, never applies. A view applies only on the version its
-writer read, under every conflict encoding (V6): views keep no conflict
-state.
+`CODEC_JSON_GZIP` only) or `metadata_location`, but an `UpdateView` that
+changes an inline view's properties alone ([Property
+Changes](#property-changes)). An action with neither, or with another codec,
+fails the read. A view action applies only on the version its writer read,
+under every conflict encoding (V6), but that change of properties: views keep
+no conflict state.
 
 ```protobuf
 // Binds its name as CreateTable does, across tables and views; apply bumps
@@ -387,15 +391,22 @@ message CreateView {
   InlineMetadataCodec codec = 9;     // with inline_metadata
 }
 
-// The view's whole next metadata: a replace, a property or location change.
+// The view's whole next metadata: a replace, a location change; or a change
+// of an inline view's properties alone ("Property Changes").
 message UpdateView {
   int32 id = 1;
-  int32 version = 2;                 // must match current
+  int32 version = 2;                 // must match current, but for properties
   oneof metadata {
     bytes  inline_metadata   = 3;
     string metadata_location = 4;
+    SetViewProperties properties = 6;
   }
   InlineMetadataCodec codec = 5;     // with inline_metadata
+}
+
+message SetViewProperties {
+  map<string,string> updated = 1;
+  repeated string    removed = 2;
 }
 
 // Apply bumps its namespace's version and removals.
@@ -884,11 +895,6 @@ races one commit ahead of another for each kind.
 
 ## Property Changes
 
-Status: designed 2026-12-09, on the user's approval of the conflict change
-("w3 property changes: yes"); being built on branch `prop-deltas`, one
-commit per entity. Until it is merged, the rest of this document describes
-the catalog as it is on main.
-
 **The rule.** A change of an entity's properties alone (keys set and keys
 removed, nothing else) lands on a namespace, a view or an inline table that
 changed since its writer read it. Its record names the keys it sets, with
@@ -1056,15 +1062,14 @@ Measured with `ProtoCodec` on w3's shapes: a view of Polaris' tree
 t0`, its location on ADLS); key `bench.key3` set to a 20-character value
 (the driver's seed). The intention, without the log record's envelope:
 
-| Record | Now | Proposed |
+| Record | With whole metadata | As a change of properties alone |
 |---|---:|---:|
-| view property set | 610 B: the whole view, 595 B of gzipped JSON, ~20 B more for each key the view gains | 46 B |
-| namespace property set | 42-43 B (`properties_version` 37 or 1,300) | 40 B |
-| table property set (inline delta) | unchanged | unchanged |
+| view property set | 611 B: the whole view, 596 B of gzipped JSON, ~20 B more for each key the view gains (a pointer writer's, or a view in a file) | 46 B |
+| namespace property set | | 40 B |
+| table property set | | an inline table's delta, as any commit's |
 
-Checkpoint rows: `Namespace.properties_version` (2-3 B on each namespace
-whose properties changed) goes; `View.identity_version` (2-3 B) is on a
-view only once it was renamed, or moved between a file and inline.
+Checkpoint rows: `View.identity_version` (2-3 B) is on a view only once it
+was renamed, or moved between a file and inline.
 
 ## Commits
 
@@ -1272,8 +1277,10 @@ reserved:
   metadata lives in `tblInlineMetadata`.
 - `ViewEntry(int namespaceId, String name, int version, ...)` — a view: its
   metadata file's location, or its metadata inline with its codec, exactly one
-  of the two. No namespace holds a table and a view of one name (design.md
-  I13).
+  of the two, and its `identityVersion`. An inline view's metadata is the
+  bytes some version had and the changes of its properties alone since,
+  applied when read ([Property Changes](#property-changes)). No namespace
+  holds a table and a view of one name (design.md I13).
 
 A table ID appears in either `tableById` with a non-null `metadataLocation`
 (pointer mode) or in `tblInlineMetadata` (inline mode), never both. Inline
@@ -1332,7 +1339,7 @@ could otherwise apply once the entry caught up.
 | UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches; a delta on the version it read that names what the table lacks there (a parent, a parent's list, its manifests' prefix) fails the read, as does an update that numbers a new schema or spec at or below the table's last assigned id or lowers it ([SPEC_TM.md](SPEC_TM.md#schema-and-spec-id-counters)) |
 | RenameTable              | table version matches; the new name binds in the destination namespace (below) |
 | CreateView               | the name binds in the namespace (below)                   |
-| UpdateView               | view version matches (every encoding)                     |
+| UpdateView               | view version matches (every encoding); a change of an inline view's properties alone: the view is inline at that version or later, its `identity_version` at most it ([Property Changes](#property-changes)) |
 | DropView                 | view version matches                                      |
 | RenameView               | view version matches; the new name binds in the destination namespace (below) |
 | SetConflictEncoding      | the catalog has no encoding and has never had a table; a configuration of its encoding ([Conflict Encodings](#conflict-encodings)) |

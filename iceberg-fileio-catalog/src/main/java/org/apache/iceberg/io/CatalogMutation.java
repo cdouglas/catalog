@@ -152,6 +152,9 @@ public class CatalogMutation {
   // A view's identifier is never a table's, so these never share a key with the tables' maps.
   private final Map<TableIdentifier, CatalogState.ViewMetadataRef> viewCreates;
   private final Map<TableIdentifier, CatalogState.ViewMetadataRef> viewUpdates;
+  // Views whose properties alone change: the version the change was read at, and the change
+  // (docs/SPEC.md "Property Changes")
+  private final Map<TableIdentifier, Map.Entry<Integer, ViewPropertyChange>> viewProperties;
   private final Set<TableIdentifier> viewDrops;
   private final Map<TableIdentifier, TableIdentifier> viewRenames;
   // How each inline view create or update staged here goes to a metadata file instead (evict)
@@ -202,6 +205,7 @@ public class CatalogMutation {
     this.evicted = new ArrayList<>();
     this.viewCreates = Maps.newHashMap();
     this.viewUpdates = Maps.newHashMap();
+    this.viewProperties = Maps.newHashMap();
     this.viewDrops = Sets.newHashSet();
     this.viewRenames = Maps.newHashMap();
     this.viewEvictions = Maps.newHashMap();
@@ -525,13 +529,32 @@ public class CatalogMutation {
       return this;
     }
     checkViewExists(view);
+    viewProperties.remove(view);
     viewUpdates.put(view, metadata);
+    return this;
+  }
+
+  /**
+   * Changes an inline view's properties alone, as read at {@code version}: this transaction's
+   * read's, or a catalog transaction's own read's, which may be older. It applies on that version
+   * or a later one where the view has had its name and the form of its metadata since, after any
+   * change of its keys since (docs/SPEC.md "Property Changes").
+   */
+  public CatalogMutation changeViewProperties(
+      TableIdentifier view, int version, ViewPropertyChange change) {
+    Preconditions.checkState(
+        !viewCreates.containsKey(view), "A property change of %s, which this creates", view);
+    checkViewExists(view);
+    viewUpdates.remove(view);
+    viewEvictions.remove(view);
+    viewProperties.put(view, Map.entry(version, change));
     return this;
   }
 
   public CatalogMutation dropView(TableIdentifier view) {
     checkViewExists(view);
     viewUpdates.remove(view);
+    viewProperties.remove(view);
     viewEvictions.remove(view);
     viewDrops.add(view);
     return this;
@@ -566,7 +589,8 @@ public class CatalogMutation {
 
   /** Whether the transaction stages a view's create or update. */
   boolean stagesView(TableIdentifier view) {
-    return viewCreates.containsKey(view) || viewUpdates.containsKey(view);
+    return viewCreates.containsKey(view) || viewUpdates.containsKey(view)
+        || viewProperties.containsKey(view);
   }
 
   // Whether a view holds the name, so far as this transaction stages it: one in the read it does
@@ -1288,6 +1312,11 @@ public class CatalogMutation {
       int viewId = original.viewId(entry.getKey());
       actions.add(new ProtoCodec.UpdateViewAction(
           viewId, original.viewVersion(viewId), entry.getValue()));
+    }
+    for (Map.Entry<TableIdentifier, Map.Entry<Integer, ViewPropertyChange>> entry
+        : sortedByName(viewProperties).entrySet()) {
+      actions.add(ProtoCodec.UpdateViewAction.ofProperties(original.viewId(entry.getKey()),
+          entry.getValue().getKey(), entry.getValue().getValue()));
     }
 
     // Renames (in place, id-stable; SPEC_TM.md "Rename"), tables' and views', each after any rename

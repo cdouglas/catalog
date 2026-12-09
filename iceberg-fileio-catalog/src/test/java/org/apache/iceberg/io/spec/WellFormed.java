@@ -157,6 +157,10 @@ final class WellFormed {
       if (entry.isInline() && entry.codec != InlineMetadataCodecs.TAG_JSON_GZIP) {
         return "view " + id + " has inline codec " + entry.codec;
       }
+      if (entry.identityVersion < 0 || entry.identityVersion > entry.version) {
+        return "view " + id + " took its name or form at version " + entry.identityVersion
+            + ", past its version " + entry.version;
+      }
       if (!viewNames.add(entry.namespaceId + "/" + entry.name)) {
         return "two views of namespace " + entry.namespaceId + " are named " + entry.name;
       }

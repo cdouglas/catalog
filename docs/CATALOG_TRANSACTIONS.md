@@ -289,7 +289,9 @@ the table to its metadata directory before the commit (SPEC.md, "Commits"); if i
 the transaction fails and deletes what it wrote, unless `fileio.catalog.drop.force`, which drops the table anyway and leaves
 its files as a purge interrupted after its commit does. Views stage as tables do
 (docs/VIEWS.md "Stage 2"): a view's create, replace, property change, rename and drop, each on the
-version the transaction read. Replace transactions, `registerTable` and `registerView` stay
+version the transaction read; a change of an inline view's properties alone (and no rename) lands
+on a later version too, its keys after any change of them since (SPEC.md "Property Changes").
+Replace transactions, `registerTable` and `registerView` stay
 unsupported in a catalog transaction and throw.
 
 ## The SPI

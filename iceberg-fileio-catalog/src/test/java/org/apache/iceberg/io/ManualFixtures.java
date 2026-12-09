@@ -466,7 +466,11 @@ class ManualFixtures {
     byCondition("create-view", m -> m.createView(U, viewMetadata(U, "select 1", Map.of())),
         ProtoCodec.CreateViewAction.class);
     EXAMPLES.put("update-view", encoding -> stage(encoding, ManualFixtures::viewSetup,
-        m -> m.updateView(W, viewMetadata(W, "select id from ns.t", Map.of("comment", "sales"))),
+        m -> m.updateView(W, viewMetadata(W, "select id, category from ns.t", Map.of())),
+        ProtoCodec.UpdateViewAction.class));
+    EXAMPLES.put("update-view-properties", encoding -> stage(encoding, ManualFixtures::viewSetup,
+        m -> m.changeViewProperties(W, 1,
+            new ViewPropertyChange(Map.of("comment", "sales"), List.of())),
         ProtoCodec.UpdateViewAction.class));
     EXAMPLES.put("drop-view", encoding -> stage(encoding, ManualFixtures::viewSetup,
         m -> m.dropView(W), ProtoCodec.DropViewAction.class));
@@ -1567,6 +1571,10 @@ class ManualFixtures {
         .withQuery("spark", "select category from ns.t").withSchema(SCHEMA)
         .withDefaultNamespace(NS).commit());
     named("w-dropped", "view `ns.w` dropped", c -> c.dropView(W));
+    named("w-to-file", "view `ns.w` moved to a metadata file", c ->
+        new CatalogMutation(c.log().read())
+            .updateView(W, CatalogState.ViewMetadataRef.location("mem:///w/ns/w/00002.json"))
+            .commit(c.log()));
     named("w-renamed", "view `ns.w` renamed to `ns.z`", c ->
         c.renameView(W, TableIdentifier.of("ns", "z")));
     // Of namespace ns.old
