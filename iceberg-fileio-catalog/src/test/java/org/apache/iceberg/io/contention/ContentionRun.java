@@ -199,7 +199,7 @@ final class ContentionRun {
           Map.entry("sim_rate_per", "trace"), Map.entry("sim_arrivals", "poisson"),
           Map.entry("sim_lateness_p50_ms", "0"), Map.entry("sim_lateness_p99_ms", "0"),
           Map.entry("sim_clocks", "1"), Map.entry("sim_clock_skew_ms", "0"),
-          Map.entry("sim_start_ms", "1767225600000"));
+          Map.entry("sim_start_ms", "1767225600000"), Map.entry("compact_at", ""));
 
   private final BenchConfig config;
   private final Path dir;

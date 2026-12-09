@@ -23,9 +23,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -58,10 +61,11 @@ import org.intentlog.wire.UuidV7;
  * standard deviation). So ids reach the committed set out of order, as they do in production. The captured GC records are dropped;
  * the run writes its own. Each {@code batch} records are folded onto the state, which is then built
  * (published, as a tailing reader would after each read; a batch ends where a compaction is due).
- * Every {@code compact_every} records a
+ * Every {@code compact_every} records (or at each position {@code compact_at} lists) a
  * compaction, as a compacting writer's: a GC record at the last record's time less {@code
- * retention_s}, then the checkpoint encoded, measured and discarded; every {@code decode_every}-th
- * one is also decoded, as a reader that starts from it would (timed apart from the ingest).
+ * retention_s}, then the checkpoint encoded, measured (its bytes, their parts and digest) and
+ * discarded; every {@code decode_every}-th one is also decoded, as a reader that starts from it
+ * would (timed apart from the ingest).
  *
  * <p>With {@code committed} = {@code page}, each compaction also pages the committed set, after its
  * GC record, as the runtime does (docs/COMMITTED_PAGING.md): the oldest blocks older than {@code
@@ -120,6 +124,9 @@ final class IngestRun {
           + "\"clock_skew_ms\": 10,"
           // records between compactions (fileio.catalog.max.append.count); 0: none
           + "\"compact_every\": 100,"
+          // or compactions only at these positions (records ingested, ascending, comma-separated:
+          // "1000,3000,10000"), compact_every ignored: a run that reads its checkpoints only there
+          + "\"compact_at\": \"\","
           // records folded before the state is built, as one read of a tailing reader returns
           + "\"batch\": 1,"
           + "\"window\": 2000,"
@@ -376,6 +383,7 @@ final class IngestRun {
       throws IOException {
     int batch = config.integer("batch");
     int compactEvery = config.integer("compact_every");
+    int[] compactAt = compactAt(config);
     int window = config.integer("window");
     int decodeEvery = config.integer("decode_every");
     long retentionMs = 1000L * config.longValue("retention_s");
@@ -410,11 +418,17 @@ final class IngestRun {
     int windowRecords = 0;
     long windowBytes = 0;
     int at = 0;
+    int nextAt = 0; // compactAt's first position past at
     while (at < records.size() && totalNanos < maxNanos) {
       // A batch ends where a compaction is due, so compactions come every compact_every records
-      // whatever the batch
-      int end = Math.min(records.size(),
-          compactEvery > 0 ? Math.min(at + batch, at + compactEvery - sinceCompaction) : at + batch);
+      // (or at compact_at's positions) whatever the batch
+      while (nextAt < compactAt.length && compactAt[nextAt] <= at) {
+        nextAt++;
+      }
+      long due = compactAt.length > 0
+          ? (nextAt < compactAt.length ? compactAt[nextAt] - at : Long.MAX_VALUE)
+          : (compactEvery > 0 ? compactEvery - sinceCompaction : Long.MAX_VALUE);
+      int end = (int) Math.min(records.size(), at + Math.min(batch, due));
       List<byte[]> chunk = records.subList(at, end);
       long t0 = System.nanoTime();
       Replay.Result<B> result =
@@ -435,7 +449,10 @@ final class IngestRun {
       sinceCompaction += chunk.size();
       at = end;
 
-      if (compactEvery > 0 && sinceCompaction >= compactEvery) {
+      boolean compact = compactAt.length > 0
+          ? nextAt < compactAt.length && end == compactAt[nextAt]
+          : compactEvery > 0 && sinceCompaction >= compactEvery;
+      if (compact) {
         long c0 = System.nanoTime();
         long last = UuidV7.timestampMs(LogEnvelope.decodeRecord(records.get(end - 1)).id());
         long watermark = last - retentionMs;
@@ -514,6 +531,9 @@ final class IngestRun {
           row.put("tail_records", sinceCompaction);
           row.put("tail_bytes", tailBytes);
           row.put("encode_ms", encodeNanos / 1e6);
+          // the checkpoint's SHA-256 (hex), so that two runs' checkpoints at a position compare
+          // byte for byte
+          row.put("checkpoint_sha256", sha256(encoded));
           if (decodeEvery > 0 && compactionCount % decodeEvery == 0) {
             long d0 = System.nanoTime();
             Replay.replay(machine, encoded, List.of(), null).builder().build();
@@ -584,6 +604,34 @@ final class IngestRun {
       records.add(LogEnvelope.encodeRecord(id, record.intention()));
     }
     return records;
+  }
+
+  /**
+   * The positions {@code compact_at} lists (records ingested, ascending), or none: a compaction
+   * every {@code compact_every} records.
+   */
+  static int[] compactAt(BenchConfig config) {
+    String listed = config.string("compact_at").trim();
+    if (listed.isEmpty()) {
+      return new int[0];
+    }
+    int[] positions =
+        Arrays.stream(listed.split(",")).map(String::trim).mapToInt(Integer::parseInt).toArray();
+    for (int i = 0; i < positions.length; i++) {
+      if (positions[i] <= 0 || (i > 0 && positions[i] <= positions[i - 1])) {
+        throw new IllegalArgumentException(
+            "compact_at lists positive positions in ascending order, not " + listed);
+      }
+    }
+    return positions;
+  }
+
+  private static String sha256(byte[] bytes) {
+    try {
+      return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   private BufferedWriter writer(String name) throws IOException {
