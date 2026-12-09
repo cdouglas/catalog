@@ -73,4 +73,9 @@ final class BytesOut extends ByteArrayOutputStream {
   public void reset() {
     count = 0;
   }
+
+  /** Feeds what was written to {@code digest}, copying nothing. */
+  void digestInto(java.security.MessageDigest digest) {
+    digest.update(buf, 0, count);
+  }
 }

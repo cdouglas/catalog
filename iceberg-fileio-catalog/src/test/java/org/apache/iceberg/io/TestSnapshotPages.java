@@ -141,6 +141,35 @@ class TestSnapshotPages {
     }
   }
 
+  @Test
+  void theRootIsTheLeavesOfEachSnapshotAndItsWholeList() {
+    // A snapshot whose list is a file (none inline) and a list that names a manifest twice: each
+    // leaf holds its list's entries as the page's pool encodes them, once per place in the list
+    Map<Long, List<String>> lists = new java.util.HashMap<>(state.snapshotManifests(tblId));
+    Snapshot fileList = snapshots.get(2);
+    lists.remove(fileList.snapshotId());
+    Snapshot last = snapshots.get(snapshots.size() - 1);
+    List<String> twice = new ArrayList<>(lists.get(last.snapshotId()));
+    twice.add(twice.get(0));
+    lists.put(last.snapshotId(), twice);
+    SnapshotPages.SealedBlock block = SnapshotPages.seal(
+        "uuid", tblId, 9, 0, snapshots, lists, state.manifestPool(tblId), prefix);
+
+    List<byte[]> hashes = new ArrayList<>();
+    for (Snapshot snapshot : snapshots) {
+      List<String> paths = lists.get(snapshot.snapshotId());
+      List<ManifestFile> manifests = null;
+      if (paths != null) {
+        manifests = new ArrayList<>();
+        for (String path : paths) {
+          manifests.add(state.manifestPool(tblId).get(path));
+        }
+      }
+      hashes.add(SnapshotPages.leafHash(SnapshotPages.leaf(snapshot, manifests, prefix)));
+    }
+    assertThat(block.merkleRoot).isEqualTo(SnapshotPages.merkleRoot(hashes));
+  }
+
   private byte[] leaf(Snapshot snapshot) {
     List<String> paths = state.snapshotManifests(tblId).get(snapshot.snapshotId());
     List<ManifestFile> manifests = new ArrayList<>();

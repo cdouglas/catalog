@@ -528,8 +528,8 @@ Replay seals a table's old snapshot blocks as its last sequence number passes th
 (SNAPSHOT_PAGING.md "Blocks"), and every replica builds each sealed block whole as it folds the
 record that seals it: `SnapshotPages.seal` gzips the block's snapshots, writes the manifest entries
 its lists name and the lists into the page, takes the page's digest (its name), and builds the
-block's Merkle root from a leaf per snapshot, each leaf encoding every manifest entry of its
-snapshot's list again. Of that, a replica needs the page's bytes only where its compactor puts the
+block's Merkle root from a leaf per snapshot, each leaf hashing every manifest entry of its
+snapshot's list (as the page's pool encodes it, once a block). Of that, a replica needs the page's bytes only where its compactor puts the
 page, the name only where it writes a checkpoint, and the root only where a record brings one of
 the block's snapshots back with a proof; a client that neither compacts nor meets a bring-back
 builds pages it never uses, for every table of the catalog, on every record that seals.
@@ -541,8 +541,7 @@ rose 60-75%. Paging stays on; the saving is to build lazily. A sealed block woul
 is made of (its snapshots, and the pool entries and lists they name, which never change once
 pooled: Bug 136's rule) and build the page, name and root once something asks: a checkpoint's
 encode, a page put, a proof's check, a load reading past the window. The pages and checkpoints
-stay the same bytes, so it changes no format. A smaller step is to build the leaves from the
-entries the page has just encoded, rather than encode them again.
+stay the same bytes, so it changes no format.
 
 Its hazards: a block holds its snapshots decoded until built, rather than as gzipped bytes (the
 decoded budget, CLIENT_MEMORY.md, would need to count or drop them); the built page must be the

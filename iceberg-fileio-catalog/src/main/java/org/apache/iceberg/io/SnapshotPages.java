@@ -368,16 +368,23 @@ final class SnapshotPages {
       ProtoWire.writeVarint64(out, PAGE_BLOCK, block);
       ProtoWire.writeBytes(out, PAGE_SNAPSHOTS,
           InlineMetadataIO.gzip(StructuralInlineMetadataCodec.encodeSnapshotsBlock(snapshots)));
+      // Each entry encoded once: the page's pool, and the leaves of the lists that name it
+      byte[][] entries = new byte[index.size()][];
+      int entry = 0;
       for (String path : index.keySet()) {
-        ProtoWire.writeLengthDelimited(
-            out, PAGE_POOL, ProtoCodec.encodeManifestFileEntry(pool.get(path), prefix));
+        entries[entry] = ProtoCodec.encodeManifestFileEntry(pool.get(path), prefix);
+        ProtoWire.writeLengthDelimited(out, PAGE_POOL, entries[entry]);
+        entry++;
       }
       // Lists in page order, each whole or as a change of its parent's in the page
       Map<Long, Integer> at = new HashMap<>();
       List<int[]> encoded = new ArrayList<>();
+      // each snapshot's list as indices into the page's pool, null if it has no inline list
+      int[][] listedOf = new int[snapshots.size()][];
       int[] scratch = new int[index.size()];
       int position = 0;
-      for (Snapshot snapshot : snapshots) {
+      for (int s = 0; s < snapshots.size(); s++) {
+        Snapshot snapshot = snapshots.get(s);
         List<String> list = lists.get(snapshot.snapshotId());
         if (list == null) {
           continue;
@@ -386,6 +393,7 @@ final class SnapshotPages {
         for (int i = 0; i < listed.length; i++) {
           listed[i] = index.get(list.get(i));
         }
+        listedOf[s] = listed;
         Integer base = snapshot.parentId() != null ? at.get(snapshot.parentId()) : null;
         ManifestLists.Change change = null;
         if (base != null) {
@@ -404,14 +412,51 @@ final class SnapshotPages {
       byte[] page = out.toByteArray();
       long[] live = snapshots.stream().mapToLong(Snapshot::snapshotId).sorted().toArray();
       List<byte[]> leaves = new ArrayList<>(snapshots.size());
-      for (Snapshot snapshot : snapshots) {
-        leaves.add(leafHash(leaf(snapshot, resolve(lists.get(snapshot.snapshotId()), pool), prefix)));
+      MessageDigest sha = sha256();
+      BytesOut leaf = new BytesOut(256);
+      for (int s = 0; s < snapshots.size(); s++) {
+        Snapshot snapshot = snapshots.get(s);
+        byte[] hash = leafHash(sha, leaf, snapshot, listedOf[s], entries);
+        if (CHECK) {
+          byte[] reference = leafHash(
+              leaf(snapshot, resolve(lists.get(snapshot.snapshotId()), pool), prefix));
+          if (!Arrays.equals(hash, reference)) {
+            throw new org.intentlog.ReplayCheckError("Snapshot " + snapshot.snapshotId()
+                + "'s leaf from its page's entries is not its leaf");
+          }
+        }
+        leaves.add(hash);
       }
       return new SealedBlock(block, tableVersion, digest(page), merkleRoot(leaves),
           snapshots.size(), live, new Pending(page));
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  /** Whether sealing checks each leaf against {@link #leaf} (the replay check). */
+  private static final boolean CHECK = Boolean.getBoolean("fileio.catalog.replay.check");
+
+  /**
+   * {@link #leafHash} of {@code snapshot}'s {@link #leaf}, its list ({@code listed}, null if it has
+   * no inline one) as indices into {@code entries}, each an encoded entry: the leaf written into
+   * {@code buffer} from the entries as they are, none encoded again.
+   */
+  private static byte[] leafHash(MessageDigest sha, BytesOut buffer, Snapshot snapshot,
+      int[] listed, byte[][] entries) throws IOException {
+    buffer.reset();
+    ProtoWire.writeBytes(buffer, 1, StructuralInlineMetadataCodec.encodeSnapshotsBlock(
+        List.of(snapshot)));
+    if (listed != null) {
+      ProtoWire.writeVarint(buffer, 2, listed.length);
+      for (int index : listed) {
+        ProtoWire.writeLengthDelimited(buffer, 3, entries[index]);
+      }
+    }
+    sha.reset();
+    sha.update((byte) 0);
+    buffer.digestInto(sha);
+    return Arrays.copyOf(sha.digest(), DIGEST_BYTES);
   }
 
   private static List<ManifestFile> resolve(List<String> list, Map<String, ManifestFile> pool) {
