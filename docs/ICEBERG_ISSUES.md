@@ -1112,9 +1112,11 @@ committed.
   transaction. When either finds the keys changed, the transaction rolls
   back and the set tries again on a fresh read, up to five attempts,
   then fails with `CommitFailedException`.
-- **In fileio-catalog:** nothing to work around. FileIOCatalog conditions
-  a property change on the version of the namespace's properties, so a
-  race of two property changes there is a conflict.
+- **In fileio-catalog:** nothing to work around. FileIOCatalog commits a
+  property change as a record that applies wherever the namespace exists,
+  its keys after any change of them since, in log order (SPEC.md "Property
+  Changes"): two racing property changes both land, as JDBC's fixed
+  transaction makes them.
 - **Canary:** `aJdbcPropertySetRacingAnotherWriterLandsWhole`: two
   `JdbcCatalog`s on one SQLite database, the second inserting, then
   removing, a key just before the first's write.
