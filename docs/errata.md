@@ -516,6 +516,60 @@ against every append there.
 **Trigger to revisit:** a writer that reuses data file paths, or an engine that depends on a
 delete by path removing every entry of the path.
 
+### D51. Every replica builds a sealed block's page, though only a compactor writes it
+
+Replay seals a table's old snapshot blocks as its last sequence number passes the window
+(SNAPSHOT_PAGING.md "Blocks"), and every replica builds each sealed block whole as it folds the
+record that seals it: `SnapshotPages.seal` gzips the block's snapshots, writes the manifest entries
+its lists name and the lists into the page, takes the page's digest (its name), and builds the
+block's Merkle root from a leaf per snapshot, each leaf encoding every manifest entry of its
+snapshot's list again. Of that, a replica needs the page's bytes only where its compactor puts the
+page, the name only where it writes a checkpoint, and the root only where a record brings one of
+the block's snapshots back with a proof; a client that neither compacts nor meets a bring-back
+builds pages it never uses, for every table of the catalog, on every record that seals.
+
+In catalog-bench's driver profile of w1 (havoc, 2026-12-09: 128 clients in one JVM at 1,000
+commits/s offered, the Kafka log, paging at its defaults), sealing was 28% of the driver's CPU (the
+leaves about 11%); with paging off a record's fold took 127-149 us rather than 364-436, and goodput
+rose 60-75%. Paging stays on; the saving is to build lazily. A sealed block would keep what its page
+is made of (its snapshots, and the pool entries and lists they name, which never change once
+pooled: Bug 136's rule) and build the page, name and root once something asks: a checkpoint's
+encode, a page put, a proof's check, a load reading past the window. The pages and checkpoints
+stay the same bytes, so it changes no format. A smaller step is to build the leaves from the
+entries the page has just encoded, rather than encode them again.
+
+Its hazards: a block holds its snapshots decoded until built, rather than as gzipped bytes (the
+decoded budget, CLIENT_MEMORY.md, would need to count or drop them); the built page must be the
+bytes the sealing record would have built, whatever the table did since, so the inputs must be
+captured at that record, not read from the table later; and the replay check
+(`fileio.catalog.replay.check`), `CheckpointRoundTrip`'s page checks and calibration set `paging`
+must cover a block built late as one built at once.
+
+**Trigger to revisit:** w1 above 1,000 commits/s, or a replay-cost measurement (catalog-bench's
+u1) where sealing shows.
+
+### D52. Verify and apply each work out where a merged record lands
+
+A table update that lands on a version later than the one its writer read (a merge) is worked out
+twice on each replica that folds it. Verify (`ConflictEncodings`'s check, `Landing.unmergeable`)
+finds the branches the record moves, builds its `Landing` (`Landing.of(..., stale = true)`: the
+sequence-number and row-id shifts, each new snapshot's parent and summary), checks its parents'
+inline lists, and walks each branch's history since the record's base (`inlineSinceBase`); apply
+(`NativeDelta.replay`) then builds the `Landing` again, on the catalog builder as verify left it
+(nothing applies between them). In the driver profile of D51, verify was 23% of the driver's CPU at
+128 clients and 36-40% at 384 (`Landing.unmergeable` 12-14%, building the lists 5-10%,
+`inlineSinceBase` 6.5%), and it grows with contention: a record that lands further from its base
+takes the merge path, and walks further.
+
+Keeping verify's `Landing` on the record for its apply would build it once a record on each
+replica. Each client still judges every record itself, as a client in its own process does, so a
+benchmark measures the same work less the repetition. Its hazard is the replay check, which
+compares the native apply with Iceberg's builder, each from its own `Landing`: the kept one must be
+a function of the record and the state before it alone (S1), and the check should still build its
+own.
+
+**Trigger to revisit:** as D51's.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention
