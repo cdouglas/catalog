@@ -241,7 +241,7 @@ public class TestSummaryMap {
   }
 
   @Test
-  public void summariesWithKeysThatDifferAreSummariesOfTheirOwn() {
+  public void summariesWithKeysThatDifferAreRowsOfTheirShapes() {
     List<Snapshot> snapshots = new ArrayList<>(appends(3));
     snapshots.add(snapshot(3, DataOperations.OVERWRITE, Map.of("deleted-data-files", "2")));
     List<Snapshot> expected = parsed(snapshots);
@@ -259,24 +259,22 @@ public class TestSummaryMap {
   }
 
   @Test
-  public void aBlockWhoseKeyTableRepeatsAKeyDecodesAsBefore() {
-    // No writer writes a key twice; a block that does decodes as it always has: the key in its
-    // first place, with its last value
+  public void aBlockWhoseKeyTableRepeatsAKeyFailsTheRead() {
+    // No writer writes a key twice
     Map<String, String> summary = new LinkedHashMap<>();
     summary.put("a", "1");
     summary.put("b", "x");
     summary.put("c", "3");
     List<Snapshot> snapshots = List.of(snapshot(0, DataOperations.APPEND, summary));
     byte[] block = StructuralInlineMetadataCodec.encodeSnapshotsBlock(snapshots);
-    // the key table's "c" (length 1, then the key, then its type) renamed "a"
-    byte[] key = {1, 'c', 0};
-    int at = indexOf(block, key);
+    // the key table's "c" (length 1, then the key) renamed "a"
+    int at = indexOf(block, new byte[] {1, 'c'});
     assertThat(at).isPositive();
-    assertThat(indexOf(block, new byte[] {1, 'a', 0})).isLessThan(at);
+    assertThat(indexOf(block, new byte[] {1, 'a'})).isLessThan(at);
     block[at + 1] = 'a';
-    Snapshot decoded = StructuralInlineMetadataCodec.decodeSnapshotsBlock(block).get(0);
-    assertThat(new ArrayList<>(decoded.summary().entrySet()))
-        .containsExactly(Map.entry("a", "3"), Map.entry("b", "x"));
+    assertThatThrownBy(() -> StructuralInlineMetadataCodec.decodeSnapshotsBlock(block))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("key a twice");
   }
 
   /** A summary as a writer's map has it: the operation, counts and other entries, in order. */

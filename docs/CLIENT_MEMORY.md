@@ -137,15 +137,15 @@ holds of a snapshot. A replica keeps each as a `SummaryMap`: a read-only Map tha
 summary with the same keys in the same order (`SummaryMap.Keys`), and whose integer values (as the
 structural codec types one: text that `Long.toString` gives back) are longs, made into text when
 read.
-- **A snapshot decoded from a block** (a checkpoint's table, a sealed block's page) whose summaries
-  all have the same keys (the codec's uniform mode) holds a row of the block's columns: the arrays
-  the decode read, which its snapshots share. A string column's repeats (the Iceberg version, an
-  engine's name) are one string.
-- **A snapshot a record adds**, or one decoded from a block whose summaries' keys differ, holds a
-  summary of its own (`SummaryMap.of`): the shared keys, a `long[]` of its integers and a
-  `String[]` of its other values, whose strings it shares with the map it was made of (a value a
-  snapshot takes from its parent's summary, the version among them, is its parent's string). One
-  with no entry, or more than 64, is an `ImmutableMap`.
+- **A snapshot decoded from a block** (a checkpoint's table, a sealed block's page) holds a row of
+  its shape's columns: the values of the block's snapshots with the same keys in the same order
+  (the structural codec's `SummaryBlock`; in a block whose snapshots all have the same keys, the
+  arrays the decode read), which those snapshots share. A dictionary's value (the Iceberg version,
+  an engine's name, the operation) is one string for every snapshot that has it.
+- **A snapshot a record adds** holds a summary of its own (`SummaryMap.of`): the shared keys, a
+  `long[]` of its integers and a `String[]` of its other values, whose strings it shares with the
+  map it was made of (a value a snapshot takes from its parent's summary, the version among them,
+  is its parent's string). One with no entry, or more than 64, is an `ImmutableMap`.
 
 A summary encodes as the map it reads as, so a table decoded and encoded again is the same bytes
 (I11).

@@ -577,10 +577,13 @@ For the catalog, a checkpoint writes each inline table's encoded bytes,
 while replay may hold the table only as fields (§"Replay State"), so the
 inline codec must round-trip exactly: decoding a table's encoding and
 encoding the result again gives the same bytes, the order of every map
-included. The structural codec writes snapshot summaries in its uniform
-mode only when every summary has the same keys in the same order. The
-checkpoint writes what the catalog's state holds in maps (namespaces,
-tables, properties, an inline table's manifest pool and lists) in the
+included. The structural codec writes a snapshot block's summaries as
+their keys, the shapes (key lists, in order) the summaries have, and a
+column per key, each in its form of fewest bytes (`SummaryBlock`): the
+bytes are a function of the snapshots and their order, and a decode
+gives back each summary's keys in its order. The checkpoint writes what
+the catalog's state holds in maps (namespaces, tables, properties, an
+inline table's manifest pool and lists) in the
 order of their keys, not in a map's iteration order, which depends on how
 the map was built (Bug 80, found by the runtime's check of each fold of a
 read onto a replica against a replay of the whole view). A

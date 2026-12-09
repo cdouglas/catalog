@@ -59,10 +59,10 @@ import org.intentlog.ReplayCheckError;
  *   <li><b>manifest-list template</b> — paths share a long prefix and follow
  *       {@code snap-{id}-{N}-{uuid}.avro}; we store the template once and
  *       per-snapshot only the {N, UUID} pair.
- *   <li><b>summary key table</b> — keys are uniform across snapshots; emitted
- *       once.
- *   <li><b>summary values as varints</b> when numeric, instead of decimal-string
- *       JSON.
+ *   <li><b>summary columns</b> — a summary's keys, written once per block, and
+ *       a column per key, each the smallest of raw values, deltas on the value
+ *       before (integers) or a dictionary of the block's distinct values
+ *       ({@link SummaryBlock}).
  *   <li><b>timestamp/sequence deltas</b> from a base, varint-packed.
  *   <li><b>schema-id RLE</b> — usually one run.
  * </ul>
@@ -93,15 +93,8 @@ import org.intentlog.ReplayCheckError;
  *   string  path_suffix
  *   if path_mode = 0: N x (varint N_part, 16 bytes uuid)
  *   if path_mode = 1: N x length-prefixed variable_middle
- *   varint  summary_mode (0 = uniform-keys, 1 = per-snapshot-fallback)
- *   if uniform-keys:
- *     varint summary_key_count
- *     for each key: string key, byte type (0=int, 1=string)
- *     for each key:
- *       if type=0: N x signed varint
- *       if type=1: N x length-prefixed string
- *   if per-snapshot-fallback:
- *     N x length-prefixed JSON of the summary
+ *   summaries (SummaryBlock: keys, shapes, a column per key; each snapshot's
+ *     operation is its summary's key "operation")
  *   N x fixed64 snapshot_id
  *   N x varint  parent_offset (0 = null, k = k-th-prior; 1 = common case)
  *   fixed64    timestamp_base
@@ -112,7 +105,6 @@ import org.intentlog.ReplayCheckError;
  *   schema_id_runs: pairs (varint count, signed varint schema_id; <0 = absent)
  *   N x byte   has_optional_bitmap (1 bit each: first_row_id, added_rows, key_id)
  *   per-snapshot optional fields, only emitted if the corresponding bit is set
- *   N x string operation
  * }</pre>
  *
  * <p>{@code mdlog_block}:
@@ -140,7 +132,7 @@ import org.intentlog.ReplayCheckError;
 public final class StructuralInlineMetadataCodec implements InlineMetadataCodec {
 
   /** Current structural-format version. */
-  public static final int FORMAT_VERSION = 2;
+  public static final int FORMAT_VERSION = 3;
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -253,42 +245,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       }
     }
 
-    SummaryPlan sp = planSummary(snaps);
-    if (sp.mode == 0) {
-      out.write(0);
-      writeVarint(out, sp.keys.size());
-      for (int k = 0; k < sp.keys.size(); k++) {
-        writeString(out, sp.keys.get(k));
-        out.write(sp.intLike[k] ? 0 : 1);
-      }
-      for (int k = 0; k < sp.keys.size(); k++) {
-        if (sp.intLike[k]) {
-          for (int i = 0; i < n; i++) {
-            writeSignedVarint(out, sp.intValues[k][i]);
-          }
-        } else {
-          for (int i = 0; i < n; i++) {
-            writeString(out, sp.stringValues[k][i] == null ? "" : sp.stringValues[k][i]);
-          }
-        }
-      }
-    } else {
-      out.write(1);
-      for (Snapshot s : snaps) {
-        Map<String, String> summaryWithOp = new LinkedHashMap<>();
-        if (s.operation() != null) {
-          summaryWithOp.put("operation", s.operation());
-        }
-        if (s.summary() != null) {
-          summaryWithOp.putAll(s.summary());
-        }
-        try {
-          writeBytesField(out, MAPPER.writeValueAsBytes(summaryWithOp));
-        } catch (IOException e) {
-          throw new UncheckedIOException("summary fallback serialization failed", e);
-        }
-      }
-    }
+    SummaryBlock.write(out, snaps);
 
     long[] ids = new long[n];
     for (int i = 0; i < n; i++) {
@@ -351,10 +308,6 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       if (s.firstRowId() != null) writeSignedVarint(out, s.firstRowId());
       if (s.addedRows() != null) writeSignedVarint(out, s.addedRows());
       if (s.keyId() != null) writeString(out, s.keyId());
-    }
-
-    for (Snapshot s : snaps) {
-      writeString(out, s.operation() == null ? "" : s.operation());
     }
 
     return out.toByteArray();
@@ -579,114 +532,6 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     return first.substring(firstLen - suffixLen);
   }
 
-  // ---------------------------------------------------------------------------
-  // Summary planning — detect uniform key set + per-key int-vs-string typing
-  // ---------------------------------------------------------------------------
-
-  private static final class SummaryPlan {
-    int mode; // 0 = uniform-keys, 1 = per-snapshot fallback
-    List<String> keys;
-    boolean[] intLike;
-    long[][] intValues;
-    String[][] stringValues;
-  }
-
-  private static SummaryPlan planSummary(List<Snapshot> snaps) {
-    SummaryPlan p = new SummaryPlan();
-    int n = snaps.size();
-    if (n == 0) {
-      p.mode = 0;
-      p.keys = new ArrayList<>();
-      return p;
-    }
-    // Uniform: every summary has the same keys in the same order, which the block then writes
-    // once. Order counts: decoding gives each summary the block's key order, and must give back
-    // the map encoded, so that a replica that decoded a table and one that built it by replay hold
-    // and encode the same (I11).
-    Snapshot first = snaps.get(0);
-    List<String> firstKeys = summaryKeys(first);
-    // Summaries a replica holds share their keys: the same keys object, the same keys
-    SummaryMap.Keys held =
-        first.summary() instanceof SummaryMap ? ((SummaryMap) first.summary()).keys() : null;
-
-    boolean uniform = true;
-    for (Snapshot s : snaps) {
-      if (held != null && s.summary() instanceof SummaryMap
-          && ((SummaryMap) s.summary()).keys() == held
-          && (s.operation() == null) == (first.operation() == null)) {
-        continue;
-      }
-      if (!summaryKeys(s).equals(firstKeys)) {
-        uniform = false;
-        break;
-      }
-    }
-
-    if (!uniform) {
-      p.mode = 1;
-      return p;
-    }
-
-    p.mode = 0;
-    p.keys = new ArrayList<>(firstKeys);
-    int k = p.keys.size();
-    p.intLike = new boolean[k];
-    p.intValues = new long[k][];
-    p.stringValues = new String[k][];
-    for (int ki = 0; ki < k; ki++) {
-      String key = p.keys.get(ki);
-      boolean operation = "operation".equals(key);
-      boolean allInt = true;
-      long[] ints = new long[n];
-      // a value's text, or null where a summary a replica holds has it as a long, in ints
-      String[] strs = new String[n];
-      for (int i = 0; i < n; i++) {
-        Snapshot s = snaps.get(i);
-        Map<String, String> summary = s.summary();
-        if (!operation && summary instanceof SummaryMap) {
-          SummaryMap map = (SummaryMap) summary;
-          int at = map.keys().indexOf(key);
-          if (at >= 0 && map.isLong(at)) {
-            ints[i] = map.longValue(at);
-            continue;
-          }
-        }
-        String v = operation ? s.operation() : (summary == null ? null : summary.get(key));
-        strs[i] = v == null ? "" : v;
-        // A value is an int only if it reads back as the same text ("007" is not).
-        if (v == null || !SummaryMap.integral(v)) {
-          allInt = false;
-        } else if (allInt) {
-          ints[i] = Long.parseLong(v);
-        }
-      }
-      p.intLike[ki] = allInt;
-      if (allInt) {
-        p.intValues[ki] = ints;
-      } else {
-        for (int i = 0; i < n; i++) {
-          if (strs[i] == null) {
-            strs[i] = Long.toString(ints[i]);
-          }
-        }
-        p.stringValues[ki] = strs;
-      }
-    }
-    return p;
-  }
-
-  /** The keys of {@code snapshot}'s summary as the block writes them: the operation first. */
-  private static List<String> summaryKeys(Snapshot snapshot) {
-    List<String> keys = new ArrayList<>();
-    if (snapshot.operation() != null) {
-      keys.add("operation");
-    }
-    if (snapshot.summary() != null) {
-      keys.addAll(snapshot.summary().keySet());
-    }
-    return keys;
-  }
-
   private static List<int[]> rleSchema(List<Snapshot> snaps) {
     List<int[]> runs = new ArrayList<>();
     int curId = Integer.MIN_VALUE;
@@ -810,32 +655,11 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
         throw new UncheckedIOException("snapshot JSON failed", e);
       }
     }
-    // The summary object as buildSnapshotJson writes it: the operation first, then the rest
-    String operation;
-    boolean empty;
-    Map<String, String> summary = null;
-    if (d.summaryColumns != null) {
-      // Uniform keys: the rest is the row's view of the block's columns, which every snapshot of
-      // the block shares
-      operation = d.summaryOperation >= 0 ? summaryValue(d, d.summaryOperation, i) : null;
-      if (operation == null && d.operations[i] != null && !d.operations[i].isEmpty()) {
-        operation = d.operations[i];
-      }
-      empty = operation == null && d.summaryKeys.isEmpty();
-      if (!empty) {
-        summary = d.summaryColumns.isEmpty() ? ImmutableMap.of() : d.summaryColumns.row(i);
-      }
-    } else {
-      Map<String, String> recon = reconstructSummary(d, i);
-      operation = recon.get("operation");
-      if (operation == null && d.operations[i] != null && !d.operations[i].isEmpty()) {
-        operation = d.operations[i];
-      }
-      empty = operation == null && recon.isEmpty();
-      if (!empty) {
-        summary = SummaryMap.of(recon, "operation"); // keys that differ: a summary of its own
-      }
-    }
+    // The summary object as buildSnapshotJson writes it: the operation first, then the rest, as a
+    // row of its shape's columns, which every snapshot of the block with that shape shares
+    String operation = d.summaries.operation(i);
+    boolean empty = d.summaries.isEmpty(i);
+    Map<String, String> summary = empty ? null : d.summaries.summary(i);
     if (!empty && operation == null) {
       // the parser's default for a summary without one
       operation = DataOperations.OVERWRITE;
@@ -915,16 +739,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     byte[][] uuids;
     String[] middles;
 
-    int summaryMode;
-    List<String> summaryKeys;
-    boolean[] summaryIntLike;
-    long[][] summaryInts;
-    String[][] summaryStrings;
-    String[] summaryFallbackJson;
-    // With uniform keys: the columns but the operation's, which the snapshots' summaries are rows
-    // of (null if a key repeats), and the operation's column (the last so named; -1 if none)
-    SummaryMap.Columns summaryColumns;
-    int summaryOperation = -1;
+    SummaryBlock summaries;
 
     long[] snapshotIds;
     long[] parentOffsets;
@@ -938,7 +753,6 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     Long[] firstRowIds;
     Long[] addedRowsArr;
     String[] keyIds;
-    String[] operations;
 
     int mdlogCount;
     int mdlogPathMode;
@@ -1007,38 +821,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       }
     }
 
-    d.summaryMode = c.buf[c.pos++] & 0xFF;
-    if (d.summaryMode == 0) {
-      int kn = c.readVarint32();
-      d.summaryKeys = new ArrayList<>(kn);
-      d.summaryIntLike = new boolean[kn];
-      for (int ki = 0; ki < kn; ki++) {
-        d.summaryKeys.add(c.readString());
-        d.summaryIntLike[ki] = (c.buf[c.pos++] & 0xFF) == 0;
-      }
-      d.summaryInts = new long[kn][];
-      d.summaryStrings = new String[kn][];
-      for (int ki = 0; ki < kn; ki++) {
-        if (d.summaryIntLike[ki]) {
-          long[] vs = new long[d.snapshotCount];
-          for (int i = 0; i < d.snapshotCount; i++) {
-            vs[i] = c.readSignedVarint();
-          }
-          d.summaryInts[ki] = vs;
-        } else {
-          d.summaryStrings[ki] = c.readStrings(d.snapshotCount);
-        }
-      }
-      d.summaryOperation = d.summaryKeys.lastIndexOf("operation");
-      d.summaryColumns = summaryColumns(d);
-    } else {
-      d.summaryFallbackJson = new String[d.snapshotCount];
-      for (int i = 0; i < d.snapshotCount; i++) {
-        int len = c.readVarint32();
-        d.summaryFallbackJson[i] = new String(c.buf, c.pos, len, StandardCharsets.UTF_8);
-        c.pos += len;
-      }
-    }
+    d.summaries = SummaryBlock.read(c, d.snapshotCount);
 
     d.snapshotIds = new long[d.snapshotCount];
     for (int i = 0; i < d.snapshotCount; i++) {
@@ -1098,38 +881,6 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       if ((flags & 4) != 0) d.keyIds[i] = c.readString();
     }
 
-    d.operations = c.readStrings(d.snapshotCount);
-  }
-
-  /**
-   * The columns of a uniform-keys block's summaries but the operation's, in the block's order, as a
-   * snapshot's summary holds them (the operation apart); null if a key repeats, whose summary is
-   * built as a map instead.
-   */
-  private static SummaryMap.Columns summaryColumns(Decoded d) {
-    int count = 0;
-    for (String key : d.summaryKeys) {
-      count += "operation".equals(key) ? 0 : 1;
-    }
-    String[] keys = new String[count];
-    long[][] ints = new long[count][];
-    String[][] strings = new String[count][];
-    int at = 0;
-    for (int ki = 0; ki < d.summaryKeys.size(); ki++) {
-      String key = d.summaryKeys.get(ki);
-      if (!"operation".equals(key)) {
-        keys[at] = key;
-        ints[at] = d.summaryInts[ki];
-        strings[at] = d.summaryStrings[ki];
-        at++;
-      }
-    }
-    return SummaryMap.Columns.of(keys, ints, strings);
-  }
-
-  /** The value of the {@code ki}th summary column of a uniform-keys block for snapshot {@code i}. */
-  private static String summaryValue(Decoded d, int ki, int i) {
-    return d.summaryIntLike[ki] ? Long.toString(d.summaryInts[ki][i]) : d.summaryStrings[ki][i];
   }
 
   /**
@@ -1201,34 +952,14 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     return d.pathPrefix + d.middles[i] + d.pathSuffix;
   }
 
+  /** Snapshot {@code i}'s operation and summary entries, in the block's order. */
   private static Map<String, String> reconstructSummary(Decoded d, int i) {
-    if (d.summaryMode == 1) {
-      try {
-        Map<String, String> result = new LinkedHashMap<>();
-        JsonNode node = MAPPER.readTree(d.summaryFallbackJson[i]);
-        node.fields().forEachRemaining(e -> result.put(e.getKey(), e.getValue().asText()));
-        return result;
-      } catch (IOException e) {
-        throw new UncheckedIOException("summary fallback decode failed", e);
-      }
-    }
-    Map<String, String> out = new LinkedHashMap<>();
-    for (int ki = 0; ki < d.summaryKeys.size(); ki++) {
-      String key = d.summaryKeys.get(ki);
-      String value;
-      if (d.summaryIntLike[ki]) {
-        value = Long.toString(d.summaryInts[ki][i]);
-      } else {
-        value = d.summaryStrings[ki][i];
-      }
-      out.put(key, value);
-    }
-    return out;
+    return d.summaries.entries(i);
   }
 
   private static Snapshot buildSnapshot(Decoded d, int i) {
     Map<String, String> summary = reconstructSummary(d, i);
-    summary.putIfAbsent("operation", d.operations[i]);
+    summary.putIfAbsent("operation", ""); // a snapshot without one
     int sid = d.schemaIds[i];
     Integer schemaId = sid < 0 ? null : sid;
     return InlineDeltaSnapshots.create(
@@ -1265,8 +996,6 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     Map<String, String> recon = reconstructSummary(d, i);
     if (recon.containsKey("operation")) {
       summary.put("operation", recon.get("operation"));
-    } else if (d.operations[i] != null && !d.operations[i].isEmpty()) {
-      summary.put("operation", d.operations[i]);
     }
     for (Map.Entry<String, String> e : recon.entrySet()) {
       if (!"operation".equals(e.getKey())) {
@@ -1290,7 +1019,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
   // Wire primitives (zigzag-signed varints + standard varints + fixed64)
   // ---------------------------------------------------------------------------
 
-  private static void writeVarint(ByteArrayOutputStream out, long v) {
+  static void writeVarint(ByteArrayOutputStream out, long v) {
     while ((v & ~0x7FL) != 0L) {
       out.write((int) ((v & 0x7F) | 0x80));
       v >>>= 7;
@@ -1298,7 +1027,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     out.write((int) v);
   }
 
-  private static void writeSignedVarint(ByteArrayOutputStream out, long v) {
+  static void writeSignedVarint(ByteArrayOutputStream out, long v) {
     writeVarint(out, (v << 1) ^ (v >> 63));
   }
 
@@ -1317,7 +1046,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     out.write(b, 0, b.length);
   }
 
-  private static void writeString(ByteArrayOutputStream out, String s) {
+  static void writeString(ByteArrayOutputStream out, String s) {
     byte[] b = s.getBytes(StandardCharsets.UTF_8);
     writeVarint(out, b.length);
     writeBytes(out, b);
@@ -1328,7 +1057,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     writeBytes(out, b);
   }
 
-  private static final class Cursor {
+  static final class Cursor {
     final byte[] buf;
     int pos;
 
@@ -1339,6 +1068,16 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
 
     int readVarint32() {
       return (int) readVarint64();
+    }
+
+    /** The next byte, unsigned. */
+    int readByte() {
+      return buf[pos++] & 0xFF;
+    }
+
+    /** The bytes after the cursor. */
+    int remaining() {
+      return buf.length - pos;
     }
 
     long readVarint64() {

@@ -81,14 +81,14 @@ and 3) at the fifth, as version 6. Block 1's entry:
 ```
 offset  bytes                      field                              value
      0  08 01                      SealedBlock.block = 1              1
-     2  12 10 df 2e bb 9e 14 6b …  SealedBlock.digest = 2             16 bytes
-    20  1a 10 47 0c 6f a2 2d c4 …  SealedBlock.merkle_root = 3        16 bytes
+     2  12 10 96 06 fa 04 84 b1 …  SealedBlock.digest = 2             16 bytes
+    20  1a 10 3b 0e 96 c4 38 56 …  SealedBlock.merkle_root = 3        16 bytes
     38  22 10 58 4b 8b b4 45 ac …  SealedBlock.live_ids = 4           993514608193653592, 4014885335013592734
     56  28 02                      SealedBlock.leaves = 5             2
     58  30 06                      SealedBlock.table_version = 6      6
 ```
 
-60 bytes. [Open in the explorer](../../format-explorer/index.html#build=SealedBlock:08011210df2ebb9e146bcb7be71155b979c26b491a10470c6fa22dc47930aa64377eefe9dedf2210584b8bb445acc90d9e0e69bff0bcb73728023006)
+60 bytes. [Open in the explorer](../../format-explorer/index.html#build=SealedBlock:080112109606fa0484b11c441fd52f09f9f411041a103b0e96c438561758d980ac06df63212a2210584b8bb445acc90d9e0e69bff0bcb73728023006)
 
 <!-- end generated -->
 
@@ -104,46 +104,46 @@ offset  bytes                      field                                value
     40  18 01                      SnapshotPage.table_id = 3            1
     42  40 06                      SnapshotPage.table_version = 8       6
     44  20 01                      SnapshotPage.block = 4               1
-    46  2a f8 02 1f 8b 08 00 00 …  SnapshotPage.snapshots = 5           376 bytes
-   425  32 3a                      SnapshotPage.pool = 6                ManifestFileEntry, 58 bytes
-   427  9a 01 10 1b 2c 3d 4e 5f …    manifest_uuid = 19                 16 bytes
-   446  a0 01 00                     manifest_number = 20               0
-   449  10 dd 37                     manifest_length = 2                7133
-   452  28 02                        sequence_number = 5                2
-   454  30 02                        min_sequence_number = 6            2
-   456  39 9e 0e 69 bf f0 bc b7 …    added_snapshot_id = 7              4014885335013592734
-   465  40 01                        added_files_count = 8              1
-   467  58 01                        added_rows_count = 11              1
-   469  72 0e 1a 05 6d 75 73 69 …    partitions = 14                    PartitionFieldSummaryEntry, 14 bytes
-   485  32 3a                      SnapshotPage.pool = 6                ManifestFileEntry, 58 bytes
-   487  9a 01 10 0a 1b 2c 3d 4e …    manifest_uuid = 19                 16 bytes
-   506  a0 01 00                     manifest_number = 20               0
-   509  10 de 37                     manifest_length = 2                7134
-   512  28 01                        sequence_number = 5                1
-   514  30 01                        min_sequence_number = 6            1
-   516  39 21 4d 76 b1 26 49 da …    added_snapshot_id = 7              5681934310416207137
-   525  40 01                        added_files_count = 8              1
-   527  58 01                        added_rows_count = 11              1
-   529  72 0e 1a 05 62 6f 6f 6b …    partitions = 14                    PartitionFieldSummaryEntry, 14 bytes
-   545  32 3c                      SnapshotPage.pool = 6                ManifestFileEntry, 60 bytes
-   547  9a 01 10 1b 2c 3d 4e 5f …    manifest_uuid = 19                 16 bytes
-   566  a0 01 00                     manifest_number = 20               0
-   569  10 de 37                     manifest_length = 2                7134
-   572  28 03                        sequence_number = 5                3
-   574  30 03                        min_sequence_number = 6            3
-   576  39 58 4b 8b b4 45 ac c9 …    added_snapshot_id = 7              993514608193653592
-   585  40 01                        added_files_count = 8              1
-   587  58 01                        added_rows_count = 11              1
-   589  72 10 1a 06 70 6f 65 74 …    partitions = 14                    PartitionFieldSummaryEntry, 16 bytes
-   607  3a 0d                      SnapshotPage.lists = 7               SnapshotManifestRefs, 13 bytes
-   609  09 9e 0e 69 bf f0 bc b7 …    snapshot_id = 1                    4014885335013592734
-   618  12 02 00 01                  ordinals = 2                       0, 1
-   622  3a 0e                      SnapshotPage.lists = 7               SnapshotManifestRefs, 14 bytes
-   624  09 58 4b 8b b4 45 ac c9 …    snapshot_id = 1                    993514608193653592
-   633  12 03 02 00 01               ordinals = 2                       2, 0, 1
+    46  2a f3 02 1f 8b 08 00 00 …  SnapshotPage.snapshots = 5           371 bytes
+   420  32 3a                      SnapshotPage.pool = 6                ManifestFileEntry, 58 bytes
+   422  9a 01 10 1b 2c 3d 4e 5f …    manifest_uuid = 19                 16 bytes
+   441  a0 01 00                     manifest_number = 20               0
+   444  10 dd 37                     manifest_length = 2                7133
+   447  28 02                        sequence_number = 5                2
+   449  30 02                        min_sequence_number = 6            2
+   451  39 9e 0e 69 bf f0 bc b7 …    added_snapshot_id = 7              4014885335013592734
+   460  40 01                        added_files_count = 8              1
+   462  58 01                        added_rows_count = 11              1
+   464  72 0e 1a 05 6d 75 73 69 …    partitions = 14                    PartitionFieldSummaryEntry, 14 bytes
+   480  32 3a                      SnapshotPage.pool = 6                ManifestFileEntry, 58 bytes
+   482  9a 01 10 0a 1b 2c 3d 4e …    manifest_uuid = 19                 16 bytes
+   501  a0 01 00                     manifest_number = 20               0
+   504  10 de 37                     manifest_length = 2                7134
+   507  28 01                        sequence_number = 5                1
+   509  30 01                        min_sequence_number = 6            1
+   511  39 21 4d 76 b1 26 49 da …    added_snapshot_id = 7              5681934310416207137
+   520  40 01                        added_files_count = 8              1
+   522  58 01                        added_rows_count = 11              1
+   524  72 0e 1a 05 62 6f 6f 6b …    partitions = 14                    PartitionFieldSummaryEntry, 14 bytes
+   540  32 3c                      SnapshotPage.pool = 6                ManifestFileEntry, 60 bytes
+   542  9a 01 10 1b 2c 3d 4e 5f …    manifest_uuid = 19                 16 bytes
+   561  a0 01 00                     manifest_number = 20               0
+   564  10 de 37                     manifest_length = 2                7134
+   567  28 03                        sequence_number = 5                3
+   569  30 03                        min_sequence_number = 6            3
+   571  39 58 4b 8b b4 45 ac c9 …    added_snapshot_id = 7              993514608193653592
+   580  40 01                        added_files_count = 8              1
+   582  58 01                        added_rows_count = 11              1
+   584  72 10 1a 06 70 6f 65 74 …    partitions = 14                    PartitionFieldSummaryEntry, 16 bytes
+   602  3a 0d                      SnapshotPage.lists = 7               SnapshotManifestRefs, 13 bytes
+   604  09 9e 0e 69 bf f0 bc b7 …    snapshot_id = 1                    4014885335013592734
+   613  12 02 00 01                  ordinals = 2                       0, 1
+   617  3a 0e                      SnapshotPage.lists = 7               SnapshotManifestRefs, 14 bytes
+   619  09 58 4b 8b b4 45 ac c9 …    snapshot_id = 1                    993514608193653592
+   628  12 03 02 00 01               ordinals = 2                       2, 0, 1
 ```
 
-638 bytes. [Open in the explorer](../../format-explorer/index.html#build=SnapshotPage:0801122436643163326238652d346633612d346331652d396237642d3261356538663063336434311801400620012af8021f8b08000000000000ffad8f3d4ec3401085d756142905490811b4a641a170e2ff1f4443815084a0a65def8e93158e6dec4d24b8024740a2a6a04142a241a2e60a3905378035eb28a1679ad9799afde63d5569b13461291c8d4668c7314c27085cdb760dd37643cbb79d5e18daaee978466086b6e7562aeab4b21c0acc59962a5d4c29509d628ef5982550a25d9e719ce87033c709e3b73a8504b8d0b7e46601242ba818e5da6adc23539c4e0429c70567155a27d93ce52b5c9e95525de1b66738653194bcd44901980345b5975f1b7ac9ee00f5e411f9a7f6d76104222826fa028ab28ad05b930ac8134c04aabdd6ae21e7a82b411be85ad908dec4790e29ad9baa22a4aa8da6ecfd3e426727392653d0c6f2be660e4d6b68680392cd668c6b0ef589159b10e220f2884b6d101336a29004d4072f76b113d9c4a287ffc511fe1a83e346f3b1cd3ebededffcabf3fbd7d3e7cfad6f519dfd8bc5cbc17879a9a0a7e5e24141a2442059aa523dffc6fd019e21538e49020000323a9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e4a0010010dd3728023002399e0e69bff0bcb73740015801720e1a056d7573696322056d75736963323a9a01100a1b2c3d4e5f4a6b8c7d8e9fa0b1c2d3a0010010de372801300139214d76b12649da4e40015801720e1a05626f6f6b732205626f6f6b73323c9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e5a0010010de372803300339584b8bb445acc90d4001580172101a06706f657472792206706f657472793a0d099e0e69bff0bcb737120200013a0e09584b8bb445acc90d1203020001)
+633 bytes. [Open in the explorer](../../format-explorer/index.html#build=SnapshotPage:0801122436643163326238652d346633612d346331652d396237642d3261356538663063336434311801400620012af3021f8b08000000000000ff4d8fbf4ec33010c69da854ead03f940ad6b0a032a44de2a449100b0342158299d5b12fad459a84c4ad04afc023203133b02021b12031f30a7d0ade001cdcaabde5fc7d3affee3b5d6bf034e1299c0c8768cfb56c37083c8c3dcbc65ee8f8d8ed8621f66c7764057688475ee5b61b590e05113c4b773a84316026238298314fa044fb22132431e16e4e122eee4d060908e937d56401342b98946a6c2d0fe894a41349ca492178853669364fc51a9767a572d7b8dd1949790ca5284d5a0011c0d02acb7f0cb3e40f80ba6a89fab3cad7e614222826e6028ab23aa1bb21159027844a546be3dd422e504781b6d02b67eb704dab933c8794e93a42ba5eababdeeb21a45d9ce5844ec118abdd863db09d8165f469369b7161b8cca74e6c43488268443d86412a6245210d980fa3d8236e84a9c38e25b8d63fadd59f5bfcebe7f3c3bfb97c7c3f7ffd6efeca6a1f5e2dde8ec6cb6b0dbd2c174f1a922593a8d2b5eaf907078a1ca4ee010000323a9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e4a0010010dd3728023002399e0e69bff0bcb73740015801720e1a056d7573696322056d75736963323a9a01100a1b2c3d4e5f4a6b8c7d8e9fa0b1c2d3a0010010de372801300139214d76b12649da4e40015801720e1a05626f6f6b732205626f6f6b73323c9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e5a0010010de372803300339584b8bb445acc90d4001580172101a06706f657472792206706f657472793a0d099e0e69bff0bcb737120200013a0e09584b8bb445acc90d1203020001)
 
 <!-- end generated -->
 
@@ -157,11 +157,11 @@ offset  bytes                      field                              value
      0  09 58 4b 8b b4 45 ac c9 …  BroughtBack.snapshot_id = 1        993514608193653592
      9  10 01                      BroughtBack.block = 2              1
     11  18 01                      BroughtBack.index = 3              1
-    13  22 81 05 0a c6 03 01 01 …  BroughtBack.leaf = 4               641 bytes
-   657  2a 10 fd be e5 22 6f 7c …  BroughtBack.proof = 5              16 bytes
+    13  22 fa 04 0a bf 03 01 01 …  BroughtBack.leaf = 4               634 bytes
+   650  2a 10 98 38 87 18 35 3d …  BroughtBack.proof = 5              16 bytes
 ```
 
-675 bytes. [Open in the explorer](../../format-explorer/index.html#build=BroughtBack:09584b8bb445acc90d100118012281050ac60301011b696e6c696e653a2f2f3939333531343630383139333635333539320000000f096f7065726174696f6e011061646465642d646174612d66696c65730016746f74616c2d657175616c6974792d64656c65746573000d61646465642d7265636f726473000d746f74616c2d7265636f72647300176368616e6765642d706172746974696f6e2d636f756e740016746f74616c2d706f736974696f6e2d64656c6574657300116d616e6966657374732d63726561746564001061646465642d66696c65732d73697a650012746f74616c2d64656c6574652d66696c6573000f696365626572672d76657273696f6e01126d616e6966657374732d7265706c61636564000e6d616e6966657374732d6b6570740010746f74616c2d66696c65732d73697a650010746f74616c2d646174612d66696c65730006617070656e6402000206020002140047417061636865204963656265726720312e31322e302028636f6d6d697420346437633266316539613862366335643365326631613062396338643765366635613462336332642900043c06584b8bb445acc90dffffffff0f9e0e69bff0bcb73700a8da769b010000000300000000000000000101000006617070656e6410031a3c9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e5a0010010de372803300339584b8bb445acc90d4001580172101a06706f657472792206706f657472791a3a9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e4a0010010dd3728023002399e0e69bff0bcb73740015801720e1a056d7573696322056d757369631a3a9a01100a1b2c3d4e5f4a6b8c7d8e9fa0b1c2d3a0010010de372801300139214d76b12649da4e40015801720e1a05626f6f6b732205626f6f6b732a10fdbee5226f7c66864708a6c6cc62a9ac)
+668 bytes. [Open in the explorer](../../format-explorer/index.html#build=BroughtBack:09584b8bb445acc90d1001180122fa040abf0301011b696e6c696e653a2f2f39393335313436303831393336353335393200000f096f7065726174696f6e011061646465642d646174612d66696c65730016746f74616c2d657175616c6974792d64656c65746573000d61646465642d7265636f726473000d746f74616c2d7265636f72647300176368616e6765642d706172746974696f6e2d636f756e740016746f74616c2d706f736974696f6e2d64656c6574657300116d616e6966657374732d63726561746564001061646465642d66696c65732d73697a650012746f74616c2d64656c6574652d66696c6573000f696365626572672d76657273696f6e01126d616e6966657374732d7265706c61636564000e6d616e6966657374732d6b6570740010746f74616c2d66696c65732d73697a650010746f74616c2d646174612d66696c6573000106617070656e6402000206020002140047417061636865204963656265726720312e31322e302028636f6d6d697420346437633266316539613862366335643365326631613062396338643765366635613462336332642900043c06584b8bb445acc90dffffffff0f9e0e69bff0bcb73700a8da769b010000000300000000000000000101000010031a3c9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e5a0010010de372803300339584b8bb445acc90d4001580172101a06706f657472792206706f657472791a3a9a01101b2c3d4e5f6a4b7c8d8e9fa0b1c2d3e4a0010010dd3728023002399e0e69bff0bcb73740015801720e1a056d7573696322056d757369631a3a9a01100a1b2c3d4e5f4a6b8c7d8e9fa0b1c2d3a0010010de372801300139214d76b12649da4e40015801720e1a05626f6f6b732205626f6f6b732a1098388718353dc6d6fb18b90c80bcdcc5)
 
 <!-- end generated -->
 
