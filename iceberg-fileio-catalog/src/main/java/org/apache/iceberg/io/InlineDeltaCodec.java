@@ -618,17 +618,11 @@ public class InlineDeltaCodec {
             "RemoveManifestUpdate for snapshot " + snapshotId
                 + " names an index its parent's list lacks");
       }
-      for (String suffix : removed) {
-        removeManifest(current, snapshotId, suffix);
-      }
-    }
-
-    private void removeManifest(MetadataView current, long snapshotId, String suffix) {
       if (parents.containsKey(snapshotId)) {
-        removedSuffixes.computeIfAbsent(snapshotId, k -> new ArrayList<>()).add(suffix);
+        removedSuffixes.computeIfAbsent(snapshotId, k -> new ArrayList<>()).addAll(removed);
       }
       List<String> refs = refs(current, snapshotId);
-      refs.removeIf(p -> p.endsWith(suffix));
+      ManifestSuffixes.removeEndingWith(refs, removed);
       builder.setSnapshotManifests(tableId, snapshotId, refs);
     }
 
@@ -657,9 +651,8 @@ public class InlineDeltaCodec {
                     parentId != null && lists.containsKey(parentId)
                         ? lists.get(parentId)
                         : inherited.get(snapshotId));
-            for (String suffix : removedSuffixes.getOrDefault(snapshotId, List.of())) {
-              refs.removeIf(p -> p.endsWith(suffix));
-            }
+            ManifestSuffixes.removeEndingWith(
+                refs, removedSuffixes.getOrDefault(snapshotId, List.of()));
             List<String> paths = added.getOrDefault(snapshotId, List.of());
             List<Integer> at = positions.getOrDefault(snapshotId, List.of());
             List<Integer> order = new ArrayList<>();

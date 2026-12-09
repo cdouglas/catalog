@@ -17,7 +17,7 @@ in Iceberg's Flink module, in the Flink integration tests: `MaintenanceIT`,
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, D37, D47, D48, D54, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
+D32, D34, D35, D36, D37, D47, D48, D54, D55, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -593,17 +593,6 @@ bucket, and per ref bucket only for refs).
 **Trigger to revisit:** a workload that mixes writers that inline lists with writers that do not,
 on several branches, where `partition-vector`'s rejections show `partition:` reasons after a
 list-file commit to another branch.
-
-### D55. Replay removes a record's manifests from a list one scan at a time
-
-A record whose snapshot drops manifests from its parent's list (a merge: `MergeAppend` past
-`commit.manifest.min-count-to-merge`, say in a catalog transaction) names them
-(`RemoveManifestUpdate`), and replay removes them one at a time: `InlineDeltaCodec`'s
-`NewSnapshotManifests` copies the list and scans it for each, in the apply and again in `finish`,
-O(L x R) for a list of L manifests losing R, on every replica that folds the record. A table that no
-merge keeps short grows L with each append (w1 rewrites no manifests). In the driver memory pass's
-long-history w1 (aging 300 s and expiry at 600 s: about 8,000 manifests a table), 18 of 64 writers
-were in `removeManifest`'s scan when sampled, and no commit landed in the measured window.
 
 ### D56. A merged record's removals are checked and applied one scan at a time
 
