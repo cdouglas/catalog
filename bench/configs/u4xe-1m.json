@@ -6,7 +6,7 @@
   "compact_every": 1000,
   "label": "u4xe-1m",
   "generate": {
-    "entries": 1000000,
+    "entries": 1004000,
     "max_steps": 100000000,
     "tables": 16,
     "partitions": 32,

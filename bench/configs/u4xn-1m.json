@@ -20,7 +20,7 @@
   },
   "generate": {
     "rewrite": "strip-expiries",
-    "entries": 1000000,
+    "entries": 1004000,
     "max_steps": 100000000,
     "tables": 16,
     "partitions": 32,
