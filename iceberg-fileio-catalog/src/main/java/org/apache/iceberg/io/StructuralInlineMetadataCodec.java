@@ -605,9 +605,17 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     // and encode the same (I11).
     Snapshot first = snaps.get(0);
     List<String> firstKeys = summaryKeys(first);
+    // Summaries a replica holds share their keys: the same keys object, the same keys
+    SummaryMap.Keys held =
+        first.summary() instanceof SummaryMap ? ((SummaryMap) first.summary()).keys() : null;
 
     boolean uniform = true;
     for (Snapshot s : snaps) {
+      if (held != null && s.summary() instanceof SummaryMap
+          && ((SummaryMap) s.summary()).keys() == held
+          && (s.operation() == null) == (first.operation() == null)) {
+        continue;
+      }
       if (!summaryKeys(s).equals(firstKeys)) {
         uniform = false;
         break;
@@ -627,31 +635,42 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     p.stringValues = new String[k][];
     for (int ki = 0; ki < k; ki++) {
       String key = p.keys.get(ki);
+      boolean operation = "operation".equals(key);
       boolean allInt = true;
       long[] ints = new long[n];
+      // a value's text, or null where a summary a replica holds has it as a long, in ints
       String[] strs = new String[n];
       for (int i = 0; i < n; i++) {
         Snapshot s = snaps.get(i);
-        String v =
-            "operation".equals(key)
-                ? s.operation()
-                : (s.summary() == null ? null : s.summary().get(key));
-        strs[i] = v == null ? "" : v;
-        if (v == null) {
-          allInt = false;
-        } else {
-          try {
-            ints[i] = Long.parseLong(v);
-            // A value is an int only if it reads back as the same text ("007" is not).
-            allInt &= Long.toString(ints[i]).equals(v);
-          } catch (NumberFormatException e) {
-            allInt = false;
+        Map<String, String> summary = s.summary();
+        if (!operation && summary instanceof SummaryMap) {
+          SummaryMap map = (SummaryMap) summary;
+          int at = map.keys().indexOf(key);
+          if (at >= 0 && map.isLong(at)) {
+            ints[i] = map.longValue(at);
+            continue;
           }
+        }
+        String v = operation ? s.operation() : (summary == null ? null : summary.get(key));
+        strs[i] = v == null ? "" : v;
+        // A value is an int only if it reads back as the same text ("007" is not).
+        if (v == null || !SummaryMap.integral(v)) {
+          allInt = false;
+        } else if (allInt) {
+          ints[i] = Long.parseLong(v);
         }
       }
       p.intLike[ki] = allInt;
-      if (allInt) p.intValues[ki] = ints;
-      else p.stringValues[ki] = strs;
+      if (allInt) {
+        p.intValues[ki] = ints;
+      } else {
+        for (int i = 0; i < n; i++) {
+          if (strs[i] == null) {
+            strs[i] = Long.toString(ints[i]);
+          }
+        }
+        p.stringValues[ki] = strs;
+      }
     }
     return p;
   }

@@ -431,6 +431,69 @@ public class TestSummaryMap {
     }
   }
 
+  @Test
+  public void integersAreWhatParsesAndReadsBack() {
+    java.util.Random random = new java.util.Random(42);
+    String alphabet = "0123456789-+ e.\u0661";
+    for (int t = 0; t < 200_000; t++) {
+      StringBuilder text = new StringBuilder();
+      int length = random.nextInt(22);
+      for (int i = 0; i < length; i++) {
+        text.append(i > 0 && random.nextInt(4) > 0
+            ? (char) ('0' + random.nextInt(10))
+            : alphabet.charAt(random.nextInt(alphabet.length())));
+      }
+      String value = t % 7 == 0 ? Long.toString(random.nextLong() >> random.nextInt(64))
+          : text.toString();
+      boolean parsesBack;
+      try {
+        parsesBack = Long.toString(Long.parseLong(value)).equals(value);
+      } catch (NumberFormatException e) {
+        parsesBack = false;
+      }
+      assertThat(SummaryMap.integral(value)).as(value).isEqualTo(parsesBack);
+    }
+  }
+
+  private static byte[] encode(List<Snapshot> snapshots) {
+    return StructuralInlineMetadataCodec.encodeSnapshotsBlock(snapshots);
+  }
+
+  /** {@code snapshots} with each summary a SummaryMap of its own where {@code held}, else a map. */
+  private static List<Snapshot> withSummaries(
+      List<Snapshot> snapshots, java.util.function.IntFunction<Boolean> held) {
+    List<Snapshot> out = new ArrayList<>();
+    for (int i = 0; i < snapshots.size(); i++) {
+      Snapshot s = snapshots.get(i);
+      Map<String, String> summary = held.apply(i)
+          ? SummaryMap.of(s.summary(), null) : ImmutableMap.copyOf(s.summary());
+      out.add(InlineDeltaSnapshots.parsed(s.sequenceNumber(), s.snapshotId(), s.parentId(),
+          s.timestampMillis(), s.operation(), summary, s.schemaId(), s.manifestListLocation(),
+          s.firstRowId(), s.addedRows(), s.keyId()));
+    }
+    return out;
+  }
+
+  @Test
+  public void aBlockOfHeldSummariesEncodesAsOfTheirMaps() {
+    // a column whose values are integers in some summaries and text in others ("007") is text
+    List<Snapshot> snapshots = new ArrayList<>();
+    for (int i = 0; i < 6; i++) {
+      Map<String, String> summary = new LinkedHashMap<>();
+      summary.put("added-records", String.valueOf(10 * i));
+      summary.put("mixed", i == 3 ? "007" : String.valueOf(-i));
+      summary.put("iceberg-version", VERSION);
+      snapshots.add(snapshot(i, DataOperations.APPEND, summary));
+    }
+    snapshots.addAll(appends(4).subList(1, 4)); // keys that differ: the fallback
+    for (List<Snapshot> block : List.of(snapshots.subList(0, 6), snapshots)) {
+      byte[] maps = encode(withSummaries(block, i -> false));
+      assertThat(encode(withSummaries(block, i -> true))).isEqualTo(maps);
+      assertThat(encode(withSummaries(block, i -> i % 2 == 0))).isEqualTo(maps);
+      assertThat(encode(roundTrip(block))).isEqualTo(maps);
+    }
+  }
+
   private static int indexOf(byte[] bytes, byte[] part) {
     outer:
     for (int i = 0; i + part.length <= bytes.length; i++) {
