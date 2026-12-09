@@ -67,6 +67,13 @@ final class TableAction {
   // The sealed snapshots the update brings back with their proofs (SnapshotPages.BroughtBack),
   // inline where its delta applies
   private List<SnapshotPages.BroughtBack> broughtBack = List.of();
+  // Where verify found the delta lands past its base, with the state it was found on
+  private Kept kept;
+
+  /** A landing verify built, with what of the replaying state it was built on. */
+  private record Kept(
+      CatalogState.Builder builder, int version, InlineTable table, Object lists,
+      Landing landing) {}
 
   private TableAction(Kind kind, int tableId, int baseVersion, boolean pinned, byte[] deltaBytes,
       List<String> readRefs) {
@@ -136,6 +143,30 @@ final class TableAction {
   /** The sealed snapshots the update brings back inline; none for most. */
   List<SnapshotPages.BroughtBack> broughtBack() {
     return broughtBack;
+  }
+
+  /**
+   * Keeps {@code landing}, where verify found on {@code builder}'s state that the delta lands past
+   * its base, for the apply that follows on that state ({@link #takeLanding}).
+   */
+  void keepLanding(CatalogState.Builder builder, Landing landing) {
+    kept = new Kept(builder, builder.tableVersion(tableId), builder.inlineTable(tableId),
+        builder.listsKey(tableId), landing);
+  }
+
+  /**
+   * The landing {@link #keepLanding} kept, if {@code builder} holds the table as it did then (its
+   * version, metadata and manifest lists, which are all a landing reads of the state); else null.
+   * Either way it is kept no longer.
+   */
+  Landing takeLanding(CatalogState.Builder builder) {
+    Kept held = kept;
+    kept = null;
+    return held != null && held.builder == builder
+        && held.version == builder.tableVersion(tableId)
+        && held.table == builder.inlineTable(tableId)
+        && held.lists == builder.listsKey(tableId)
+        ? held.landing : null;
   }
 
   /** The refs a read witness read, as its record names them; none for any other action. */

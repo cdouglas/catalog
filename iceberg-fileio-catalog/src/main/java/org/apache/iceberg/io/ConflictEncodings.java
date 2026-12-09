@@ -236,12 +236,16 @@ final class ConflictEncodings {
       if (!landing.inline()) {
         return "merge: a pointer table";
       }
+      Landing[] merged = new Landing[1];
       String unmergeable =
           Landing.unmergeable(
-              action.delta(), landing.table(), builder, action.tableId(), action.broughtBack());
+              action.delta(), landing.table(), builder, action.tableId(), action.broughtBack(),
+              merged);
       if (unmergeable != null) {
         return "merge: " + unmergeable;
       }
+      // for its apply, which finalizes the delta where it lands as this did, on the same state
+      action.keepLanding(builder, merged[0]);
     }
     return null;
   }

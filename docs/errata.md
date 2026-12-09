@@ -17,7 +17,8 @@ in Iceberg's Flink module, in the Flink integration tests: `MaintenanceIT`,
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, D37, D47, D48, D54, D55, D56, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
+D32, D34, D35, D36, D37, D47, D48, D52, D54, D55, D56, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7,
+U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -559,28 +560,6 @@ offered).
 
 **Trigger to revisit:** w1 above 1,000 commits/s, or a replay-cost measurement (catalog-bench's
 u1) where sealing shows.
-
-### D52. Verify and apply each work out where a merged record lands
-
-A table update that lands on a version later than the one its writer read (a merge) is worked out
-twice on each replica that folds it. Verify (`ConflictEncodings`'s check, `Landing.unmergeable`)
-finds the branches the record moves, builds its `Landing` (`Landing.of(..., stale = true)`: the
-sequence-number and row-id shifts, each new snapshot's parent and summary), checks its parents'
-inline lists, and walks each branch's history since the record's base (`inlineSinceBase`); apply
-(`NativeDelta.replay`) then builds the `Landing` again, on the catalog builder as verify left it
-(nothing applies between them). In the driver profile of D51, verify was 23% of the driver's CPU at
-128 clients and 36-40% at 384 (`Landing.unmergeable` 12-14%, building the lists 5-10%,
-`inlineSinceBase` 6.5%), and it grows with contention: a record that lands further from its base
-takes the merge path, and walks further.
-
-Keeping verify's `Landing` on the record for its apply would build it once a record on each
-replica. Each client still judges every record itself, as a client in its own process does, so a
-benchmark measures the same work less the repetition. Its hazard is the replay check, which
-compares the native apply with Iceberg's builder, each from its own `Landing`: the kept one must be
-a function of the record and the state before it alone (S1), and the check should still build its
-own.
-
-**Trigger to revisit:** as D51's.
 
 ### D53. A list-file snapshot stamps every partition, which only refuses records on other branches
 

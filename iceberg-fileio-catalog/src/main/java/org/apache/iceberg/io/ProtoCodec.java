@@ -4400,8 +4400,11 @@ public class ProtoCodec {
           boolean stale = next - 1 != version;
           String location = builder.inlineLocation(id);
           InlineDeltaCodec.DecodedDelta delta = table().delta();
+          // where verify found it lands past its base, as it found it (taken, so not kept on)
+          Landing kept = table().takeLanding(builder);
           TableFields applied =
-              NativeDelta.apply(current.fields(), delta, builder, id, stale, location);
+              NativeDelta.apply(current.fields(), delta, builder, id, stale, location,
+                  stale ? kept : null);
           applied = SnapshotSealing.seal(
               builder, id, next, applied, current.fields().lastSequenceNumber);
           builder.updateInlineTable(id, next, InlineTable.ofFields(applied, current.codec()));

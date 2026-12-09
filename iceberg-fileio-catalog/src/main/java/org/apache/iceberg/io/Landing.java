@@ -366,6 +366,17 @@ final class Landing {
   static String unmergeable(
       DecodedDelta delta, MetadataView table, CatalogState.Builder builder, int tableId,
       List<SnapshotPages.BroughtBack> back) {
+    return unmergeable(delta, table, builder, tableId, back, null);
+  }
+
+  /**
+   * {@link #unmergeable(DecodedDelta, MetadataView, CatalogState.Builder, int, List)}, setting
+   * {@code admitted[0]}, if {@code admitted} is not null, to the delta's landing on {@code table}
+   * where it can be finalized there: the {@link #of} its apply would build again.
+   */
+  static String unmergeable(
+      DecodedDelta delta, MetadataView table, CatalogState.Builder builder, int tableId,
+      List<SnapshotPages.BroughtBack> back, Landing[] admitted) {
     String unresolved = unresolved(delta, table, builder, tableId, back);
     if (unresolved != null) {
       return unresolved;
@@ -376,6 +387,17 @@ final class Landing {
       return "a ref it moves to a new snapshot is a tag, or two branches it moves share a chain";
     }
     Landing landing = of(delta, table, true, builder, tableId);
+    String why = unmergeable(delta, table, builder, tableId, back, adds, landing);
+    if (why == null && admitted != null) {
+      admitted[0] = landing;
+    }
+    return why;
+  }
+
+  /** Why {@code delta} cannot be finalized where it lands, as {@code landing}; null if it can. */
+  private static String unmergeable(
+      DecodedDelta delta, MetadataView table, CatalogState.Builder builder, int tableId,
+      List<SnapshotPages.BroughtBack> back, Map<Long, AddSnapshotUpdate> adds, Landing landing) {
     boolean moved = landing.sequenceShift != 0 || landing.rowShift != 0;
     if (adds.size() > 1 && (moved || !landing.parents.isEmpty())) {
       // A later snapshot's manifests may hold the earlier ones' entries, with their sequence
@@ -780,6 +802,24 @@ final class Landing {
       list.add(manifest);
     }
     return list;
+  }
+
+  /**
+   * Whether {@code other}, built from the same delta, lands it as this does: the same shifts,
+   * parents and summaries, on a table at the same last-updated-ms (the replay check of a landing
+   * verify kept for its apply).
+   */
+  boolean sameAs(Landing other) {
+    return stale == other.stale
+        && added.equals(other.added)
+        && Objects.equals(baseLastSequenceNumber, other.baseLastSequenceNumber)
+        && sequenceShift == other.sequenceShift
+        && Objects.equals(baseNextRowId, other.baseNextRowId)
+        && rowShift == other.rowShift
+        && parents.equals(other.parents)
+        && summaries.equals(other.summaries)
+        && table.lastUpdatedMillis() == other.table.lastUpdatedMillis()
+        && table.lastSequenceNumber() == other.table.lastSequenceNumber();
   }
 
   /** Whether the table's version moved since the delta's base. */

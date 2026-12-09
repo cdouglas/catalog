@@ -1224,6 +1224,14 @@ public class CatalogState {
       return lists(tblId);
     }
 
+    /**
+     * What holds the table's inline manifest lists (null for none): the same object until a change
+     * to them, as each change replaces it.
+     */
+    Object listsKey(int tblId) {
+      return snapshotManifests.get(tblId);
+    }
+
     /** The table's sealed snapshot blocks, by block. */
     java.util.SortedMap<Long, SnapshotPages.SealedBlock> sealedBlocks(int tblId) {
       java.util.SortedMap<Long, SnapshotPages.SealedBlock> blocks = sealedBlocks.get(tblId);

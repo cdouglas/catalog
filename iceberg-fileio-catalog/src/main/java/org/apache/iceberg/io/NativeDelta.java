@@ -105,9 +105,25 @@ final class NativeDelta {
       int tableId,
       boolean stale,
       String baseLocation) {
+    return apply(base, delta, builder, tableId, stale, baseLocation, null);
+  }
+
+  /**
+   * {@link #apply(TableFields, DecodedDelta, CatalogState.Builder, int, boolean, String)} with
+   * {@code landing}, if not null, where the delta lands on {@code base}, as verify built it on the
+   * same state; else built here.
+   */
+  static TableFields apply(
+      TableFields base,
+      DecodedDelta delta,
+      CatalogState.Builder builder,
+      int tableId,
+      boolean stale,
+      String baseLocation,
+      Landing landing) {
     // The builder's replay needs the whole table: a table with sealed blocks has part of it inline
     if (!CHECK || !builder.sealedBlocks(tableId).isEmpty()) {
-      return replay(base, delta, builder, tableId, stale, baseLocation);
+      return replay(base, delta, builder, tableId, stale, baseLocation, landing);
     }
     // The builder's replay first: it touches no catalog state, and a rejection there must be one
     // here
@@ -115,15 +131,15 @@ final class NativeDelta {
     RuntimeException rejected = null;
     try {
       TableMetadata from = base.toMetadata(baseLocation);
-      Landing landing = Landing.of(delta, MetadataView.of(from), stale, builder, tableId);
-      expected = TableMetadataParser.toJson(reference(from, delta, landing));
+      Landing own = Landing.of(delta, MetadataView.of(from), stale, builder, tableId);
+      expected = TableMetadataParser.toJson(reference(from, delta, own));
     } catch (RuntimeException e) {
       expected = null;
       rejected = e;
     }
     TableFields applied;
     try {
-      applied = replay(base, delta, builder, tableId, stale, baseLocation);
+      applied = replay(base, delta, builder, tableId, stale, baseLocation, landing);
     } catch (RuntimeException e) {
       if (rejected == null) {
         throw new ReplayCheckError(
@@ -150,8 +166,15 @@ final class NativeDelta {
       CatalogState.Builder builder,
       int tableId,
       boolean stale,
-      String baseLocation) {
-    Landing landing = Landing.of(delta, base, stale, builder, tableId);
+      String baseLocation,
+      Landing kept) {
+    Landing landing = kept;
+    if (landing == null) {
+      landing = Landing.of(delta, base, stale, builder, tableId);
+    } else if (CHECK && !landing.sameAs(Landing.of(delta, base, stale, builder, tableId))) {
+      throw new ReplayCheckError(
+          "The landing verify kept for table " + tableId + " is not the one apply builds");
+    }
     String prefix = builder.manifestListPrefix(tableId);
     if (prefix == null) {
       prefix = "";
