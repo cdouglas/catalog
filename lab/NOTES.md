@@ -168,10 +168,14 @@ to tables of one `FileIOCatalog` over an in-memory store whose requests take a p
   the set costs), or `page` (since 2026-11-05, branch `committed-paging`): each compaction also
   pages, after its GC, the oldest blocks older than `admission_s` while the inline set exceeds
   `page_threshold_bytes`, as the runtime does (docs/COMMITTED_PAGING.md). Its compactions carry
-  `pages_sealed` (by this compaction), `pages` (referenced after it), `page_bytes` (the bodies it
-  encoded and discarded) and `inline_ids_bytes`. The first compaction of a prefilled run seals the
-  prefill's blocks older than A at once (35 at 1,000/s: its encode is the run's slowest). Campaign
-  `i11-paging`.
+  `pages_sealed` (by this compaction), `pages` (referenced after it: in the store), `page_bytes`
+  (the bodies this compaction encoded and discarded, not those at rest: 0 in a compaction that
+  sealed none) and `inline_ids_bytes`; since 2026-12-09 also `pages_dropped` (by its GC record,
+  which a compactor deletes) and `committed_page_bytes` (the bytes of the pages its checkpoint
+  names: at rest in the store). View `ingest_checkpoints` has `committed_page_bytes` for earlier
+  runs too where no GC record has dropped a page (the bytes of every page put so far), else null.
+  The first compaction of a prefilled run seals the prefill's blocks older than A at once (35 at
+  1,000/s: its encode is the run's slowest). Campaign `i11-paging`.
 - `snapshot_paging` (param, since 2026-12-08): `log` (the log's own snapshot paging, which its
   checkpoint or first record fixed: a trace's or capture's `snapshot_block` and `snapshot_window`)
   or `off`: the same records replayed onto the log's checkpoint with block 0, as a catalog created
@@ -182,7 +186,17 @@ to tables of one `FileIOCatalog` over an in-memory store whose requests take a p
   byte for byte in every compaction's committed set, lists, pool and conflict state, and within 1%
   in metadata. View `ingest_paging` says what paged each run's checkpoints (`on`: both, `off`:
   neither, else `snapshots` or `committed`); `ingest_checkpoints` is every compaction's checkpoint,
-  whole and in parts, by records ingested and paging (paper u4's Figure 6b, campaign `u4`).
+  whole and in parts, by records ingested and paging, with the pages at rest beside it and the
+  run's workload (`expiry`, `ids_s`): paper u4's Figure 6b, campaign `u4x`.
+- `compact_at` (param, since 2026-12-09): the positions (records ingested, comma-separated) at
+  which a run compacts instead of every `compact_every` records; batches end there. For an unpaged
+  run it writes, at each, the checkpoint a compaction every 1,000 records writes, byte for byte
+  (campaign `u4x-checks`), so an unpaged arm read at a few points need not encode its growing
+  checkpoint a thousand times (u4's unpaged arm: 3.4 of its 3.7 h). A paged run's pages depend on
+  when it compacts (each compaction seals and puts them): compact paged runs every 1,000. Its
+  windows' rates are not comparable to other runs'.
+- `checkpoint_sha256` (compactions, since 2026-12-09): the SHA-256 of the checkpoint, computed
+  outside the timed encode, so two runs' checkpoints at a position compare byte for byte.
 - A checkpoint's bytes depend on the log alone, but for the snapshots' timestamps, which are the
   generator's (or capture's) clock: two generations of one trace configuration differ in
   `inline_metadata` by under 1%, and so do the paging arms below the window (8 bytes: the setting).
@@ -272,6 +286,17 @@ benchmark will measure storage latency and other catalogs). Its traces come from
   table on a phase drawn in the first period); each expires the table's snapshots older than
   `expire_older_than_s` on the simulated clock (0: any age) but its last `expire_retain`. ops.jsonl's
   expiry rows carry `expired` and `cutoff_ms`; the summary `expired`.
+- `rewrite` (since 2026-12-09; lab column `trace_rewrite`): a trace made by rewriting the trace its
+  configuration less the key generates (the same label, its own hash; its manifest's `rewrite_of`
+  names the source). `strip-expiries` (`TraceRewrite`) drops a single writer's expiries and
+  renumbers each later update of their tables one version lower per expiry dropped before it: a
+  single writer stages every record on the state the records before it reached, so a record after
+  an expiry names only what the table also has without it. It refuses what it cannot renumber
+  exactly (actions but inline updates, full metadata, brought-back snapshots or a pin past a
+  dropped expiry) and verifies the rewrite: its replay rejects nothing, and each table holds the
+  source's snapshots as they are there plus exactly those the expiries removed, with the same refs,
+  schemas, specs, properties and numbering. Checked against a generation expiring nothing in
+  `u4x-checks`. `IngestBench --traces-only` makes traces and rewrites and stops.
 - Generation is single-threaded by design (about 18 ms per entry on the dev box, mostly Iceberg's
   commit and refresh), so a campaign's traces run in parallel. Writers write and scan manifests on
   the calling thread (`Operations.MANIFESTS`): Iceberg polls a worker pool's futures every 10 ms.
@@ -335,3 +360,23 @@ benchmark will measure storage latency and other catalogs). Its traces come from
 
 - `pilot-fa`, `pilot-mix` (2026-10-27) were pilots of the driver. The first `pilot-mix` runs gave
   fast appends the validated operations' 2 s runtime too; the runtime is per kind since.
+
+- `u4` (2026-12-09, havoc, fileio e95e15a) was Figure 6b's first draft: u4's trace (four writers
+  taking turns, no expiry) ingested at 1,000 ids a second, so a million records span 1,000 s and
+  the committed set, kept 30 minutes, never aged (11 MB of ids unpaged at 1M; paged, its
+  admission window's 300 s of ids stayed inline, 3.4 MB). Its unpaged arm compacted every 1,000
+  records (3.4 of its 3.7 h).
+- `u4x` (2026-12-09, the dev box) is Figure 6b: four arms of one workload, u4x's single-writer
+  trace (16 tables, a commit a simulated second each: 16 ids a second, so the set holds about
+  28,800 ids, 0.32 MB, under its 1 MiB page threshold: it never pages, in any arm) with its
+  expiries (`u4xe-1m`) and without (`u4xn-1m`, the same trace less them), paging off (compacting
+  at the grid alone) and on. Its expiries keep each table near 1,050 snapshots (16,785 live at
+  1M), just past the snapshot window of 1,024: paging seals little there and the expiries drop
+  nearly all it seals (the paged arm's pages at rest at most 112 KB; 3 pages, 50 KB, at 1M), so
+  paging changes the checkpoint little. Without expiry paging bounds the lists and the pool but
+  not the checkpoint: it still grows about 27 bytes a record (27 MB at 996k: the tables' metadata,
+  its snapshot log above all, 17 MB, and the sealed blocks' references, 8 MB), against about 160
+  unpaged. The runs of fileio 248ea1fc are the draft, on the format
+  before the snapshot-summary wire format; cloud-runs/2026-12-10-fig6b/reingest.sh reruns them
+  after it.
+- `u4x-checks` (2026-12-09) holds the method: see its finding (`lab campaigns u4x-checks`).

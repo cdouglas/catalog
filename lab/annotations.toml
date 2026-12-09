@@ -213,9 +213,10 @@ compares = [{ campaign = "u1mw", note = "the same workload and code under manife
 title = "u1 under partition-vector, the catalog's default: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage*, AWS c7a.4xlarge), fileio e453070c"
 select = ["u1pv-t*"]
 
-# Paper u4's Figure 6b (catalog-bench lab/paperfigs FIG6B): the checkpoint's bytes against the
-# records committed, paging off and on (bench/configs/u4-paging.json; the lab's view
-# ingest_checkpoints). Two traces alike but for their snapshot paging, each ingested once.
+# Paper u4's Figure 6b, its first draft (catalog-bench lab/paperfigs FIG6B until 2026-12-09): the
+# checkpoint's bytes against the records committed, paging off and on (bench/configs/u4-paging.json;
+# the lab's view ingest_checkpoints). Two traces alike but for their snapshot paging, each ingested
+# once. The figure now draws u4x's four arms, one workload at one rate.
 [campaigns.u4]
 parent = "ingest"
 title = "u4: the checkpoint against history, 1k to 1M records committed, paging off (snapshot block 0, the committed set kept) and on (the catalog's defaults: block 256, window 1,024; the committed set paged at A 5 min, T 1 MiB); oracle traces of 4 writers on 16 inline-ML tables under partition-vector, u1's mix, no expiry; a compaction every 1,000 records, ids at 1,000/s"
@@ -227,6 +228,38 @@ title = "u4's log generator: the single writer (generator single) against the tu
 select = ["u4s-*", "u4sp-*", "u4old-*", "u4t1-*", "u4x-*"]
 compares = [{ campaign = "u4", note = "the same records' checkpoints, within 1% at 10k and 100k, from a generator no faster at 100k" }]
 finding = "The single writer is no faster than four writers taking turns (100k entries: 421 s against 442 s on the dev box, writer paging at the catalog's defaults; 518 s unpaged): an entry's cost is the writer's commit on a table whose history grows (2.2 ms at 10k, 5.8 ms at 100k), not the turns. With expiries bounding the history (about 16.6k live snapshots) it stays at 2.5 to 3.5 ms an entry to 1M entries (52 min), creeping only with what the trace itself accumulates (the writer never compacts), and its checkpoint plateaus at about 3.1 MB."
+
+# Paper u4's Figure 6b (catalog-bench lab/paperfigs FIG6B): the checkpoint and its pages at rest
+# against the records committed, paging off and on by expiry on and off, all four arms the u4x
+# workload's (bench/configs/u4xe-1m.json, u4xn-1m.json; view ingest_checkpoints). The runs of
+# 2026-12-09 (fileio 248ea1fc) are the draft, on the format before the snapshot-summary wire
+# format; their arms without expiry end at 996,717 records (the million-entry trace less its
+# 3,283 expiries), short of the figure's last point. cloud-runs/2026-12-10-fig6b/reingest.sh
+# reruns them after the format change, on a trace generated anew with 1,004,000 entries, and
+# supersedes them.
+[campaigns.u4x]
+parent = "ingest"
+title = "u4x: Figure 6b: the checkpoint and its pages at rest against history, 1k to 1M records committed, paging off (snapshot block 0, the committed set kept) and on (block 256, window 1,024; the committed set paged at A 5 min, T 1 MiB) by expiry on (u4x's trace: one writer, 16 inline-ML tables of u1's mix, a commit a simulated second each, every 300 s each table expiring what is older than 900 s but its last 50) and off (the same trace less its expiries: rewrite strip-expiries); paging off compacting at the grid only, on every 1,000 records"
+select = ["u4xe-1m-*", "u4xn-1m-*"]
+parameters = [{ campaign = "u4x-checks", note = "the trace less its expiries is the trace its writer generates expiring nothing; compactions at the grid alone write the checkpoints a compaction every 1,000 records writes there" }]
+compares = [{ campaign = "u4", note = "Figure 6b's first draft: u4's trace at 1,000 ids a second, no expiry, whose committed set never aged (a million ids in 1,000 s, kept 30 min)" }]
+
+# The checks behind u4x's method (2026-12-09, fileio 4ce22a17 and 248ea1fc, the dev box)
+[campaigns.u4x-checks]
+parent = "ingest"
+title = "u4x's checks: the rewrite strip-expiries at 30k entries of the u4x workload against the trace its writer generates expiring nothing (TraceRewrite compare, checkpoints every 1,000 records), and compact_at against a compaction every 1,000 records (checkpoint digests) at 30k, at 1M on u4x's trace and to 300 s of ingest on its rewrite"
+select = ["where:label IN ('u4xv-30k', 'u4xvs-30k', 'u4xvp-30k', 'u4xnv-1m', 'u4xv-shapes') OR (label = 'u4x-1m' AND git_sha LIKE '248ea1f%')"]
+finding = "A u4x trace less its expiries (TraceRewrite strip-expiries) is the trace its writer generates expiring nothing: at 30k entries (51 expiries, 13,032 snapshots stripped) all 29,949 records of the rewrite have the shape of a generation of the same seed expiring nothing (u4xv-shapes: table, version, each update's kind, and every field no clock or random id sets), and the two traces the same bytes (5,910,225); ingested every 1,000 records their checkpoints agree within 0.1% at every compaction (manifest lists, pool and conflict state byte for byte; metadata within 0.24% and the commit ids within 0.17%: Iceberg's random snapshot ids, the system clock, the simulated clock's draws). The million-entry rewrite (3,283 expiries, 979,932 snapshots) verified against its source (each table the source's snapshots as they are there plus exactly those removed). Compacting only at Figure 6b's grid writes, at each point, the checkpoint a compaction every 1,000 records writes, byte for byte (SHA-256): 1k to 30k on u4x's 30k trace and 1k to 10k on its rewrite; 1k to 1M on u4x's million-entry trace, its GC records dropping ids from about 28,800 records on; 1k to 100k on its rewrite (u4xnv-1m reached 251k in its 300 s). The rerun of u4x-1m at 248ea1fc matched the first run byte for byte in all 1,000 compactions of each arm."
+
+[[annotate]]
+select = "u4xv-shapes/20261209T232325Z-a34e"
+mark = "excluded"
+note = "a mistyped trace directory (no such file): rerun as u4xv-shapes/20261209T232331Z-4557"
+
+[[annotate]]
+select = "where:label = 'u4x-1m' AND git_sha LIKE 'bfa6b35%'"
+mark = "superseded"
+note = "rerun at 248ea1fc on the same trace and configuration (campaign u4x-checks): every compaction's checkpoint and snapshot pages the same bytes, 1,000 of 1,000 in each arm; the rerun's rows add checkpoint digests and the committed set's pages at rest"
 
 [[annotate]]
 select = ["u4sp-prof-*", "u4sp-prof10-*"]
