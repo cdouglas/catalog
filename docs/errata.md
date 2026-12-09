@@ -551,6 +551,13 @@ captured at that record, not read from the table later; and the replay check
 (`fileio.catalog.replay.check`), `CheckpointRoundTrip`'s page checks and calibration set `paging`
 must cover a block built late as one built at once.
 
+On long lists it dominates. catalog-bench's long-history w1 (driver memory pass, havoc,
+2026-12-09, config `mem-w1-deep`: 64 clients, 10 tables aged 300 s of fast appends, about 8,000
+manifests in a list), on fileio edf2552f, spent 81% of the driver's CPU sealing (the leaves 56%,
+`ProtoCodec.encodeManifestFileEntry` 55%), a record's fold 12-34 ms, and committed in bursts with
+20-40 s stalls (9.8 appends/s and 7.9 catalog transactions/s over the window; about 250 operations a second
+offered).
+
 **Trigger to revisit:** w1 above 1,000 commits/s, or a replay-cost measurement (catalog-bench's
 u1) where sealing shows.
 
