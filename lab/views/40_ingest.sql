@@ -39,8 +39,8 @@ FROM compactions
 GROUP BY run_id;
 
 -- Per ingest run, the paging its checkpoints ran (docs/SNAPSHOT_PAGING.md, COMMITTED_PAGING.md):
--- its snapshot paging, the log's unless the run turned it off (snapshot_paging off), the log's
--- being what its checkpoint or first record fixed (the trace's or capture's snapshot_block; a
+-- its snapshot paging, the log's unless the run set its own (snapshot_paging off, or
+-- <block>/<window>), the log's being what its checkpoint or first record fixed (the trace's or capture's snapshot_block; a
 -- capture that recorded none ran the catalog's default then: 256 from 2026-11-06, none before);
 -- and the committed set's, the run's own (committed page; keep, the default, and discard page
 -- nothing). paging is 'on' where both page, 'off' where neither does, else the one that does
@@ -49,6 +49,8 @@ CREATE OR REPLACE VIEW ingest_paging AS
 WITH r AS (
   SELECT run_id,
          CASE WHEN snapshot_paging = 'off' THEN 0
+              WHEN snapshot_paging LIKE '%/%'
+                THEN CAST(split_part(snapshot_paging, '/', 1) AS INTEGER)
               ELSE coalesce(snapshot_block,
                             CASE WHEN json_extract_string(manifest, '$.capture.manifest.started')
                                       >= '2026-11-06' THEN 256 ELSE 0 END) END AS snapshot_block,

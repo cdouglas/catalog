@@ -126,8 +126,9 @@ committed = { path = "config.committed", type = "VARCHAR" }
 prefill = { path = "config.prefill", type = "BOOLEAN" }
 retention_s = { path = "config.retention_s", type = "DOUBLE" }
 compact_every = { path = "config.compact_every", type = "INTEGER" }
-# the run's snapshot paging: its log's (log; null before 2026-12-08, when that was the only one) or
-# none (off: the log's checkpoint with block 0, so the same records seal nothing)
+# the run's snapshot paging: its log's (log; null before 2026-12-08, when that was the only one),
+# none (off: the log's checkpoint with block 0, so the same records seal nothing), or a block and
+# window (256/1024: the log's checkpoint with that paging)
 snapshot_paging = { path = "config.snapshot_paging", type = "VARCHAR" }
 capture_hash = "capture.config_hash"
 capture_records = { path = "capture.manifest.summary.captured_records", type = "INTEGER" }
@@ -144,6 +145,9 @@ trace_encoding = { path = "capture.manifest.config.encoding", type = "VARCHAR" }
 trace_oracle = { path = "capture.manifest.config.oracle", type = "BOOLEAN" }
 trace_writers = { path = "capture.manifest.config.writers", type = "INTEGER" }
 trace_entries = { path = "capture.manifest.summary.entries", type = "INTEGER" }
+# how the trace was made: turns (writers taking a scheduler's turns; null before 2026-12-09, the
+# only way then) or single (one writer's oracle trace)
+trace_generator = { path = "capture.manifest.config.generator", type = "VARCHAR" }
 
 # Per window of records: the position after it, its records and their bytes, the time folding them
 # (fold_ms: replay and building the state after each batch) and compacting (compact_ms: GC record,

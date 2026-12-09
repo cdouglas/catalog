@@ -172,6 +172,20 @@ to tables of one `FileIOCatalog` over an in-memory store whose requests take a p
   encoded and discarded) and `inline_ids_bytes`. The first compaction of a prefilled run seals the
   prefill's blocks older than A at once (35 at 1,000/s: its encode is the run's slowest). Campaign
   `i11-paging`.
+- `snapshot_paging` (param, since 2026-12-08): `log` (the log's own snapshot paging, which its
+  checkpoint or first record fixed: a trace's or capture's `snapshot_block` and `snapshot_window`)
+  or `off`: the same records replayed onto the log's checkpoint with block 0, as a catalog created
+  without paging holds them (refused for a checkpoint that sealed a block). It stands for a log
+  generated without paging where its writers' records do not depend on their paging, as commits on
+  a branch's head do not: on a 10k-entry trace of u4's workload that sealed from the start (block
+  16, window 32), the trace generated without paging and the paged one ingested with `off` agreed
+  byte for byte in every compaction's committed set, lists, pool and conflict state, and within 1%
+  in metadata. View `ingest_paging` says what paged each run's checkpoints (`on`: both, `off`:
+  neither, else `snapshots` or `committed`); `ingest_checkpoints` is every compaction's checkpoint,
+  whole and in parts, by records ingested and paging (paper u4's Figure 6b, campaign `u4`).
+- A checkpoint's bytes depend on the log alone, but for the snapshots' timestamps, which are the
+  generator's (or capture's) clock: two generations of one trace configuration differ in
+  `inline_metadata` by under 1%, and so do the paging arms below the window (8 bytes: the setting).
 - Captures before `capture_format` 5 (2026-12-02) hold some records twice: a compaction after a
   commit that lost its race to appends is sent again with the records that beat it copied in
   front of its own, and the driver kept them both as the appends they were and as the replace's
@@ -220,6 +234,42 @@ benchmark will measure storage latency and other catalogs). Its traces come from
   at equal state.
 - View `trace_ingest`: one row per ingest run of a trace (workload `trace_label`, encoding, oracle,
   writers; the generator's entries, rejected, refused, mean window; the ingest's rates).
+- `generator` (since 2026-12-09; null before, `turns`): `single` makes an oracle trace of one
+  writer on one thread, with no scheduler and no tail: each operation stages on the handle and
+  replica the writer holds, the log's tail, so every entry applies, and the writer folds only its
+  own records. One replay of the whole trace at the end must reach the writer's state with nothing
+  rejected (summary `verified`, `generate_s`, `verify_s`). Its entries are the turns generator's
+  with `writers` 1, size for size (10k entries of u4's workload: 1,969,867 bytes from both, and from
+  the single writer with paging on or off). timeline.jsonl: per 1,000 entries the seconds since the
+  generator started, the heap, and with a simulated clock or expiries `sim_s` and `snapshots` (the
+  tables' live snapshots). Lab column `trace_generator`. It is no faster than four writers taking
+  turns: the cost of an entry is the writer's commit on a table whose history grows, not the turns.
+  On the dev box, u4's workload (16 tables, no expiry) took 29 s for 10k entries and 421 s for
+  100k with the writer paging snapshots at the catalog's defaults (518 s without: unpaged, every
+  load walks every inline snapshot), against 33 s and 442 s for the turns generator's four writers;
+  an entry cost 2.2 ms at 10k and 5.8 ms at 100k, growing with each table's depth (the snapshot log
+  every TableMetadata carries and the codec replays, sealing, the manifest pool). With expiries
+  bounding the history (1 commit a simulated second a table, expiring every 300 s what is older
+  than 900 s but the last 50: about 1,040 snapshots a table) it stays at about 2.8 ms an entry
+  from 20k entries to 100k.
+- The single writer's simulated clock (`sim_rate` above 0; `sim_rate_per`, `sim_arrivals`,
+  `sim_lateness_p50_ms`/`_p99_ms`, `sim_clocks`, `sim_clock_skew_ms`, `sim_start_ms`, documented in
+  `LogTrace.DEFAULTS`) draws each record's id time as the ingest benchmark draws one (its landing
+  at the rate, less a lognormal lateness, plus one of several clocks' offsets), so ids spread as a
+  run at that rate would. Ingest such a trace at `rate` 0, its ids as drawn (IngestBench refuses
+  another rate, and a prefill): the committed set's retention and admission window then see the
+  simulated times; snapshot paging seals by count and sees none. The snapshots' own timestamps,
+  inside the records, are still Iceberg's, from the system clock: an expiry by age judges each
+  snapshot by the simulated time of the commit that added it, kept by the generator
+  (`SimulatedExpiry`: Iceberg's retention rules on those times, held to Iceberg's own on real
+  timestamps by `TestSimulatedExpiry`), and Iceberg expires exactly the ids chosen. The timestamps'
+  encoded deltas follow the generator's pace, not the simulated rate: a byte or two a snapshot.
+- Expiries (`expire_every`, `expire_every_unit`, `expire_retain`, `expire_older_than_s`): every
+  `expire_every` trace entries for every table (`entries`, as before), or, in the single writer,
+  every `expire_every` of a table's own commits (`commits`) or simulated seconds (`sim_s`, each
+  table on a phase drawn in the first period); each expires the table's snapshots older than
+  `expire_older_than_s` on the simulated clock (0: any age) but its last `expire_retain`. ops.jsonl's
+  expiry rows carry `expired` and `cutoff_ms`; the summary `expired`.
 - Generation is single-threaded by design (about 18 ms per entry on the dev box, mostly Iceberg's
   commit and refresh), so a campaign's traces run in parallel. Writers write and scan manifests on
   the calling thread (`Operations.MANIFESTS`): Iceberg polls a worker pool's futures every 10 ms.
