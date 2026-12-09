@@ -38,8 +38,10 @@ Min(a, b) == IF a < b THEN a ELSE b
 SetMax(S) == CHOOSE x \in S : \A y \in S : y <= x
 
 \* The state a checkpoint holds. `made` holds the entities creates added:
-\* [id, p, n, k, v] for an entity with id `id` under `p`, named n (None: a
-\* create that names nothing) of kind k ("table" or "view") at version v.
+\* [id, p, n, k, v, iv] for an entity with id `id` under `p`, named n (None: a
+\* create that names nothing) of kind k ("table" or "view") at version v, which
+\* took its name at version iv (View.identity_version: 0 for a name it was
+\* created with).
 \* `next` is the next id replay binds (Checkpoint.next_table_id). `hist` is a
 \* ghost. `sealed` names the state's pages ([e, v]: entity e's history sealed
 \* at its version v), as a root names its sealed snapshot blocks. `rm` counts
@@ -61,8 +63,10 @@ Sealed(old, wr, nv) ==
 (* Named actions: tables and views beside each other (docs/VIEWS.md, design.md
    I13). A shape's `nm`, when it has one, is [op, k, p, n, by, tp, tn]: op
    "create" (of kind k, name n in namespace p, bound `by` "name" or
-   "version"), "update" (a view's), "drop", "rename" (to name tn in tp, bound
-   `by`) of the entity of kind k named n in p, or "dropns" (of namespace p).
+   "version"), "update" (a view's), "props" (a change of a view's properties
+   alone: docs/SPEC.md "Property Changes"), "drop", "rename" (to name tn in tp,
+   bound `by`) of the entity of kind k named n in p, or "dropns" (of namespace
+   p).
    The record's is staged on a read (NamedOn): [op, k, p, n, by, tp, tn, id, v,
    rmv, pv, ok], with the entity's id and version read, the binding
    namespace's removals and version read, and whether the writer's own check
@@ -125,6 +129,12 @@ Binds(st, a, p, n) ==
 \* update needs only the view.
 At(st, a) == \E m \in st.made : m.id = a.id /\ m.k = a.k /\ m.v = a.v
 Exists(st, a) == \E m \in st.made : m.id = a.id /\ m.k = a.k
+\* A change of a view's properties alone applies on the version read or a
+\* later one, where the view has had its name since that version (its
+\* identity version at most it); with "propsnoidentity", wherever it exists.
+PropsHold(st, a) ==
+  \E m \in st.made : m.id = a.id /\ m.k = a.k /\ m.v >= a.v
+                   /\ (Has("propsnoidentity") \/ m.iv <= a.v)
 
 \* The named action's verify (CreateViewAction, UpdateViewAction, ... and the
 \* table's).
@@ -133,6 +143,7 @@ NamedVerify(st, a) ==
   \/ /\ a.ok
      /\ CASE a.op = "create" -> Binds(st, a, a.p, a.n)
           [] a.op = "update" -> At(st, a) \/ (a.k = "view" /\ Has("viewstale") /\ Exists(st, a))
+          [] a.op = "props" -> PropsHold(st, a)
           [] a.op = "drop" -> At(st, a)
           [] a.op = "rename" -> At(st, a) /\ Binds(st, a, a.tp, a.tn)
           [] OTHER -> a.p \notin st.gone /\ st.ver[a.p] = a.pv
@@ -143,20 +154,24 @@ NamedVerify(st, a) ==
 NamedWr(a) ==
   IF a = None THEN {}
   ELSE CASE a.op = "create" -> IF a.k = "view" /\ Has("viewnobump") THEN {} ELSE {a.p}
-         [] a.op = "update" -> {}
+         [] a.op \in {"update", "props"} -> {}
          [] a.op = "rename" -> {a.p, a.tp}
          [] OTHER -> {a.p}
 
 \* What a named action, given id `id` if it creates, makes of the entities: an
-\* update and a rename set the version to the one read, plus one.
+\* update and a rename set the version to the one read, plus one (a rename
+\* its identity version too); a change of properties alone, to the one where
+\* it lands, plus one.
 NamedMade(st, a, id) ==
   CASE a.op = "create" ->
-         {m \in st.made : m.id # id} \cup {[id |-> id, p |-> a.p, n |-> a.n, k |-> a.k, v |-> 1]}
+         {m \in st.made : m.id # id}
+           \cup {[id |-> id, p |-> a.p, n |-> a.n, k |-> a.k, v |-> 1, iv |-> 0]}
     [] a.op = "update" -> {IF m.id = a.id THEN [m EXCEPT !.v = a.v + 1] ELSE m : m \in st.made}
+    [] a.op = "props" -> {IF m.id = a.id THEN [m EXCEPT !.v = m.v + 1] ELSE m : m \in st.made}
     [] a.op = "drop" -> {m \in st.made : m.id # a.id}
     [] a.op = "rename" ->
-         {IF m.id = a.id THEN [m EXCEPT !.p = a.tp, !.n = a.tn, !.v = a.v + 1] ELSE m
-            : m \in st.made}
+         {IF m.id = a.id THEN [m EXCEPT !.p = a.tp, !.n = a.tn, !.v = a.v + 1, !.iv = a.v + 1]
+          ELSE m : m \in st.made}
     [] OTHER -> st.made
 
 \* A drop and a rename count the name they free in its namespace's removals;
@@ -172,12 +187,15 @@ NamedRm(st, a) ==
 
 \* What a named action, applied, asked of the state as its snapshot had it,
 \* whatever its record checks: a create's or a rename's name free in a live
-\* namespace, the entity at the version read, the namespace dropped empty.
+\* namespace, the entity at the version read, the namespace dropped empty; a
+\* change of a view's properties alone, the view of the name it read (as
+\* Iceberg's retry looks it up by name), whatever else changed of it.
 NamedValid(st, a) ==
   \/ a = None
   \/ CASE a.op = "create" -> a.p \notin st.gone /\ ~Held(st, a.p, a.n)
        [] a.op = "rename" -> At(st, a) /\ a.tp \notin st.gone /\ ~Held(st, a.tp, a.tn)
        [] a.op = "dropns" -> a.p \notin st.gone /\ Empty(st, a.p)
+       [] a.op = "props" -> \E m \in st.made : m.id = a.id /\ m.k = a.k /\ m.p = a.p /\ m.n = a.n
        [] OTHER -> At(st, a)
 
 \* I13: no namespace holds two entities of one name, or any once dropped.
@@ -216,7 +234,7 @@ Apply(st, r) ==
    made |-> IF a # None THEN NamedMade(st, a, id)
             ELSE IF r.cr = None THEN st.made
             ELSE {m \in st.made : m.id # id}
-                   \cup {[id |-> id, p |-> r.cr, n |-> None, k |-> "table", v |-> 1]},
+                   \cup {[id |-> id, p |-> r.cr, n |-> None, k |-> "table", v |-> 1, iv |-> 0]},
    next |-> IF creates THEN Max(st.next, id + 1) ELSE st.next,
    hist |-> Append(st.hist, r),
    sealed |-> Sealed(st.sealed, Wr(r), nv),

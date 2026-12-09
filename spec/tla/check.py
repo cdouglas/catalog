@@ -363,6 +363,14 @@ CONFIGS = {
                          {"WellNamed", "Serializable"}),
     "viewstale": ({"Shapes": "<- ViewUpdates", "MaxCount": "1", "Bugs": '{"viewstale"}'},
                   {"Serializable"}),
+    # A view's changes of its properties alone (docs/SPEC.md "Property Changes"): they land past
+    # one another and an update, not past a rename (away, or away and back: identity_version).
+    "view-props": ({"Shapes": "<- ViewProps", "MaxCount": "1", "MaxFaults": "1",
+                    "FaultKinds": ALL_FAULTS}, "pass"),
+    "view-props-rename": ({"Shapes": "<- ViewPropsRename", "MaxCount": "1"}, "pass"),
+    # Its switch (fuzz/mutants/props.sh's viewnoidentity): one that applies wherever the view is.
+    "propsnoidentity": ({"Shapes": "<- ViewPropsRename", "MaxCount": "1",
+                         "Bugs": '{"propsnoidentity"}'}, {"Serializable"}),
     # The state's pages (SNAPSHOT_PAGING.md "Testing"): an entity's history seals into a page
     # at each version and drops one behind (SealEvery 1); writer 1 writes "a" three times.
     "statepages": (SPAGE, "pass"),

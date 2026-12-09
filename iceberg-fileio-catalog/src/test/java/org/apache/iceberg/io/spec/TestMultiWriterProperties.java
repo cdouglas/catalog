@@ -59,6 +59,7 @@ import org.apache.iceberg.io.CatalogTestSupport;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
 import org.apache.iceberg.io.CatalogState;
 import org.apache.iceberg.io.LogCatalogProperties;
+import org.apache.iceberg.io.ViewPropertyChange;
 import org.apache.iceberg.io.spec.MultiWriterStorage.ReadFault;
 import org.apache.iceberg.io.spec.MultiWriterStorage.WriteFault;
 import org.intentlog.Replica;
@@ -410,12 +411,15 @@ class TestMultiWriterProperties {
         .withSizeDistribution(RandomDistribution.uniform());
   }
 
-  /** Each kind once, and an inline table's deltas, which encodings judge apart, three times. */
+  /**
+   * Each kind once, an inline table's deltas, which encodings judge apart, three times, and a
+   * view's change of its properties alone, which needs an inline view, twice.
+   */
   private static Arbitrary<OpKind> opKinds() {
     List<Tuple.Tuple2<Integer, OpKind>> kinds = new ArrayList<>();
     for (OpKind kind : OpKind.values()) {
       boolean delta = kind == OpKind.SET_TABLE_PROPERTY || kind == OpKind.SET_TABLE_LOCATION;
-      kinds.add(Tuple.of(delta ? 3 : 1, kind));
+      kinds.add(Tuple.of(delta ? 3 : kind == OpKind.SET_VIEW_PROPERTY ? 2 : 1, kind));
     }
     return Arbitraries.frequency(kinds.toArray(new Tuple.Tuple2[0]));
   }
@@ -454,6 +458,11 @@ class TestMultiWriterProperties {
     CREATE_VIEW,
     /** A view's whole next metadata, in a file or inline: it may change form. */
     UPDATE_VIEW,
+    /**
+     * A change of an inline view's properties alone, a key set or removed, read at the version
+     * the writer's snapshot holds (docs/SPEC.md "Property Changes").
+     */
+    SET_VIEW_PROPERTY,
     DROP_VIEW,
     RENAME_VIEW
   }
@@ -639,6 +648,11 @@ class TestMultiWriterProperties {
         case UPDATE_VIEW:
           mut.updateView(table, viewMetadata);
           break;
+        case SET_VIEW_PROPERTY:
+          mut.changeViewProperties(table, read, value == null
+              ? new ViewPropertyChange(Map.of(), List.of(key))
+              : new ViewPropertyChange(Map.of(key, value), List.of()));
+          break;
         case DROP_VIEW:
           mut.dropView(table);
           break;
@@ -708,12 +722,28 @@ class TestMultiWriterProperties {
         case CREATE_VIEW:
         case UPDATE_VIEW:
           view.views.put(table, value);
+          if (value.startsWith(View.INLINE)) {
+            view.viewProperties.put(table, new TreeMap<>()); // newInlineView's: none
+          } else {
+            view.viewProperties.remove(table);
+          }
+          break;
+        case SET_VIEW_PROPERTY:
+          if (value == null) {
+            view.viewProperties.get(table).remove(key);
+          } else {
+            view.viewProperties.get(table).put(key, value);
+          }
           break;
         case DROP_VIEW:
           view.views.remove(table);
+          view.viewProperties.remove(table);
           break;
         case RENAME_VIEW:
           view.views.put(to, view.views.remove(table));
+          if (view.viewProperties.containsKey(table)) {
+            view.viewProperties.put(to, view.viewProperties.remove(table));
+          }
           break;
         default:
           throw new IllegalStateException("Unknown op " + kind);
@@ -727,6 +757,11 @@ class TestMultiWriterProperties {
     boolean baseHolds(CatalogState state) {
       if (kind == OpKind.UPDATE_VIEW) {
         return base.equals(View.viewValue(state, table));
+      }
+      if (kind == OpKind.SET_VIEW_PROPERTY) {
+        // Iceberg's retry applies it to the view of its name, as it is: one inline here
+        String now = View.viewValue(state, table);
+        return now != null && now.startsWith(View.INLINE);
       }
       return base == null || base.equals(state.location(table));
     }
@@ -755,6 +790,9 @@ class TestMultiWriterProperties {
               table, value);
         case SET_TABLE_PROPERTY:
           return String.format("setTableProperty(%s, %s=%s)", table, key, value);
+        case SET_VIEW_PROPERTY:
+          return String.format("setViewProperty(%s at %d, %s)", table, read,
+              value == null ? "-" + key : key + "=" + value);
         case CREATE_TABLE:
           return String.format("create_table(%s, %s%s)", table, payload != null ? "inline " : "",
               value);
@@ -776,6 +814,8 @@ class TestMultiWriterProperties {
     final Map<TableIdentifier, Map<String, String>> tableProperties = new TreeMap<>(TABLE_ORDER);
     // a view's metadata location, or INLINE and the location its inline metadata holds
     final Map<TableIdentifier, String> views = new TreeMap<>(TABLE_ORDER);
+    // an inline view's properties, of KEYS
+    final Map<TableIdentifier, Map<String, String>> viewProperties = new TreeMap<>(TABLE_ORDER);
 
     /** A view of {@code state} as the model holds it; null if there is none. */
     static String viewValue(CatalogState state, TableIdentifier view) {
@@ -806,6 +846,12 @@ class TestMultiWriterProperties {
       }
       for (TableIdentifier v : state.views()) {
         view.views.put(v, viewValue(state, v));
+        CatalogState.ViewEntry entry = state.viewEntry(v);
+        if (entry.isInline()) {
+          Map<String, String> props = new TreeMap<>(CatalogTestSupport.inlineView(entry).properties());
+          props.keySet().retainAll(KEYS);
+          view.viewProperties.put(v, props);
+        }
       }
       return view;
     }
@@ -838,6 +884,7 @@ class TestMultiWriterProperties {
       view.tables.putAll(tables);
       tableProperties.forEach((t, props) -> view.tableProperties.put(t, new TreeMap<>(props)));
       view.views.putAll(views);
+      viewProperties.forEach((v, props) -> view.viewProperties.put(v, new TreeMap<>(props)));
       return view;
     }
 
@@ -871,19 +918,21 @@ class TestMultiWriterProperties {
           && namespaces.equals(((View) o).namespaces)
           && tables.equals(((View) o).tables)
           && tableProperties.equals(((View) o).tableProperties)
-          && views.equals(((View) o).views);
+          && views.equals(((View) o).views)
+          && viewProperties.equals(((View) o).viewProperties);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(namespaces, tables, tableProperties, views);
+      return Objects.hash(namespaces, tables, tableProperties, views, viewProperties);
     }
 
     @Override
     public String toString() {
       return "namespaces=" + namespaces + " tables=" + tables
           + (tableProperties.isEmpty() ? "" : " table properties=" + tableProperties)
-          + (views.isEmpty() ? "" : " views=" + views);
+          + (views.isEmpty() ? "" : " views=" + views)
+          + (viewProperties.isEmpty() ? "" : " view properties=" + viewProperties);
     }
   }
 
@@ -1195,7 +1244,7 @@ class TestMultiWriterProperties {
           case OP:
             if (w.snapshot != null) {
               Op interpreted = interpret(cmd, w.snapshot.state());
-              // a writer stages one update of a table per transaction
+              // a writer stages one update of a table or a view per transaction
               Op op = interpreted != null && changes(interpreted) && w.ops.stream()
                   .anyMatch(o -> changes(o) && o.table.equals(interpreted.table))
                   ? null : interpreted;
@@ -1391,7 +1440,8 @@ class TestMultiWriterProperties {
     /** Whether {@code op} updates a table: a metadata file, or a delta. */
     private static boolean changes(Op op) {
       return op.kind == OpKind.UPDATE_TABLE || op.kind == OpKind.SET_TABLE_PROPERTY
-          || op.kind == OpKind.SET_TABLE_LOCATION;
+          || op.kind == OpKind.SET_TABLE_LOCATION || op.kind == OpKind.UPDATE_VIEW
+          || op.kind == OpKind.SET_VIEW_PROPERTY;
     }
 
     /** Concrete operands for {@code cmd} from the writer's snapshot, or null if none fit. */
@@ -1457,6 +1507,17 @@ class TestMultiWriterProperties {
             return null; // Iceberg updates a view it loaded
           }
           return Op.view(cmd.op, view, "mem:///" + view + "/" + value, cmd.b % 2 == 1, base);
+        }
+        case SET_VIEW_PROPERTY: {
+          TableIdentifier view = pick(views, universe.tables, cmd.a);
+          String now = View.viewValue(snap, view);
+          if (now == null || !now.startsWith(View.INLINE)) {
+            return null; // a writer sends one for an inline view it loaded
+          }
+          Op change = new Op(cmd.op, null, view, null, KEYS.get(cmd.b % 2),
+              cmd.b / 2 % 3 == 0 ? null : value, null, null);
+          change.read = snap.viewVersion(snap.viewId(view));
+          return change;
         }
         case DROP_VIEW:
           return Op.viewOp(cmd.op, pick(views, universe.tables, cmd.a), null);
@@ -1671,7 +1732,11 @@ class TestMultiWriterProperties {
       check(expected.equals(post), "effects differ:%n  expected: %s%n  actual:   %s",
           expected, post);
       for (Op op : ops) {
-        if (op.read >= 0) {
+        if (op.read >= 0 && op.kind == OpKind.SET_VIEW_PROPERTY) {
+          Statistics.label("an acknowledged view property change landed")
+              .collect(pre.viewVersion(pre.viewId(op.table)) == op.read
+                  ? "on the view it read" : "on a changed view");
+        } else if (op.read >= 0) {
           Statistics.label("an acknowledged delta landed")
               .collect(pre.tableVersion(pre.tableId(op.table)) == op.read
                   ? "on the table it read" : "on a changed table");

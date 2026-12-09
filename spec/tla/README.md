@@ -1332,6 +1332,7 @@ carry a named action (`nm`), which the writer stages on its read (`NamedOn`) and
 |---|---|---|---|
 | create of a table or a view, name n in namespace p | p's removals and version as read | by name: p not dropped, its removals unchanged, n held by no table or view (V7); by version: p's version unchanged | a new entity, its id bound at replay; p's version + 1 (V8) |
 | a view's update | the view's id and version | the view at that version (V6) | the version read + 1 |
+| a change of a view's properties alone | the view's id and version | the view at that version or later, its name taken (`iv`, `View.identity_version`) at most at that version (V13) | the view's version where it lands + 1 |
 | drop | the entity's id and version | the entity at that version | removes it; p's version + 1, p's removals + 1 |
 | rename to name tn in namespace tp | the entity's id and version; tp's removals and version | the entity at that version, and tn bound in tp as a create's name | moves it; the version read + 1; both namespaces' versions + 1; p's removals + 1 |
 | a namespace's drop | p's version | p's version unchanged | p dropped; p's version + 1 |
@@ -1348,7 +1349,9 @@ operations run in the free schedules and are not restaged.
 
 Three properties judge them. `WellNamed` is I13. `Serializable` judges a named action by what
 it asked of the state as its snapshot had it (`NamedValid`): a create's or a rename's name free
-in a namespace not dropped, the entity at the version read, a namespace dropped empty. It does
+in a namespace not dropped, the entity at the version read, a namespace dropped empty, and for a
+change of a view's properties alone, the view of the name it read (Iceberg's retry looks it up
+by name), whatever else changed of it. It does
 not use the removals or versions the record carries. `HonestFailed` catches the ABA: a create
 reported failed whose late copy applies once its name is freed.
 
@@ -1361,6 +1364,8 @@ reported failed whose late copy applies once its name is freed.
 | `names-mixed` | a table's create bound by version, a view's by name, then the view's drop; every fault | 1,287 |
 | `view-nsdrop` | a view's create and its namespace's drop, staged on one read; every fault | 397 |
 | `view-updates` | two updates of a view staged on one version; every fault | 698 |
+| `view-props` | changes of a view's properties alone racing one another and an update, which they land past; every fault | 4,739 |
+| `view-props-rename` | a change of a view's properties alone racing the view's rename away and back | 143 |
 | `log-view-freed`, `log-table-freed`, `log-table-moved` | the ABA on the shared log: writer 1's create of a.x is rejected while writer 2's entity of the other kind holds the name; writer 2 frees it (a view's drop, a table's drop, a table's rename); a copy of writer 1's record in flight lands after; every fault | 1,226 each |
 | `log-view-freed-version` | the same with writer 1 bound by version | 1,226 |
 | `log-view-freed-gc` | the same with a GC record, a checkpoint and a trim; the late landing alone (8 minutes) | 1,054,999 |
@@ -1375,6 +1380,7 @@ Each switch puts back a mutant of the Java calibration sets (`fuzz/mutants/views
 | `noabsence` | a binding by name ignores whether its name is held | `noabsence` | `Serializable` |
 | `viewnobump` | a view's create leaves its namespace's version: a drop of the namespace staged before it lands over it; a table's create bound by version takes its name | `viewnobump`, `viewnobump-mixed` | `Serializable` |
 | `viewstale` | a view's update applies on any version of the view | `viewstale` | `Serializable` |
+| `propsnoidentity` | a change of a view's properties alone applies wherever the view is, renamed since its read or not (`fuzz/mutants/props.sh`' `viewnoidentity`) | `propsnoidentity` | `Serializable` |
 | `viewdropnoremovals` | a view's drop frees its name without counting it in the removals | `log-viewdropnoremovals` | `HonestFailed` |
 | `dropnobump`, `renamenobump` | the same for a table's drop and a table's rename | `log-dropnobump`, `log-renamenobump` | `HonestFailed` |
 | `absentonly` | a binding by name ignores the removals | `log-absentonly` | `HonestFailed` |

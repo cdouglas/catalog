@@ -104,6 +104,7 @@ Nm(op, k, p, n, by, tp, tn) ==
 Make(k, p, n) == Nm("create", k, p, n, "name", None, None)
 MakeByVersion(k, p, n) == Nm("create", k, p, n, "version", None, None)
 UpdateView(p, n) == Nm("update", "view", p, n, None, None, None)
+PropsOf(p, n) == Nm("props", "view", p, n, None, None, None)
 Drop(k, p, n) == Nm("drop", k, p, n, None, None, None)
 Move(k, p, n, tp, tn) == Nm("rename", k, p, n, "name", tp, tn)
 DropNs(p) == Nm("dropns", None, p, None, None, None, None)
@@ -125,6 +126,16 @@ ViewNsDrop == [w \in {1, 2} |->
 ViewUpdates == [w \in {1, 2} |->
                   IF w = 1 THEN << Make("view", "a", "x"), UpdateView("a", "x") >>
                   ELSE << UpdateView("a", "x") >>]
+\* Changes of a view's properties alone (docs/SPEC.md "Property Changes"),
+\* racing one another and an update, which they land past (V13).
+ViewProps == [w \in {1, 2} |->
+                IF w = 1 THEN << Make("view", "a", "x"), PropsOf("a", "x") >>
+                ELSE << UpdateView("a", "x"), PropsOf("a", "x") >>]
+\* A change of a view's properties alone racing the view's rename away and
+\* back: one staged before the rename must not land (identity_version).
+ViewPropsRename == [w \in {1, 2} |->
+                      IF w = 1 THEN << Make("view", "a", "x"), PropsOf("a", "x") >>
+                      ELSE << Move("view", "a", "x", "b", "y"), Move("view", "b", "y", "a", "x") >>]
 
 NoSkew2 == [w \in {1, 2} |-> 0]
 NoSkew3 == [w \in {1, 2, 3} |-> 0]

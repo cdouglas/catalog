@@ -246,6 +246,11 @@ public final class CatalogTestSupport {
     return InlineViewMetadata.decode(entry.inlineMetadata(), entry.codec, null).location();
   }
 
+  /** An inline view's metadata, as a load decodes it. */
+  public static org.apache.iceberg.view.ViewMetadata inlineView(CatalogState.ViewEntry entry) {
+    return InlineViewMetadata.decode(entry.inlineMetadata(), entry.codec, null);
+  }
+
   /** A view's metadata: one version of {@code sql} at {@code location}. */
   public static org.apache.iceberg.view.ViewMetadata viewMetadata(String location, String sql) {
     org.apache.iceberg.Schema schema = new org.apache.iceberg.Schema(

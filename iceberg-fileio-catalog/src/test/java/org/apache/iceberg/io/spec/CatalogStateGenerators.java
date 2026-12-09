@@ -32,6 +32,7 @@ import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.io.CatalogMutation;
+import org.apache.iceberg.io.ViewPropertyChange;
 import org.apache.iceberg.io.CatalogTestSupport;
 import org.apache.iceberg.io.ProtoCodec;
 import org.apache.iceberg.io.CatalogState;
@@ -307,6 +308,12 @@ final class CatalogStateGenerators {
     CREATE_VIEW_INLINE,
     /** A view's whole next metadata, as a pointer or inline, as the rng picks. */
     UPDATE_VIEW,
+    /**
+     * A change of a view's properties alone (docs/SPEC.md "Property Changes"), a key set or
+     * removed, read at the version the read holds or, half the time, an earlier one: a record
+     * staged on an older read. A view in a file gets one too, which replay rejects.
+     */
+    SET_VIEW_PROPERTY,
     DROP_VIEW,
     RENAME_VIEW,
     /** A bare SetConflictEncoding, as a catalog's first record carries. */
@@ -554,6 +561,21 @@ final class CatalogStateGenerators {
               ? CatalogTestSupport.pointerView("mem:///" + view + "/" + value)
               : CatalogTestSupport.newInlineView("mem:///" + view, "select " + value));
           return "updateView(" + view + ")";
+        case SET_VIEW_PROPERTY: {
+          Integer viewId = read.viewId(view);
+          if (viewId == null || updated.put(view, true) != null) {
+            return null;
+          }
+          int version = read.viewVersion(viewId);
+          if (rng.nextBoolean()) {
+            version = 1 + rng.nextInt(version);
+          }
+          Map<String, String> sets = rng.nextInt(3) == 0 ? Map.of() : Map.of(key, value);
+          mutation.changeViewProperties(view, version, new ViewPropertyChange(
+              sets, sets.isEmpty() ? List.of(key) : List.of()));
+          return "changeViewProperties(" + view + " at " + version + ", "
+              + (sets.isEmpty() ? "-" + key : key + "=" + value) + ")";
+        }
         case DROP_VIEW:
           mutation.dropView(view);
           return "dropView(" + view + ")";

@@ -95,6 +95,7 @@ ASSUME /\ FaultKinds \subseteq WriteFaults \cup ReadFaults \cup PutFaults
                           "compactcopyafter", "compactreplaced", "compactunknown",
                           "noretention",
                           "viewnotable", "tablenoview", "viewdropnoremovals", "viewnobump", "viewstale",
+                          "propsnoidentity",
                           "absentonly", "noabsence", "dropnobump", "renamenobump"}
        /\ TailReads \in BOOLEAN
        /\ CompactAfter \in BOOLEAN

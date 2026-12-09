@@ -73,6 +73,7 @@ ASSUME /\ FaultKinds \subseteq WriteFaults \cup ReadFaults \cup PutFaults
                           "floorgap", "nodigest", "absentpage", "sweepabove", "mintH",
                           "missingfail", "nojoint",
                           "viewnotable", "tablenoview", "viewdropnoremovals", "viewnobump", "viewstale",
+                          "propsnoidentity",
                           "absentonly", "noabsence", "dropnobump", "renamenobump",
                           "voidunres", "voidlands", "lagsettle", "readsgoback",
                           "rootfirst", "sweepnewest", "sweepstale"}
