@@ -32,8 +32,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * A record's manifest removals in one pass remove what a scan per removed manifest removed, and
- * replay applies a merge of a long list in time linear in it (errata D55 (removals scanned per
- * manifest)).
+ * find the same first removal a list lacks; replay applies a merge of a long list in time linear
+ * in it (errata D55 (removals scanned per manifest)).
  */
 class TestRemoveEndingWith {
   private static final String PREFIX = "s3://bucket/db/tbl/metadata/";
@@ -71,6 +71,16 @@ class TestRemoveEndingWith {
       List<String> actual = new ArrayList<>(refs);
       ManifestSuffixes.removeEndingWith(actual, suffixes);
       assertThat(actual).as("refs %s less %s", refs, suffixes).isEqualTo(expected);
+      String unmatched = null;
+      for (String suffix : suffixes) {
+        if (refs.stream().noneMatch(p -> p.endsWith(suffix))) {
+          unmatched = suffix;
+          break;
+        }
+      }
+      assertThat(ManifestSuffixes.firstEndingNone(suffixes, refs))
+          .as("the first of %s ending none of %s", suffixes, refs)
+          .isEqualTo(unmatched);
     }
   }
 

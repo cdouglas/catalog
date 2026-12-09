@@ -229,6 +229,68 @@ class TestParentReferences {
         .containsExactly(before.get(0));
   }
 
+  /**
+   * A record merging a long list (a snapshot that drops every manifest of its parent's list), on a
+   * branch whose head moved since its base, is checked in time linear in the list: that the head
+   * names each manifest it removes, and its list where it lands. A scan of the head's list per
+   * removed manifest, in both, took 24.5 s here at 30,000 manifests (errata D56 (merge check scanned
+   * per manifest)); one pass takes well under a second.
+   */
+  @Test
+  void aMergeOfALongListOnAMovedBranchIsCheckedInTimeLinearInIt() {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    Table table = twoAppends(io);
+    TableMetadata current = ((HasTableOperations) table).operations().current();
+    Snapshot head = current.currentSnapshot();
+    long parent = head.parentId();
+    CatalogState.Builder builder =
+        CatalogTestSupport.log(io, "mem:///w/catalog-c").read().state().toBuilder();
+    int tblId = builder.tableId(id);
+    String prefix = builder.manifestListPrefix(tblId);
+    int length = 30_000;
+    List<String> parentList = new ArrayList<>(length);
+    for (int i = 0; i < length; i++) {
+      String path = prefix + "m-" + i + ".avro";
+      parentList.add(path);
+      builder.addManifestToPool(tblId, manifest(path, parent));
+    }
+    String headOwn = prefix + "head.avro";
+    builder.addManifestToPool(tblId, manifest(headOwn, head.snapshotId()));
+    List<String> headList = new ArrayList<>(parentList);
+    headList.add(headOwn);
+    builder.setSnapshotManifests(tblId, parent, parentList);
+    builder.setSnapshotManifests(tblId, head.snapshotId(), headList);
+    MetadataView landing = ReplayView.of(builder, tblId).table();
+    InlineDeltaCodec.DecodedDelta delta = new InlineDeltaCodec.DecodedDelta(
+        List.of(
+            add(33L, parent, false),
+            new SetSnapshotRefUpdate("main", 33L, "branch", 0, 0L, 0L),
+            new RemoveManifestUpdate(33L, java.util.stream.IntStream.range(0, length).toArray())),
+        TestInlineDelta.TEST_TS, current.snapshot(parent).sequenceNumber(), null);
+
+    long start = System.nanoTime();
+    String unmergeable = Landing.unmergeable(delta, landing, builder, tblId, List.of());
+    long millis = (System.nanoTime() - start) / 1_000_000;
+
+    assertThat(unmergeable).isNull();
+    assertThat(millis).as("ms to check a merge removing %d manifests", length).isLessThan(2_000);
+    // one the head lacks is refused all the same
+    InlineDeltaCodec.DecodedDelta lacking = new InlineDeltaCodec.DecodedDelta(
+        List.of(
+            add(34L, parent, false),
+            new SetSnapshotRefUpdate("main", 34L, "branch", 0, 0L, 0L),
+            new RemoveManifestUpdate(34L, prefix + "gone.avro")),
+        TestInlineDelta.TEST_TS, current.snapshot(parent).sequenceNumber(), null);
+    assertThat(Landing.unmergeable(lacking, landing, builder, tblId, List.of()))
+        .isEqualTo("a manifest it removes is not in its branch's head");
+  }
+
+  private static ManifestFile manifest(String path, long snapshotId) {
+    return new TestProtoActions.TestManifestFile(
+        path, 1024L, 0, org.apache.iceberg.ManifestContent.DATA, 1L, 1L, snapshotId, 1, 0, 0, 1L,
+        0L, 0L, null, null, null);
+  }
+
   /** A delta removing by an index its parent's list lacks, on the version it read, fails the read. */
   @Test
   void aRecordWhoseParentsListLacksAnIndexItNamesFailsTheRead() {

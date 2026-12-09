@@ -17,7 +17,7 @@ in Iceberg's Flink module, in the Flink integration tests: `MaintenanceIT`,
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, D37, D47, D48, D54, D55, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
+D32, D34, D35, D36, D37, D47, D48, D54, D55, D56, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -593,15 +593,6 @@ bucket, and per ref bucket only for refs).
 **Trigger to revisit:** a workload that mixes writers that inline lists with writers that do not,
 on several branches, where `partition-vector`'s rejections show `partition:` reasons after a
 list-file commit to another branch.
-
-### D56. A merged record's removals are checked and applied one scan at a time
-
-A record landing on a table that moved since its base is checked (`Landing.unmergeable`) for each
-manifest it removes: that its branch's head names it, a scan of the head's list per manifest; and
-its list where it lands is built by removing them one scan at a time (`Landing.list`): O(L x R)
-each, in verify, on every replica. With D55's removals in one pass, the long-history run's 64
-writers were all in these two scans when sampled (37 in the head check, 29 in `Landing.list`), and
-25 commits landed in the measured window.
 
 ### D16. The committed set's retention and admission window are not derived from the store
 

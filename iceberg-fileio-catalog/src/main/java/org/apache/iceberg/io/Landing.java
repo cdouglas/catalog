@@ -498,10 +498,12 @@ final class Landing {
       for (DeltaUpdate update : delta.updates) {
         if (update instanceof RemoveManifestUpdate
             && ((RemoveManifestUpdate) update).snapshotId == first) {
-          for (String suffix : removed((RemoveManifestUpdate) update, adds, builder, tableId, back)) {
-            if (headList.stream().noneMatch(path -> path.endsWith(suffix))) {
-              return "a manifest it removes is not in its branch's head";
-            }
+          // one pass over the head's list, not one per removed manifest (errata D56 (merge check
+          // scanned per manifest))
+          List<String> removed =
+              removed((RemoveManifestUpdate) update, adds, builder, tableId, back);
+          if (ManifestSuffixes.firstEndingNone(removed, headList) != null) {
+            return "a manifest it removes is not in its branch's head";
           }
         }
       }
@@ -703,10 +705,8 @@ final class Landing {
       if (update instanceof RemoveManifestUpdate
           && ((RemoveManifestUpdate) update).snapshotId == add.snapshotId) {
         // applied: what the update brings back is in the builder's lists by now
-        for (String suffix :
-            removed((RemoveManifestUpdate) update, adds, builder, tableId, List.of())) {
-          paths.removeIf(path -> path.endsWith(suffix));
-        }
+        ManifestSuffixes.removeEndingWith(
+            paths, removed((RemoveManifestUpdate) update, adds, builder, tableId, List.of()));
       } else if (update instanceof AddManifestUpdate
           && ((AddManifestUpdate) update).snapshotId == add.snapshotId) {
         list.add(manifest(InlineDeltaCodec.resolve(((AddManifestUpdate) update).manifest, prefix)));

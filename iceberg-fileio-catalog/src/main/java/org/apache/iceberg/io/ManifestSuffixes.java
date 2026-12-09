@@ -30,9 +30,9 @@ import java.util.Set;
  * removes by their path suffixes under the table's prefix (or by their whole paths, by index in its
  * parent's list), and a path is removed if it ends with one of them. A scan of the list per removed
  * manifest made that O(L x R) for a list of L manifests losing R, on every replica that folds the
- * record, which a merge of a long list makes large (errata D55 (removals scanned per manifest)).
- * Here the suffixes are grouped by length, so a path is matched with one set lookup per distinct
- * length.
+ * record, which a merge of a long list makes large: replay's apply (errata D55 (removals scanned
+ * per manifest)) and a merge's check (D56 (merge check scanned per manifest)). Here the suffixes
+ * are grouped by length, so a path is matched with one set lookup per distinct length.
  */
 final class ManifestSuffixes {
   private final Map<Integer, Set<String>> byLength = new HashMap<>();
@@ -67,5 +67,38 @@ final class ManifestSuffixes {
     }
     ManifestSuffixes matcher = new ManifestSuffixes(suffixes);
     paths.removeIf(matcher::endAny);
+  }
+
+  /**
+   * The first of {@code suffixes} that ends none of {@code paths}, or null if each ends one: the
+   * tails of the paths are taken once for each length a suffix has.
+   */
+  static String firstEndingNone(Collection<String> suffixes, Collection<String> paths) {
+    if (suffixes.size() <= 1) {
+      for (String suffix : suffixes) {
+        if (paths.stream().noneMatch(path -> path.endsWith(suffix))) {
+          return suffix;
+        }
+      }
+      return null;
+    }
+    Map<Integer, Set<String>> tails = new HashMap<>();
+    for (String suffix : suffixes) {
+      tails.computeIfAbsent(suffix.length(), length -> {
+        Set<String> ofLength = new HashSet<>();
+        for (String path : paths) {
+          if (length <= path.length()) {
+            ofLength.add(path.substring(path.length() - length));
+          }
+        }
+        return ofLength;
+      });
+    }
+    for (String suffix : suffixes) {
+      if (!tails.get(suffix.length()).contains(suffix)) {
+        return suffix;
+      }
+    }
+    return null;
   }
 }
