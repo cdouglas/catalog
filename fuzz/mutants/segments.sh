@@ -23,8 +23,8 @@
 # fastvoid is equivalent (2026-11-15, 2,000 tries locally): an append whose reply puts it past the
 # limit is void with no read and never in a receipt, and a receipt whose store can't say the index
 # has none for the fast path to match. Locally at 2,000 tries (2026-11-17) the other thirteen are
-# caught: dropretired, nolocation, creationleak and kbound by TestSegmentedLog, sweepothers and
-# overlimit by both, and the rest by the fuzzer. retireendless is caught by TestSegmentedLog
+# caught: nolocation, creationleak and kbound by TestSegmentedLog, dropretired (the fuzzer too
+# since 2026-12-10, locally), sweepothers and overlimit by both, and the rest by the fuzzer. retireendless is caught by TestSegmentedLog
 # (2026-12-01, locally). gccopy puts back Bug 164 (GC record copied, applied twice): an append near
 # its segment's end copies a GC record too, which applies again at its copy once the segment ended
 # (SG9); TestSegmentedLog catches it, and the fuzzer found it once in a million tries (soak p42-s-1).
