@@ -88,6 +88,9 @@ public class CatalogState {
   private final Map<Integer, Map<String, Integer>> poolOrdinals;
   // tblId -> the ordinal the table's next newly pooled manifest takes
   private final Map<Integer, Integer> nextOrdinal;
+  // tblId -> how many of its pooled entries are data manifests without a first row id (written
+  // before the table's upgrade to v3); absent for none. Derived from the pool, never encoded
+  private final Map<Integer, Integer> poolUnnumbered;
   // tblId -> (block -> its entry): the table's sealed snapshot blocks, whose snapshots, lists and
   // the entries only they name are in pages (SNAPSHOT_PAGING.md); each map immutable
   private final Map<Integer, java.util.SortedMap<Long, SnapshotPages.SealedBlock>> sealedBlocks;
@@ -120,6 +123,7 @@ public class CatalogState {
     this.snapshotManifests = builder.snapshotManifests.built();
     this.poolOrdinals = builder.poolOrdinals.built();
     this.nextOrdinal = builder.nextOrdinal.built();
+    this.poolUnnumbered = builder.poolUnnumbered.built();
     this.sealedBlocks = builder.sealedBlocks.built();
     List<DroppedPage> dropped = new ArrayList<>();
     for (DroppedPage page : builder.droppedPages) {
@@ -160,6 +164,7 @@ public class CatalogState {
     builder.snapshotManifests.share(snapshotManifests);
     builder.poolOrdinals.share(poolOrdinals);
     builder.nextOrdinal.share(nextOrdinal);
+    builder.poolUnnumbered.share(poolUnnumbered);
     builder.sealedBlocks.share(sealedBlocks);
     builder.droppedPages.addAll(droppedPages);
     builder.conflictEncoding = conflictEncoding;
@@ -742,6 +747,8 @@ public class CatalogState {
     // The pooled manifests' ordinals (persistent maps, as the pool) and each table's counter
     private final SharedMap<Integer, Map<String, Integer>> poolOrdinals = new SharedMap<>();
     private final SharedMap<Integer, Integer> nextOrdinal = new SharedMap<>();
+    // How many of a table's pooled entries are data manifests without a first row id, if any
+    private final SharedMap<Integer, Integer> poolUnnumbered = new SharedMap<>();
     private final SharedMap<Integer, java.util.SortedMap<Long, SnapshotPages.SealedBlock>>
         sealedBlocks = new SharedMap<>();
     private final List<DroppedPage> droppedPages = new ArrayList<>();
@@ -1202,6 +1209,7 @@ public class CatalogState {
       snapshotManifests.remove(id);
       poolOrdinals.remove(id);
       nextOrdinal.remove(id);
+      poolUnnumbered.remove(id);
       java.util.SortedMap<Long, SnapshotPages.SealedBlock> sealed = sealedBlocks.remove(id);
       if (sealed != null) {
         for (SnapshotPages.SealedBlock block : sealed.values()) {
@@ -1374,6 +1382,7 @@ public class CatalogState {
         }
       }
       manifestPool.put(tblId, pool(tblId).plus(manifest.path(), manifest));
+      countUnnumbered(tblId, pooled, manifest);
       if (pooled == null) {
         int ordinal = nextOrdinal.getOrDefault(tblId, 0);
         poolOrdinals.put(tblId, ordinals(tblId).plus(manifest.path(), ordinal));
@@ -1393,8 +1402,9 @@ public class CatalogState {
         Map<String, ManifestFile> current = pool != null ? pool : manifestPool.get(tblId);
         ManifestFile entry = current != null ? current.get(path) : null;
         if (entry != null && InlineManifests.contentOf(entry) != null) {
-          pool = (pool != null ? pool : pool(tblId))
-              .plus(path, InlineManifests.withoutContent(entry));
+          ManifestFile exported = InlineManifests.withoutContent(entry);
+          pool = (pool != null ? pool : pool(tblId)).plus(path, exported);
+          countUnnumbered(tblId, entry, exported);
         }
       }
       if (pool != null) {
@@ -1408,9 +1418,54 @@ public class CatalogState {
      * counter is set apart ({@link #setNextOrdinal}).
      */
     Builder addManifestToPool(int tblId, ManifestFile manifest, int ordinal) {
-      manifestPool.put(tblId, pool(tblId).plus(manifest.path(), manifest));
+      PersistentMap<String, ManifestFile> pool = pool(tblId);
+      ManifestFile pooled = pool.get(manifest.path());
+      manifestPool.put(tblId, pool.plus(manifest.path(), manifest));
+      countUnnumbered(tblId, pooled, manifest);
       poolOrdinals.put(tblId, ordinals(tblId).plus(manifest.path(), ordinal));
       return this;
+    }
+
+    /** Whether {@code manifest} is a data manifest without a first row id. */
+    static boolean unnumbered(ManifestFile manifest) {
+      return manifest != null && manifest.content() == org.apache.iceberg.ManifestContent.DATA
+          && manifest.firstRowId() == null;
+    }
+
+    /** Counts the table's pooled entry for a path going from {@code was} to {@code now}. */
+    private void countUnnumbered(int tblId, ManifestFile was, ManifestFile now) {
+      int change = (unnumbered(now) ? 1 : 0) - (unnumbered(was) ? 1 : 0);
+      if (change != 0) {
+        int count = poolUnnumbered.getOrDefault(tblId, 0) + change;
+        if (count == 0) {
+          poolUnnumbered.remove(tblId);
+        } else {
+          poolUnnumbered.put(tblId, count);
+        }
+      }
+    }
+
+    /**
+     * How many of the table's pooled entries are data manifests without a first row id (written
+     * before its upgrade to v3, which a commit's retry gives ids). Under the replay check, counted
+     * again from the pool.
+     */
+    int poolUnnumbered(int tblId) {
+      int count = poolUnnumbered.getOrDefault(tblId, 0);
+      if (POOL_CHECK) {
+        int counted = 0;
+        for (ManifestFile entry : manifestPool(tblId).values()) {
+          if (unnumbered(entry)) {
+            counted++;
+          }
+        }
+        if (counted != count) {
+          throw new ReplayCheckError(String.format(
+              "table %d counts %d pooled data manifests without row ids, and its pool holds %d",
+              tblId, count, counted));
+        }
+      }
+      return count;
     }
 
     /** Sets the ordinal the table's next newly pooled manifest takes, as a checkpoint holds it. */
@@ -1430,6 +1485,9 @@ public class CatalogState {
       PersistentMap<String, ManifestFile> pool = pool(tblId);
       PersistentMap<String, Integer> ordinals = ordinals(tblId);
       for (String path : paths) {
+        if (poolUnnumbered.containsKey(tblId)) {
+          countUnnumbered(tblId, pool.get(path), null);
+        }
         pool = pool.minus(path);
         ordinals = ordinals.minus(path);
       }

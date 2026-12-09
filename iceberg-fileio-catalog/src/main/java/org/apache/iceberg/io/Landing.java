@@ -526,11 +526,71 @@ final class Landing {
           && add.footprint != null && add.footprint.kind == Footprint.Kind.BLIND) {
         return null; // retryChanges reads nothing of a blind producer's list on v2
       }
+      if (blindOnNumberedLists(add, delta, builder, tableId)) {
+        String verdict = landing.addedWithoutRowIds(add, delta, prefix);
+        if (NativeDelta.CHECK) {
+          List<ManifestFile> list = landing.list(add, delta, builder, tableId, prefix);
+          String whole = list == null
+              ? "its snapshot's list names a manifest the table lacks"
+              : retryChanges(list, add, table);
+          if (!Objects.equals(verdict, whole)) {
+            throw new org.intentlog.ReplayCheckError("A blind append's merge judged from what it"
+                + " adds says " + verdict + ", from its whole list " + whole);
+          }
+        }
+        return verdict;
+      }
       List<ManifestFile> list = landing.list(add, delta, builder, tableId, prefix);
       if (list == null) {
         return "its snapshot's list names a manifest the table lacks";
       }
       return retryChanges(list, add, table);
+    }
+    return null;
+  }
+
+  /** {@link #retryChanges}' reason for a list that keeps data manifests without row ids. */
+  private static final String UNNUMBERED =
+      "its list keeps data manifests without row ids, which its retry would give ids";
+
+  /**
+   * Whether the merge of {@code add}, a blind producer's snapshot that removes nothing from its
+   * parent's list, on a v3 table whose pool holds no data manifest without a row id, is judged
+   * by what the delta adds alone ({@link #addedWithoutRowIds}): the list it lands with is its
+   * parent's inline list there, whose every path the pool holds (CheckpointRoundTrip's
+   * malformedLists), each with a row id, and the manifests it adds; and {@link #retryChanges}
+   * reads of a blind producer's list only the data manifests without row ids. So the verdict is
+   * {@link #list}'s and retryChanges' without building the list, a lookup in the pool for each of
+   * its parent's manifests (which, with the replay check, is built and judged too, and must agree).
+   */
+  private static boolean blindOnNumberedLists(
+      AddSnapshotUpdate add, DecodedDelta delta, CatalogState.Builder builder, int tableId) {
+    if (add.footprint == null || add.footprint.kind != Footprint.Kind.BLIND) {
+      return false;
+    }
+    for (DeltaUpdate update : delta.updates) {
+      if (update instanceof RemoveManifestUpdate
+          && ((RemoveManifestUpdate) update).snapshotId == add.snapshotId) {
+        return false;
+      }
+    }
+    return builder.poolUnnumbered(tableId) == 0;
+  }
+
+  /**
+   * {@link #UNNUMBERED} if a data manifest {@code add}'s snapshot adds has no row id where it
+   * lands, else null.
+   */
+  private String addedWithoutRowIds(AddSnapshotUpdate add, DecodedDelta delta, String prefix) {
+    for (DeltaUpdate update : delta.updates) {
+      if (update instanceof AddManifestUpdate
+          && ((AddManifestUpdate) update).snapshotId == add.snapshotId) {
+        ManifestFile manifest =
+            manifest(InlineDeltaCodec.resolve(((AddManifestUpdate) update).manifest, prefix));
+        if (manifest.content() == ManifestContent.DATA && manifest.firstRowId() == null) {
+          return UNNUMBERED;
+        }
+      }
     }
     return null;
   }
@@ -646,7 +706,7 @@ final class Landing {
     if (table.formatVersion() >= 3) {
       for (ManifestFile manifest : list) {
         if (manifest.content() == ManifestContent.DATA && manifest.firstRowId() == null) {
-          return "its list keeps data manifests without row ids, which its retry would give ids";
+          return UNNUMBERED;
         }
       }
     }
