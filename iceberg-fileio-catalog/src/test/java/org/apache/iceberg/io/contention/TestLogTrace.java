@@ -19,6 +19,7 @@
 package org.apache.iceberg.io.contention;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -35,7 +36,8 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * The log generator: a trace depends on its configuration and seed alone (the scheduler's turns,
  * not the host's threads, order the writers), the oracle trace holds only entries that apply, and
- * a trace pages its tables' snapshots as its configuration says.
+ * a trace pages its tables' snapshots as its configuration says; and one writer's trace (generator
+ * single) is what its writer committed, every entry applied.
  */
 class TestLogTrace {
 
@@ -110,5 +112,51 @@ class TestLogTrace {
 
     assertThat(BenchConfig.expand(BenchConfig.parse(with), LogTrace.DEFAULTS,
         ContentionRun.LATER_KEYS).get(0).hash()).isEqualTo(hash);
+  }
+
+  private static final String SINGLE =
+      "{\"generator\": \"single\", \"writers\": %d, \"oracle\": true, \"tables\": 3,"
+          + " \"entries\": 300, \"preload_commits\": 0, \"snapshot_block\": 0,"
+          + " \"txn_tables\": 2, \"expire_every\": 100, \"expire_retain\": 20,"
+          + " \"mix\": {\"merge_append\": 0.4, \"fast_append\": 0.1, \"validated_overwrite\": 0.1,"
+          + " \"compaction\": 0.1, \"property\": 0.1, \"wap\": 0.1, \"catalog_txn\": 0.1}}";
+
+  private static Map<String, Object> single(Path dir, int writers) throws Exception {
+    BenchConfig config = BenchConfig.expand(
+        BenchConfig.parse(String.format(SINGLE, writers)), LogTrace.DEFAULTS,
+        ContentionRun.LATER_KEYS).get(0);
+    return new LogTrace(config, dir).run();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void aSingleWritersTraceReplaysToItsStateEveryEntryApplied(@TempDir Path dir) throws Exception {
+    Map<String, Object> summary = single(dir, 1);
+
+    assertThat(summary.get("verified")).isEqualTo(true);
+    assertThat(summary.get("rejected")).isEqualTo(0L);
+    assertThat((Integer) summary.get("entries")).isGreaterThanOrEqualTo(300);
+    Map<String, Map<String, Long>> outcomes =
+        (Map<String, Map<String, Long>>) summary.get("outcomes");
+    assertThat(outcomes).containsKeys("merge_append", "catalog_txn", "expire");
+    outcomes.forEach((kind, byOutcome) -> assertThat(byOutcome.keySet()).as(kind)
+        .isSubsetOf("committed", "nothing_to_do"));
+    assertThat(Files.readAllLines(dir.resolve("timeline.jsonl"))).isNotEmpty();
+  }
+
+  @Test
+  void aSingleWriterIsOneOraclesWriter(@TempDir Path dir) {
+    assertThatThrownBy(() -> single(dir, 4))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("writers 1");
+  }
+
+  @Test
+  void theTurnsGeneratorHashesAsATraceWithoutTheKey() {
+    String hash = BenchConfig.expand(BenchConfig.parse("{\"entries\": 10}"), LogTrace.DEFAULTS,
+        ContentionRun.LATER_KEYS).get(0).hash();
+
+    assertThat(BenchConfig.expand(BenchConfig.parse("{\"entries\": 10, \"generator\": \"turns\"}"),
+        LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0).hash()).isEqualTo(hash);
   }
 }

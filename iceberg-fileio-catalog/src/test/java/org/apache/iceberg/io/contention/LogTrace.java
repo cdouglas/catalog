@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -119,6 +120,12 @@ final class LogTrace {
           + "\"max_steps\": 10000000,"
           // only entries that apply where they land are appended (the oracle trace)
           + "\"oracle\": false,"
+          // how the entries are made: turns (writers taking the scheduler's turns, the tail judging
+          // each append) or single (one writer on one thread staging each commit on the state it
+          // holds, the log's tail, so every entry applies: an oracle trace of one writer, writers 1
+          // and oracle true; no scheduler, no tail, and one replay of the whole trace at the end
+          // must reach the writer's state)
+          + "\"generator\": \"turns\","
           // the operations, as the contention driver's
           + "\"mix\": {\"fast_append\": 1.0},"
           + "\"partitions_per_txn\": 1,"
@@ -210,6 +217,12 @@ final class LogTrace {
 
   /** Generates the trace; writes log.bin and ops.jsonl; returns the summary. */
   Map<String, Object> run() throws Exception {
+    String generator = config.string("generator");
+    if (generator.equals("single")) {
+      return runSingle();
+    } else if (!generator.equals("turns")) {
+      throw new IllegalArgumentException("generator is turns or single, not " + generator);
+    }
     Files.createDirectories(dir);
     long started = System.nanoTime();
     byte[] checkpoint = setUp();
@@ -276,6 +289,259 @@ final class LogTrace {
     return tail.checkpoint();
   }
 
+  // ============================================================
+  // The single writer (generator single)
+  // ============================================================
+
+  /**
+   * One writer's oracle trace: the writer, on this thread, runs one operation after another, each
+   * staged on the replica and the table versions it holds, which are the log's tail (a commit's
+   * first attempt stages on its handle's table: fileio.catalog.commit.refresh auto never refreshes
+   * on a log whose appends are blind), so every record it appends applies where it lands. Nothing
+   * else reads the log: the writer folds its own records alone, and never compacts. At the end,
+   * one replay of the whole trace (its checkpoint and every entry) must reach the writer's state
+   * with no entry rejected. Writes log.bin, ops.jsonl and timeline.jsonl (per 1,000 entries and at
+   * the last, the seconds since the generator started and the heap), and returns the summary.
+   */
+  private Map<String, Object> runSingle() throws Exception {
+    if (config.integer("writers") != 1 || !config.bool("oracle")) {
+      throw new IllegalArgumentException(
+          "generator single is one writer's oracle trace: writers 1 and oracle true");
+    }
+    if (config.node().get("runtime_steps").size() > 0 || config.longValue("commit_steps") != 0) {
+      throw new IllegalArgumentException(
+          "generator single has no scheduler: runtime_steps and commit_steps are the turns'");
+    }
+    Files.createDirectories(dir);
+    long started = System.nanoTime();
+    byte[] checkpoint = setUp();
+    Operations.MANIFESTS.set(
+        org.apache.iceberg.relocated.com.google.common.util.concurrent.MoreExecutors
+            .newDirectExecutorService());
+    LogCatalog catalog = client("w0", new Own(), config.integer("retry_num"));
+    SplittableRandom random = new SplittableRandom(seed(0));
+    Map<Integer, Table> handles = new HashMap<>();
+    long every = config.longValue("expire_every");
+    long nextExpiry = every;
+    long nextMark = 1000;
+    long generated;
+    try (BufferedWriter timeline =
+        Files.newBufferedWriter(dir.resolve("timeline.jsonl"), StandardCharsets.UTF_8)) {
+      ops = Files.newBufferedWriter(dir.resolve("ops.jsonl"), StandardCharsets.UTF_8);
+      while (entries.size() < target) {
+        String kind = workload.pick(random);
+        Map<Integer, List<Integer>> targets = workload.targets(random, kind);
+        operateSingle(catalog, handles, kind, targets, random);
+        if (every > 0 && entries.size() >= nextExpiry) {
+          nextExpiry = entries.size() + every;
+          for (int t = 0; t < config.integer("tables"); t++) {
+            handles.remove(t);
+            expireSingle(catalog, t);
+          }
+        }
+        while (entries.size() >= nextMark) {
+          Map<String, Object> row = new LinkedHashMap<>();
+          row.put("entries", nextMark);
+          row.put("elapsed_s", (System.nanoTime() - started) / 1e9);
+          row.put("heap_used",
+              Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory());
+          timeline.write(BenchConfig.MAPPER.writeValueAsString(row));
+          timeline.newLine();
+          nextMark += 1000;
+        }
+      }
+      generated = System.nanoTime();
+      Map<String, Object> last = new LinkedHashMap<>();
+      last.put("entries", entries.size());
+      last.put("elapsed_s", (generated - started) / 1e9);
+      last.put("heap_used", Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory());
+      timeline.write(BenchConfig.MAPPER.writeValueAsString(last));
+      timeline.newLine();
+    } finally {
+      if (ops != null) {
+        ops.close();
+      }
+    }
+    Files.write(dir.resolve("log.bin"), AtomicFileLog.encode(0L, checkpoint, entries));
+
+    // One replay of the whole trace, which must reach the writer's state, every entry applied
+    Map<String, Long> rejections = new TreeMap<>();
+    boolean verified = replaysTo(ContentionAccess.machine(), checkpoint,
+        ContentionAccess.newest(catalog).state(), rejections);
+    long rejected = rejections.values().stream().mapToLong(Long::longValue).sum();
+    if (!verified || rejected > 0) {
+      throw new IllegalStateException("The single writer's trace replays to another state"
+          + " (verified " + verified + ") or rejects entries: " + rejections);
+    }
+
+    Map<String, Object> summary = new LinkedHashMap<>();
+    summary.put("entries", entries.size());
+    summary.put("entry_bytes", entries.stream().mapToLong(e -> e.length).sum());
+    summary.put("rejected", rejected);
+    summary.put("rejection_reasons", rejections);
+    summary.put("refused", 0L);
+    summary.put("refusal_reasons", refusals);
+    summary.put("outcomes", outcomes);
+    summary.put("steps", 0L);
+    summary.put("mean_window", 0);
+    summary.put("verified", verified);
+    summary.put("generate_s", (generated - started) / 1e9);
+    summary.put("verify_s", (System.nanoTime() - generated) / 1e9);
+    summary.put("elapsed_s", (System.nanoTime() - started) / 1e9);
+    return summary;
+  }
+
+  /** Whether a replay of {@code checkpoint} and every entry reaches {@code held}, byte for byte. */
+  private <S, B extends StateMachine.Builder<S>, I extends Intention<B>> boolean replaysTo(
+      StateMachine<S, B, I> machine, byte[] checkpoint, S held, Map<String, Long> rejections) {
+    S whole = Replay.replay(machine, checkpoint, entries, null,
+            (id, why) -> rejections.merge(why != null ? why : "unexplained", 1L, Long::sum))
+        .builder().build();
+    return Arrays.equals(machine.encodeCheckpoint(whole), machine.encodeCheckpoint(held));
+  }
+
+  /**
+   * One operation of the single writer, on the handle it holds of the table (loaded once; a
+   * catalog transaction's tables are loaded again after it, as it commits through handles of its
+   * own).
+   */
+  private void operateSingle(LogCatalog catalog, Map<Integer, Table> handles, String kind,
+      Map<Integer, List<Integer>> targets, SplittableRandom random) {
+    List<Integer> tables = new ArrayList<>(targets.keySet());
+    CatalogLog.CommitCounts counts = ContentionAccess.counts(catalog);
+    long conflicts0 = counts.conflicts();
+    Map<String, Long> reasons0 = counts.conflictReasons();
+    int landed0 = entries.size();
+    Map<String, Long> txnFailures = new TreeMap<>();
+    String outcome = "committed";
+    String error = null;
+    try {
+      Table table = kind.equals("catalog_txn")
+          ? null : handles.computeIfAbsent(tables.get(0), t -> catalog.loadTable(table(t)));
+      Operations.Skip skip = perform(catalog, table, kind, "wap-0", targets, random,
+          ignored -> { }, counts, txnFailures);
+      if (skip == Operations.Skip.NOTHING_TO_DO) {
+        outcome = "nothing_to_do";
+      }
+    } catch (ValidationException e) {
+      outcome = "validation_failed";
+      error = e.getMessage();
+    } catch (CommitStateUnknownException e) {
+      outcome = "unknown";
+      error = e.getMessage();
+    } catch (CommitFailedException e) {
+      outcome = "retries_exhausted";
+      error = e.getMessage();
+    } catch (RuntimeException e) {
+      outcome = "error";
+      error = e.toString();
+    }
+    if (kind.equals("catalog_txn")) {
+      tables.forEach(handles::remove);
+    }
+    Map<String, Object> op = new LinkedHashMap<>();
+    op.put("op_id", ++opIds);
+    op.put("writer", 0);
+    op.put("kind", kind);
+    op.put("table", tables.get(0));
+    op.put("partitions", targets.get(tables.get(0)));
+    if (kind.equals("catalog_txn")) {
+      op.put("tables", tables);
+      op.put("txn_failures", txnFailures);
+    }
+    op.put("outcome", outcome);
+    op.put("entries", entries.size() - landed0);
+    op.put("conflicts", counts.conflicts() - conflicts0);
+    op.put("conflict_reasons", ContentionRun.since(reasons0, counts.conflictReasons()));
+    if (error != null) {
+      op.put("error", error.length() > 300 ? error.substring(0, 300) : error);
+    }
+    record(kind, outcome, op);
+  }
+
+  /** Expires all but the last {@code expire_retain} snapshots of table {@code t}. */
+  private void expireSingle(LogCatalog catalog, int t) {
+    int landed0 = entries.size();
+    String outcome = "committed";
+    String error = null;
+    try {
+      catalog.loadTable(table(t)).expireSnapshots()
+          .retainLast(config.integer("expire_retain"))
+          .expireOlderThan(Long.MAX_VALUE)
+          .cleanExpiredFiles(false)
+          .commit();
+    } catch (RuntimeException e) {
+      outcome = e instanceof CommitFailedException ? "retries_exhausted" : "error";
+      error = e.toString();
+    }
+    Map<String, Object> op = new LinkedHashMap<>();
+    op.put("op_id", ++opIds);
+    op.put("writer", 0);
+    op.put("kind", "expire");
+    op.put("table", t);
+    op.put("outcome", outcome);
+    op.put("entries", entries.size() - landed0);
+    if (error != null) {
+      op.put("error", error.length() > 300 ? error.substring(0, 300) : error);
+    }
+    record("expire", outcome, op);
+  }
+
+  /**
+   * The log as the single writer reaches it: the shared log, read by position (as {@link Turns}
+   * reads it), its appends the trace's entries.
+   */
+  private final class Own implements SharedLog {
+    @Override
+    public Capabilities capabilities() {
+      Capabilities log = LogTrace.this.log.capabilities();
+      return new Capabilities(log.append(), log.conditionalAppend(), log.fusedReplace(),
+          log.separateCheckpoints(), log.maxRecordBytes(), true);
+    }
+
+    @Override
+    public LogView read() {
+      return log.read();
+    }
+
+    @Override
+    public LogView readAfter(LogTail since) {
+      return log.readAfter(since);
+    }
+
+    @Override
+    public LogView readThrough(Receipt receipt, Duration wait) {
+      return log.readThrough(receipt, wait);
+    }
+
+    @Override
+    public LogView readThrough(Receipt receipt, LogTail since, Duration wait) {
+      return log.readAfter(since);
+    }
+
+    @Override
+    public LogTail probe() {
+      return log.probe();
+    }
+
+    @Override
+    public Receipt append(byte[] record, LogTail expected) {
+      Receipt receipt = log.append(record, expected);
+      entries.add(record);
+      return receipt;
+    }
+
+    @Override
+    public Receipt replace(LogTail expected, byte[] checkpoint, List<byte[]> records) {
+      throw new UnsupportedOperationException("the trace's log is never compacted");
+    }
+
+    @Override
+    public void putCheckpoint(LogTail through, byte[] checkpoint) {
+      throw new UnsupportedOperationException("the trace's log is never compacted");
+    }
+  }
+
   private boolean stopping() {
     return scheduler.entries() >= target || scheduler.steps() >= maxSteps;
   }
@@ -340,50 +606,12 @@ final class LogTrace {
             scheduler.await(id, Scheduler.Step.WORK, runtime, 0);
           }
         };
-    int filesPerPartition = config.integer("files_per_partition");
     String outcome = "committed";
     String error = null;
     try {
-      Operations.Skip skip;
       Table table = kind.equals("catalog_txn") ? null : catalog.loadTable(table(tables.get(0)));
-      switch (kind) {
-        case "fast_append":
-          skip = Operations.fastAppend(table, partitions, filesPerPartition, false, null, work);
-          break;
-        case "merge_append":
-          skip = Operations.fastAppend(table, partitions, filesPerPartition, true, null, work);
-          break;
-        case "wap":
-          skip = Operations.fastAppend(
-              table, partitions, filesPerPartition, false, "wap-" + id, work);
-          break;
-        case "validated_overwrite":
-          skip = Operations.validatedOverwrite(table, partitions, filesPerPartition, work);
-          break;
-        case "compaction":
-          skip = Operations.compaction(table, partitions.get(0), work);
-          break;
-        case "property":
-          skip = Operations.property(table, partitions.get(0) % 8, work);
-          break;
-        case "schema":
-          skip = Operations.schema(table, work);
-          break;
-        case "catalog_txn":
-          List<TableIdentifier> ids = new ArrayList<>();
-          Map<TableIdentifier, List<Integer>> byId = new HashMap<>();
-          for (int t : tables) {
-            ids.add(table(t));
-            byId.put(table(t), targets.get(t));
-          }
-          skip = Operations.catalogTransaction(CatalogTxns.of(catalog), ids, byId::get,
-              filesPerPartition, config.bool("txn_merge"), config.string("txn_isolation"),
-              new Operations.Retry(config.integer("retry_num"), 0, 0), random,
-              ContentionRun.failedAttempt(counts, txnFailures), work);
-          break;
-        default:
-          throw new IllegalArgumentException("Unknown operation: " + kind);
-      }
+      Operations.Skip skip = perform(catalog, table, kind, "wap-" + id, targets, random, work,
+          counts, txnFailures);
       if (skip == Operations.Skip.NOTHING_TO_DO) {
         outcome = "nothing_to_do";
       }
@@ -427,6 +655,60 @@ final class LogTrace {
       op.put("error", error.length() > 300 ? error.substring(0, 300) : error);
     }
     record(kind, outcome, op);
+  }
+
+  /**
+   * Runs one operation of {@code kind} on its targets (the first table's handle {@code table}, null
+   * for a catalog transaction, which loads its own), a write-audit-publish append on {@code
+   * branch}: Operations' verdict.
+   */
+  private Operations.Skip perform(
+      LogCatalog catalog, Table table, String kind, String branch,
+      Map<Integer, List<Integer>> targets, SplittableRandom random, LongConsumer work,
+      CatalogLog.CommitCounts counts, Map<String, Long> txnFailures) {
+    List<Integer> tables = new ArrayList<>(targets.keySet());
+    List<Integer> partitions = targets.get(tables.get(0));
+    int filesPerPartition = config.integer("files_per_partition");
+    Operations.Skip skip;
+    switch (kind) {
+      case "fast_append":
+        skip = Operations.fastAppend(table, partitions, filesPerPartition, false, null, work);
+        break;
+      case "merge_append":
+        skip = Operations.fastAppend(table, partitions, filesPerPartition, true, null, work);
+        break;
+      case "wap":
+        skip = Operations.fastAppend(
+            table, partitions, filesPerPartition, false, branch, work);
+        break;
+      case "validated_overwrite":
+        skip = Operations.validatedOverwrite(table, partitions, filesPerPartition, work);
+        break;
+      case "compaction":
+        skip = Operations.compaction(table, partitions.get(0), work);
+        break;
+      case "property":
+        skip = Operations.property(table, partitions.get(0) % 8, work);
+        break;
+      case "schema":
+        skip = Operations.schema(table, work);
+        break;
+      case "catalog_txn":
+        List<TableIdentifier> ids = new ArrayList<>();
+        Map<TableIdentifier, List<Integer>> byId = new HashMap<>();
+        for (int t : tables) {
+          ids.add(table(t));
+          byId.put(table(t), targets.get(t));
+        }
+        skip = Operations.catalogTransaction(CatalogTxns.of(catalog), ids, byId::get,
+            filesPerPartition, config.bool("txn_merge"), config.string("txn_isolation"),
+            new Operations.Retry(config.integer("retry_num"), 0, 0), random,
+            ContentionRun.failedAttempt(counts, txnFailures), work);
+        break;
+      default:
+        throw new IllegalArgumentException("Unknown operation: " + kind);
+    }
+    return skip;
   }
 
   /**

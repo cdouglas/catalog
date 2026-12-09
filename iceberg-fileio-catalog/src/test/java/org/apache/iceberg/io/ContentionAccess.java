@@ -93,6 +93,11 @@ public final class ContentionAccess {
       Map.entry(InlineManifests.Counts.SERVED_PAGE, "served_page"),
       Map.entry(InlineManifests.Counts.SERVED_DROPPED, "served_dropped"));
 
+  /** The newest replica {@code catalog} has read or committed in (its own state, unread). */
+  public static Replica<CatalogState> newest(LogCatalog catalog) {
+    return catalog.log().newest();
+  }
+
   /** A fresh read of {@code catalog}'s log. */
   public static Replica<CatalogState> read(LogCatalog catalog) {
     return catalog.log().read();
