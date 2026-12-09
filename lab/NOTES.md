@@ -250,8 +250,10 @@ benchmark will measure storage latency and other catalogs). Its traces come from
   an entry cost 2.2 ms at 10k and 5.8 ms at 100k, growing with each table's depth (the snapshot log
   every TableMetadata carries and the codec replays, sealing, the manifest pool). With expiries
   bounding the history (1 commit a simulated second a table, expiring every 300 s what is older
-  than 900 s but the last 50: about 1,040 snapshots a table) it stays at about 2.8 ms an entry
-  from 20k entries to 100k.
+  than 900 s but the last 50: about 1,040 snapshots a table) it stays at about 2.6 ms an entry
+  from 20k entries to 100k, and creeps to about 3.4 ms by 1M (u4x-1m: 52 min, its live snapshots
+  flat at about 16.6k) with what the trace itself accumulates, the writer never compacting: every
+  id in its replica's committed set and intention ids, and the trace's entries on the heap.
 - The single writer's simulated clock (`sim_rate` above 0; `sim_rate_per`, `sim_arrivals`,
   `sim_lateness_p50_ms`/`_p99_ms`, `sim_clocks`, `sim_clock_skew_ms`, `sim_start_ms`, documented in
   `LogTrace.DEFAULTS`) draws each record's id time as the ingest benchmark draws one (its landing
