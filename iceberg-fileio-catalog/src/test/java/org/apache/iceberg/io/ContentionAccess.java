@@ -114,21 +114,30 @@ public final class ContentionAccess {
    * The catalog checkpoint {@code checkpoint} (the log's envelope) with snapshot paging off: block
    * 0, its window kept, as a catalog created without paging holds it, so a replay of the records
    * after it seals no snapshot (docs/SNAPSHOT_PAGING.md). For the ingest benchmark, which replays
-   * one log with its paging and without (IngestRun's snapshot_paging). Refused for a checkpoint
-   * whose tables have sealed a block: their history is in pages, not in the state.
+   * one log with its paging and without (IngestRun's snapshot_paging).
    */
   public static byte[] withoutSnapshotPaging(byte[] checkpoint) {
+    return withSnapshotPaging(checkpoint, 0, -1);
+  }
+
+  /**
+   * The catalog checkpoint {@code checkpoint} with snapshot paging at {@code block} and {@code
+   * window} (a window below 0 keeps the checkpoint's), as a catalog created with that paging holds
+   * it, so a replay of the records after it seals as that catalog's would. Refused for a
+   * checkpoint whose tables have sealed a block: their history is in pages, not in the state.
+   */
+  public static byte[] withSnapshotPaging(byte[] checkpoint, int block, int window) {
     LogEnvelope.Checkpoint envelope = LogEnvelope.decodeCheckpoint(checkpoint);
     CatalogState state =
         CatalogStateMachine.INSTANCE.decodeCheckpoint(envelope.state()).build();
     if (state.allSealedBlocks().values().stream().anyMatch(blocks -> !blocks.isEmpty())) {
       throw new IllegalArgumentException(
-          "A checkpoint whose tables have sealed snapshot blocks cannot turn paging off");
+          "A checkpoint whose tables have sealed snapshot blocks cannot change its paging");
     }
-    CatalogState.Builder unpaged = CatalogStateMachine.INSTANCE.toBuilder(state)
-        .setSnapshotPaging(0, state.snapshotWindow());
+    CatalogState.Builder paged = CatalogStateMachine.INSTANCE.toBuilder(state)
+        .setSnapshotPaging(block, window < 0 ? state.snapshotWindow() : window);
     return LogEnvelope.encodeCheckpoint(envelope.logId(), envelope.committed(),
-        CatalogStateMachine.INSTANCE.encodeCheckpoint(unpaged.build()), envelope.through());
+        CatalogStateMachine.INSTANCE.encodeCheckpoint(paged.build()), envelope.through());
   }
 
   // catalog.proto InlineTable.sealed_blocks (ProtoCodec's INLINE_TBL_SEALED_BLOCKS)

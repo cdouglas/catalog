@@ -33,8 +33,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * The ingest benchmark's snapshot paging: the log's own, or none ({@code snapshot_paging} off),
- * which replays the same records onto the log's checkpoint with paging off.
+ * The ingest benchmark's snapshot paging: the log's own, none ({@code snapshot_paging} off), or a
+ * block and window ({@code 2/1}), which replay the same records onto the log's checkpoint with that
+ * paging.
  */
 class TestIngestPaging {
 
@@ -94,6 +95,25 @@ class TestIngestPaging {
     // the whole history inline, where the paged checkpoint holds the window and the sealed ids
     assertThat(unpagedRows.get(unpagedRows.size() - 1).get("state_bytes").asLong())
         .isGreaterThan(pagedRows.get(pagedRows.size() - 1).get("state_bytes").asLong());
+  }
+
+  @Test
+  void aLogWithoutPagingIngestedWithABlockAndWindowSealsAsAPagedCatalog(@TempDir Path dir)
+      throws Exception {
+    BenchConfig config = BenchConfig.expand(
+        BenchConfig.parse(String.format(TRACE, 0).replace("\"snapshot_block\": 2", "\"snapshot_block\": 0")),
+        LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+    new LogTrace(config, dir.resolve("trace")).run();
+    Path log = dir.resolve("trace").resolve("log.bin");
+    Map<String, Object> unpaged = ingest(log, dir.resolve("log"), "log");
+    Map<String, Object> paged = ingest(log, dir.resolve("paged"), "2/1");
+
+    for (Map<String, Object> summary : List.of(paged, unpaged)) {
+      assertThat(summary.get("rejected")).isEqualTo(0L);
+      assertThat(summary.get("verified")).isEqualTo(true);
+    }
+    assertThat(sum(compactions(dir.resolve("log")), "snapshot_pages_put")).isZero();
+    assertThat(sum(compactions(dir.resolve("paged")), "snapshot_pages_put")).isPositive();
   }
 
   @Test

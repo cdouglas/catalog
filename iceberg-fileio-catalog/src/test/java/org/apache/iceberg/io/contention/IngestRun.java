@@ -67,9 +67,9 @@ import org.intentlog.wire.UuidV7;
  * at or below the floor they raise.
  *
  * <p>Snapshot paging is the capture's ({@code snapshot_block}, {@code snapshot_window}: its first
- * record fixes it), or none with {@code snapshot_paging} = {@code off}, which replays the same
- * records onto the log's checkpoint with paging off, as a catalog created without it would hold
- * them (a log whose checkpoint has sealed no block; its writers' records must not depend on their
+ * record fixes it), or the run's {@code snapshot_paging}: {@code off}, or {@code <block>/<window>},
+ * which replays the same records onto the log's checkpoint with that paging, as a catalog created
+ * with it would hold them (a log whose checkpoint has sealed no block; its writers' records must not depend on their
  * paging, as on a branch's head they do not). Where the log pages snapshots, replay seals each table's old snapshots into
  * blocks, and each compaction puts the pages its checkpoint names that no compaction has put, and
  * deletes the pages the records since dropped, as a compactor does; the pages are encoded and
@@ -134,9 +134,11 @@ final class IngestRun {
           // (fileio.catalog.committed.page.threshold: 1 MiB) of committed = page
           + "\"admission_s\": 300,"
           + "\"page_threshold_bytes\": 1048576,"
-          // snapshot paging: the log's (log), as its checkpoint or first record fixed it, or none
+          // snapshot paging: the log's (log), as its checkpoint or first record fixed it; none
           // (off): the log's checkpoint with block 0, as a catalog created without paging holds
-          // it, so the same records seal nothing (a log whose checkpoint has sealed no block)
+          // it, so the same records seal nothing; or <block>/<window> (256/1024, the catalog's
+          // defaults), as a catalog created with that paging holds it (a log whose checkpoint has
+          // sealed no block)
           + "\"snapshot_paging\": \"log\","
           // stop the measured pass after this much ingest time (the windows say how far it got)
           + "\"max_ingest_s\": 300"
@@ -158,8 +160,13 @@ final class IngestRun {
     String snapshotPaging = config.string("snapshot_paging");
     if (snapshotPaging.equals("off")) {
       checkpoint = ContentionAccess.withoutSnapshotPaging(checkpoint);
+    } else if (snapshotPaging.matches("[0-9]+/[0-9]+")) {
+      String[] paging = snapshotPaging.split("/");
+      checkpoint = ContentionAccess.withSnapshotPaging(
+          checkpoint, Integer.parseInt(paging[0]), Integer.parseInt(paging[1]));
     } else if (!snapshotPaging.equals("log")) {
-      throw new IllegalArgumentException("snapshot_paging is log or off, not " + snapshotPaging);
+      throw new IllegalArgumentException(
+          "snapshot_paging is log, off or <block>/<window>, not " + snapshotPaging);
     }
     List<byte[]> records = retimed(captured.records(), Ids.of(config));
     return ingest(ContentionAccess.machine(), checkpoint, captured.records(), records);
