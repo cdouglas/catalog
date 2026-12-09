@@ -616,8 +616,8 @@ SG_BASE = {
     "Bugs": "{}",
     "Seal": "Seal",
 }
-SG_SAFETY = ["ReadsAreSlices", "AckedInLog", "NamedExist", "Readable", "CheckpointsStable",
-             "CanEnd", "CopiesKnown", "OthersKept", "VoidNotInLog"]
+SG_SAFETY = ["ReadsAreSlices", "AckedInLog", "NamedExist", "InstallsKept", "Readable",
+             "CheckpointsStable", "CanEnd", "CopiesKnown", "OthersKept", "VoidNotInLog"]
 SG_ACTIONS = ["AbstractGrows"]
 SG_FAULTS = '{"lostReply", "notSent", "inflight", "shortRead"}'
 # Segments of two records in blobs of three blocks: room for a race inside a segment.
@@ -667,6 +667,13 @@ SG_CONFIGS = {
     # which it may not be (F3; the Bug 90 family).
     "sg-shortvoid": ({"MaxReads": "0", "MaxFaults": "1", "FaultKinds": '{"shortRead"}',
                       "Bugs": '{"shortvoid"}'}, {"VoidNotInLog"}),
+    # The compactor's catalog object: a replace built from it conditioned on the live version
+    # drops an Install that landed since; a replace that lost, held as written, has the sweep
+    # delete the segments it would have retired, which the catalog object still names.
+    "sg-ckheldlive": ({"MaxCkpt": "1", "MaxReads": "0", "Bugs": '{"ckheldlive"}'},
+                      {"InstallsKept"}),
+    "sg-sweepunlanded": ({**SG_COMPACT, "MaxSweep": "1", "MaxReads": "0",
+                          "Bugs": '{"sweepunlanded"}'}, {"NamedExist"}),
 }
 
 MODELS = {"MC": (BASE, SAFETY, ACTIONS), "MCShared": (LOG_BASE, LOG_SAFETY, LOG_ACTIONS),
@@ -746,6 +753,7 @@ WITNESSES = [
     ("sg-base", "Not_InstallLost"), ("sg-base", "Not_ReadNext"),
     ("sg-compact", "Not_CheckpointMoved"), ("sg-compact", "Not_Retired"),
     ("sg-compact", "Not_Swept"), ("sg-compact", "Not_Writer404"), ("sg-compact", "Not_Reader404"),
+    ("sg-compact", "Not_CheckpointLost"), ("sg-compact", "Not_SweptHeld"),
     ("sg-faults", "Not_LateLanding"), ("sg-faults", "Not_Copy"),
     ("sg-short", "Not_ShortReadThrough"),
 ]

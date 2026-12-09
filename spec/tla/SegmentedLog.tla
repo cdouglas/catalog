@@ -31,8 +31,9 @@
 (* in it that its writer doesn't know may have landed (the shared-log      *)
 (* model's `dup`). Another log keeps a segment at the same prefix, which   *)
 (* its own catalog object names: it must outlive this log's sweeps, Bug    *)
-(* 100 (sweep deleted another log's segments). Bug switches put back       *)
-(* LOG_SEGMENTS.md's mistakes.                                             *)
+(* 100 (sweep deleted another log's segments). The compactor works from a  *)
+(* catalog object of its own, a version it read or wrote, as the Java's    *)
+(* log holds one. Bug switches put back LOG_SEGMENTS.md's mistakes.        *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
@@ -62,7 +63,8 @@ ASSUME /\ Limit >= 1 /\ MaxBlocks >= 1 /\ MaxOrd >= 0 /\ MaxSends >= 1 /\ MaxCop
        /\ FaultKinds \subseteq {"lostReply", "notSent", "inflight", "shortRead"}
        /\ Bugs \subseteq {"catalogseal", "limitatnext", "sealcount", "readahead", "voidack",
                           "createonmissing", "sweepearly", "sweepinflight", "sweepothers",
-                          "sdkretry", "overlimit", "shortvoid"}
+                          "sdkretry", "overlimit", "shortvoid", "ckheldlive",
+                          "sweepunlanded"}
        \* A log refuses a limit its store can't hold; "overlimit" installs one anyway.
        /\ Limit <= MaxBlocks \/ "overlimit" \in Bugs
 
@@ -93,6 +95,7 @@ VARIABLES
   closedAt,  \* ghost: ordinal -> the end a catalog record set ("catalogseal"), -1 before
   ckpts,     \* the checkpoints put: [ord, rec, k], k its place in Abstract
   pendCk,    \* a checkpoint put whose CAS hasn't run, or None
+  cc,        \* the compactor's catalog object: the version it last read or wrote
   inflight,  \* appends timed out and still in flight: [r, name]
   ws,        \* Writers -> the writer's state (WInit)
   rs,        \* Readers -> the reader's state (RInit)
@@ -104,8 +107,8 @@ VARIABLES
   seen,      \* ghost, for the witnesses
   voids      \* ghost: the copies writers judged void, [r, ord, idx]
 
-vars == <<blob, cat, chain, lims, closedAt, ckpts, pendCk, inflight, ws, rs, acks, sends, vok,
-          nf, comp, seen, voids>>
+vars == <<blob, cat, chain, lims, closedAt, ckpts, pendCk, cc, inflight, ws, rs, acks, sends,
+          vok, nf, comp, seen, voids>>
 
 -----------------------------------------------------------------------------
 (* Segments *)
@@ -173,7 +176,7 @@ WInit == [pc |-> "start", i |-> 1, wc |-> None, n |-> 0, cps |-> << >>, ci |-> 1
 \* on; lo: the lowest ordinal it may send to; cand: its candidate segment; c: a record count
 \* it read; tgt: the segment it is sealing; kn: ordinals it has seen end.
 
-UNCH_W0 == UNCHANGED <<cat, chain, lims, closedAt, ckpts, pendCk, rs, vok, comp>>
+UNCH_W0 == UNCHANGED <<cat, chain, lims, closedAt, ckpts, pendCk, cc, rs, vok, comp>>
 UNCH_W == UNCH_W0 /\ UNCHANGED voids
 
 SetW(w, s2) == ws' = [ws EXCEPT ![w] = s2]
@@ -290,8 +293,8 @@ LandInflight(a) ==
        THEN /\ blob' = Land(blob, a.name, [r |-> a.r, n |-> 0])
             /\ seen' = [seen EXCEPT !.late = TRUE]
        ELSE UNCHANGED <<blob, seen>>
-  /\ UNCHANGED <<cat, chain, lims, closedAt, ckpts, pendCk, ws, rs, acks, sends, vok, nf, comp,
-                 voids>>
+  /\ UNCHANGED <<cat, chain, lims, closedAt, ckpts, pendCk, cc, ws, rs, acks, sends, vok, nf,
+                 comp, voids>>
 
 -----------------------------------------------------------------------------
 (* Installing a segment: create it under a fresh name, then append its     *)
@@ -352,7 +355,7 @@ Cas(w) ==
                                     !.pc = IF ~Named(cat, o) /\ LastOrd(cat) = o - 1
                                              THEN (IF Has("limitatnext") THEN "lread" ELSE "cas")
                                              ELSE "send"])
-     /\ UNCHANGED <<blob, closedAt, ckpts, pendCk, rs, vok, comp, inflight, acks, sends, nf,
+     /\ UNCHANGED <<blob, closedAt, ckpts, pendCk, cc, rs, vok, comp, inflight, acks, sends, nf,
                     voids>>
 
 -----------------------------------------------------------------------------
@@ -405,7 +408,8 @@ SealStep(w) ==
      /\ blob' = IF ~Has("catalogseal") /\ blob[nm].ex /\ Len(blob[nm].fr) < MaxBlocks
                   THEN Land(blob, nm, [r |-> Seal, n |-> s.c]) ELSE blob
      /\ seen' = [seen EXCEPT !.seal = @ \/ ~Has("catalogseal")]
-     /\ UNCHANGED <<chain, lims, ckpts, pendCk, rs, vok, comp, inflight, acks, sends, nf, voids>>
+     /\ UNCHANGED <<chain, lims, ckpts, pendCk, cc, rs, vok, comp, inflight, acks, sends, nf,
+                    voids>>
 
 \* Before reading through, the writer may send a copy to a later segment.
 CopyMore(w) ==
@@ -457,9 +461,21 @@ RtRead(w) ==
      /\ UNCH_W0 /\ UNCHANGED <<blob, inflight, sends>>
 
 -----------------------------------------------------------------------------
-(* Compactors: putCheckpoint (a CAS replace) and the sweep *)
+(* Compactors: putCheckpoint (a CAS replace) and the sweep, from the      *)
+(* compactor's catalog object (cc): the version it last read or wrote, as *)
+(* the Java's work from the one their log holds. CompRead may come at any *)
+(* point, so cc may be any version since the compactor's last write. The  *)
+(* Java's is one of them: it reads only where the one it holds is likely  *)
+(* stale (heldFor) or doesn't cover the trim.                             *)
 
 UNCH_C == UNCHANGED <<chain, lims, closedAt, inflight, ws, rs, acks, sends, vok, nf, voids>>
+
+\* A read of the catalog object, while the compactor has work left.
+CompRead ==
+  /\ cc # cat
+  /\ pendCk # None \/ comp.ck < MaxCkpt \/ comp.sw < MaxSweep
+  /\ cc' = cat
+  /\ UNCHANGED <<blob, cat, ckpts, pendCk, comp, seen>> /\ UNCH_C
 
 \* Put a checkpoint through a place in the log past the catalog object's.
 PutCk ==
@@ -473,46 +489,55 @@ PutCk ==
           /\ ckpts' = ckpts \cup {c}
           /\ pendCk' = c
   /\ comp' = [comp EXCEPT !.ck = @ + 1]
-  /\ UNCHANGED <<blob, cat, seen>> /\ UNCH_C
+  /\ UNCHANGED <<blob, cat, cc, seen>> /\ UNCH_C
 
-\* The replace: the checkpoint, the Installs from its segment on, and the
-\* segments before it retired. Done already if the object's checkpoint is at
-\* or past it. It acts on the object as it is. The Java builds it from the
-\* object its log holds, unread where that one is likely current, and
-\* conditions the replace on that version: one that lands lands on the object
-\* as it is, this step; one that loses reads and is sent again.
+\* The replace, built from cc and conditioned on its version: the
+\* checkpoint, cc's Installs from its segment on, and the segments before it
+\* retired. Done already if cc's checkpoint is at or past it. It needs cc to
+\* name the checkpoint's segment (else the compactor reads first). It lands
+\* only on the version it was built from, and the compactor then holds what
+\* it wrote; it loses where an Install landed since, and is sent again after
+\* a read. "ckheldlive": conditioned on the live version, it lands whatever
+\* cc is. "sweepunlanded": one that lost is held as written, and given up.
 CasCk ==
   /\ pendCk # None
-  /\ pendCk' = None
-  /\ IF After(pendCk.ord, pendCk.rec, cat.ck.ord, cat.ck.rec) /\ Named(cat, pendCk.ord)
-       THEN LET keep == SelectSeq(cat.segs, LAMBDA g : g.ord >= pendCk.ord)
-                gone == {cat.segs[j].name : j \in {j \in 1..Len(cat.segs) :
-                                                     cat.segs[j].ord < pendCk.ord}}
-            IN /\ cat' = [cat EXCEPT !.ver = @ + 1, !.ck = pendCk, !.segs = keep,
-                                     !.ret = @ \cup gone]
-               /\ seen' = [seen EXCEPT !.retired = @ \/ gone # {}]
-       ELSE UNCHANGED <<cat, seen>>
+  /\ LET p == pendCk
+         ahead == After(p.ord, p.rec, cc.ck.ord, cc.ck.rec)
+         keep == SelectSeq(cc.segs, LAMBDA g : g.ord >= p.ord)
+         gone == {cc.segs[j].name : j \in {j \in 1..Len(cc.segs) : cc.segs[j].ord < p.ord}}
+         built == [cc EXCEPT !.ver = cat.ver + 1, !.ck = p, !.segs = keep, !.ret = @ \cup gone]
+     IN /\ ~ahead \/ Named(cc, p.ord)
+        /\ IF ~ahead
+             THEN /\ pendCk' = None
+                  /\ UNCHANGED <<cat, cc, seen>>
+           ELSE IF cc.ver = cat.ver \/ Has("ckheldlive")
+             THEN /\ cat' = built /\ cc' = built /\ pendCk' = None
+                  /\ seen' = [seen EXCEPT !.retired = @ \/ gone # {}]
+           ELSE IF Has("sweepunlanded")
+             THEN /\ cc' = [built EXCEPT !.ver = cc.ver] /\ pendCk' = None
+                  /\ UNCHANGED <<cat, seen>>
+           ELSE UNCHANGED <<cat, cc, pendCk, seen>>
   /\ UNCHANGED <<blob, ckpts, comp>> /\ UNCH_C
 
-\* The sweep (at TTL 0) deletes a retired segment, or an unnamed blob at or
-\* below the newest Install's ordinal: no Install of it can land any more. It
-\* lists only this log's blobs. "sweepinflight": an unnamed blob of any
-\* ordinal. "sweepearly": a named one. "sweepothers": it lists every log's.
-\* The Java sweeps from the object its log holds where that one covers the
-\* trim: an older version retires a subset of what the object retires, and
-\* leaves unnamed only blobs it does, so each of its deletions is this step.
+\* The sweep (at TTL 0), from cc: deletes a retired segment, or an unnamed
+\* blob at or below the newest Install's ordinal: no Install of it can land
+\* any more. It lists only this log's blobs. "sweepinflight": an unnamed blob
+\* of any ordinal. "sweepearly": a named one. "sweepothers": it lists every
+\* log's.
+Sweepable(c) ==
+  {nm \in Names :
+     /\ blob[nm].ex
+     /\ LogOf(nm) = "this" \/ Has("sweepothers")
+     /\ \/ nm \in c.ret
+        \/ nm \notin NamesIn(c) /\ (OrdOf(nm) <= LastOrd(c) \/ Has("sweepinflight"))
+        \/ Has("sweepearly") /\ nm \in NamesIn(c)}
+
 Sweep ==
   /\ comp.sw < MaxSweep
-  /\ \E nm \in Names :
-       /\ blob[nm].ex
-       /\ LogOf(nm) = "this" \/ Has("sweepothers")
-       /\ \/ nm \in cat.ret
-          \/ nm \notin NamesIn(cat) /\ (OrdOf(nm) <= LastOrd(cat) \/ Has("sweepinflight"))
-          \/ Has("sweepearly") /\ nm \in NamesIn(cat)
-       /\ blob' = [blob EXCEPT ![nm].ex = FALSE]
+  /\ \E nm \in Sweepable(cc) : blob' = [blob EXCEPT ![nm].ex = FALSE]
   /\ comp' = [comp EXCEPT !.sw = @ + 1]
   /\ seen' = [seen EXCEPT !.swept = TRUE]
-  /\ UNCHANGED <<cat, ckpts, pendCk>> /\ UNCH_C
+  /\ UNCHANGED <<cat, cc, ckpts, pendCk>> /\ UNCH_C
 
 -----------------------------------------------------------------------------
 (* Readers: read() from the catalog object's checkpoint, and readAfter's   *)
@@ -522,7 +547,7 @@ RInit == [pc |-> "idle", rc |-> None, j |-> 0, rec |-> 0, k |-> 0, v |-> << >>, 
 \* pc: idle, seg (GET rc.segs[j] from record rec), next (read the catalog object past an
 \* ended segment). k: the checkpoint's place in Abstract; v: the records read.
 
-UNCH_R == UNCHANGED <<blob, cat, chain, lims, closedAt, ckpts, pendCk, inflight, ws, acks,
+UNCH_R == UNCHANGED <<blob, cat, chain, lims, closedAt, ckpts, pendCk, cc, inflight, ws, acks,
                       sends, comp, voids>>
 
 SetR(r, q2) == rs' = [rs EXCEPT ![r] = q2]
@@ -594,16 +619,19 @@ RNext(r) ==
 
 -----------------------------------------------------------------------------
 
+Cat0 == [ver |-> 1, ck |-> [ord |-> 0, rec |-> 0, k |-> 0],
+         segs |-> << [ord |-> 0, name |-> <<"this", 0, 0>>, lim |-> InstallLim, cl |-> -1] >>,
+         ret |-> {}]
+
 Init ==
   /\ blob = [nm \in Names |-> [ex |-> nm \in {<<"this", 0, 0>>, Other}, fr |-> << >>]]
-  /\ cat = [ver |-> 1, ck |-> [ord |-> 0, rec |-> 0, k |-> 0],
-            segs |-> << [ord |-> 0, name |-> <<"this", 0, 0>>, lim |-> InstallLim, cl |-> -1] >>,
-            ret |-> {}]
+  /\ cat = Cat0
   /\ chain = << <<"this", 0, 0>> >>
   /\ lims = [o \in 0..MaxOrd |-> IF o = 0 THEN InstallLim ELSE -1]
   /\ closedAt = [o \in 0..MaxOrd |-> -1]
   /\ ckpts = {[ord |-> 0, rec |-> 0, k |-> 0]}
   /\ pendCk = None
+  /\ cc = Cat0
   /\ inflight = {}
   /\ ws = [w \in Writers |-> WInit]
   /\ rs = [r \in Readers |-> RInit]
@@ -635,7 +663,7 @@ Next ==
   \/ \E w \in Writers : ws[w].pc # "start" /\ ws[w].pc # "done" /\ WriterNext(w)
   \/ \E w \in Writers : WStart(w)
   \/ \E a \in inflight : LandInflight(a)
-  \/ PutCk \/ CasCk \/ Sweep
+  \/ CompRead \/ PutCk \/ CasCk \/ Sweep
   \/ \E r \in Readers : RStart(r) \/ RSeg(r) \/ RNext(r)
   \/ Done
 
@@ -666,6 +694,13 @@ VoidNotInLog ==
 \* Every segment the catalog object names exists (SG4, SG6).
 NamedExist == \A j \in 1..Len(cat.segs) : blob[cat.segs[j].name].ex
 
+\* SG4: the catalog object names every segment an Install of it installed,
+\* from its checkpoint's on, by the name installed, in ordinal order.
+InstallsKept ==
+  /\ LastOrd(cat) = Len(chain) - 1
+  /\ \A j \in 1..Len(cat.segs) :
+       cat.segs[j].ord = cat.ck.ord + j - 1 /\ chain[cat.segs[j].ord + 1] = cat.segs[j].name
+
 \* Another log's segment at the prefix, which its catalog object names, exists.
 OthersKept == blob[Other].ex
 
@@ -684,6 +719,6 @@ CopiesKnown ==
   \A r \in AllRecs : Cardinality({j \in 1..Len(Abstract) : Abstract[j] = r}) <= sends[r]
 
 Safety ==
-  /\ ReadsAreSlices /\ AckedInLog /\ NamedExist /\ Readable /\ CheckpointsStable /\ CanEnd
-  /\ CopiesKnown /\ OthersKept /\ VoidNotInLog
+  /\ ReadsAreSlices /\ AckedInLog /\ NamedExist /\ InstallsKept /\ Readable
+  /\ CheckpointsStable /\ CanEnd /\ CopiesKnown /\ OthersKept /\ VoidNotInLog
 =============================================================================

@@ -70,7 +70,8 @@ java -cp tools/tla2tools.jar tlc2.TLC -workers 2 -config states/cfg/log-mix.cfg 
 `TLC_WORKERS` (default 2) and `TLC_HEAP` (default 2g) size the runs. Checked with
 TLC 2026.10.13.164326 (rev 210df3a), the version that jar reported. Every
 configuration together takes about 16 hours at six workers. Most take seconds.
-`after-skew` takes about five hours and `sg-compact-ahead` four;
+`after-skew` takes about five hours (2026-11-24, on havoc) and `sg-compact-ahead`
+three and a quarter (2026-12-08, on a 16-core laptop);
 `after-resend-page-gc`, `after-page-probe`, `after-page-gc`, `after-page-faults`
 and `after-faults2` 20 minutes to an hour each (times of 2026-11-24, on havoc);
 `log-reads`, `log-view-freed-gc`, `skew`, `sg-copies-faults`, `mix-lenient` and a
@@ -191,16 +192,17 @@ goes in a replace, `oversized` in `mustReplace`: Bug 71, covered by
 
 ## Results
 
-Every configuration of the correct protocol passes. `check.py` holds 225
-configurations (129 of the file model, 72 `log-*`, 24 `sg-*`), 144 of them
+Every configuration of the correct protocol passes. `check.py` holds 227
+configurations (129 of the file model, 72 `log-*`, 26 `sg-*`), 144 of them
 expected to pass; the rest are bug switches, each expected to break a
 property.
 
 The state counts in this file are of the models at fileio 176463d
 (2026-11-24 and 25, TLC at six workers on havoc), but for the `log-*`
-configurations, counted at 0434a89, and `sg-compact-ahead` and
-`sg-copies-faults`, counted at 864eb4f: `SharedLogCommit.tla` and
-`SegmentedLog.tla` have not changed since.
+configurations, counted at 0434a89 (`SharedLogCommit.tla` has not changed
+since), and the `sg-*` configurations, counted 2026-12-08 with the
+compactor's own catalog object in `SegmentedLog.tla` (those without a
+compactor reach the counts they reached before it).
 
 A passing configuration's count is the number of states it reaches, whatever
 the workers. A bug switch's run stops at its first violation, and how many
@@ -1216,7 +1218,15 @@ configurations are `sg-*`, through `MCSegments.tla`.
   object with it, retiring the segments before its own. The sweep (at TTL 0) deletes a retired
   segment, or an unnamed blob at or below the newest Install's ordinal, of this log's blobs
   alone: a name is `<<log, ordinal, nonce>>`, and another log's segment 0 shares the prefix,
-  named by that log's catalog object (not modelled).
+  named by that log's catalog object (not modelled). Both work from the compactor's own
+  catalog object (`cc`), as the Java's work from the one their log holds: the version it last
+  read (`CompRead`, at any point while it has work left) or wrote. The replace is built from
+  `cc`, once `cc` names the checkpoint's segment, and conditioned on its version: it lands
+  only where the object is still that version, and the compactor then holds what it wrote;
+  one that loses to an Install landed since is sent again after a read. The sweep deletes
+  what `cc` retires or leaves unnamed. So the model checks the reads the Java skips
+  (LOG_SEGMENTS.md "Compaction, retirement and the sweep") rather than arguing them: `cc` may
+  be older than the live object, and its checkpoint need not cover anything.
 - **Readers** read from the catalog object they hold, however stale: each segment to its end,
   then the next; an open segment ends the view, and an ended last one sends the reader to the
   catalog object again. A read may come back short, as a fault.
@@ -1231,6 +1241,7 @@ through the first that hasn't ended.
 | `ReadsAreSlices` | SG1, SG2: every read was a slice of the log from its checkpoint |
 | `AckedInLog` | P3: every copy a read-through accepted is in the log where it was read |
 | `NamedExist` | SG4, SG6: every segment the catalog object names exists |
+| `InstallsKept` | SG4: the catalog object names every segment an Install of it installed, from its checkpoint's on, by the name installed, in ordinal order |
 | `Readable` | P5: the checkpoint lies in a named segment |
 | `CheckpointsStable` | a checkpoint keeps its place in the log |
 | `CanEnd` | SG8: a segment that hasn't ended has room for a seal frame |
@@ -1253,11 +1264,11 @@ the version condition should make harmless (the 2026-11-17 review's F3, items 3 
 | `sg-blocks` | K equal to the block limit | 86,182 |
 | `sg-copies` | two copies of a record, K = 2 | 36,902 |
 | `sg-three` | three writers | 11,844 |
-| `sg-compact` | a checkpoint and two sweeps, over two rotations; two reads | 308,175 |
+| `sg-compact` | a checkpoint and two sweeps, over two rotations; two reads | 434,300 |
 | `sg-faults` | one fault: lost reply, not sent, in flight, short read (of a reader's segment, or of the read-through's) | 262,970 |
-| `sg-faults-compact` | a fault, with a checkpoint and a sweep | 157,574 |
+| `sg-faults-compact` | a fault, with a checkpoint and a sweep | 198,096 |
 | `sg-short` | two short reads, K = 2 in blobs of three blocks | 68,778 |
-| `sg-compact-ahead` | `sg-compact` with one record each and one read, writers taking any open segment and installing ahead | 14,943,360 |
+| `sg-compact-ahead` | `sg-compact` with one record each and one read, writers taking any open segment and installing ahead | 18,221,380 |
 | `sg-copies-faults` | two copies of a record, three sends, one fault of any kind | 958,644 |
 
 The larger scenarios narrow writers' choices (`AnySeg` and `Ahead` false): with both open,
@@ -1279,10 +1290,25 @@ Each bug switch (LOG_SEGMENTS.md "Invariants") breaks a property:
 | `sdkretry` (the SDK resends a timed-out append) | `CopiesKnown` |
 | `overlimit` (an Install sets a limit above the block limit) | `CanEnd` |
 | `shortvoid` (the read-through takes a short read that neither reaches its copy nor shows its segment's end for void; the Bug 90 family) | `VoidNotInLog` |
+| `ckheldlive` (a checkpoint's replace, built from the compactor's catalog object, is conditioned on the live version) | `InstallsKept` |
+| `sweepunlanded` (a checkpoint whose replace lost is held as written, and the sweep acts on it) | `NamedExist` |
 
 `catalogseal`'s trace is D1's example: writer 1 installs segment 1 ahead, sends its record
 there, and reads segment 0 empty to end it; writer 2's record lands in segment 0 and is in the
 log; then writer 1's catalog record ends segment 0 at 0 records.
+
+`ckheldlive`'s trace: the compactor holds the first version; writer 2 installs segment 1; the
+compactor puts a checkpoint in segment 0 and replaces the object with one built from the
+version it holds, which names no segment 1. `sweepunlanded`'s: writer 1 installs segment 1;
+the compactor reads the object; writer 1 installs segment 2; the compactor's replace with a
+checkpoint in segment 1 loses, and the sweep, from the object it would have written, deletes
+segment 0, which the live object still names.
+
+Two of the Java's mutants of these reads have no switch, because the model already takes the
+paths they take: its compactor sends the replace from `cc` whatever it has read of another
+writer's compaction (`ckunguarded`, in the Java an upload for nothing) and sweeps from `cc`
+whatever its checkpoint covers (`trimuncovered`, in the Java a failure of the trim's own P5
+check on that object; the model's sweep has no position to check).
 
 The witnesses (`check.py --witnesses -k sg-`) are each reached:
 - writes: a rotation, two rotations, two segments open at once, a record waiting in a segment
@@ -1290,7 +1316,8 @@ The witnesses (`check.py --witnesses -k sg-`) are each reached:
   one void on a read, a record acknowledged at its second copy, a block-limit refusal, a lost
   Install, a late landing, a record in the log twice, and a read-through that read short of its
   copy and read again;
-- compaction: a checkpoint moved, a segment retired and one swept;
+- compaction: a checkpoint moved, a segment retired and one swept, a checkpoint's replace lost
+  to an Install, and a sweep from a catalog object older than the live one;
 - reads: a reader stepping past an ended last segment, and a 404 for a stale writer and for a
   stale reader.
 

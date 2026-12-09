@@ -393,6 +393,11 @@ GC record, read through it, PageOuts, `putCheckpoint`, `trim`.
   goes on from a fresh read. A clock ahead of the compactor's can only make a deletion
   early, which costs a reader a restart, never a record.
 
+The model checks both reads it skips: `SegmentedLog.tla`'s compactor builds its replace from,
+and sweeps from, the catalog object it last read or wrote, however stale and whatever its
+checkpoint covers; `ckheldlive` and `sweepunlanded` ("Invariants") put back the two ways to
+get them wrong.
+
 **Creating the log** creates segment 0, under the id of the log the first checkpoint
 begins and the prefix the creator was given (or the default), then puts the catalog object if
 absent, with that checkpoint (position `(0, 0, 0)`), the prefix unless it is the default, and
@@ -463,7 +468,7 @@ pages, and the catalog above the log.
 | SG11 | Every Retired entry carries its segment's end, a position in that segment, so a copy in a retired segment is void exactly when it lies past the entry's end. | A checkpoint retires a segment only with its end, as read or read now, and is not sent if it cannot read it; a reader fails a catalog object whose entry has no end, or one in another segment (`SegmentedLog.parse`, `LogEnvelope`; Bug 158 (retired segment lost its end)). |
 
 The mistakes, each a switch that must break a property. The model (`SegmentedLog.tla`) has
-the first twelve, and the Java has each as a mutant but `shortvoid`, which the model alone
+the first fourteen, and the Java has each as a mutant but `shortvoid`, which the model alone
 holds:
 
 | Switch | The mistake | Breaks |
@@ -480,19 +485,23 @@ holds:
 | `sdkretry` | a timed-out append is resent below the runtime | the shared-log model's `dup` |
 | `overlimit` | an Install sets a limit above the store's block limit | SG8: a segment fills before its end, takes no seal frame, and the log stops |
 | `shortvoid` | `readThrough` takes a short read that neither reaches its copy nor shows the segment's end for void | D4: a copy judged void is in the log, and a commit all of whose sends were void is rejected though its record applied (the model's `VoidNotInLog`) |
+| `ckheldlive` | a checkpoint built from the catalog object held sends its replace conditioned on the live version | SG4, SG6: an Install that landed since is dropped, its segment named by no catalog object, and a later checkpoint may go back |
+| `sweepunlanded` | a checkpoint whose replace lost is held as written, and the trim's sweep acts on it | SG6: at a TTL of 0 the sweep deletes segments the live object still installs |
 | `nested` | replay of a segment takes an Install or a Retired entry in it | SG1, SG4 |
 | `lastcopy` | `readThrough` decides by a later copy while an earlier one is in the log | an honest outcome, when a compaction drops the id between them (LOG.md's `dup`) |
 | `kbound` | a writer sizes its largest record by its own K, not the store's block limit: Bug 115 (segment that cannot end) | SG8: a writer with a small K fills a segment another installed with a larger K before its end, with no room for a seal, and the log stops |
 | `gccopy` | an append near its segment's end copies a GC record too: Bug 164 (GC record copied, applied twice) | SG9: the copy applies again once the segment before it ends, and drops the ids at or below its watermark that applied between |
-| `ckheldlive` | a checkpoint built from the catalog object held sends its replace conditioned on the live version | SG4, SG6: an Install that landed since is dropped, its segment named by no catalog object, and a later checkpoint may go back |
-| `sweepunlanded` | a checkpoint whose replace lost is held as written, and the trim's sweep acts on it | SG6: at a TTL of 0 the sweep deletes segments the live object still installs |
 
-The last six are below the model's level: it has no frame bodies or sizes, no
-committed set, and no kinds of record, and its compactor holds no catalog object of
-its own: `PutCk`'s replace and `Sweep` act on the object as it is. The Java's, from the
-object a log holds, refine them: a replace conditioned on the version it was built from
-lands only on that version, as the model's does on the object as it is, and a sweep from
-an older version deletes only what `Sweep` may delete from the newest.
+The last four are below the model's level: it has no frame bodies or sizes, no
+committed set, and no kinds of record. The model's compactor, like the Java's, works from
+a catalog object it holds, a version it read or wrote, and reads it at any point: it sends
+a checkpoint's replace from that one wherever it names the checkpoint's segment, and sweeps
+from it whatever its checkpoint covers. So it takes every path the Java's reads first
+avoid, and two mutants of those reads have no switch: a checkpoint sent from the object
+held whatever its log read of another writer's compaction (`ckunguarded`) costs only an
+upload, and a trim that sweeps from an object held whose checkpoint does not cover the
+trim (`trimuncovered`) fails only the trim's own P5 check, made on that object (the model's
+sweep has no position to check).
 Two mistakes can't happen here, and so have no switch. Replay taking an
 Install of any ordinal (`ordinalgap`) needs an Install that lands on a catalog object it
 didn't read, which the catalog object's condition refuses. Replay applying record frames in
@@ -509,7 +518,8 @@ As LOG.md "Testing a provider", per stage:
   conditional appends and CAS replace. Segments have blind appends, a block limit,
   record limits and seal frames. The model also has Installs ahead, the Install race,
   copies, appends delayed past an end, readers holding older catalog objects,
-  compaction with positions, retirement, and the sweep. The sweep runs at TTL 0: it may
+  compaction with positions, retirement, and the sweep, both from a catalog object the
+  compactor holds, which may be older than the live one. The sweep runs at TTL 0: it may
   delete a retired segment as soon as a checkpoint retires it, and a reader that finds
   its segment gone reads again, as the Java does. The TTL half of SG6 is not modelled.
   `check.py` holds each of the model's switches to its verdict. `catalogseal`'s trace is

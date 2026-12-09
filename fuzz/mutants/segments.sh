@@ -38,6 +38,8 @@
 # writer's compaction (an upload for nothing: TestSegmentedLog's request counts); trimuncovered
 # sweeps from the object held where its checkpoint does not cover the trim (TestSegmentedLog).
 # The sweep's own read, after the trim's, has no mutant: it acts on the trim's object, held or read.
+# ckheldlive and sweepunlanded are SegmentedLog.tla's switches of those names; the model's
+# compactor already takes ckunguarded's and trimuncovered's paths, and holds.
 # Locally (2026-12-08): sweepunlanded caught by the fuzzer at try 26 of 2,000 and trimuncovered at
 # try 52 (a P5 failure), both also by TestSegmentedLog; ckheldlive by TestSegmentedLog (the Install
 # its replace dropped) and by the fuzzer at try 85 of a 20,000-try run (SG4: two Installs of an
@@ -122,10 +124,11 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
             && a.blocks() + copyWindow(seg) > seg.limit()
             && LogEnvelope.decodeRecord(record).isIntention()) {" "        if (options.copies() && after != null && !skip.contains(after.name())
             && a.blocks() + copyWindow(seg) > seg.limit()) {" ;;
-    # a checkpoint built from the catalog object held sends its replace conditioned on the live
-    # version: an Install or a checkpoint that landed since is overwritten
+    # TLA+ ckheldlive: a checkpoint built from the catalog object held sends its replace
+    # conditioned on the live version: an Install or a checkpoint that landed since is overwritten
     ckheldlive) mutate $SL "        Receipt r = catalog.replace(c.view().tail(), checkpoint, records);" "        Receipt r = catalog.replace(catalog.read().tail(), checkpoint, records);" ;;
-    # a checkpoint whose replace lost is held as written, and the trim's sweep acts on it
+    # TLA+ sweepunlanded: a checkpoint whose replace lost is held as written, and the trim's sweep
+    # acts on it
     sweepunlanded) mutate $SL "      } catch (LogConflictException e) {
         // an Install or another checkpoint landed: read again
       }" "      } catch (LogConflictException e) {

@@ -31,6 +31,14 @@ Not_InstallLost == ~seen.caslost
 Not_CheckpointMoved == cat.ck.ord = 0 /\ cat.ck.rec = 0
 Not_Retired == ~seen.retired
 Not_Swept == ~seen.swept
+\* The compactor's replace from the catalog object it holds loses to an
+\* Install (and is sent again after a read); its sweep, from a version older
+\* than the live one, deletes a blob. (States in which each step is enabled:
+\* a ghost flag would double the state space.)
+Not_CheckpointLost ==
+  ~(/\ pendCk # None /\ Named(cc, pendCk.ord) /\ cc.ver # cat.ver
+    /\ After(pendCk.ord, pendCk.rec, cc.ck.ord, cc.ck.rec))
+Not_SweptHeld == ~(comp.sw < MaxSweep /\ cc.ver # cat.ver /\ Sweepable(cc) # {})
 Not_Writer404 == ~seen.w404
 Not_Reader404 == ~seen.r404
 Not_ReadNext == ~seen.rnext
