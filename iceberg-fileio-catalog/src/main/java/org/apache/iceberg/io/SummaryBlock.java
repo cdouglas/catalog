@@ -91,6 +91,73 @@ final class SummaryBlock {
 
   /** Writes the summaries of {@code snaps}, in their order. */
   static void write(ByteArrayOutputStream out, List<Snapshot> snaps) {
+    if (snaps.size() == 1) {
+      writeOne(out, snaps.get(0)); // a sealed block's leaf
+    } else {
+      writeBlock(out, snaps);
+    }
+  }
+
+  /**
+   * Writes one snapshot's summary as {@link #writeBlock} does: one shape, each column of one value
+   * raw (a delta ties it, a dictionary is a byte more).
+   */
+  static void writeOne(ByteArrayOutputStream out, Snapshot snapshot) {
+    Map<String, String> summary = snapshot.summary();
+    String operation = snapshot.operation();
+    int size = (operation != null ? 1 : 0) + (summary != null ? summary.size() : 0);
+    String[] names = new String[size];
+    String[] texts = new String[size];
+    long[] ints = new long[size];
+    int k = 0;
+    if (operation != null) {
+      names[k] = OPERATION;
+      texts[k++] = operation;
+    }
+    if (summary instanceof SummaryMap) {
+      SummaryMap held = (SummaryMap) summary;
+      String[] keys = held.keys().names;
+      for (int j = 0; j < keys.length; j++) {
+        if (!OPERATION.equals(keys[j])) {
+          names[k] = keys[j];
+          if (held.isLong(j)) {
+            ints[k++] = held.longValue(j);
+          } else {
+            texts[k++] = held.value(j);
+          }
+        }
+      }
+    } else if (summary != null) {
+      for (Map.Entry<String, String> entry : summary.entrySet()) {
+        if (!OPERATION.equals(entry.getKey())) {
+          names[k] = entry.getKey();
+          texts[k++] = entry.getValue() == null ? "" : entry.getValue();
+        }
+      }
+    }
+    for (int i = 0; i < k; i++) {
+      if (texts[i] != null && SummaryMap.integral(texts[i])) {
+        ints[i] = Long.parseLong(texts[i]);
+        texts[i] = null;
+      }
+    }
+    StructuralInlineMetadataCodec.writeVarint(out, k);
+    for (int i = 0; i < k; i++) {
+      StructuralInlineMetadataCodec.writeString(out, names[i]);
+      out.write(texts[i] == null ? INT_RAW : TEXT_RAW);
+    }
+    StructuralInlineMetadataCodec.writeVarint(out, 1); // one shape, and its index no bits
+    for (int i = 0; i < k; i++) {
+      if (texts[i] == null) {
+        StructuralInlineMetadataCodec.writeSignedVarint(out, ints[i]);
+      } else {
+        StructuralInlineMetadataCodec.writeString(out, texts[i]);
+      }
+    }
+  }
+
+  /** Writes the summaries of {@code snaps}, in their order, choosing each column's form. */
+  static void writeBlock(ByteArrayOutputStream out, List<Snapshot> snaps) {
     int n = snaps.size();
     Map<String, Integer> keys = new LinkedHashMap<>();
     Map<List<Integer>, Integer> shapeIds = new LinkedHashMap<>();

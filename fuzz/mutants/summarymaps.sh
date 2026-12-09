@@ -9,9 +9,10 @@
 # column's value with the one before it whenever their lengths match ("append", "delete");
 # deltaasvalue reads a delta column's deltas as its values; dictshift reads an integer
 # dictionary's indices one low; sameshapealways gives every snapshot of a block the first one's
-# shape. TableScript's CHECKPOINT_APPEND writes integer-looking text (ENTRY_TEXTS), so the delta
+# shape; oneastext writes a snapshot alone (a sealed block's leaf, a table of one snapshot) with
+# its integers as text, which decodes as the same summary but is not the block's canonical form. TableScript's CHECKPOINT_APPEND writes integer-looking text (ENTRY_TEXTS), so the delta
 # and differential properties reach intsoftext.
-MUTANTS="rowfirst packedlongrank fastcolumn intsoftext keysbysize repeatbylength deltaasvalue dictshift sameshapealways"
+MUTANTS="rowfirst packedlongrank fastcolumn intsoftext keysbysize repeatbylength deltaasvalue dictshift sameshapealways oneastext"
 EQUIVALENT=""
 ORACLES=TestSummaryMap,TestSummaryBlock,TestStructuralInlineMetadataCodec,TestSerializableInlineTable,TestInlineDeltaProperties,TestInlineDifferentialProperties,TestLocalCatalog
 
@@ -43,5 +44,7 @@ mutant() { # name main-dir test-dir
     dictshift) mutate $M/SummaryBlock.java "        values[i] = dictionary[indices[i]];" "        values[i] = dictionary[Math.max(0, indices[i] - 1)];" ;;
     # every snapshot of a block takes the first one's shape
     sameshapealways) mutate $M/SummaryBlock.java "      if (i > 0 && sameKeys(s, snaps.get(i - 1))) {" "      if (i > 0) {" ;;
+    # a snapshot alone writes its integers as text
+    oneastext) mutate $M/SummaryBlock.java "      if (texts[i] != null && SummaryMap.integral(texts[i])) {" "      if (false) {" ;;
   esac
 }

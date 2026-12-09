@@ -138,6 +138,25 @@ public class TestSummaryBlock {
   }
 
   /** The forms a block's columns take. */
+  @Test
+  public void aSnapshotAloneIsWhatABlockOfItWouldBe() {
+    Random random = new Random(20261210);
+    for (int t = 0; t < 200; t++) {
+      List<Snapshot> snapshots = randomBlock(random, 1 + random.nextInt(40));
+      // as written, and as a replica holds them
+      List<Snapshot> decoded = StructuralInlineMetadataCodec.decodeSnapshotsBlock(encode(snapshots));
+      for (List<Snapshot> each : List.of(snapshots, decoded)) {
+        for (Snapshot snapshot : each) {
+          ByteArrayOutputStream one = new ByteArrayOutputStream();
+          SummaryBlock.writeOne(one, snapshot);
+          ByteArrayOutputStream block = new ByteArrayOutputStream();
+          SummaryBlock.writeBlock(block, List.of(snapshot));
+          assertThat(one.toByteArray()).as("try %s", t).isEqualTo(block.toByteArray());
+        }
+      }
+    }
+  }
+
   private static Map<String, Integer> forms(List<Snapshot> snapshots) {
     byte[] block = encode(snapshots);
     // the key table follows the paths: find it by the first key's name
