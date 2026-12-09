@@ -33,7 +33,11 @@
 # transaction updated a view changed since it loaded it) and CatalogTransactionTests'
 # aViewChangeFailsWhereTheViewChangedSince in every mode; not the race fuzzer in 3,000 tries of its
 # transaction property, whose racers run after the commit's own read, where the record's version
-# binding rejects the change anyway. txnkeptview fails catalogMatchesModel at try 52,
+# binding rejects the change anyway. Since an inline view's property change goes as one (VIEWS.md
+# V13), the transactions' property changes no longer reach it in inline modes, and havoc's pd-cal-views
+# (2026-12-09) missed it at 300 tries of the fault fuzzer: TestCatalogRegressions'
+# aTransactionsWholeChangeFailsWhereTheViewChangedSince (a replace, a replace with a property
+# change, a drop) catches it in every mode it runs. txnkeptview fails catalogMatchesModel at try 52,
 # faultyStorageNeverMisreportsACommit at 753, and TestCatalogRegressions'
 # aTransactionsViewDropTreatsItsFilesAsDropViewDoes.
 MUTANTS="viewnotable tablenoview viewdropnoremovals viewnobump viewstale viewdeletefirst txnviewstale txnkeptview"

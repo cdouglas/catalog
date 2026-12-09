@@ -15001,6 +15001,42 @@ public class TestCatalogRegressions {
           .containsEntry("k2", "txn").containsEntry("k3", "w1");
     }
 
+    /**
+     * A catalog transaction's other changes of an inline view (a replace, a replace with a property
+     * change, a drop) go whole, and fail where another writer changed the view since the
+     * transaction read it, its property change included: the transaction's record would otherwise
+     * replace or drop a view it did not read.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "MEMLOG_TM", "AZLOG_TM"})
+    void aTransactionsWholeChangeFailsWhereTheViewChangedSince(LocalCatalogMode mode) {
+      LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      create(w0);
+
+      CatalogTransaction replace = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      replace.asViewCatalog().loadView(v).replaceVersion().withSchema(SCHEMA)
+          .withDefaultNamespace(ns).withQuery("spark", "select 2").commit();
+      CatalogTransaction both = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      org.apache.iceberg.view.View inBoth = both.asViewCatalog().loadView(v);
+      inBoth.updateProperties().set("k2", "txn").commit();
+      both.asViewCatalog().loadView(v).replaceVersion().withSchema(SCHEMA)
+          .withDefaultNamespace(ns).withQuery("spark", "select 3").commit();
+      CatalogTransaction drop = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      drop.asViewCatalog().dropView(v);
+
+      w1.loadView(v).updateProperties().set("k3", "w1").commit();
+
+      assertThatThrownBy(replace::commitTransaction).isInstanceOf(CommitFailedException.class);
+      assertThatThrownBy(both::commitTransaction).isInstanceOf(CommitFailedException.class);
+      assertThatThrownBy(drop::commitTransaction).isInstanceOf(CommitFailedException.class);
+      org.apache.iceberg.view.View now = writer(mode).loadView(v);
+      assertThat(now.properties()).containsEntry("k3", "w1").doesNotContainKey("k2");
+      assertThat(((org.apache.iceberg.view.SQLViewRepresentation)
+              now.currentVersion().representations().get(0)).sql())
+          .isEqualTo("select 1");
+    }
+
     /** A pointer writer's change goes whole, and still applies only on the version it read. */
     @Test
     void aPointerWritersChangeConflicts() {
