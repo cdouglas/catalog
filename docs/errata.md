@@ -594,6 +594,47 @@ bucket, and per ref bucket only for refs).
 on several branches, where `partition-vector`'s rejections show `partition:` reasons after a
 list-file commit to another branch.
 
+### D54. The post-commit lookup reads a lazily loaded table's whole history
+
+After a commit, Iceberg's producer looks its snapshot up in the table its operations hold
+(`SnapshotProducer.commit`: `ops.current().snapshot(newId)`, refreshing only where it is missing;
+apache/main has the same lookup), to clean up what its other attempts wrote. A load of an inline
+table is lazy (`fileio.catalog.load.lazy`): it holds its refs' targets and a supplier of the rest.
+Where another writer's record follows a commit's own in the replica the commit landed in (a read
+through an append on a shared log or the stream log reads on to the log's end), the commit's
+snapshot is no ref's head there, and `TableMetadata.snapshot(id)` asks the supplier for every
+snapshot: the sealed pages are read and decoded, and the client's decoded forms keep them, under a
+budget that is per catalog (`fileio.catalog.decoded.budget`, an eighth of the heap each) and so
+never binds where many catalogs share a JVM.
+
+In catalog-bench's driver memory pass (havoc, 2026-12-09: w1 on the Kafka log, 64 writers at 270
+commits/s), the decoded forms held 3.82 GB at most, 57 MB a client (2.6 GB of it pages), and the
+heap 6.57 GB live at the run's end; on the cloud (w1kaf2, w1az3: 128 clients at 549-793 commits/s)
+387-395 MB a client of 528-574 live. The load of the table a commit landed in should hold the
+snapshots the commit added. Upstream's catalogs hold the table as committed (REST's commit response
+carries its whole metadata), so the lookup reads no history there: it is this catalog's to answer,
+not an Iceberg issue.
+
+### D55. Replay removes a record's manifests from a list one scan at a time
+
+A record whose snapshot drops manifests from its parent's list (a merge: `MergeAppend` past
+`commit.manifest.min-count-to-merge`, say in a catalog transaction) names them
+(`RemoveManifestUpdate`), and replay removes them one at a time: `InlineDeltaCodec`'s
+`NewSnapshotManifests` copies the list and scans it for each, in the apply and again in `finish`,
+O(L x R) for a list of L manifests losing R, on every replica that folds the record. A table that no
+merge keeps short grows L with each append (w1 rewrites no manifests). In the driver memory pass's
+long-history w1 (aging 300 s and expiry at 600 s: about 8,000 manifests a table), 18 of 64 writers
+were in `removeManifest`'s scan when sampled, and no commit landed in the measured window.
+
+### D56. A merged record's removals are checked and applied one scan at a time
+
+A record landing on a table that moved since its base is checked (`Landing.unmergeable`) for each
+manifest it removes: that its branch's head names it, a scan of the head's list per manifest; and
+its list where it lands is built by removing them one scan at a time (`Landing.list`): O(L x R)
+each, in verify, on every replica. With D55's removals in one pass, the long-history run's 64
+writers were all in these two scans when sampled (37 in the head check, 29 in `Landing.list`), and
+25 commits landed in the measured window.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention
