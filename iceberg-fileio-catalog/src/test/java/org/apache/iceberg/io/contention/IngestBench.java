@@ -45,7 +45,8 @@ import org.catalogbench.provenance.LabbookBlock;
  *
  * <pre>{@code
  * java -Xmx4g -Diceberg.worker.num-threads=256 -cp <test classpath> \
- *   org.apache.iceberg.io.contention.IngestBench [--out DIR] [--dry-run] config.json...
+ *   org.apache.iceberg.io.contention.IngestBench [--out DIR] [--dry-run] [--traces-only] \
+ *   config.json...
  * }</pre>
  */
 public final class IngestBench {
@@ -55,11 +56,14 @@ public final class IngestBench {
     Path out = Path.of("bench", "results");
     List<Path> files = new ArrayList<>();
     boolean dryRun = false;
+    boolean tracesOnly = false;
     for (int i = 0; i < args.length; i++) {
       if (args[i].equals("--out")) {
         out = Path.of(args[++i]);
       } else if (args[i].equals("--dry-run")) {
         dryRun = true;
+      } else if (args[i].equals("--traces-only")) {
+        tracesOnly = true;
       } else {
         files.add(Path.of(args[i]));
       }
@@ -88,6 +92,11 @@ public final class IngestBench {
       Path source = sources.get(n - 1);
       Path captured = generated(config)
           ? generate(out, workload, source, args) : capture(out, workload, source, args);
+      if (tracesOnly) {
+        System.out.printf("[%d/%d] %s: its trace or capture is %s%n", n, runs.size(), name,
+            captured);
+        continue;
+      }
       Instant started = Instant.now();
       Path dir = ContentionBench.newRunDir(
           out.resolve("ingest").resolve(name), ContentionBench.STAMP.format(started), config);
@@ -176,13 +185,17 @@ public final class IngestBench {
 
   /**
    * The directory of the workload's generated trace: generated now, unless an earlier run did, by
-   * a run of {@code source}'s.
+   * a run of {@code source}'s. A rewrite ({@code rewrite}: {@link TraceRewrite}) is made from the
+   * trace the workload less the key names (its label the same), generated first if need be.
    */
   private static Path generate(Path out, BenchConfig workload, Path source, String[] args)
       throws Exception {
     Path dir = out.resolve("traces").resolve(workload.string("label") + "-" + workload.hash());
     if (Files.exists(dir.resolve("log.bin")) && Files.exists(dir.resolve("manifest.json"))) {
       return dir;
+    }
+    if (!workload.string("rewrite").isEmpty()) {
+      return rewrite(out, workload, dir, source, args);
     }
     System.out.printf("generating %s -> %s%n", workload.canonical(), dir);
     Files.createDirectories(dir);
@@ -205,6 +218,48 @@ public final class IngestBench {
       ContentionBench.end(dir, manifest, labbook, true, finished);
     }
     System.out.printf("  generated %s%n", summary);
+    return dir;
+  }
+
+  /**
+   * Writes the rewrite {@code workload} names to {@code dir}, from the trace the workload less its
+   * {@code rewrite} key generates (found, or generated now): log.bin, and a manifest with the
+   * rewrite's configuration, its source's directory, configuration hash and manifest, and the
+   * rewrite's summary (TraceRewrite: what it dropped, and its checks against the source).
+   */
+  private static Path rewrite(Path out, BenchConfig workload, Path dir, Path source,
+      String[] args) throws Exception {
+    ObjectNode plain = ((ObjectNode) workload.node()).deepCopy();
+    plain.put("rewrite", "");
+    BenchConfig original =
+        BenchConfig.expand(plain, LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+    Path from = generate(out, original, source, args);
+    System.out.printf("rewriting %s (%s) -> %s%n", from, workload.string("rewrite"), dir);
+    Files.createDirectories(dir);
+    Instant started = Instant.now();
+    Map<String, Object> manifest = new LinkedHashMap<>();
+    manifest.put("label", workload.string("label"));
+    manifest.put("config_hash", workload.hash());
+    manifest.put("config", workload.asMap());
+    manifest.put("rewrite_of", Map.of(
+        "dir", out.relativize(from).toString(),
+        "config_hash", original.hash(),
+        "manifest", BenchConfig.MAPPER.readValue(
+            from.resolve("manifest.json").toFile(), LinkedHashMap.class)));
+    manifest.put("started", started.toString());
+    manifest.put("versions", ContentionBench.versions());
+    manifest.put("host", ContentionBench.host());
+    Map<String, Object> summary;
+    try (LabbookBlock labbook = ContentionBench.labbook(workload, source, started,
+        IngestBench.class, args, dir, out, List.of())) {
+      summary = TraceRewrite.rewrite(workload.string("rewrite"), from, dir);
+      Instant finished = Instant.now();
+      manifest.put("summary", summary);
+      manifest.put("finished", finished.toString());
+      manifest.put("elapsed_s", (finished.toEpochMilli() - started.toEpochMilli()) / 1000.0);
+      ContentionBench.end(dir, manifest, labbook, true, finished);
+    }
+    System.out.printf("  rewrote %s%n", summary);
     return dir;
   }
 
