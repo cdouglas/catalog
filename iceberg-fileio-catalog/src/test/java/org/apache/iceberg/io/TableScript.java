@@ -64,6 +64,12 @@ import org.apache.iceberg.types.Types;
  */
 final class TableScript {
   static final TableIdentifier ID = TableIdentifier.of("ns", "t");
+  /**
+   * The values of a summary entry a sink writes: integers as the structural codec types them (text
+   * that Long.toString gives back), and text that parses as a long but is not one (SummaryMap).
+   */
+  static final String[] ENTRY_TEXTS = {
+      "7", "-12", "0", "9223372036854775807", "007", "-0", "+1", "9223372036854775808", "1e3"};
   /** A second table, which the odd members of a catalog transaction change. */
   static final TableIdentifier OTHER = TableIdentifier.of("ns", "u");
   static final Schema SCHEMA =
@@ -204,7 +210,8 @@ final class TableScript {
     DELETE_PARTITION,
     /**
      * Appends a file as checkpoint {@code b % 3} of an exactly-once sink, which validates that no
-     * ancestor committed that checkpoint.
+     * ancestor committed that checkpoint, with a summary entry of text {@code c} picks from {@link
+     * #ENTRY_TEXTS}: integers, and text that only looks like one.
      */
     CHECKPOINT_APPEND,
     /**
@@ -929,6 +936,7 @@ final class TableScript {
           org.apache.iceberg.AppendFiles sink = target.newFastAppend();
           newFiles(target, cmd).forEach(sink::appendFile);
           sink.set("checkpoint", checkpoint)
+              .set("sink-entry", ENTRY_TEXTS[Math.floorMod(cmd.c, ENTRY_TEXTS.length)])
               .validateWith(new org.apache.iceberg.SnapshotAncestryValidator() {
                 @Override
                 public boolean validate(Iterable<Snapshot> ancestors) {
