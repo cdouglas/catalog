@@ -70,13 +70,60 @@ FROM r;
 -- is the records ingested before it (an oracle trace's are all committed: oracle true; a
 -- contended trace's or a capture's include those replay rejected), and the checkpoint's bytes
 -- whole and in parts (the committed set's, the state's, inline tables' history: their metadata,
--- lists, pool and sealed blocks' references), with snapshot paging's pages in the store beside
--- it, which no reader fetches with the checkpoint. Paper u4's Figure 6b reads it (catalog-bench
--- lab/paperfigs, FIG6B).
+-- lists, pool and sealed blocks' references), and its digest (checkpoint_sha256, since 2026-12-09:
+-- two runs' checkpoints at a position compare byte for byte). Beside it, the pages at rest in the
+-- store, which no reader fetches with the checkpoint: snapshot paging's (snapshot_pages,
+-- snapshot_page_bytes) and the committed set's (pages, committed_page_bytes: the pages its
+-- checkpoint names, 0 where it pages nothing). IngestRun has recorded committed_page_bytes since
+-- 2026-12-09; for an earlier run it is the bytes of every page put so far while no GC record has
+-- dropped one (pages = the pages sealed so far), else null. The run's workload: whether the
+-- trace's writer expired snapshots (expiry: a capture's expire_every_s or a trace's expire_every,
+-- false for a rewrite that stripped them), and ids_s, the ids a second its committed set saw (the
+-- ingest's rate, or a trace's simulated rate as drawn at rate 0). Paper u4's Figure 6b reads it
+-- (catalog-bench lab/paperfigs, FIG6B).
 CREATE OR REPLACE VIEW ingest_checkpoints AS
-SELECT c.run_id, p.paging, r.trace_oracle AS oracle, c.position AS records, c.checkpoint_bytes,
-       c.committed_bytes, c.state_bytes, c.inline_metadata, c.inline_lists, c.inline_pool,
-       c.inline_sealed, c.snapshot_pages, c.snapshot_page_bytes, c.encode_ms, c.decode_ms
-FROM compactions c
+WITH c AS (
+  -- columns a later IngestRun added, null where no ingested run has them
+  SELECT * FROM compactions
+  UNION ALL BY NAME
+  SELECT NULL::BIGINT AS pages_dropped, NULL::BIGINT AS committed_page_bytes,
+         NULL::BIGINT AS pages_sealed, NULL::BIGINT AS page_bytes, NULL::BIGINT AS pages,
+         NULL::VARCHAR AS checkpoint_sha256
+  WHERE false),
+w AS (
+  SELECT c.*,
+         sum(coalesce(pages_sealed, 0)) OVER run AS sealed_so_far,
+         sum(coalesce(page_bytes, 0)) OVER run AS put_so_far
+  FROM c
+  WINDOW run AS (PARTITION BY run_id ORDER BY position
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)),
+r AS (
+  SELECT run_id, trace_oracle,
+         coalesce(TRY_CAST(json_extract(manifest, '$.capture.manifest.config.expire_every')
+                           AS DOUBLE), 0) > 0
+           AND coalesce(trace_rewrite, '') <> 'strip-expiries'
+         OR coalesce(TRY_CAST(json_extract(manifest, '$.capture.manifest.config.expire_every_s')
+                              AS DOUBLE), 0) > 0 AS expiry,
+         CASE WHEN rate > 0 THEN rate
+              WHEN TRY_CAST(json_extract(manifest, '$.capture.manifest.config.sim_rate') AS DOUBLE)
+                   > 0
+                THEN CAST(json_extract(manifest, '$.capture.manifest.config.sim_rate') AS DOUBLE)
+                     * CASE json_extract_string(manifest, '$.capture.manifest.config.sim_rate_per')
+                         WHEN 'table'
+                           THEN CAST(json_extract(manifest, '$.capture.manifest.config.tables')
+                                     AS DOUBLE)
+                         ELSE 1 END END AS ids_s
+  FROM runs
+  WHERE source = 'ingest')
+SELECT w.run_id, p.paging, r.trace_oracle AS oracle, r.expiry, r.ids_s, w.position AS records,
+       w.checkpoint_bytes, w.committed_bytes, w.state_bytes, w.inline_metadata, w.inline_lists,
+       w.inline_pool, w.inline_sealed, w.snapshot_pages, w.snapshot_page_bytes,
+       coalesce(w.pages, 0) AS pages, w.pages_dropped,
+       CAST(CASE WHEN NOT p.committed_paged THEN 0
+                 WHEN w.committed_page_bytes IS NOT NULL THEN w.committed_page_bytes
+                 WHEN w.pages = w.sealed_so_far THEN w.put_so_far END AS BIGINT)
+         AS committed_page_bytes,
+       w.checkpoint_sha256, w.encode_ms, w.decode_ms
+FROM w
 JOIN ingest_paging p USING (run_id)
-JOIN runs r USING (run_id);
+JOIN r USING (run_id);
