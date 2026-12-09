@@ -9,14 +9,31 @@
 # files older than the minimum. blindunguarded lets a blind record that merged manifests land after
 # its branch dropped manifests (blind-append's DROP read gone) even where a manifest it merged away
 # is no longer in its branch's head (Landing's check skipped for blind records): the merged manifest
-# brings back files the window removed. listfilestamp drops Bug 97's stamp (list-file writers stamp
-# no partition): a snapshot with a manifest-list file, which sends no manifests, stamps every
-# partition bucket. The oracles draw writers apart from R's mode (TestRebaseProperties
-# aValidatedCommitIsWhatItsRetryWouldCommit's races, the contract's racer and extender), and run
-# C1's race: an inline-TM writer's commit in R's partition, then an inline-ML writer's append
-# elsewhere (the contract's aRecordPastAListFileWritersCommitIsJudgedAlike catches it by S2, at try
-# 14 locally; the validated rebase property by Iceberg's retry, at try 156).
-# Equivalent: blindnodrop, blind-append's DROP read alone. A merging record lands only where every
+# brings back files the window removed. listfilestamp lets a snapshot with a manifest-list file
+# (an inline-TM writer's, which sends no manifests) since a record's base go unseen: it drops both
+# guards that refuse a merge past one, Bug 97's stamp (list-file writers stamp no partition: such a
+# snapshot stamps every partition bucket) and Bug 187's walk (late copy passed head check: a merge
+# needs an inline list of each snapshot its branch added since the record's base,
+# Landing.inlineSinceBase; unmergeable.sh's headonly drops it alone). The oracles draw writers
+# apart from R's mode (TestRebaseProperties aValidatedCommitIsWhatItsRetryWouldCommit's races, the
+# contract's racer and extender), and run C1's race: an inline-TM writer's commit in R's partition,
+# then an inline-ML writer's append elsewhere (the contract's
+# aRecordPastAListFileWritersCommitIsJudgedAlike catches it by S2, partition-vector's at tries 9
+# and 49 of 400 locally, 2026-12-08; the validated rebase property by Iceberg's retry, at try 205 of
+# 300 then, and at 32 to 243 when the stamp alone made the mutant, p60-p62-cal-merges). Neither
+# guard's loss alone fails C1's race: with headonly, as with the stamp alone, the contracts passed
+# at 400 tries a property (locally, 2026-12-08).
+# Equivalent: listfilestamponly, Bug 97's stamp alone (listfilestamp until Bug 187). Since Bug 187
+# the walk refuses, on a record's own branch, every merge past a snapshot without an inline list
+# since its base, whatever its partition; the stamp alone refuses besides only records whose branch
+# never held that snapshot (partition stamps are the table's), which Iceberg's retry commits as
+# they are. p64-cal-merges (fileio 1d1619c6) caught it nowhere, and its job's rejections moved from
+# the stamps' reasons ("partition: delete files added" 515 times in the unmutated job, 35 in the
+# mutant's) to Landing's ("merge: the head of its branch has no inline manifest list" 150 to 433,
+# "merge: its branch's history back to its parent has a snapshot without an inline manifest list"
+# 158 to 364); locally (2026-12-08) the contracts passed at 400 tries a property and the validated
+# rebase property at 300.
+# blindnodrop, blind-append's DROP read alone. A merging record lands only where every
 # manifest it removes is still in its branch's head (Landing.unmergeable), and a snapshot that drops
 # manifests is a merging producer's, which merges or rewrites the manifests the record merged away
 # too: a probe of aBlindAppendIsWhatItsRetryWouldCommit (300 tries, 2026-11-18) saw the DROP stamp
@@ -75,7 +92,7 @@
 # 24 cases, 7 by S2, 6 by a record the fix refuses merging where it landed, 3 by the reason).
 MUTANTS="minseqshift blindunguarded listfilestamp sealedlast writertime keptnoparent keptnosince
   validatedkept sealnoline sealnoparent mainresetunread"
-EQUIVALENT="blindnodrop"
+EQUIVALENT="listfilestamponly blindnodrop"
 ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestCatalogRegressions\$ARecordRejectedForASealedSnapshot,TestCatalogRegressions\$ARecordOnABranchTheTableLacks
 
 prepare() {
@@ -95,8 +112,11 @@ mutant() { # name main-dir test-dir
 " "" && mutate $M/Landing.java "            if (headList.stream().noneMatch(path -> path.endsWith(suffix))) {" "            if (headList.stream().noneMatch(path -> path.endsWith(suffix))
                 && (adds.get(first).footprint == null
                     || adds.get(first).footprint.kind != Footprint.Kind.BLIND)) {" ;;
-    # a snapshot with a manifest-list file stamps no partition
-    listfilestamp) mutate $M/BlindAppendEncoding.java "      if (!add.manifestListSuffix.isEmpty()) {" "      if (false) {" ;;
+    # a snapshot with a manifest-list file since a record's base goes unseen: it stamps no partition
+    # (Bug 97), and a merge needs an inline list of its branch's head alone (Bug 187)
+    listfilestamp) mutate $M/BlindAppendEncoding.java "      if (!add.manifestListSuffix.isEmpty()) {" "      if (false) {" \
+      && mutate $M/Landing.java "      if (!inlineSinceBase(head.getValue(), parent, delta.baseLastSequenceNumber, table, builder,
+          tableId)) {" "      if (false) {" ;;
     # a rejection explained by the encoding before the sealed snapshot it needed (Bug 129)
     sealedlast) mutate $M/ProtoCodec.java "      String needed = sealedSnapshotNeeded(builder);
       if (needed != null) {
@@ -143,6 +163,8 @@ mutant() { # name main-dir test-dir
     sealnoparent) mutate $M/SnapshotSealing.java "          if (k > atBase && k <= line) {" "          if (false) {" ;;
     # a record whose chain lands off its parent reads nothing of main (Bug 188)
     mainresetunread) mutate $M/ConcernVectorEncoding.java "    if (!SnapshotRef.MAIN_BRANCH.equals(ref) && change.landsOffItsParent(ref, landing.table())) {" "    if (false) {" ;;
+    # Bug 97's stamp alone (equivalent, above)
+    listfilestamponly) mutate $M/BlindAppendEncoding.java "      if (!add.manifestListSuffix.isEmpty()) {" "      if (false) {" ;;
     # blind-append's read of dropped manifests alone (equivalent, above)
     blindnodrop) mutate $M/BlindAppendEncoding.java "    if (!change.drops.isEmpty()) {
       witness.ref(change.advanced.iterator().next(), ConcernStamps.Ref.DROP);
