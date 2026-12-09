@@ -173,6 +173,35 @@ class TestSegmentedCommitProtocol {
   }
 
   /**
+   * A commit that no write raced since its read may still be raced on this log: a record in a
+   * segment after one that hasn't ended counts once that one ends (D11), and the commit's read
+   * through ends it. Here a compactor stopped after its GC record, which its instance, behind the
+   * log, sent to the newest segment installed, past one with room; the commit's instance, behind
+   * too, sent its record to the segment after that, and its read through let the GC record count
+   * first: the horizon passed the commit's id (stamped between the floor, 0, and the oldest id),
+   * and replay rejected it beyond the horizon, as every reader would. The solo rule took the
+   * commit for unraced, as the GC record landed before its read; a commit staged on a read taken
+   * while the log holds records back is raced now, as one on a read that lags ({@code
+   * LogHarness#holdsBack}) (found by soak round p64-s-1's azure job, shard 4 of 12, at try 55,696
+   * of 83,334; shrunk by hand).
+   */
+  @Example
+  void aRecordHeldBackRacesTheCommitThatLetsItCount() {
+    run(3, 0, true, List.of(0L, 0L, 0L), 0, List.of(2L, 2L, 2L), "segments", 3, "configured", 0,
+        true, 508598, new CommitProtocol.Settings(2, false, 50, 0, -1, 0, 48, 1019798),
+        List.of(new CommitProtocol.Cmd(CommitProtocol.Step.SPLIT, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.DUPLICATE, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.DUPLICATE, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.SPLIT, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.LOOKUP, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.SWEEP, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.COMPACT, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.BEGIN, 1, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.BEGIN, 0, 0, 0, 0, 0, 0, 0),
+            new CommitProtocol.Cmd(CommitProtocol.Step.COMMIT, 0, 0, 0, 0, 4, 8, 0)));
+  }
+
+  /**
    * The retirement TTL: 0, or a few or many of the schedule's steps (each advances its clock by
    * 1 ms or more), so that a retired segment may outlive a read of it or not.
    */

@@ -119,6 +119,19 @@ public interface LogHarness {
   long landedWrites();
 
   /**
+   * Whether the log holds back records that landed: records no read finds yet, which count once
+   * an append the log takes later ends what holds them, ahead of that append's record (a segmented
+   * log's records in a segment after one that hasn't ended, docs/LOG_SEGMENTS.md D11: an append's
+   * read through ends that one). A read taken while the log holds records back misses them, as a
+   * read that lags misses records that landed, and a commit staged on it may let them count
+   * between its read and its record with no write landing since: they race it. False by default,
+   * for a log that holds nothing back.
+   */
+  default boolean holdsBack() {
+    return false;
+  }
+
+  /**
    * Every record that has landed (intentions, GC records, PageOuts), in order, including those a
    * trim or replace hid; each once.
    */

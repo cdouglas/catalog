@@ -115,9 +115,10 @@ import org.intentlog.wire.UuidV7;
  *   <li>As each commit ends: a commit reported committed applied, once; one reported rejected (or
  *       any other error) did not; an error follows an injected fault; a commit nothing raced, on a
  *       log that did not fail, commits (the solo rule, which a writer minting at or below the
- *       floor breaks); and a commit is rejected beyond the floor only if its stamp is A older than
- *       some clock that compacted (that process's A), and after every step the floor is the
- *       horizon or at most some clock that compacted less its process's A. A whole compaction
+ *       floor breaks; records the log held back as its base was read race it, as a read that
+ *       lags does: {@link LogHarness#holdsBack}); and a commit is rejected beyond the floor only if its stamp is A
+ *       older than some clock that compacted (that process's A), and after every step the floor is
+ *       the horizon or at most some clock that compacted less its process's A. A whole compaction
  *       with no fault seals exactly what the paging rule, run here on the set after its GC with
  *       the compactor's retention, A and T, seals: while the inline set is larger than T, the
  *       oldest block, if it is not the newest and its top is at or below the
@@ -648,6 +649,8 @@ public final class CommitProtocol {
     int commits = 0;
     Replica<State> snapshot; // null when idle
     long snapshotWrites;
+    // Whether the log held records back as the snapshot was read, which its read missed
+    boolean heldBack;
     Txn txn;
     // The replica its last commit returned, which its next transaction may be staged on (as a
     // catalog's handle holds the replica its commit landed in), or read on from; null if none
@@ -1205,6 +1208,12 @@ public final class CommitProtocol {
         w.snapshotWrites = live != null && Arrays.equals(live, w.snapshot.tail().position())
             ? writes : -1;
       }
+      // And if the log held records back, which its base missed, as a read that lags misses
+      // records that landed (SharedLogCommit.tla's Begin): they may count ahead of its record
+      w.heldBack = harness.holdsBack();
+      if (w.heldBack) {
+        base += ", records held back";
+      }
       String tag = "w" + w.id + "." + w.commits++;
       Set<String> written = subset(cmd.b);
       if ((cmd.a & 8) != 0 && (cmd.b & 8) != 0) {
@@ -1316,7 +1325,16 @@ public final class CommitProtocol {
 
     private void commit(Writer w, Region region, int pick, Context ctx) {
       Txn txn = w.txn;
-      boolean raced = harness.landedWrites() != w.snapshotWrites;
+      // Raced if a write landed since its base was read, or if the log held records back as it
+      // was read, which its read through may let count ahead of its record (a segmented log's
+      // records in a segment after one that hasn't ended: a GC record there may raise the horizon
+      // past its id)
+      boolean wrote = harness.landedWrites() != w.snapshotWrites;
+      boolean raced = wrote || w.heldBack;
+      if (w.heldBack) {
+        Statistics.label("commits on a base read while the log held records back")
+            .collect(wrote ? "raced anyway" : "raced by them");
+      }
       long stamp = stamp(region, pick);
       long clockBefore = writerClock;
       writerClock = stamp;

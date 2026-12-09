@@ -522,7 +522,11 @@ As LOG.md "Testing a provider", per stage:
   ahead of either, the harness ends each segment that hasn't ended before the last that holds
   a frame (a seal frame, as a reader of a record there would): a record in a later segment
   counts once those end, so the copy or PageOut filling one, or its read through sealing one,
-  would let it count.
+  would let it count. For the same reason a commit staged on a read taken while the log holds a
+  record back is raced, though no write landed since its read, as one on a read that lags: its
+  read through may let that record count ahead of its own (a GC record that a compactor behind
+  the log sent past a segment with room, and stopped before reading through, raises the horizon
+  past the commit's id).
 
   At the drain, every replica a read returned must read on to the end (as
   `staleReaders` did for the log v1), and every segment ever installed that the store still

@@ -694,6 +694,41 @@ final class SegmentedLogHarness implements LogHarness {
     return n;
   }
 
+  /**
+   * Whether a segment after one that hasn't ended holds a record before its own end: a record no
+   * read finds yet, which counts once the segments before it end (D11), as an append's read
+   * through ends them: a writer behind the log sends to the newest segment installed, past one
+   * that has room, and a compactor that stops after its GC record never reads through it.
+   */
+  @Override
+  public boolean holdsBack() {
+    Map<Long, SegmentedLog.Seg> installed = installed();
+    Map<String, List<Segments.Landed>> byName = new HashMap<>();
+    for (Segments.Landed a : store.appends()) {
+      byName.computeIfAbsent(a.name(), n -> new ArrayList<>()).add(a);
+    }
+    boolean open = false; // whether a segment before this one hasn't ended
+    for (long o = 0; installed.containsKey(o); o++) {
+      SegmentedLog.Seg seg = installed.get(o);
+      long count = 0;
+      boolean ended = false;
+      for (Segments.Landed a : byName.getOrDefault(
+          SegmentedLog.path(seg.prefix(), seg.logId(), seg.name()), List.of())) {
+        if (count >= seg.limit()
+            || SegmentFrames.parse(a.block(), a.block().length, a.offset(), o).get(0).seal()) {
+          ended = true;
+          break;
+        }
+        if (open) {
+          return true;
+        }
+        count++;
+      }
+      open |= !ended && count < seg.limit();
+    }
+    return false;
+  }
+
   @Override
   public List<byte[]> landedRecords() {
     Set<ByteBuffer> seen = new LinkedHashSet<>();
