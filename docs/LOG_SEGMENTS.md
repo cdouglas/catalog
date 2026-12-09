@@ -484,9 +484,15 @@ holds:
 | `lastcopy` | `readThrough` decides by a later copy while an earlier one is in the log | an honest outcome, when a compaction drops the id between them (LOG.md's `dup`) |
 | `kbound` | a writer sizes its largest record by its own K, not the store's block limit: Bug 115 (segment that cannot end) | SG8: a writer with a small K fills a segment another installed with a larger K before its end, with no room for a seal, and the log stops |
 | `gccopy` | an append near its segment's end copies a GC record too: Bug 164 (GC record copied, applied twice) | SG9: the copy applies again once the segment before it ends, and drops the ids at or below its watermark that applied between |
+| `ckheldlive` | a checkpoint built from the catalog object held sends its replace conditioned on the live version | SG4, SG6: an Install that landed since is dropped, its segment named by no catalog object, and a later checkpoint may go back |
+| `sweepunlanded` | a checkpoint whose replace lost is held as written, and the trim's sweep acts on it | SG6: at a TTL of 0 the sweep deletes segments the live object still installs |
 
-The last four are below the model's level: it has no frame bodies or sizes, no
-committed set, and no kinds of record.
+The last six are below the model's level: it has no frame bodies or sizes, no
+committed set, and no kinds of record, and its compactor holds no catalog object of
+its own: `PutCk`'s replace and `Sweep` act on the object as it is. The Java's, from the
+object a log holds, refine them: a replace conditioned on the version it was built from
+lands only on that version, as the model's does on the object as it is, and a sweep from
+an older version deletes only what `Sweep` may delete from the newest.
 Two mistakes can't happen here, and so have no switch. Replay taking an
 Install of any ordinal (`ordinalgap`) needs an Install that lands on a catalog object it
 didn't read, which the catalog object's condition refuses. Replay applying record frames in
@@ -549,7 +555,10 @@ As LOG.md "Testing a provider", per stage:
   `AppendBlobSegments` on `InMemoryAppendBlobStore`, whose replies say the block count or
   don't.
 - **Mutants** (`fuzz/mutants/segments.sh`): each switch above, put in the code, fails
-  the fuzzer; a checkpoint that drops an expired Retired entry without deleting its
+  the fuzzer; a checkpoint sent from the catalog object held whatever its log read of
+  another writer's compaction (`ckunguarded`, an upload for nothing) and a trim that
+  sweeps from the object held where its checkpoint does not cover the trim
+  (`trimuncovered`) fail `TestSegmentedLog`'s request counts and sweeps; a checkpoint that drops an expired Retired entry without deleting its
   segment (`dropretired`, a leak), a log that ignores an entry's location
   (`nolocation`) and a creator that loses and keeps its segment 0 (`creationleak`, a leak)
   fail `TestSegmentedLog`. `fuzz/mutants/budget.sh` holds the fuzzer to the paths its

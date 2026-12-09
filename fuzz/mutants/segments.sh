@@ -28,7 +28,21 @@
 # (2026-12-01, locally). gccopy puts back Bug 164 (GC record copied, applied twice): an append near
 # its segment's end copies a GC record too, which applies again at its copy once the segment ended
 # (SG9); TestSegmentedLog catches it, and the fuzzer found it once in a million tries (soak p42-s-1).
-MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid retireendless gccopy"
+# The compaction's reads of the catalog object (LOG_SEGMENTS.md "Compaction, retirement and the
+# sweep"): a checkpoint built from the object a log holds, unread, and conditioned on that version;
+# a trim that sweeps from the object held where its checkpoint covers the trim. ckheldlive sends
+# the replace from the object held conditioned on the live version (a lost update of an Install or
+# a checkpoint since: the fuzzer); sweepunlanded holds a checkpoint whose replace lost as written,
+# and the trim's sweep acts on it (at a TTL of 0 it deletes segments the live object installs: the
+# fuzzer); ckunguarded sends the replace from the object held whatever its log read of another
+# writer's compaction (an upload for nothing: TestSegmentedLog's request counts); trimuncovered
+# sweeps from the object held where its checkpoint does not cover the trim (TestSegmentedLog).
+# The sweep's own read, after the trim's, has no mutant: it acts on the trim's object, held or read.
+# Locally (2026-12-08): sweepunlanded caught by the fuzzer at try 26 of 2,000 and trimuncovered at
+# try 52 (a P5 failure), both also by TestSegmentedLog; ckheldlive by TestSegmentedLog (the Install
+# its replace dropped) and by the fuzzer at try 85 of a 20,000-try run (SG4: two Installs of an
+# ordinal), not in a run of 2,000; ckunguarded by TestSegmentedLog's request count alone.
+MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid retireendless gccopy ckheldlive sweepunlanded ckunguarded trimuncovered"
 EQUIVALENT="fastvoid"
 ORACLES=TestSegmentedCommitProtocol,TestSegmentedLog
 
@@ -108,6 +122,35 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
             && a.blocks() + copyWindow(seg) > seg.limit()
             && LogEnvelope.decodeRecord(record).isIntention()) {" "        if (options.copies() && after != null && !skip.contains(after.name())
             && a.blocks() + copyWindow(seg) > seg.limit()) {" ;;
+    # a checkpoint built from the catalog object held sends its replace conditioned on the live
+    # version: an Install or a checkpoint that landed since is overwritten
+    ckheldlive) mutate $SL "        Receipt r = catalog.replace(c.view().tail(), checkpoint, records);" "        Receipt r = catalog.replace(catalog.read().tail(), checkpoint, records);" ;;
+    # a checkpoint whose replace lost is held as written, and the trim's sweep acts on it
+    sweepunlanded) mutate $SL "      } catch (LogConflictException e) {
+        // an Install or another checkpoint landed: read again
+      }" "      } catch (LogConflictException e) {
+        List<Seg> kept = new ArrayList<>();
+        for (Seg s : c.segs()) {
+          if (s.ordinal() >= t.position.ordinal()) {
+            kept.add(s);
+          }
+        }
+        List<RetiredSegment> ret = new ArrayList<>();
+        for (byte[] b : records) {
+          RetiredSegment x = LogEnvelope.decodeRecord(b).retiredSegment();
+          if (x != null) {
+            ret.add(x);
+          }
+        }
+        cached = new Cat(c.view(), c.logId(), checkpoint, t.position, c.recorded(), c.prefix(),
+            List.copyOf(kept), List.copyOf(ret));
+        return;
+      }" ;;
+    # a checkpoint sent from the catalog object held, whatever its log read of another writer's
+    # compaction
+    ckunguarded) mutate $SL "    if (gc != null && gc.compareTo(c.ck()) > 0) {" "    if (gc != null && gc.compareTo(c.ck()) > 0 && gc == null) {" ;;
+    # a trim that sweeps from the catalog object held, though its checkpoint does not cover the trim
+    trimuncovered) mutate $SL "    if (c == null || !c.logId().equals(t.logId) || c.ck().compareTo(t.position) < 0) {" "    if (c == null || !c.logId().equals(t.logId)) {" ;;
     # the read through an append decides by the last copy the log holds
     lastcopy) mutate $SL "    for (Copy cp : r.copies) {" "    List<Copy> order = new ArrayList<>(r.copies);
     java.util.Collections.reverse(order);
