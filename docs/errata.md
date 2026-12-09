@@ -570,6 +570,30 @@ own.
 
 **Trigger to revisit:** as D51's.
 
+### D53. A list-file snapshot stamps every partition, which only refuses records on other branches
+
+Under `blind-append` and `partition-vector`, a snapshot whose manifest list is a file (a writer
+that does not inline lists) sends no manifests in its delta, so it stamps every partition bucket
+(`BlindAppendEncoding.stamp`; SPEC.md "Conflict Encodings"): a record that reads partitions, a
+validated one or a blind append on a v3 table, fails if such a snapshot landed since its base. That
+stamp was what kept a merge from passing a snapshot whose changes the encoding cannot see. Since the
+merge also walks its branch's history back to the record's parent and refuses any snapshot there
+without an inline list (`Landing.inlineSinceBase`), the walk refuses every such record on its own
+branch whatever the stamps say. Partition stamps are the table's, not a branch's, so what the stamp
+still refuses that the walk does not is a record whose branch never held the list-file snapshot:
+one a list-file writer's commit to another branch, or to a branch since reset, fails, though
+Iceberg's retry commits it as it is. Those are false conflicts.
+
+Removing the stamp (calibration set `merges` keeps it apart as the equivalent mutant
+`listfilestamponly`, and `listfilestamp` drops it and the walk together) would leave the walk as the
+only guard, and change which records conflict; stamping only the branch the snapshot lands on would
+keep a check per branch, at the cost of a stamp the layout does not keep (stamps are per partition
+bucket, and per ref bucket only for refs).
+
+**Trigger to revisit:** a workload that mixes writers that inline lists with writers that do not,
+on several branches, where `partition-vector`'s rejections show `partition:` reasons after a
+list-file commit to another branch.
+
 ### D16. The committed set's retention and admission window are not derived from the store
 
 The committed set holds every id replay applied within the retention
