@@ -873,6 +873,25 @@ without either noticing.
 **Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
 a mixed fleet of engines, or a format change that older readers must survive.
 
+### D57. The structural codec reads non-canonical varints and text (lenient primitive reads)
+
+An inline table's metadata (the structural codec, `StructuralInlineMetadataCodec`) fails its
+decode on what no writer writes in its own layout: a snapshot block's summaries, for one, must be
+in the one form their writer chooses (`SummaryBlock`). Its primitive reads are lenient, though. The
+cursor takes a varint in more bytes than it needs (`0x80 0x00` for 0) and a string's bytes that are
+not well-formed UTF-8, which decode to replacement characters. A writer writes neither: varints in
+their fewest bytes and strings as Java's UTF-8 encoder writes them. Such metadata decodes and
+encodes again as other bytes: in the suites I11's check fails it where a decoded table is encoded,
+but elsewhere a reader serves what it decoded, and a compaction that encodes the table again
+writes canonical bytes. The catalog's protobuf messages have the same leniency, as protobuf's
+parsers do.
+
+**Fix:** the cursor refuses a varint with a final zero byte after the first and a string that
+does not round-trip through UTF-8 (`ProtoCodec.UndefinedValueException`), with a test of each.
+
+**Trigger to revisit:** a review of the structural codec's reads as a whole, or a reader of
+another implementation.
+
 ### D38. A drop keeping a busy inline table's files may never land
 
 A drop never races a commit to its table: its record names the version its
