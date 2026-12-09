@@ -52,6 +52,33 @@ class TestIngestPaging {
     return dir.resolve("log.bin");
   }
 
+  // Two tables' fast appends, 200 of them: ids at 10/s span 20 s, so that the committed set
+  // (blocks of 4 ids in the catalog module's tests) pages and a GC drops its pages
+  private static Path longTrace(Path dir) throws Exception {
+    BenchConfig config = BenchConfig.expand(
+        BenchConfig.parse("{\"writers\": 1, \"tables\": 2, \"entries\": 200,"
+            + " \"mix\": {\"fast_append\": 1.0}, \"snapshot_block\": 0}"),
+        LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+    new LogTrace(config, dir).run();
+    return dir.resolve("log.bin");
+  }
+
+  // Ids at 10/s in order (no lateness or skew), so a run's GC and paging see the same times
+  private static BenchConfig timed(String more) {
+    return BenchConfig.expand(
+        BenchConfig.parse("{\"warmup_records\": 0, \"rate\": 10, \"arrivals\": \"uniform\","
+            + " \"lateness_p50_ms\": 0, \"clocks\": 1, \"clock_skew_ms\": 0, " + more + "}"),
+        IngestRun.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+  }
+
+  private static List<JsonNode> ingest(Path log, Path dir, BenchConfig config) throws Exception {
+    Files.createDirectories(dir);
+    Map<String, Object> summary = new IngestRun(config, dir, log).run();
+    assertThat(summary.get("rejected")).isEqualTo(0L);
+    assertThat(summary.get("verified")).isEqualTo(true);
+    return compactions(dir);
+  }
+
   private static BenchConfig ingestConfig(String paging) {
     return BenchConfig.expand(
         BenchConfig.parse("{\"compact_every\": 10, \"warmup_records\": 0,"
@@ -124,6 +151,48 @@ class TestIngestPaging {
     assertThatThrownBy(() -> ContentionAccess.withoutSnapshotPaging(checkpoint))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("sealed");
+  }
+
+  @Test
+  void aCompactionSaysTheCommittedSetsPagesAtRest(@TempDir Path dir) throws Exception {
+    Path log = longTrace(dir.resolve("trace"));
+    String paging = "\"compact_every\": 10, \"committed\": \"page\", \"admission_s\": 1,"
+        + " \"page_threshold_bytes\": 0, \"retention_s\": ";
+    List<JsonNode> kept = ingest(log, dir.resolve("kept"), timed(paging + "3600"));
+    List<JsonNode> dropped = ingest(log, dir.resolve("dropped"), timed(paging + "3"));
+
+    // Kept for an hour, no page is dropped: the pages at rest are every page put so far
+    long sealed = 0;
+    long put = 0;
+    for (JsonNode row : kept) {
+      sealed += row.get("pages_sealed").asLong();
+      put += row.get("page_bytes").asLong();
+      assertThat(row.get("pages_dropped").asLong()).isZero();
+      assertThat(row.get("pages").asLong()).isEqualTo(sealed);
+      assertThat(row.get("committed_page_bytes").asLong()).isEqualTo(put);
+    }
+    assertThat(sealed).isGreaterThan(1);
+
+    // Kept for 3 s, the GC records drop pages, whose bytes leave the store: what is at rest is
+    // what the checkpoint names, less than every page put once one was dropped
+    sealed = 0;
+    put = 0;
+    long gone = 0;
+    for (JsonNode row : dropped) {
+      sealed += row.get("pages_sealed").asLong();
+      put += row.get("page_bytes").asLong();
+      gone += row.get("pages_dropped").asLong();
+      long pages = row.get("pages").asLong();
+      long atRest = row.get("committed_page_bytes").asLong();
+      assertThat(pages).isEqualTo(sealed - gone);
+      assertThat(atRest == 0).isEqualTo(pages == 0);
+      if (gone == 0) {
+        assertThat(atRest).isEqualTo(put);
+      } else {
+        assertThat(atRest).isLessThan(put);
+      }
+    }
+    assertThat(gone).isPositive();
   }
 
   @Test

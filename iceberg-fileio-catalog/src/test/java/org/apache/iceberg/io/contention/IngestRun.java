@@ -39,6 +39,7 @@ import org.intentlog.Replay;
 import org.intentlog.StateMachine;
 import org.intentlog.fileio.AtomicFileLog;
 import org.intentlog.wire.LogEnvelope;
+import org.intentlog.wire.PageRef;
 import org.intentlog.wire.UuidV7;
 
 /**
@@ -66,7 +67,9 @@ import org.intentlog.wire.UuidV7;
  * GC record, as the runtime does (docs/COMMITTED_PAGING.md): the oldest blocks older than {@code
  * admission_s} before its last record, while the inline set is larger than {@code
  * page_threshold_bytes}; their pages are encoded and discarded (no store), and replay rejects ids
- * at or below the floor they raise.
+ * at or below the floor they raise. A GC record drops the pages wholly at or below its watermark,
+ * which the compactor deletes; each compaction's row says how many pages it sealed and dropped, and
+ * how many its checkpoint names and their bytes: those at rest in the store.
  *
  * <p>Snapshot paging is the capture's ({@code snapshot_block}, {@code snapshot_window}: its first
  * record fixes it), or the run's {@code snapshot_paging}: {@code off}, or {@code <block>/<window>},
@@ -393,6 +396,10 @@ final class IngestRun {
     long intentions = 0;
     // The snapshot pages stored, by name: put by a compaction, deleted after one once dropped
     Map<String, Integer> livePages = new HashMap<>();
+    // The committed set's pages stored, by name: put by the compaction that sealed the block,
+    // deleted by the one whose GC record dropped it (a page the log's checkpoint names, put before
+    // the run, is not counted)
+    Map<String, Integer> liveCommittedPages = new HashMap<>();
 
     long totalNanos = 0;
     int compactionCount = 0;
@@ -432,8 +439,15 @@ final class IngestRun {
         long c0 = System.nanoTime();
         long last = UuidV7.timestampMs(LogEnvelope.decodeRecord(records.get(end - 1)).id());
         long watermark = last - retentionMs;
+        // the committed set's pages the GC record drops, which the compactor then deletes
+        List<PageRef> droppedCommitted = List.of();
         if (watermark > 0 && !discard) {
-          committed = committed.toBuilder().advanceHorizon(watermark).build();
+          CommittedSet.Builder gc = committed.toBuilder().advanceHorizon(watermark);
+          droppedCommitted = gc.droppedPages();
+          committed = gc.build();
+        }
+        for (PageRef page : droppedCommitted) {
+          liveCommittedPages.remove(page.name());
         }
         // As a compactor pages after its GC: the oldest blocks older than A, while the inline set
         // is larger than T, each page's body encoded (a compactor puts it) and discarded
@@ -444,7 +458,9 @@ final class IngestRun {
           if (seal == null) {
             break;
           }
-          pageBytes += seal.page(logId).length;
+          int length = seal.page(logId).length;
+          pageBytes += length;
+          liveCommittedPages.put(seal.name(), length);
           committed = committed.pagedOut(seal.record());
           sealed++;
         }
@@ -475,9 +491,14 @@ final class IngestRun {
           row.put("checkpoint_bytes", encoded.length);
           row.put("committed_bytes", committed.encodedSize());
           if (paging) {
+            // the committed set's pages: those this compaction sealed and the bytes it put, those
+            // its GC record dropped, and those its checkpoint names, in the store, and their bytes
             row.put("pages_sealed", sealed);
             row.put("page_bytes", pageBytes);
+            row.put("pages_dropped", droppedCommitted.size());
             row.put("pages", committed.pages().size());
+            row.put("committed_page_bytes",
+                liveCommittedPages.values().stream().mapToLong(Integer::longValue).sum());
             row.put("inline_ids_bytes", committed.inlineBytes());
           }
           row.put("state_bytes", stateBytes.length);
