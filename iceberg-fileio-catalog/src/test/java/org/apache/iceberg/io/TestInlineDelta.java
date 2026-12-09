@@ -1178,4 +1178,83 @@ public class TestInlineDelta {
       }
     }
   }
+
+  /** {@link InlineDeltaCodec#addedToLog}: from the tail where it can, as the whole log says. */
+  @Nested
+  class SnapshotLogFromItsTail {
+    private final List<org.apache.iceberg.HistoryEntry> old = new java.util.ArrayList<>();
+
+    SnapshotLogFromItsTail() {
+      for (int i = 0; i < 20; i++) {
+        old.add(new Entry(1000L + i, i));
+      }
+    }
+
+    private List<org.apache.iceberg.HistoryEntry> whole(
+        List<org.apache.iceberg.HistoryEntry> log) {
+      Set<org.apache.iceberg.HistoryEntry> held = new java.util.HashSet<>(old);
+      List<org.apache.iceberg.HistoryEntry> added = new java.util.ArrayList<>();
+      for (org.apache.iceberg.HistoryEntry entry : log) {
+        if (!held.contains(entry)) {
+          added.add(entry);
+        }
+      }
+      return added;
+    }
+
+    private void assertAdded(List<org.apache.iceberg.HistoryEntry> log) {
+      assertThat(InlineDeltaCodec.addedToLog(old, log)).isEqualTo(whole(log));
+    }
+
+    @Test
+    void aWriterKeepsTheBaseEntriesAndAppends() {
+      List<org.apache.iceberg.HistoryEntry> log = new java.util.ArrayList<>(old);
+      log.add(new Entry(2000L, 100));
+      assertThat(InlineDeltaCodec.addedToLog(old, log)).containsExactly(new Entry(2000L, 100));
+      // an expiry dropped the oldest entries, the rest the same objects
+      List<org.apache.iceberg.HistoryEntry> trimmed = new java.util.ArrayList<>(old.subList(5, 20));
+      trimmed.add(new Entry(2000L, 100));
+      assertAdded(trimmed);
+      // nothing added
+      assertAdded(new java.util.ArrayList<>(old));
+      assertAdded(new java.util.ArrayList<>(old.subList(3, 20)));
+    }
+
+    @Test
+    void anEntryAfterTheRunEqualToAnOldOneIsNotAdded() {
+      List<org.apache.iceberg.HistoryEntry> log = new java.util.ArrayList<>(old);
+      log.add(new Entry(1003L, 3)); // equal to an old entry, another object
+      log.add(new Entry(2000L, 100));
+      assertAdded(log);
+      assertThat(InlineDeltaCodec.addedToLog(old, log)).containsExactly(new Entry(2000L, 100));
+    }
+
+    @Test
+    void aLogThatIsNotTheBasesRunIsComparedWhole() {
+      // equal entries, other objects
+      List<org.apache.iceberg.HistoryEntry> copies = new java.util.ArrayList<>();
+      for (org.apache.iceberg.HistoryEntry entry : old) {
+        copies.add(new Entry(entry.timestampMillis(), entry.snapshotId()));
+      }
+      copies.add(new Entry(2000L, 100));
+      assertAdded(copies);
+      // the base's last entry kept, an earlier one replaced
+      List<org.apache.iceberg.HistoryEntry> replaced = new java.util.ArrayList<>(old);
+      replaced.set(4, new Entry(1500L, 50));
+      replaced.add(new Entry(2000L, 100));
+      assertAdded(replaced);
+      // many entries after the run
+      List<org.apache.iceberg.HistoryEntry> many = new java.util.ArrayList<>(old);
+      for (int i = 0; i < 20; i++) {
+        many.add(new Entry(3000L + i, 200 + i));
+      }
+      assertAdded(many);
+      // an empty base, and an empty log
+      assertThat(InlineDeltaCodec.addedToLog(List.of(), many)).isEqualTo(many);
+      assertAdded(List.of());
+    }
+  }
+
+  private record Entry(long timestampMillis, long snapshotId)
+      implements org.apache.iceberg.HistoryEntry {}
 }

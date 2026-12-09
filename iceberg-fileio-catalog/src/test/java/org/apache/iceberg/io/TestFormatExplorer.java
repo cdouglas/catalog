@@ -55,7 +55,7 @@ public class TestFormatExplorer {
   /** Int constants of the codecs that are not field numbers. */
   private static final Set<String> NOT_FIELDS =
       Set.of("SUPPORTED_READER_VERSION", "VIEWS_READER_VERSION", "MAX_LEVEL", "RANDOM_BYTES",
-          "DIGEST_BYTES", "READER_VERSION");
+          "DIGEST_BYTES", "READER_VERSION", "TAIL_ENTRIES");
 
   static {
     Map<String, String> codec = new LinkedHashMap<>();

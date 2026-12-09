@@ -1297,14 +1297,8 @@ public class InlineDeltaCodec {
    */
   private static boolean replayLogsAsTheWriterDid(
       TableMetadata oldMeta, TableMetadata newMeta, SnapshotChange change) {
-    Set<org.apache.iceberg.HistoryEntry> old = new HashSet<>(oldMeta.snapshotLog());
     List<org.apache.iceberg.HistoryEntry> log = newMeta.snapshotLog();
-    List<org.apache.iceberg.HistoryEntry> added = new ArrayList<>();
-    for (org.apache.iceberg.HistoryEntry entry : log) {
-      if (!old.contains(entry)) {
-        added.add(entry);
-      }
-    }
+    List<org.apache.iceberg.HistoryEntry> added = addedToLog(oldMeta.snapshotLog(), log);
     org.apache.iceberg.Snapshot main = newMeta.currentSnapshot();
     org.apache.iceberg.Snapshot was = oldMeta.currentSnapshot();
     if (main == null || (was != null && was.snapshotId() == main.snapshotId())) {
@@ -1318,6 +1312,74 @@ public class InlineDeltaCodec {
         && log.get(log.size() - 1) == added.get(0)
         && added.get(0).snapshotId() == main.snapshotId()
         && added.get(0).timestampMillis() == loggedAt;
+  }
+
+  /**
+   * The entries of {@code log} that {@code old} lacks (by HistoryEntry's equality), in order. A
+   * writer's builder copies the base's entries it keeps, the same objects, and appends its own: so
+   * where {@code log} is a run of {@code old}'s last entries, the same objects in order, followed
+   * by a few others, only those others are looked for in {@code old}; else every entry is, in a
+   * set of {@code old}'s.
+   */
+  static List<org.apache.iceberg.HistoryEntry> addedToLog(
+      List<org.apache.iceberg.HistoryEntry> old, List<org.apache.iceberg.HistoryEntry> log) {
+    if (old.isEmpty()) {
+      return new ArrayList<>(log);
+    }
+    // the last entry of log that is old's last entry, the same object
+    int kept = -1;
+    org.apache.iceberg.HistoryEntry last = old.get(old.size() - 1);
+    for (int i = log.size() - 1; i >= 0; i--) {
+      if (log.get(i) == last) {
+        kept = i;
+        break;
+      }
+    }
+    if (kept < 0 || kept >= old.size() || log.size() - kept - 1 > TAIL_ENTRIES
+        || !sameRun(log, kept, old)) {
+      return addedToLogWhole(old, log);
+    }
+    int from = kept + 1;
+    List<org.apache.iceberg.HistoryEntry> added = new ArrayList<>();
+    for (int i = from; i < log.size(); i++) {
+      org.apache.iceberg.HistoryEntry entry = log.get(i);
+      if (!old.contains(entry)) {
+        added.add(entry);
+      }
+    }
+    if (NativeDelta.CHECK && !added.equals(addedToLogWhole(old, log))) {
+      throw new org.intentlog.ReplayCheckError("The snapshot log's new entries from its tail differ"
+          + " from its whole: " + added);
+    }
+    return added;
+  }
+
+  /** The most entries after the run {@link #addedToLog} looks for one by one in the old log. */
+  private static final int TAIL_ENTRIES = 8;
+
+  /** Whether {@code log}'s entries through {@code through} are {@code old}'s last, as objects. */
+  private static boolean sameRun(
+      List<org.apache.iceberg.HistoryEntry> log, int through,
+      List<org.apache.iceberg.HistoryEntry> old) {
+    int shift = old.size() - 1 - through;
+    for (int i = through; i >= 0; i--) {
+      if (log.get(i) != old.get(i + shift)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static List<org.apache.iceberg.HistoryEntry> addedToLogWhole(
+      List<org.apache.iceberg.HistoryEntry> old, List<org.apache.iceberg.HistoryEntry> log) {
+    Set<org.apache.iceberg.HistoryEntry> held = new HashSet<>(old);
+    List<org.apache.iceberg.HistoryEntry> added = new ArrayList<>();
+    for (org.apache.iceberg.HistoryEntry entry : log) {
+      if (!held.contains(entry)) {
+        added.add(entry);
+      }
+    }
+    return added;
   }
 
   /**
