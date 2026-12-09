@@ -140,7 +140,12 @@ read.
 - **A snapshot decoded from a block** (a checkpoint's table, a sealed block's page) whose summaries
   all have the same keys (the codec's uniform mode) holds a row of the block's columns: the arrays
   the decode read, which its snapshots share. A string column's repeats (the Iceberg version, an
-  engine's name) are one string. A block whose summaries' keys differ decodes each as a map.
+  engine's name) are one string.
+- **A snapshot a record adds**, or one decoded from a block whose summaries' keys differ, holds a
+  summary of its own (`SummaryMap.of`): the shared keys, a `long[]` of its integers and a
+  `String[]` of its other values, whose strings it shares with the map it was made of (a value a
+  snapshot takes from its parent's summary, the version among them, is its parent's string). One
+  with no entry, or more than 64, is an `ImmutableMap`.
 
 A summary encodes as the map it reads as, so a table decoded and encoded again is the same bytes
 (I11).

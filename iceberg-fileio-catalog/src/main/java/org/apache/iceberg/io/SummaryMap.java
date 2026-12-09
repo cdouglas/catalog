@@ -39,18 +39,116 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  * A snapshot's summary as a replica keeps it (docs/CLIENT_MEMORY.md "Snapshot summaries"): read
  * only, its keys shared by every summary with the same keys in the same order ({@link Keys}), and
  * each value that is an integer, as the structural codec types one (text that reads back as the
- * same text), held as a long and made into its text when read: a row of a snapshot block's summary
- * columns ({@link Columns#row}), every snapshot decoded from the block sharing the columns the
- * decode read.
+ * same text), held as a long and made into its text when read. Two forms:
  *
- * <p>It is the Map that Iceberg's {@code ImmutableMap} of the same entries in the same order
+ * <ul>
+ *   <li>a row of a snapshot block's summary columns ({@link Columns#row}): every snapshot decoded
+ *       from the block shares the columns the decode read;
+ *   <li>a summary of its own ({@link #of}), for a snapshot a record adds.
+ * </ul>
+ *
+ * <p>Either is the Map that Iceberg's {@code ImmutableMap} of the same entries in the same order
  * is: its iteration order, {@code equals}, {@code hashCode} and {@code toString} are that map's, it
  * refuses every change, and Java serialization writes it as that ImmutableMap.
  */
-abstract class SummaryMap extends AbstractMap<String, String> implements Serializable {
+public abstract class SummaryMap extends AbstractMap<String, String> implements Serializable {
   private static final long serialVersionUID = 1L;
 
+  /** The most entries a summary of its own holds as a SummaryMap; past it, an ImmutableMap. */
+  static final int MAX_PACKED = Long.SIZE;
+
+  private static final String[] NO_STRINGS = new String[0];
+
   private SummaryMap() {}
+
+  /**
+   * {@code summary} without the entry named {@code without} (null: none), in its order, as a
+   * SummaryMap; an ImmutableMap if it has no other entry or more than {@link #MAX_PACKED}. A null
+   * key or value fails as building an ImmutableMap of it does.
+   */
+  public static Map<String, String> of(Map<String, String> summary, String without) {
+    int size = summary.size();
+    if (without != null && summary.containsKey(without)) {
+      size--;
+    }
+    if (size == 0) {
+      return ImmutableMap.of();
+    }
+    if (size > MAX_PACKED) {
+      ImmutableMap.Builder<String, String> builder = ImmutableMap.builder();
+      for (Map.Entry<String, String> entry : summary.entrySet()) {
+        if (!entry.getKey().equals(without)) {
+          builder.put(entry.getKey(), entry.getValue());
+        }
+      }
+      return builder.build();
+    }
+    String[] names = new String[size];
+    String[] values = new String[size];
+    long texts = 0L;
+    int count = 0;
+    int strings = 0;
+    for (Map.Entry<String, String> entry : summary.entrySet()) {
+      String key = entry.getKey();
+      String value = entry.getValue();
+      if (key == null || value == null) {
+        throw new NullPointerException("null key or value in a summary: " + key + "=" + value);
+      }
+      if (key.equals(without)) {
+        continue;
+      }
+      names[count] = key;
+      values[count] = value;
+      if (!integral(value)) {
+        texts |= 1L << count;
+        strings++;
+      }
+      count++;
+    }
+    long[] ints = new long[count - strings];
+    String[] texted = strings == 0 ? NO_STRINGS : new String[strings];
+    for (int k = 0, i = 0, s = 0; k < count; k++) {
+      if ((texts & (1L << k)) != 0) {
+        texted[s++] = values[k];
+      } else {
+        ints[i++] = Long.parseLong(values[k]);
+      }
+    }
+    return new Packed(Keys.of(names), texts, ints, texted);
+  }
+
+  /**
+   * Whether {@code value} is an integer as the structural codec types one: a long whose text is
+   * {@code value} ({@code Long.toString} gives it back: no sign but a minus, no leading zero).
+   */
+  static boolean integral(String value) {
+    int n = value.length();
+    if (n == 0 || n > 20) {
+      return false;
+    }
+    int start = value.charAt(0) == '-' ? 1 : 0;
+    if (start == n) {
+      return false;
+    }
+    if (value.charAt(start) == '0') {
+      return n == 1; // "0" alone: "-0" and "007" do not read back
+    }
+    for (int i = start; i < n; i++) {
+      char c = value.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    if (n - start < 19) {
+      return true;
+    }
+    try {
+      Long.parseLong(value); // 19 digits or more: within a long's range
+      return true;
+    } catch (NumberFormatException e) {
+      return false;
+    }
+  }
 
   /** The keys, shared by every summary with these keys in this order. */
   abstract Keys keys();
@@ -408,6 +506,47 @@ abstract class SummaryMap extends AbstractMap<String, String> implements Seriali
     String value(int k) {
       long[] column = columns.ints[k];
       return column != null ? Long.toString(column[row]) : columns.strings[k][row];
+    }
+  }
+
+  /**
+   * A summary of its own: its integer values in {@code ints} and the others in {@code strings},
+   * each in key order; bit k of {@code texts} says the kth key's value is a string.
+   */
+  private static final class Packed extends SummaryMap {
+    private static final long serialVersionUID = 1L;
+    private final Keys keys;
+    private final long texts;
+    private final long[] ints;
+    private final String[] strings;
+
+    Packed(Keys keys, long texts, long[] ints, String[] strings) {
+      this.keys = keys;
+      this.texts = texts;
+      this.ints = ints;
+      this.strings = strings;
+    }
+
+    @Override
+    Keys keys() {
+      return keys;
+    }
+
+    @Override
+    boolean isLong(int k) {
+      return (texts & (1L << k)) == 0;
+    }
+
+    @Override
+    long longValue(int k) {
+      return ints[k - Long.bitCount(texts & ((1L << k) - 1))];
+    }
+
+    @Override
+    String value(int k) {
+      long bit = 1L << k;
+      int before = Long.bitCount(texts & (bit - 1));
+      return (texts & bit) != 0 ? strings[before] : Long.toString(ints[k - before]);
     }
   }
 }

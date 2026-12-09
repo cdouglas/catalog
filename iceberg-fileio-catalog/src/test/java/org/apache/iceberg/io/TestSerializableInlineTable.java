@@ -124,8 +124,13 @@ class TestSerializableInlineTable {
     Table copy = roundTrip.of(org.apache.iceberg.SerializableTable.copyOf(table));
     TestHelpers.assertSerializedAndLoadedMetadata(table, copy);
     assertThat(summaries(copy)).isEqualTo(summaries(table));
-    // and a reader's table, whose read decodes the table from the checkpoint in a CAS mode
+    // and a reader's table, whose read decodes the table from the checkpoint in a CAS mode; an
+    // inline table's summaries are SummaryMaps (rows of a block's columns, or their own)
     Table read = mode.catalog(io, "mem:///wh", "ser", Map.of()).loadTable(TABLE);
+    if (mode.inlineTM) {
+      assertThat(table.snapshots()).allMatch(s -> s.summary() instanceof SummaryMap);
+      assertThat(read.snapshots()).allMatch(s -> s.summary() instanceof SummaryMap);
+    }
     Table readCopy = roundTrip.of(org.apache.iceberg.SerializableTable.copyOf(read));
     assertThat(summaries(readCopy)).isEqualTo(summaries(read)).isEqualTo(summaries(table));
     assertThat(read(readCopy)).isEqualTo(read(table));
@@ -155,7 +160,8 @@ class TestSerializableInlineTable {
   /**
    * A table whose snapshots a read decodes from a block of uniform summaries (appends alone, in a
    * CAS mode, whose every read decodes the checkpoint before its record), each a row of the block's
-   * columns ({@link SummaryMap}), ships as the table: its summaries the maps they read as, in order.
+   * columns ({@link SummaryMap}) but the record's, ships as the table: its summaries the maps they
+   * read as, in order.
    */
   @ParameterizedTest(name = "{0} {1}")
   @MethodSource("casModesAndSerializers")
@@ -172,7 +178,7 @@ class TestSerializableInlineTable {
       table.newFastAppend().appendFile(file()).commit();
     }
     Table read = mode.catalog(io, "mem:///wh", "ser", Map.of()).loadTable(TABLE);
-    assertThat(read.snapshots()).hasSize(3).anyMatch(s -> s.summary() instanceof SummaryMap);
+    assertThat(read.snapshots()).hasSize(3).allMatch(s -> s.summary() instanceof SummaryMap);
     Table copy = roundTrip.of(org.apache.iceberg.SerializableTable.copyOf(read));
     TestHelpers.assertSerializedAndLoadedMetadata(read, copy);
     assertThat(summaries(copy)).isEqualTo(summaries(read));

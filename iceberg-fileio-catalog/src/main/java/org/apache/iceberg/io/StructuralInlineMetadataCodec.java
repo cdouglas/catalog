@@ -814,13 +814,7 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       }
       empty = operation == null && recon.isEmpty();
       if (!empty) {
-        ImmutableMap.Builder<String, String> rest = ImmutableMap.builder();
-        for (Map.Entry<String, String> entry : recon.entrySet()) {
-          if (!"operation".equals(entry.getKey())) {
-            rest.put(entry.getKey(), entry.getValue());
-          }
-        }
-        summary = rest.build();
+        summary = SummaryMap.of(recon, "operation"); // keys that differ: a summary of its own
       }
     }
     if (!empty && operation == null) {

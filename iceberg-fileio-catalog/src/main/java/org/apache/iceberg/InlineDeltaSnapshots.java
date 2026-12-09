@@ -19,7 +19,7 @@
 package org.apache.iceberg;
 
 import java.util.Map;
-import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.io.SummaryMap;
 
 /**
  * Public factory for {@link BaseSnapshot} used by {@code InlineDeltaCodec}
@@ -41,7 +41,8 @@ public final class InlineDeltaSnapshots {
    * The caller's {@code summary} map is split as
    * {@link SnapshotParser#fromJson(String)} would split it: the
    * {@code "operation"} entry becomes the snapshot's operation string,
-   * remaining entries become the summary map.
+   * remaining entries become the summary map, kept as a replica keeps one
+   * ({@link SummaryMap#of}).
    *
    * @param manifestList manifest-list location (may be the {@code inline://<id>}
    *     sentinel for inline-ML snapshots; the inline-ML reader path swaps the
@@ -59,19 +60,13 @@ public final class InlineDeltaSnapshots {
       Long addedRows,
       String keyId) {
     String operation = summary.getOrDefault("operation", "append");
-    ImmutableMap.Builder<String, String> rest = ImmutableMap.builder();
-    for (Map.Entry<String, String> entry : summary.entrySet()) {
-      if (!"operation".equals(entry.getKey())) {
-        rest.put(entry.getKey(), entry.getValue());
-      }
-    }
     return new BaseSnapshot(
         sequenceNumber,
         snapshotId,
         parentId,
         timestampMillis,
         operation,
-        rest.build(),
+        SummaryMap.of(summary, "operation"),
         schemaId,
         manifestList,
         firstRowId,

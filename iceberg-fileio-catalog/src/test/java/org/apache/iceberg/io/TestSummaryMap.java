@@ -38,9 +38,10 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Snapshot summaries as a replica keeps them ({@link SummaryMap}): a snapshot decoded from a block
- * with uniform keys holds a row of the block's columns, which reads as the ImmutableMap the parser
- * makes of the snapshot's JSON in every way a Map is read, refuses every change, serializes as that
- * ImmutableMap, and encodes back to the block it was decoded from (I11).
+ * with uniform keys holds a row of the block's columns, and one a record adds (or one of a block
+ * whose keys differ) a summary of its own. Either reads as the ImmutableMap of its entries (the
+ * parser's of the snapshot's JSON) in every way a Map is read, refuses every change, serializes as
+ * that ImmutableMap, and encodes back to the block it was decoded from (I11).
  */
 public class TestSummaryMap {
   private static final String VERSION =
@@ -240,20 +241,25 @@ public class TestSummaryMap {
   }
 
   @Test
-  public void summariesWithKeysThatDifferAreMaps() {
+  public void summariesWithKeysThatDifferAreSummariesOfTheirOwn() {
     List<Snapshot> snapshots = new ArrayList<>(appends(3));
     snapshots.add(snapshot(3, DataOperations.OVERWRITE, Map.of("deleted-data-files", "2")));
     List<Snapshot> expected = parsed(snapshots);
     List<Snapshot> decoded = roundTrip(snapshots);
     for (int i = 0; i < snapshots.size(); i++) {
-      assertThat(decoded.get(i).summary()).isNotInstanceOf(SummaryMap.class);
+      assertThat(decoded.get(i).summary()).isInstanceOf(SummaryMap.class);
       assertThat(new ArrayList<>(decoded.get(i).summary().entrySet()))
           .isEqualTo(new ArrayList<>(expected.get(i).summary().entrySet()));
     }
+    assertThat(((SummaryMap) decoded.get(2).summary()).keys())
+        .isSameAs(((SummaryMap) decoded.get(0).summary()).keys())
+        .isSameAs(((SummaryMap) roundTrip(appends(2)).get(1).summary()).keys());
+    assertThat(StructuralInlineMetadataCodec.encodeSnapshotsBlock(decoded))
+        .isEqualTo(StructuralInlineMetadataCodec.encodeSnapshotsBlock(snapshots));
   }
 
   @Test
-  public void aBlockWhoseKeyTableRepeatsAKeyDecodesAsAMap() {
+  public void aBlockWhoseKeyTableRepeatsAKeyDecodesAsBefore() {
     // No writer writes a key twice; a block that does decodes as it always has: the key in its
     // first place, with its last value
     Map<String, String> summary = new LinkedHashMap<>();
@@ -269,9 +275,160 @@ public class TestSummaryMap {
     assertThat(indexOf(block, new byte[] {1, 'a', 0})).isLessThan(at);
     block[at + 1] = 'a';
     Snapshot decoded = StructuralInlineMetadataCodec.decodeSnapshotsBlock(block).get(0);
-    assertThat(decoded.summary()).isNotInstanceOf(SummaryMap.class);
     assertThat(new ArrayList<>(decoded.summary().entrySet()))
         .containsExactly(Map.entry("a", "3"), Map.entry("b", "x"));
+  }
+
+  /** A summary as a writer's map has it: the operation, counts and other entries, in order. */
+  private static Map<String, String> written() {
+    Map<String, String> summary = new LinkedHashMap<>();
+    summary.put("added-data-files", "3");
+    summary.put("operation", DataOperations.OVERWRITE);
+    summary.put("total-records", "9223372036854775807");
+    summary.put("deleted-records", "-9223372036854775808");
+    summary.put("iceberg-version", VERSION);
+    summary.put("padded", "007");
+    summary.put("negative-zero", "-0");
+    summary.put("past-a-long", "9223372036854775808");
+    summary.put("empty", "");
+    summary.put("plus", "+1");
+    summary.put("zero", "0");
+    summary.put("negative", "-12");
+    return summary;
+  }
+
+  @Test
+  public void aSummaryOfItsOwnReadsAsTheMapItWasMadeOf() throws Exception {
+    Map<String, String> written = written();
+    Map<String, String> want = new LinkedHashMap<>(written);
+    want.remove("operation");
+    want = ImmutableMap.copyOf(want);
+    Map<String, String> got = SummaryMap.of(written, "operation");
+    assertThat(got).isInstanceOf(SummaryMap.class).isEqualTo(want);
+    assertThat(want).isEqualTo(got);
+    assertThat(got.hashCode()).isEqualTo(want.hashCode());
+    assertThat(got.toString()).isEqualTo(want.toString());
+    assertThat(new ArrayList<>(got.entrySet())).isEqualTo(new ArrayList<>(want.entrySet()));
+    for (String key : want.keySet()) {
+      assertThat(got.get(key)).isEqualTo(want.get(key));
+    }
+    assertThat(got.get("operation")).isNull();
+    // integers as the structural codec types them are longs, the rest their text
+    SummaryMap map = (SummaryMap) got;
+    List<String> longs = new ArrayList<>();
+    for (int k = 0; k < map.size(); k++) {
+      if (map.isLong(k)) {
+        longs.add(map.keys().names[k]);
+        assertThat(Long.toString(map.longValue(k))).isEqualTo(map.value(k));
+      }
+    }
+    assertThat(longs).containsExactly(
+        "added-data-files", "total-records", "deleted-records", "zero", "negative");
+    assertThat(got.get("iceberg-version")).isSameAs(written.get("iceberg-version"));
+    // a snapshot a record adds holds one
+    Snapshot snapshot = InlineDeltaSnapshots.create(
+        1L, 7L, null, 1_700_000_000_000L, written, 0, "mem:///w/snap-7.avro", null, null, null);
+    assertThat(snapshot.operation()).isEqualTo(DataOperations.OVERWRITE);
+    assertThat(snapshot.summary()).isInstanceOf(SummaryMap.class).isEqualTo(want);
+    // and serializes as an ImmutableMap
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+      out.writeObject(snapshot);
+    }
+    try (ObjectInputStream in =
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      Snapshot copy = (Snapshot) in.readObject();
+      assertThat(copy.summary()).isInstanceOf(ImmutableMap.class);
+      assertThat(new ArrayList<>(copy.summary().entrySet()))
+          .isEqualTo(new ArrayList<>(want.entrySet()));
+    }
+  }
+
+  @Test
+  public void aSummaryOfItsOwnRefusesEveryChange() {
+    Map<String, String> summary = SummaryMap.of(written(), "operation");
+    for (Runnable change : List.<Runnable>of(
+        () -> summary.put("k", "v"),
+        () -> summary.remove("zero"),
+        () -> summary.clear(),
+        () -> summary.putAll(Map.of("k", "v")),
+        () -> summary.merge("zero", "1", (a, b) -> a + b),
+        () -> summary.entrySet().iterator().next().setValue("x"),
+        () -> summary.keySet().remove("zero"))) {
+      assertThatThrownBy(change::run).isInstanceOf(UnsupportedOperationException.class);
+    }
+  }
+
+  @Test
+  public void summariesOfOneKeyListShareItAndCompareByValue() {
+    Map<String, String> first = SummaryMap.of(written(), "operation");
+    Map<String, String> second = SummaryMap.of(written(), "operation");
+    assertThat(((SummaryMap) second).keys()).isSameAs(((SummaryMap) first).keys());
+    assertThat(second).isEqualTo(first).isNotSameAs(first);
+    Map<String, String> changed = written();
+    changed.put("total-records", "5");
+    assertThat(SummaryMap.of(changed, "operation")).isNotEqualTo(first);
+    changed = written();
+    changed.put("zero", "zero"); // a string where the other holds a long
+    assertThat(SummaryMap.of(changed, "operation")).isNotEqualTo(first);
+    assertThat(first).isNotEqualTo(SummaryMap.of(changed, "operation"));
+    // another order is another key list, and the same map
+    Map<String, String> reordered = new LinkedHashMap<>();
+    List<String> keys = new ArrayList<>(written().keySet());
+    java.util.Collections.reverse(keys);
+    keys.forEach(key -> reordered.put(key, written().get(key)));
+    Map<String, String> other = SummaryMap.of(reordered, "operation");
+    assertThat(((SummaryMap) other).keys()).isNotSameAs(((SummaryMap) first).keys());
+    assertThat(other).isEqualTo(first);
+    assertThat(other.hashCode()).isEqualTo(first.hashCode());
+    // a row of a block and a summary of its own, with the same entries in the same order
+    List<Snapshot> decoded = roundTrip(appends(2));
+    Map<String, String> row = decoded.get(1).summary();
+    Map<String, String> own = SummaryMap.of(row, null);
+    assertThat(((SummaryMap) own).keys()).isSameAs(((SummaryMap) row).keys());
+    assertThat(own).isEqualTo(row);
+    assertThat(row).isEqualTo(own);
+    assertThat(row).isNotEqualTo(SummaryMap.of(decoded.get(0).summary(), null));
+  }
+
+  @Test
+  public void summariesOfNoOtherEntryOrManyAreImmutableMaps() {
+    assertThat(SummaryMap.of(Map.of(), "operation")).isSameAs(ImmutableMap.of());
+    assertThat(SummaryMap.of(Map.of("operation", "append"), "operation"))
+        .isSameAs(ImmutableMap.of());
+    Map<String, String> many = new LinkedHashMap<>();
+    for (int i = 0; i <= SummaryMap.MAX_PACKED; i++) {
+      many.put("k" + i, String.valueOf(i));
+    }
+    Map<String, String> got = SummaryMap.of(many, "operation");
+    assertThat(got).isInstanceOf(ImmutableMap.class);
+    assertThat(new ArrayList<>(got.entrySet())).isEqualTo(new ArrayList<>(many.entrySet()));
+    many.remove("k0");
+    assertThat(SummaryMap.of(many, null)).isInstanceOf(SummaryMap.class).isEqualTo(many);
+  }
+
+  @Test
+  public void aSummaryWithANullFailsAsAnImmutableMapDoes() {
+    Map<String, String> summary = new LinkedHashMap<>();
+    summary.put("a", null);
+    assertThatThrownBy(() -> SummaryMap.of(summary, "operation"))
+        .isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> ImmutableMap.copyOf(summary))
+        .isInstanceOf(NullPointerException.class);
+  }
+
+  @Test
+  public void integersAreTheTextLongToStringGivesBack() {
+    for (String text : List.of("0", "1", "-1", "42", "9223372036854775807",
+        "-9223372036854775808", "1000000000000000000")) {
+      assertThat(SummaryMap.integral(text)).as(text).isTrue();
+      assertThat(Long.toString(Long.parseLong(text))).isEqualTo(text);
+    }
+    for (String text : List.of("", "-", "+1", "-0", "007", "00", "1e3", "1.0", " 1", "1 ",
+        "9223372036854775808", "-9223372036854775809", "12345678901234567890",
+        "-12345678901234567890", "123456789012345678901", "\u0661")) {
+      assertThat(SummaryMap.integral(text)).as(text).isFalse();
+    }
   }
 
   private static int indexOf(byte[] bytes, byte[] part) {
