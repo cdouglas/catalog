@@ -686,9 +686,12 @@ the same parent.
 
 Views (VIEWS.md) add four actions that fall in the same pattern:
 `CreateView` binds a name as `CT` does (its row and column are `CT`'s), `RenameView` as
-`RT'` does, `DropView` as `DT` does, and `UpdateView` conflicts on the view's
-version alone, under every encoding (its row and column are `UT`'s under
-`lamport`). A view and a table of different names compose as two tables do;
+`RT'` does, `DropView` as `DT` does, and `UpdateView` with whole metadata
+conflicts on the view's version alone, under every encoding (its row and
+column are `UT`'s under `lamport`). An `UpdateView` that changes an inline
+view's properties alone composes with every change of the view but its
+drop, a rename (`RT'`) and a move to a metadata file (SPEC.md §"Property
+Changes"). A view and a table of different names compose as two tables do;
 a create of either kind fails on the other kind's name.
 
 Legend: **CN↓** `CreateNamespace` (child), **DN** `DropNamespace`,

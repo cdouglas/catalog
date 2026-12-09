@@ -956,11 +956,11 @@ reused.
 
 ### Views
 
-`UpdateView`'s `metadata` oneof gains a third case, `SetViewProperties
+`UpdateView`'s `metadata` oneof has a third case, `SetViewProperties
 properties = 6` (`map<string,string> updated = 1; repeated string removed =
-2`, as `SetTableProperties`). Whole metadata still applies only at the
-version read (VIEWS.md V6). The delta applies on the version read or any
-later one, where the view:
+2`, as `SetTableProperties`). Whole metadata applies only at the version
+read (VIEWS.md V6). The change of properties applies on the version read or
+any later one, where the view:
 
 - exists (by id), else `view: gone`;
 - is inline, else `view: in a metadata file`: replay holds no metadata of a
@@ -968,12 +968,13 @@ later one, where the view:
 - has had its name and the form of its metadata since the version read, else
   `view: renamed or moved`. Iceberg's retry looks the view up by its old
   name, and a view moved to a file and back is judged as one that left.
-  `View.identity_version = 8` (new; absent while 0) is the view's version
+  `View.identity_version = 8` (absent while 0) is the view's version
   when it last took its name or its form (a rename; a whole update or create
   that moves it between a metadata file and inline); a view inline since its
   create has 0.
 
-A version read past the view's fails the read. The rejections are stable
+A version read past the view's, or below 1, fails the read, as does a
+change that names no key or sets a key it removes. The rejections are stable
 (S2): ids are never reused, `identity_version` only grows, and a view in a
 file comes back inline only by an update that moves it past the version
 read.
