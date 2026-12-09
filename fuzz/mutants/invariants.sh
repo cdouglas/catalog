@@ -21,11 +21,9 @@ mutant() { # name main-dir test-dir
     # an expiry drops a snapshot's list but leaves the pool entries no list names any more, by
     # either way it finds them (from the lists it removed, or from the lists kept: both drop
     # them through dropPooled)
-    poolorphan) mutate $M/CatalogState.java "      for (String path : paths) {
-        pool = pool.minus(path);
+    poolorphan) mutate $M/CatalogState.java "        pool = pool.minus(path);
         ordinals = ordinals.minus(path);
-      }" "      for (String path : paths) {
-      }" ;;
+" "" ;;
     # a merged record's own manifests keep the sequence number its writer gave them
     seqnoshift) mutate $M/Landing.java "      if (sequenceNumber > baseLastSequenceNumber) {
         sequenceNumber += sequenceShift;

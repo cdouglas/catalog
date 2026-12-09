@@ -60,7 +60,7 @@ mutant() { # name main-dir test-dir
     # a staged snapshot merges, as main's (Bug 132's refusal)
     stagedmoved) mutate $M/Landing.java "      if (!chained.contains(add.snapshotId)) {" "      if (false) {" ;;
     # a manifest it removes need not be in its branch's head
-    removednothead) mutate $M/Landing.java "            if (headList.stream().noneMatch(path -> path.endsWith(suffix))) {" "            if (false) {" ;;
+    removednothead) mutate $M/Landing.java "          if (ManifestSuffixes.firstEndingNone(removed, headList) != null) {" "          if (false) {" ;;
     # a ref the table has, moved to a snapshot that starts a fresh history, is an advance
     freshadvance) mutate $M/TableChange.java "        boolean fresh = current != null && startsAfresh(ref.snapshotId, added, parents);" "        boolean fresh = false;" ;;
     # a merge needs an inline list of its branch's head alone, not of its history since its base

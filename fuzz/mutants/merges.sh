@@ -90,9 +90,19 @@
 # without, its windows seldom resetting main under a commit to another branch.
 # TestCatalogRegressions$ARecordOnABranchTheTableLacks catches it (locally, 2026-12-08: 16 of its
 # 24 cases, 7 by S2, 6 by a record the fix refuses merging where it landed, 3 by the reason).
+# blindfastupgraded, equivalent under this code's writers: the merge check judges a blind append by
+# the manifests it adds alone (Landing.blindOnNumberedLists) also where the table's pool keeps data
+# manifests without row ids. The two verdicts differ only where the list the record lands on names
+# such a manifest and the record's own manifests have row ids. A writer on v3 never sends that: its
+# list writer gives row ids to every manifest it keeps, so a commit on such a list restates pooled
+# manifests and writes a metadata file (LogCatalog.restatesAManifest); a record written before the
+# upgrade has no row ids on its own manifests, which the fast path refuses as the whole list does;
+# and a reset onto a snapshot from before the upgrade stops every merging encoding before Landing.
+# rp-cal-merges (image ce-fuzz:p65rp, fileio c4271f11, the replay check on) caught it nowhere. The
+# pool's count is kept as a guard for other writers' records, as phase4's row-id rules are.
 MUTANTS="minseqshift blindunguarded listfilestamp sealedlast writertime keptnoparent keptnosince
   validatedkept sealnoline sealnoparent mainresetunread"
-EQUIVALENT="listfilestamponly blindnodrop"
+EQUIVALENT="listfilestamponly blindnodrop blindfastupgraded"
 ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestCatalogRegressions\$ARecordRejectedForASealedSnapshot,TestCatalogRegressions\$ARecordOnABranchTheTableLacks
 
 prepare() {
@@ -109,9 +119,9 @@ mutant() { # name main-dir test-dir
     blindunguarded) mutate $M/BlindAppendEncoding.java "    if (!change.drops.isEmpty()) {
       witness.ref(change.advanced.iterator().next(), ConcernStamps.Ref.DROP);
     }
-" "" && mutate $M/Landing.java "            if (headList.stream().noneMatch(path -> path.endsWith(suffix))) {" "            if (headList.stream().noneMatch(path -> path.endsWith(suffix))
-                && (adds.get(first).footprint == null
-                    || adds.get(first).footprint.kind != Footprint.Kind.BLIND)) {" ;;
+" "" && mutate $M/Landing.java "          if (ManifestSuffixes.firstEndingNone(removed, headList) != null) {" "          if (ManifestSuffixes.firstEndingNone(removed, headList) != null
+              && (adds.get(first).footprint == null
+                  || adds.get(first).footprint.kind != Footprint.Kind.BLIND)) {" ;;
     # a snapshot with a manifest-list file since a record's base goes unseen: it stamps no partition
     # (Bug 97), and a merge needs an inline list of its branch's head alone (Bug 187)
     listfilestamp) mutate $M/BlindAppendEncoding.java "      if (!add.manifestListSuffix.isEmpty()) {" "      if (false) {" \
@@ -163,6 +173,10 @@ mutant() { # name main-dir test-dir
     sealnoparent) mutate $M/SnapshotSealing.java "          if (k > atBase && k <= line) {" "          if (false) {" ;;
     # a record whose chain lands off its parent reads nothing of main (Bug 188)
     mainresetunread) mutate $M/ConcernVectorEncoding.java "    if (!SnapshotRef.MAIN_BRANCH.equals(ref) && change.landsOffItsParent(ref, landing.table())) {" "    if (false) {" ;;
+    # a blind append's merge judged by the manifests it adds alone (Landing.blindOnNumberedLists)
+    # also where the table's pool keeps data manifests without row ids, written before its
+    # upgrade to v3 (equivalent, above; the replay check judges the whole list too)
+    blindfastupgraded) mutate $M/Landing.java "    return builder.poolUnnumbered(tableId) == 0;" "    return true;" ;;
     # Bug 97's stamp alone (equivalent, above)
     listfilestamponly) mutate $M/BlindAppendEncoding.java "      if (!add.manifestListSuffix.isEmpty()) {" "      if (false) {" ;;
     # blind-append's read of dropped manifests alone (equivalent, above)
