@@ -362,7 +362,13 @@ GC record, read through it, PageOuts, `putCheckpoint`, `trim`.
 
   A CAS that loses (an Install landed) reads again and retries. The replace never
   carries records, so appends to segments never race a compaction.
-- **`trim(through)`** is the sweep. It deletes each retired segment whose TTL
+- **`trim(through)`** is the sweep. It acts on the catalog object the log holds where
+  that one's checkpoint covers `through`, with no read (the checkpoint the log just stored
+  left it so), and on a fresh read otherwise. A sweep from a version older than the newest
+  deletes only what one from the newest would: a later version retires every segment an
+  older one retires (an entry is dropped only once its segment is deleted), and of the
+  ordinals at or below the older one's newest Install names no segment it does not (replay
+  takes an Install only of the next ordinal, so those ordinals' segments are decided). It deletes each retired segment whose TTL
   (`fileio.catalog.log.retire.ttl.ms`) has passed since `retired_at_ms`, where its
   entry locates it. Then it lists its own log's segments, `<prefix>/<log id>/`, and
   deletes unnamed blobs (those of installers that lost and failed to delete them) whose

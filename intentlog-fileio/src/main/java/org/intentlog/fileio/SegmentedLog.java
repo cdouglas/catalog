@@ -1299,24 +1299,42 @@ public final class SegmentedLog implements SharedLog {
    * segment whose TTL has passed by its entry's name, then lists this log's segments ({@code
    * <prefix>/<log id>/}) and deletes each unnamed blob whose ordinal is at most the newest
    * Install's. Another log's segments at the prefix are its own sweep's. {@code through}'s
-   * checkpoint is the catalog object's or older.
+   * checkpoint is the catalog object's or older. It sweeps from the catalog object this log holds
+   * where that one's checkpoint covers {@code through}, with no read: the checkpoint this log just
+   * stored left it so (a replace's read through reads nothing), and a sweep from a catalog object
+   * older than the newest deletes only what one from the newest would ({@link #sweep(Cat)}).
    */
   @Override
   public void trim(LogTail through) {
     SegTail t = tailOf(through);
-    Cat c = existing();
+    Cat c = cached;
+    if (c == null || !c.logId().equals(t.logId) || c.ck().compareTo(t.position) < 0) {
+      c = existing();
+    }
     if (c.logId().equals(t.logId) && c.ck().compareTo(t.position) < 0) {
       throw new IllegalStateException("P5: no checkpoint of " + this + " covers " + t);
     }
     try {
-      sweep();
+      sweep(c);
     } catch (RuntimeException e) {
       // best effort: the next trim sweeps again
     }
   }
 
+  /** The sweep, from a fresh read of the catalog object. */
   void sweep() {
-    Cat c = existing();
+    sweep(existing());
+  }
+
+  /**
+   * The sweep from {@code c}, a version of the catalog object this log read or wrote. One older
+   * than the newest deletes only what the newest's sweep would: a later version retires every
+   * segment it retires (an entry is dropped only once its segment is deleted), and of the
+   * ordinals at or below its newest Install's names no segment it does not (replay takes an
+   * Install only of the next ordinal, so those ordinals' segments are decided), so a blob of such
+   * an ordinal it finds unnamed no version names. Its TTLs are its entries', on this log's clock.
+   */
+  private void sweep(Cat c) {
     long now = options.clockMs().getAsLong();
     Set<String> named = new HashSet<>();
     c.segs().forEach(s -> named.add(s.name()));

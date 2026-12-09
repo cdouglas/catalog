@@ -439,6 +439,83 @@ class TestSegmentedLog {
     assertThat(store.names()).containsExactlyInAnyOrderElementsOf(named);
   }
 
+  /** The catalog object's requests: its reads (GETs and lookups) and its conditional writes. */
+  private final class ObjectRequests implements AutoCloseable {
+    final List<String> all = new ArrayList<>();
+    private final String check = System.clearProperty(AtomicFileLog.CHECK_TAIL_READS);
+
+    ObjectRequests() {
+      io.injectReadFaults(location -> {
+        if (location.equals(LOCATION)) {
+          all.add("read");
+        }
+        return InMemoryAtomicFileIO.ReadFault.NONE;
+      });
+      io.injectFaults((location, strategy) -> {
+        if (location.equals(LOCATION)) {
+          all.add(strategy.toString());
+        }
+        return InMemoryAtomicFileIO.Fault.NONE;
+      });
+    }
+
+    long reads() {
+      return all.stream().filter("read"::equals).count();
+    }
+
+    @Override
+    public void close() {
+      io.injectReadFaults(location -> InMemoryAtomicFileIO.ReadFault.NONE);
+      io.injectFaults((location, strategy) -> InMemoryAtomicFileIO.Fault.NONE);
+      if (check != null) {
+        System.setProperty(AtomicFileLog.CHECK_TAIL_READS, check);
+      }
+    }
+  }
+
+  /**
+   * A trim sweeps from the catalog object its log holds where that one's checkpoint covers the
+   * trim: one older than the newest deletes no segment the newest names, and no blob of an
+   * ordinal past its own newest Install's. A trim past the checkpoint held reads the object.
+   */
+  @Test
+  void aSweepFromAnOlderCatalogObjectDeletesNoSegmentANewerNames() {
+    SegmentedLog writer = created(1);
+    writer.readThrough(writer.append(record(), null), Duration.ZERO); // installs 1 ahead
+    LogTail first = writer.read().tail(); // the end of segment 0
+    writer.putCheckpoint(first, checkpoint(1, first)); // installs 0 and 1
+    SegmentedLog stale = log(1);
+    LogTail old = stale.read().tail(); // at the checkpoint: it holds segments 0 and 1
+    for (int i = 0; i < 2; i++) {
+      writer.readThrough(writer.append(record(), null), Duration.ZERO); // installs 2 and 3
+    }
+    String zero = segment(0);
+    String one = segment(1);
+    String leftover =
+        SegmentedLog.path("segs", LOG_ID, "seg-00000000000000000001-ffffffffffffffff");
+    String later =
+        SegmentedLog.path("segs", LOG_ID, "seg-00000000000000000003-ffffffffffffffff");
+    store.create(leftover); // an Install of 1's that lost and failed to delete it
+    store.create(later); // an Install of 3's that lost: past the newest the stale log holds
+    Set<String> before = new HashSet<>(store.names());
+    try (ObjectRequests requests = new ObjectRequests()) {
+      stale.trim(old);
+      assertThat(requests.reads()).as("the stale log's checkpoint covers the trim").isZero();
+    }
+    assertThat(store.names()).as("the sweep from the object held")
+        .containsExactlyInAnyOrderElementsOf(
+            before.stream().filter(name -> !name.equals(leftover)).toList());
+
+    LogTail through = writer.read().tail(); // in segment 2
+    writer.putCheckpoint(through, checkpoint(2, through)); // retires 0 and 1
+    try (ObjectRequests requests = new ObjectRequests()) {
+      stale.trim(through); // past the checkpoint it holds: reads, and sweeps from the newest
+      assertThat(requests.reads()).isPositive();
+    }
+    assertThat(store.names()).doesNotContain(zero, one, later).hasSize(2);
+    assertThat(log(1).read().records()).isEmpty();
+  }
+
   /** The ordinals of the catalog object's Retired entries. */
   private List<Long> retired() {
     return SegmentedLog.parse(AtomicFileLog.decode(io.bytes(LOCATION))).retired().stream()
