@@ -109,17 +109,23 @@ checkpoint, which a fold continues, and on the segmented log both reads are posi
 time only: a fold and a whole replay of a view build the same state, which surefire's
 `intentlog.replay.check` checks on every fold.
 
+The log generator no longer meets it: its writers reach the memory log through wrappers that
+declare positional reads and read through a write by position (`LogTrace`'s `Turns` and `Own`),
+so its commits fold too, and the memory log measures a tail's bytes from prefix sums rather than
+by summing its records. The `MEMLOG*` modes and the fuzzers keep the shape.
+
 The memory log is also the fuzzers' only provider of this shape: records alone after a tail,
 commits' views from a checkpoint. A first Kafka provider that has not yet implemented positional
 reads through a write would be another.
 
-**Trigger to revisit:** a log generator campaign past a few thousand entries, or a provider of
-this shape. Then give the memory log positional reads through a write (the records after `since`
-through the receipt's record) behind a constructor option, declared on by the generator and the
-`MEMLOG*` modes and drawn by `TestMemoryCommitProtocol`, so the fuzzer keeps the shape; and add a
-`SharedLogContract` case that flags a provider whose `readAfter` returns records alone without
-declaring positional reads. A no-fold baseline for measurement is better a runtime option on any
-log than this provider's mix of folded reads and whole commits.
+**Trigger to revisit:** a provider of this shape, or a suite that needs the `MEMLOG*` modes'
+commits to fold. Then give the memory log positional reads through a write (the records after
+`since` through the receipt's record) behind a constructor option, declared on by the `MEMLOG*`
+modes (and the generator, in place of its wrappers) and drawn by `TestMemoryCommitProtocol`, so
+the fuzzer keeps the shape; and add a `SharedLogContract` case that flags a provider whose
+`readAfter` returns records alone without declaring positional reads. A no-fold baseline for
+measurement is better a runtime option on any log than this provider's mix of folded reads and
+whole commits.
 
 ## Deferred Functionality
 
