@@ -10,9 +10,12 @@
 # deltaasvalue reads a delta column's deltas as its values; dictshift reads an integer
 # dictionary's indices one low; sameshapealways gives every snapshot of a block the first one's
 # shape; oneastext writes a snapshot alone (a sealed block's leaf, a table of one snapshot) with
-# its integers as text, which decodes as the same summary but is not the block's canonical form. TableScript's CHECKPOINT_APPEND writes integer-looking text (ENTRY_TEXTS), so the delta
-# and differential properties reach intsoftext.
-MUTANTS="rowfirst packedlongrank fastcolumn intsoftext keysbysize repeatbylength deltaasvalue dictshift sameshapealways oneastext"
+# its integers as text, which a read refuses. writeraw, deltaoverraw, dictovertext and intastext
+# are writers that choose a form other than the one of fewest bytes, and nocanon a read that takes
+# any form of an integer column, which only TestSummaryBlock's refusals catch. TableScript's
+# CHECKPOINT_APPEND writes integer-looking text (ENTRY_TEXTS), so the delta and differential
+# properties reach intsoftext.
+MUTANTS="rowfirst packedlongrank fastcolumn intsoftext keysbysize repeatbylength deltaasvalue dictshift sameshapealways oneastext writeraw deltaoverraw dictovertext intastext nocanon"
 EQUIVALENT=""
 ORACLES=TestSummaryMap,TestSummaryBlock,TestStructuralInlineMetadataCodec,TestSerializableInlineTable,TestInlineDeltaProperties,TestInlineDifferentialProperties,TestLocalCatalog
 
@@ -46,5 +49,21 @@ mutant() { # name main-dir test-dir
     sameshapealways) mutate $M/SummaryBlock.java "      if (i > 0 && sameKeys(s, snaps.get(i - 1))) {" "      if (i > 0) {" ;;
     # a snapshot alone writes its integers as text
     oneastext) mutate $M/SummaryBlock.java "      if (texts[i] != null && SummaryMap.integral(texts[i])) {" "      if (false) {" ;;
+    # a writer writes integers raw, whatever form is fewer bytes
+    writeraw) mutate $M/SummaryBlock.java "      int form = plan.form;
+      if (form == INT_DICT) {" "      int form = INT_RAW;
+      if (form == INT_DICT) {" ;;
+    # a writer writes deltas where raw is as few bytes
+    deltaoverraw) mutate $M/SummaryBlock.java "      int form = plan.form;
+      if (form == INT_DICT) {" "      int form = plan.form == INT_RAW ? INT_DELTA : plan.form;
+      if (form == INT_DICT) {" ;;
+    # a writer writes text as a dictionary where raw is as few bytes
+    dictovertext) mutate $M/SummaryBlock.java "      int form = plan.form;
+      if (form == TEXT_RAW) {" "      int form = TEXT_DICT;
+      if (form == TEXT_RAW) {" ;;
+    # a writer writes a column of integers as text
+    intastext) mutate $M/SummaryBlock.java "      return integral ? writeInts(out) : writeTexts(out);" "      return writeTexts(out);" ;;
+    # a read takes a column in any form
+    nocanon) mutate $M/SummaryBlock.java "        check(new IntForm(ints[k], columnSize[k]).form == forms[k]," "        check(true || new IntForm(ints[k], columnSize[k]).form == forms[k]," ;;
   esac
 }

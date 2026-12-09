@@ -194,7 +194,9 @@ holds the table's head and its inline snapshots, not the sealed ones; an inline-
 manifest list is `inline://<snapshot id>`, its list in this row. Replay keeps it as its encoded
 bytes, its fields, or both, each made from the other when first needed, and applies every delta
 to the fields ([TableMetadataDelta](../messages/TableMetadataDelta.md)). The reader does not
-decode it with the checkpoint: a load, or a record that applies to the table, does.
+decode it with the checkpoint: a load, or a record that applies to the table, does. A decode
+fails on what no writer writes: a snapshot block's summaries, for one, are in the one form their
+writer chooses (`SummaryBlock`), each column in its form of fewest bytes.
 
 ### The pool and its ordinals
 

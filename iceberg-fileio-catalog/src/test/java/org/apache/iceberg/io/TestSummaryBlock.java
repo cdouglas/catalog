@@ -280,6 +280,43 @@ public class TestSummaryBlock {
     }
   }
 
+  @Test
+  public void aReadRefusesAColumnInAFormNoWriterChooses() {
+    Map<String, Map<String, String>> bad = new LinkedHashMap<>();
+    // append, delete, append: raw is 21 bytes, the dictionary 16
+    bad.put("text raw where a dictionary is fewer bytes", Map.of(
+        "key operation", "09" + "6f7065726174696f6e" + "01",
+        "operation", "06617070656e64" + "0664656c657465" + "06617070656e64"));
+    // x, x: raw is 4 bytes, the dictionary 3
+    bad.put("text raw for one value twice", Map.of("key v", "01" + "76" + "01", "v", "0178" + "0178"));
+    // 5, 3, 5: raw and deltas (10, 3, 4) are 3 bytes each, the dictionary 4
+    bad.put("deltas that tie raw", Map.of("key n", "01" + "6e" + "02", "n", "0a" + "03" + "04"));
+    bad.put("a dictionary where raw is fewer bytes",
+        Map.of("key n", "01" + "6e" + "04", "n", "02" + "0a" + "06" + "02"));
+    bad.put("integers as text", Map.of("key n", "01" + "6e" + "01", "n", "0135" + "0133" + "0135"));
+    for (Map.Entry<String, Map<String, String>> entry : bad.entrySet()) {
+      Map<String, String> parts = smallParts();
+      parts.putAll(entry.getValue());
+      String hex = String.join("", parts.values());
+      assertThatThrownBy(() -> read(hex, 3))
+          .as(entry.getKey())
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasMessageStartingWith("structural snapshot block: summaries:");
+    }
+    // the operation after another key: v, operation, n, in each shape and in one alone
+    String afterV = "03" + "0176" + "05" + "096f7065726174696f6e" + "05" + "016e00"
+        + "02" + "03" + "00" + "01" + "02" + "02" + "01" + "02" + "02"
+        + "01" + "0178" + "02" + "06617070656e64" + "0664656c657465" + "02" + "0a" + "06" + "0a";
+    String alone = "02" + "0176" + "01" + "096f7065726174696f6e" + "01" + "01"
+        + "0178" + "06617070656e64";
+    assertThatThrownBy(() -> read(afterV, 3))
+        .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+        .hasMessageContaining("operation after");
+    assertThatThrownBy(() -> read(alone, 1))
+        .isInstanceOf(ProtoCodec.UndefinedValueException.class)
+        .hasMessageContaining("operation after");
+  }
+
   private static SummaryBlock read(String hex, int n) {
     StructuralInlineMetadataCodec.Cursor cursor =
         new StructuralInlineMetadataCodec.Cursor(HexFormat.of().parseHex(hex));

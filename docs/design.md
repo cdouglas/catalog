@@ -580,8 +580,9 @@ encoding the result again gives the same bytes, the order of every map
 included. The structural codec writes a snapshot block's summaries as
 their keys, the shapes (key lists, in order) the summaries have, and a
 column per key, each in its form of fewest bytes (`SummaryBlock`): the
-bytes are a function of the snapshots and their order, and a decode
-gives back each summary's keys in its order. The checkpoint writes what
+bytes are a function of the snapshots and their order, a decode gives
+back each summary's keys in its order, and a decode refuses a block in
+any other form, which no writer writes. The checkpoint writes what
 the catalog's state holds in maps (namespaces, tables, properties, an
 inline table's manifest pool and lists) in the
 order of their keys, not in a map's iteration order, which depends on how

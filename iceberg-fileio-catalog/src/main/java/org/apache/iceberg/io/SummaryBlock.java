@@ -59,9 +59,12 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
  * ceil(n * w / 8) bytes whose unused high bits are zero; {@code bits(x)} is the bits x needs (0 for
  * 0). A column holds integers if every value is one as {@link SummaryMap#integral} types it, and
  * takes the form of the fewest bytes, raw before delta before dictionary on a tie, so the bytes are
- * a function of the snapshots and their order (I11). A read refuses a form or an index out of
- * range, a key or a dictionary value twice, a shape twice, and keys, shapes or dictionary values
- * out of their order of first appearance or not all used.
+ * a function of the snapshots and their order (I11). A read refuses what no writer writes ({@link
+ * ProtoCodec.UndefinedValueException}): a form or an index out of range; a key or a dictionary
+ * value twice; a shape twice, or one with the operation after another key; keys, shapes or
+ * dictionary values out of their order of first appearance or not all used; set padding bits; a
+ * text column whose values are all integers; and a column in any form but its form of fewest bytes
+ * ({@code IntForm}, {@code TextForm}, the rule the writer follows).
  */
 final class SummaryBlock {
   static final int INT_RAW = 0;
@@ -297,94 +300,142 @@ final class SummaryBlock {
     }
 
     private int writeInts(ByteArrayOutputStream out) {
-      if (size == 1) { // raw: a delta ties it, a dictionary is a byte more
-        StructuralInlineMetadataCodec.writeSignedVarint(out, ints[0]);
-        return INT_RAW;
+      IntForm plan = new IntForm(ints, size);
+      int form = plan.form;
+      if (form == INT_DICT) {
+        StructuralInlineMetadataCodec.writeVarint(out, plan.index.size());
+        for (int d = 0; d < plan.index.size(); d++) {
+          StructuralInlineMetadataCodec.writeSignedVarint(out, plan.index.value(d));
+        }
+        writePacked(out, plan.indices, bits(plan.index.size() - 1));
+      } else if (form == INT_RAW) {
+        for (int i = 0; i < size; i++) {
+          StructuralInlineMetadataCodec.writeSignedVarint(out, ints[i]);
+        }
+      } else {
+        long previous = 0;
+        for (int i = 0; i < size; i++) {
+          StructuralInlineMetadataCodec.writeSignedVarint(out, ints[i] - previous);
+          previous = ints[i];
+        }
+      }
+      return form;
+    }
+
+    private int writeTexts(ByteArrayOutputStream out) {
+      String[] values = new String[size];
+      for (int i = 0; i < size; i++) {
+        values[i] = texts[i] != null ? texts[i] : Long.toString(ints[i]);
+      }
+      TextForm plan = new TextForm(values, size);
+      int form = plan.form;
+      if (form == TEXT_RAW) {
+        for (int i = 0; i < size; i++) {
+          StructuralInlineMetadataCodec.writeString(out, values[i]);
+        }
+      } else {
+        StructuralInlineMetadataCodec.writeVarint(out, plan.distinct.size());
+        for (String value : plan.distinct) {
+          StructuralInlineMetadataCodec.writeString(out, value);
+        }
+        writePacked(out, plan.indices, bits(plan.distinct.size() - 1));
+      }
+      return form;
+    }
+  }
+
+  /**
+   * The form of fewest bytes of a column of integers, which a writer writes and a read requires:
+   * raw, delta or dictionary by their exact sizes, raw then delta on a tie. A column of one value
+   * is raw (a delta ties it, a dictionary is a byte more).
+   */
+  private static final class IntForm {
+    private final int form;
+    private final LongIndex index; // the dictionary's values, for INT_DICT
+    private final int[] indices; // each value's in the dictionary, for INT_DICT
+
+    IntForm(long[] values, int size) {
+      if (size == 1) {
+        this.form = INT_RAW;
+        this.index = null;
+        this.indices = null;
+        return;
       }
       long raw = 0;
       long delta = 0;
       long previous = 0;
       for (int i = 0; i < size; i++) {
-        raw += signedVarintSize(ints[i]);
-        delta += signedVarintSize(ints[i] - previous);
-        previous = ints[i];
+        raw += signedVarintSize(values[i]);
+        delta += signedVarintSize(values[i] - previous);
+        previous = values[i];
       }
       // the dictionary, in order of first appearance, while it may yet be the fewest bytes
       long best = Math.min(raw, delta);
-      LongIndex index = new LongIndex(size);
-      int[] indices = new int[size];
+      LongIndex distinct = new LongIndex(size);
+      int[] at = new int[size];
       long entries = 0;
       boolean dictionary = true;
       for (int i = 0; i < size && dictionary; i++) {
-        int at = index.indexOf(ints[i]);
-        if (at < 0) {
-          at = index.add(ints[i]);
-          entries += signedVarintSize(ints[i]);
-          dictionary = entries + packedSize(size, index.size()) < best;
+        int d = distinct.indexOf(values[i]);
+        if (d < 0) {
+          d = distinct.add(values[i]);
+          entries += signedVarintSize(values[i]);
+          dictionary = entries + packedSize(size, distinct.size()) < best;
         }
-        indices[i] = at;
+        at[i] = d;
       }
       if (dictionary
-          && varintSize(index.size()) + entries + packedSize(size, index.size()) < best) {
-        StructuralInlineMetadataCodec.writeVarint(out, index.size());
-        for (int d = 0; d < index.size(); d++) {
-          StructuralInlineMetadataCodec.writeSignedVarint(out, index.value(d));
-        }
-        writePacked(out, indices, bits(index.size() - 1));
-        return INT_DICT;
-      } else if (raw <= delta) {
-        for (int i = 0; i < size; i++) {
-          StructuralInlineMetadataCodec.writeSignedVarint(out, ints[i]);
-        }
-        return INT_RAW;
+          && varintSize(distinct.size()) + entries + packedSize(size, distinct.size()) < best) {
+        this.form = INT_DICT;
+      } else {
+        this.form = raw <= delta ? INT_RAW : INT_DELTA;
       }
-      previous = 0;
-      for (int i = 0; i < size; i++) {
-        StructuralInlineMetadataCodec.writeSignedVarint(out, ints[i] - previous);
-        previous = ints[i];
-      }
-      return INT_DELTA;
+      this.index = distinct;
+      this.indices = at;
     }
+  }
 
-    private int writeTexts(ByteArrayOutputStream out) {
-      if (size == 1) { // raw: a dictionary is a byte more
-        StructuralInlineMetadataCodec.writeString(
-            out, texts[0] != null ? texts[0] : Long.toString(ints[0]));
-        return TEXT_RAW;
-      }
+  /**
+   * The form of fewest bytes of a column of text, which a writer writes and a read requires: raw
+   * or dictionary by their exact sizes, raw on a tie.
+   */
+  private static final class TextForm {
+    private final int form;
+    private final List<String> distinct; // in order of first appearance
+    private final int[] indices; // each value's in distinct
+
+    TextForm(String[] values, int size) {
       Map<String, Integer> index = new HashMap<>();
-      List<byte[]> values = new ArrayList<>();
-      int[] indices = new int[size];
+      this.distinct = new ArrayList<>();
+      this.indices = new int[size];
       long raw = 0;
       long entries = 0;
       for (int i = 0; i < size; i++) {
-        String value = texts[i] != null ? texts[i] : Long.toString(ints[i]);
-        Integer at = index.get(value);
+        long bytes = stringSize(values[i]);
+        Integer at = index.putIfAbsent(values[i], distinct.size());
         if (at == null) {
-          byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-          at = values.size();
-          index.put(value, at);
-          values.add(bytes);
-          entries += varintSize(bytes.length) + bytes.length;
+          at = distinct.size();
+          distinct.add(values[i]);
+          entries += bytes;
         }
-        byte[] bytes = values.get(at);
-        raw += varintSize(bytes.length) + bytes.length;
+        raw += bytes;
         indices[i] = at;
       }
-      long dict = varintSize(values.size()) + entries + packedSize(size, values.size());
-      if (raw <= dict) {
-        for (int i = 0; i < size; i++) {
-          writeBytes(out, values.get(indices[i]));
-        }
-        return TEXT_RAW;
-      }
-      StructuralInlineMetadataCodec.writeVarint(out, values.size());
-      for (byte[] value : values) {
-        writeBytes(out, value);
-      }
-      writePacked(out, indices, bits(values.size() - 1));
-      return TEXT_DICT;
+      long dict = varintSize(distinct.size()) + entries + packedSize(size, distinct.size());
+      this.form = raw <= dict ? TEXT_RAW : TEXT_DICT;
     }
+  }
+
+  /** The bytes {@code value} takes as a string: its UTF-8 length and its UTF-8. */
+  private static long stringSize(String value) {
+    int length = value.length();
+    for (int i = 0; i < length; i++) {
+      if (value.charAt(i) >= 0x80) {
+        length = value.getBytes(StandardCharsets.UTF_8).length;
+        break;
+      }
+    }
+    return varintSize(length) + length;
   }
 
   /** Distinct longs in order of first appearance, by open addressing. */
@@ -466,6 +517,7 @@ final class SummaryBlock {
       // every key, in order
       shapeKeys[0] = new int[keyCount];
       for (int k = 0; k < keyCount; k++) {
+        check(k == 0 || !OPERATION.equals(names[k]), "the operation after key %s", names[0]);
         shapeKeys[0][k] = k;
       }
       nextKey = keyCount;
@@ -480,6 +532,8 @@ final class SummaryBlock {
         int k = c.readVarint32();
         check(k >= 0 && k < keyCount && !inShape[k], "a shape's key %s", k);
         check(k <= nextKey, "key %s before key %s", k, nextKey);
+        check(j == 0 || !OPERATION.equals(names[k]), "a shape's operation after its key %s",
+            shapeKeys[s][0]);
         nextKey = Math.max(nextKey, k + 1);
         inShape[k] = true;
         shapeKeys[s][j] = k;
@@ -503,10 +557,17 @@ final class SummaryBlock {
     long[][] ints = new long[keyCount][];
     String[][] texts = new String[keyCount][];
     for (int k = 0; k < keyCount; k++) {
+      // a column is in the form a writer writes it: integers if every value is one, and the
+      // form of fewest bytes
       if ((forms[k] & 1) == 0) {
         ints[k] = readInts(c, columnSize[k], forms[k]);
+        check(new IntForm(ints[k], columnSize[k]).form == forms[k],
+            "key %s's integers in form %s, not their form of fewest bytes", names[k], forms[k]);
       } else {
         texts[k] = readTexts(c, columnSize[k], forms[k]);
+        check(!allIntegral(texts[k]), "key %s's integers as text", names[k]);
+        check(new TextForm(texts[k], columnSize[k]).form == forms[k],
+            "key %s's text in form %s, not its form of fewest bytes", names[k], forms[k]);
       }
     }
     Shape[] shapes = new Shape[shapeCount];
@@ -757,14 +818,20 @@ final class SummaryBlock {
     return varintSize((value << 1) ^ (value >> 63));
   }
 
-  private static void writeBytes(ByteArrayOutputStream out, byte[] bytes) {
-    StructuralInlineMetadataCodec.writeVarint(out, bytes.length);
-    out.write(bytes, 0, bytes.length);
+  /** Whether every value is an integer as a writer types one ({@link SummaryMap#integral}). */
+  private static boolean allIntegral(String[] values) {
+    for (String value : values) {
+      if (!SummaryMap.integral(value)) {
+        return false;
+      }
+    }
+    return true;
   }
 
+  /** Fails the read of a value no writer writes. */
   private static void check(boolean condition, String message, Object... args) {
     if (!condition) {
-      throw new IllegalStateException(
+      throw new ProtoCodec.UndefinedValueException(
           "structural snapshot block: summaries: " + String.format(message, args));
     }
   }
