@@ -24,25 +24,22 @@ the table's version was current:
 
 `RetainedSizes` (test scope) measures them. A writer makes 20 tables of 1,000 merge appends of 8
 files each; a reader then loads and plans every table, reads each one's history, lets its handles
-go, and drops each structure in turn, the heap measured after collections (MB, all 20 tables;
-paging block 64, window 128, unless noted; a later drop counts what earlier ones shared):
+go, and evicts every table, the heap measured after collections (MB, all 20 tables; paging block
+64, window 128, unless noted; lab run `summary-retained`, 2026-12-09):
 
 | stage | MB | window 1,024 |
 |---|---:|---:|
-| the reader's first read (its replica) | +5.6 | +34.5 |
-| every table loaded, handles kept | +4.3 | +13.9 |
-| every table planned | +0.3 | +0.5 |
-| every table's history read | +64.9 | +46.4 |
-| handles let go | 0.0 | -0.2 |
-| made snapshots dropped | -0.2 | -1.2 |
-| pages dropped | -14.1 | 0.0 |
-| loads' metadata dropped | -45.8 | -15.1 |
-| fields dropped | -8.9 | -41.8 |
-| left: the replica (bytes, lists, pools, committed set) | 6.2 | 36.9 |
+| the reader's first read (its replica) | +5.4 | +20.0 |
+| every table loaded, handles kept | +3.5 | +9.0 |
+| every table planned | +0.2 | +0.2 |
+| every table's history read | +41.5 | +23.5 |
+| handles let go | 0.0 | 0.0 |
+| every table evicted | -44.4 | -29.5 |
+| left: the replica (bytes, lists, pools, committed set) and what eviction keeps | 6.2 | 23.1 |
 
-After a history read the derived forms hold 3.5 MB a table against 0.3 MB of canonical form (2.9
-against 1.8 at the default window, where nothing is sealed). A client that loads and plans holds
-0.2 to 0.7 MB a table more than its replica. Nothing bounded either: a long-lived client (a Spark
+After a history read the derived forms hold 2.3 MB a table against 0.3 MB of canonical form (1.6
+against 1.0 at the default window, where nothing is sealed). A client that loads and plans holds
+0.2 to 0.5 MB a table more than its replica. Nothing bounded either: a long-lived client (a Spark
 session, a Flink job's committer, a maintenance service) kept the derived forms of every table it
 ever read until another writer's checkpoint replaced its state, and a client that compacts (each
 writer does, `compact.after.commit`) did not even have that, since its state goes on from its own
@@ -104,7 +101,7 @@ costs its next commit a remake of what that commit needs (the snapshots of its w
 lazily, on first use), not a read.
 
 **Weights.** An estimate in bytes, weighed again at each use and touch (`InlineSnapshots`):
-`TABLE_BYTES` (4,096) a table's head, `SNAPSHOT_BYTES` (3,072) a decoded snapshot (the most of:
+`TABLE_BYTES` (4,096) a table's head, `SNAPSHOT_BYTES` (1,856) a decoded snapshot (the most of:
 the snapshots its last history read made, and those its loads made plus those in its pages) and
 `LIST_ENTRY_BYTES` (8) a manifest list's entry (made lists and the pages' lists), and, on a
 catalog that holds manifests' content (INLINE_MANIFESTS.md MD6), the bytes of the content its
@@ -117,11 +114,11 @@ handles let go:
 
 | | MB kept beyond the replica | estimate | tables held |
 |---|---:|---:|---:|
-| no bound | 69.6 | 69.5 | 20 |
-| a budget of 32 MiB | 29.6 | 31.3 | 9 |
-| every table evicted | 1.0 | 0 | 0 |
+| no bound | 45.2 | 45.1 | 20 |
+| a budget of 32 MiB | 31.2 | 31.6 | 14 |
+| every table evicted | 0.8 | 0 | 0 |
 
-While a handle is held it keeps what its loads made, whatever the catalog evicts: 53.9 MB at
+While a handle is held it keeps what its loads made, whatever the catalog evicts: 39.4 MB at
 32 MiB with every handle held.
 
 **Budget.** `fileio.catalog.decoded.budget`, bytes, per catalog: by default an eighth of the JVM's
@@ -149,6 +146,18 @@ read.
 
 A summary encodes as the map it reads as, so a table decoded and encoded again is the same bytes
 (I11).
+
+Against the `ImmutableMap`s a replica kept before (compressed oops; lab runs `summary-heap`, whose
+writer makes fast appends, and `summary-retained`, the shape above):
+
+| | before | after |
+|---|---:|---:|
+| a replica that replayed every record: 200 tables of 25 snapshots, B a snapshot | 2,681 | 1,649 |
+| the same, 4 tables of 2,000 (most of it their lists and pools) | 5,161 | 4,568 |
+| every table loaded and its history read, decoded from blocks and pages: 200 x 25 | 1,610 | 595 |
+| the same, 4 x 2,000 | 3,430 | 2,264 |
+| `RetainedSizes`' history read, MB | 65.2 | 41.5 |
+| the same at the default window | 46.4 | 23.5 |
 
 ## Correctness
 
