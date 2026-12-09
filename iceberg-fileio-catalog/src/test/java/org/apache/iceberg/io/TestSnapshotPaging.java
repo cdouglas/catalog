@@ -352,6 +352,71 @@ class TestSnapshotPaging {
   }
 
   /**
+   * After a commit, Iceberg's producer looks its snapshot up in the table its operations hold
+   * ({@code SnapshotProducer.commit}: {@code ops.current().snapshot(id)}). A lazy load holds only
+   * its refs' targets, so where another writer's record follows the commit's own in the replica it
+   * landed in (a read through the append reads on to the log's end), the commit's snapshot is no
+   * ref's head there, and the lookup read every snapshot, the sealed pages included: one history
+   * read a commit, which a catalog's decoded forms kept (errata D54 (post-commit lookup read
+   * history)). The load of the table a commit landed in holds the snapshots it added.
+   */
+  @ParameterizedTest
+  @EnumSource(names = {"MEMLOG_TM", "MEMLOG_ML"})
+  void aCommitThatAnotherWritersRecordFollowsReadsNoPage(LocalCatalogMode mode) {
+    LogCatalog writer = mode.catalog(io, WAREHOUSE, "follow", paging(4, 8));
+    writer.createNamespace(Namespace.of("ns"));
+    Table table = writer.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
+    for (int i = 0; i < 40; i++) {
+      append(table, i);
+    }
+    writer.log().compact();
+    int tblId = writer.log().read().state().tableId(TABLE);
+    assertThat(writer.log().read().state().sealedBlocks(tblId)).isNotEmpty();
+    LogCatalog other = mode.catalog(io, WAREHOUSE, "follow", paging(4, 8));
+    Table follower = other.loadTable(TABLE);
+    InMemorySharedLog log = LocalCatalogMode.sharedLog(io, WAREHOUSE + "/catalog-follow");
+    boolean[] armed = {true};
+    boolean[] following = {false};
+    List<String> pageReads = new ArrayList<>();
+    log.intercept(new InMemorySharedLog.Interceptor() {
+      @Override
+      public void afterLanding(InMemorySharedLog.Request request) {
+        if (armed[0] && request == InMemorySharedLog.Request.APPEND) {
+          armed[0] = false;
+          // lands before the commit reads through its record
+          following[0] = true;
+          follower.refresh();
+          append(follower, 101);
+          following[0] = false;
+        }
+      }
+
+      @Override
+      public InMemorySharedLog.PageFault beforePage(
+          InMemorySharedLog.Request request, String page) {
+        if (request == InMemorySharedLog.Request.GET_PAGE && !following[0]) {
+          pageReads.add(page);
+        }
+        return InMemorySharedLog.PageFault.NONE;
+      }
+    });
+
+    append(table, 100);
+    log.intercept(new InMemorySharedLog.Interceptor() {});
+
+    assertThat(armed[0]).as("the other writer's commit ran").isFalse();
+    TableMetadata landed = current(table);
+    Snapshot head = landed.currentSnapshot();
+    assertThat(head.addedDataFiles(table.io())).extracting(f -> f.location())
+        .as("main's head is the other writer's, which follows this commit's")
+        .containsExactly("mem:///data/f101.parquet");
+    Snapshot own = landed.snapshot(head.parentId());
+    assertThat(own.addedDataFiles(table.io())).extracting(f -> f.location())
+        .containsExactly("mem:///data/f100.parquet");
+    assertThat(pageReads).as("pages the commit read to find its own snapshot").isEmpty();
+  }
+
+  /**
    * Adds to {@code reads} the name of each page the catalog {@code name} reads from now on: on
    * the catalog object's store, each read request (a lookup or a GET) under its {@code .committed/}
    * prefix; on a shared log, each page get.

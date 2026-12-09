@@ -1399,6 +1399,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // The metadata file this commit wrote, as TableMetadataParser.read returns it: adoptLanded
     // takes it where the landed catalog names that file instead of reading it back (errata D26)
     private TableMetadata written = null;
+    // The snapshots the commit that just ended added: the load of the table it landed in holds them
+    // besides its refs' targets, since the producer looks its own up there after the commit
+    // (SnapshotProducer.commit), which a lazy load not holding it answers by reading every snapshot,
+    // sealed pages included, where another writer's commit has moved the ref on since
+    private Set<Long> ownSnapshots = Set.of();
     // The manifests held in the producers' buffers that this commit's record inlines: once it
     // lands, the buffers forget them (forgetInlined)
     private final Set<String> inlining = new HashSet<>();
@@ -1891,7 +1896,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         refreshFromMetadataLocation(syntheticLoc, null, 0, loc -> {
           TableMetadata made = inline.lazyLoads || sealed
               ? inlineTable.loadedAs(loc, at -> {
-                  TableMetadata lazy = lazyMetadata(state, tblId, inlineTable.fields(), at);
+                  TableMetadata lazy = lazyMetadata(
+                      state, tblId, inlineTable.fields(), at,
+                      ownCommit ? ownSnapshots : Set.of());
                   if (!inline.lazyLoads) {
                     lazy.snapshots();
                   }
@@ -2215,6 +2222,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       landed = null;
       written = null;
       inlining.clear();
+      ownSnapshots = addedSnapshots(metadata);
       try {
         doCommit(base, metadata);
       } catch (CommitStateUnknownException e) {
@@ -2223,9 +2231,28 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         forgetInlined();
         throw e;
       }
-      TableMetadata adopted = adoptLanded();
+      TableMetadata adopted;
+      try {
+        adopted = adoptLanded();
+      } finally {
+        ownSnapshots = Set.of();
+      }
       forgetInlined();
       deleteRemovedRealMetadataFiles(base, adopted);
+    }
+
+    /** The ids of the snapshots {@code metadata} adds to its base. */
+    private static Set<Long> addedSnapshots(TableMetadata metadata) {
+      Set<Long> ids = null;
+      for (org.apache.iceberg.MetadataUpdate change : metadata.changes()) {
+        if (change instanceof org.apache.iceberg.MetadataUpdate.AddSnapshot) {
+          if (ids == null) {
+            ids = new HashSet<>();
+          }
+          ids.add(((org.apache.iceberg.MetadataUpdate.AddSnapshot) change).snapshot().snapshotId());
+        }
+      }
+      return ids == null ? Set.of() : ids;
     }
 
     /**
@@ -3329,15 +3356,17 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     /**
      * A lazy load of inline table {@code tblId} ({@code fileio.catalog.load.lazy}): metadata at
-     * {@code location} holding only the snapshots its refs target (TableMetadata must hold them),
-     * and a supplier of all of them, which Iceberg calls when something asks for another snapshot
-     * or for every one (history, time travel, expiry, a commit's builder). The checks a whole load
-     * makes read the snapshots without a list here, and the rest in the supplier; the supplier
-     * holds the version's fields, lists and pool, not the catalog's state nor these operations
-     * ({@link #allSnapshots}).
+     * {@code location} holding only the snapshots its refs target (TableMetadata must hold them)
+     * and {@code own}, those a commit through these operations added (the producer looks its own up
+     * after the commit, where another writer's may have moved the ref on: errata D54 (post-commit
+     * lookup read history)), and a supplier of all of them, which Iceberg calls when something
+     * asks for another snapshot or for every one (history, time travel, expiry, a commit's
+     * builder). The checks a whole load makes read the snapshots without a list here, and the rest
+     * in the supplier; the supplier holds the version's fields, lists and pool, not the catalog's
+     * state nor these operations ({@link #allSnapshots}).
      */
     private TableMetadata lazyMetadata(
-        CatalogState state, int tblId, TableFields fields, String location) {
+        CatalogState state, int tblId, TableFields fields, String location, Set<Long> own) {
       Map<Long, List<String>> lists = state.snapshotManifests(tblId);
       Map<String, ManifestFile> pool = state.manifestPool(tblId);
       Set<Long> targets = new HashSet<>();
@@ -3347,6 +3376,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       for (SnapshotRef ref : fields.refs.values()) {
         targets.add(ref.snapshotId());
       }
+      targets.addAll(own);
       Chain<Snapshot> snapshots = fields.snapshots;
       List<Snapshot> held = new ArrayList<>(targets.size());
       List<Snapshot> unlisted = new ArrayList<>();

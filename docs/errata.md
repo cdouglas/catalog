@@ -17,7 +17,7 @@ in Iceberg's Flink module, in the Flink integration tests: `MaintenanceIT`,
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, D37, D47, D48, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
+D32, D34, D35, D36, D37, D47, D48, D54, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7, U8, U9
 (`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
 CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
 IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
@@ -593,27 +593,6 @@ bucket, and per ref bucket only for refs).
 **Trigger to revisit:** a workload that mixes writers that inline lists with writers that do not,
 on several branches, where `partition-vector`'s rejections show `partition:` reasons after a
 list-file commit to another branch.
-
-### D54. The post-commit lookup reads a lazily loaded table's whole history
-
-After a commit, Iceberg's producer looks its snapshot up in the table its operations hold
-(`SnapshotProducer.commit`: `ops.current().snapshot(newId)`, refreshing only where it is missing;
-apache/main has the same lookup), to clean up what its other attempts wrote. A load of an inline
-table is lazy (`fileio.catalog.load.lazy`): it holds its refs' targets and a supplier of the rest.
-Where another writer's record follows a commit's own in the replica the commit landed in (a read
-through an append on a shared log or the stream log reads on to the log's end), the commit's
-snapshot is no ref's head there, and `TableMetadata.snapshot(id)` asks the supplier for every
-snapshot: the sealed pages are read and decoded, and the client's decoded forms keep them, under a
-budget that is per catalog (`fileio.catalog.decoded.budget`, an eighth of the heap each) and so
-never binds where many catalogs share a JVM.
-
-In catalog-bench's driver memory pass (havoc, 2026-12-09: w1 on the Kafka log, 64 writers at 270
-commits/s), the decoded forms held 3.82 GB at most, 57 MB a client (2.6 GB of it pages), and the
-heap 6.57 GB live at the run's end; on the cloud (w1kaf2, w1az3: 128 clients at 549-793 commits/s)
-387-395 MB a client of 528-574 live. The load of the table a commit landed in should hold the
-snapshots the commit added. Upstream's catalogs hold the table as committed (REST's commit response
-carries its whole metadata), so the lookup reads no history there: it is this catalog's to answer,
-not an Iceberg issue.
 
 ### D55. Replay removes a record's manifests from a list one scan at a time
 

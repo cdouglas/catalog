@@ -488,7 +488,12 @@ S1's:
   `snapshot-loading-mode=refs` load no snapshot it does not need: the
   builder and the id probes no longer force a load, and `refresh()` keeps the
   supplier (#17830). The fork follows it. The catalog's replay still checks
-  a new snapshot's id against every id, sealed ones included.
+  a new snapshot's id against every id, sealed ones included. After a commit
+  the producer looks its snapshot up in the table its operations hold
+  (`ops.current().snapshot(id)`, upstream's too), so the load of the table a
+  commit landed in also holds the snapshots the commit added: where another
+  writer's record followed it in that replica, its snapshot is no ref's
+  target there (errata D54 (post-commit lookup read history)).
 - **`SerializableTable`** ships the head and a supplier that a worker can
   run (it decodes blocks and reads pages through the table's FileIO), not
   the whole table.
