@@ -84,11 +84,19 @@ public final class CommitTrace {
      */
     END,
     /**
-     * After the commit landed, its writer compacts the log (a log that replaces itself): a = the
-     * records it landed among, b = the log's bytes. A {@link #PREPARED}, a {@link #SEND} (a = 2)
-     * and its outcome follow: {@link #LANDED}, {@link #LOST} or {@link #AMBIGUOUS} (dropped).
+     * After the commit landed, its writer compacts the log: a = the records it landed among (on a
+     * log that keeps its checkpoints apart, those since its last GC record), b = the log's bytes.
+     * On a log that replaces itself, a {@link #PREPARED}, a {@link #SEND} (a = 2) and its outcome
+     * follow: {@link #LANDED}, {@link #LOST} or {@link #AMBIGUOUS} (dropped); on one that keeps
+     * them apart, the replay of what it read through its GC record ({@link #REPLAYED}). Then
+     * {@link #COMPACTED}.
      */
-    COMPACT
+    COMPACT,
+    /**
+     * The compaction after the commit ended: a = 1 if it landed (its checkpoint stored; on one
+     * object, its replace), 0 if not; b = its wall time from {@link #COMPACT}, in microseconds.
+     */
+    COMPACTED
   }
 
   private static final ThreadLocal<CommitTrace> CURRENT = new ThreadLocal<>();

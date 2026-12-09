@@ -880,6 +880,92 @@ class TestLogRuntime {
     assertThat(r.intentionRecords()).isEqualTo(1);
   }
 
+  /** An observer of compactions after commits that keeps what it was told, and the calls then. */
+  private static final class Observed implements LogRuntime.CompactionObserver {
+    final List<String> told = new java.util.ArrayList<>();
+    final List<String> calls;
+    int callsAtBegun = -1;
+    int callsAtEnd = -1;
+
+    Observed(List<String> calls) {
+      this.calls = calls;
+    }
+
+    @Override
+    public void begun() {
+      told.add("begun");
+      callsAtBegun = calls.size();
+    }
+
+    @Override
+    public void ended(boolean landed, long nanos) {
+      assertThat(nanos).isNotNegative();
+      told.add(landed ? "landed" : "not landed");
+      callsAtEnd = calls.size();
+    }
+  }
+
+  @Test
+  void anObserverIsToldOfTheCompactionAfterACommitAndItsRequestsAreBetween() {
+    compactingAt(2, true, 0.0);
+    Replica<Map<String, Integer>> base = created();
+    Observed observed = new Observed(log.calls);
+    runtime.observeCompactions(observed);
+    log.calls.clear();
+    bump(base, "a");
+    assertThat(observed.told).containsExactly("begun", "landed");
+    // the commit's own requests before it began, the compaction's replace between
+    assertThat(log.calls.subList(0, observed.callsAtBegun)).containsExactly("append",
+        "readThrough");
+    assertThat(log.calls.subList(observed.callsAtBegun, observed.callsAtEnd))
+        .containsExactly("replace");
+    assertThat(observed.callsAtEnd).isEqualTo(log.calls.size());
+  }
+
+  @Test
+  void anObserverIsToldOfACompactionThatLostItsRaceAsNotLanded() {
+    compactingAt(2, true, 0.0, 0.75); // its point 1.0; not sent again
+    Replica<Map<String, Integer>> base = created();
+    Observed observed = new Observed(log.calls);
+    runtime.observeCompactions(observed);
+    log.afterNextWrite(() -> otherWriterBumps("other")); // lands before the compaction
+    log.calls.clear();
+    bump(base, "a");
+    assertThat(observed.told).containsExactly("begun", "not landed");
+    assertThat(log.calls.subList(observed.callsAtBegun, observed.callsAtEnd))
+        .containsSubsequence("replace", "readAfter");
+  }
+
+  @Test
+  void anObserverIsToldNothingOfACommitItsWriterDoesNotCompactAfter() {
+    compactingAt(4, true, 0.0);
+    Replica<Map<String, Integer>> base = created();
+    Observed observed = new Observed(log.calls);
+    runtime.observeCompactions(observed);
+    bump(base, "a");
+    assertThat(observed.told).isEmpty();
+  }
+
+  @Test
+  void anObserverThatThrowsLeavesTheCommitAndItsCompactionStanding() {
+    compactingAt(2, true, 0.0);
+    Replica<Map<String, Integer>> base = created();
+    runtime.observeCompactions(new LogRuntime.CompactionObserver() {
+      @Override
+      public void begun() {
+        throw new IllegalStateException("an observer's bug");
+      }
+
+      @Override
+      public void ended(boolean landed, long nanos) {
+        throw new IllegalStateException("an observer's bug");
+      }
+    });
+    Replica<Map<String, Integer>> r = bump(base, "a");
+    assertThat(r.state()).containsEntry("a", 1);
+    assertThat(runtime.read().intentionRecords()).isZero(); // compacted
+  }
+
   @Test
   void aTracedCompactionFollowsItsCommit() {
     compactingAt(2, true, 0.0);
@@ -890,7 +976,9 @@ class TestLogRuntime {
       List<CommitTrace.Kind> kinds =
           CommitTrace.drain().stream().map(CommitTrace.Event::kind).toList();
       assertThat(kinds).containsSubsequence(CommitTrace.Kind.END, CommitTrace.Kind.COMPACT,
-          CommitTrace.Kind.PREPARED, CommitTrace.Kind.SEND, CommitTrace.Kind.LANDED);
+          CommitTrace.Kind.PREPARED, CommitTrace.Kind.SEND, CommitTrace.Kind.LANDED,
+          CommitTrace.Kind.COMPACTED);
+      assertThat(kinds.get(kinds.size() - 1)).isEqualTo(CommitTrace.Kind.COMPACTED);
     } finally {
       CommitTrace.close();
     }

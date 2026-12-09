@@ -31,6 +31,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -113,6 +114,33 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   private double compactAt = Double.NaN;
   private double progressSeen = 0.0;
   private int compactionsLost = 0;
+  // Told of each compaction after a commit, on the committing thread (observeCompactions)
+  private final List<CompactionObserver> compactionObservers = new CopyOnWriteArrayList<>();
+
+  /**
+   * Told of each compaction a commit's writer makes after its commit landed ({@link #commit}), on
+   * the committing thread, inside the commit: as it begins, and as it ends. The compaction is the
+   * committing writer's, so its time is in the commit's and its requests among the commit's; a
+   * caller that times commits, or counts the store's requests, by thread tells the compaction's
+   * apart by these (catalog-bench's op records: {@code compaction}). An observer that throws is
+   * logged, and the commit stands.
+   */
+  public interface CompactionObserver {
+    /** A compaction after the commit begins: the policy found the log due at this writer's point. */
+    void begun();
+
+    /**
+     * The compaction ended, {@code nanos} after it began: {@code landed} if its checkpoint was
+     * stored (on a log that replaces itself, its replace landed), whatever became of the rest
+     * (a trim, deleting pages); not if it failed, or lost its race and was dropped.
+     */
+    void ended(boolean landed, long nanos);
+  }
+
+  /** Tells {@code observer} of each compaction after a commit through this runtime. */
+  public void observeCompactions(CompactionObserver observer) {
+    compactionObservers.add(Objects.requireNonNull(observer, "observer"));
+  }
 
   public LogRuntime(SharedLog log, StateMachine<S, B, I> machine, RuntimeConfig config) {
     this.log = log;
@@ -966,6 +994,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       return;
     }
     CommitTrace.event(CommitTrace.Kind.COMPACT, landed.recordsSinceGc(), input.logBytes());
+    long begun = compactionBegun();
     boolean compacted = false;
     try {
       compact(landed);
@@ -974,6 +1003,33 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       LOG.log(System.Logger.Level.WARNING, "Compaction after a commit failed: " + log, e);
     } finally {
       tried(progress, compacted, policy);
+      compactionEnded(compacted, begun);
+    }
+  }
+
+  /** Tells the observers a compaction after a commit begins; returns when, in nanoseconds. */
+  private long compactionBegun() {
+    for (CompactionObserver observer : compactionObservers) {
+      try {
+        observer.begun();
+      } catch (RuntimeException e) {
+        LOG.log(System.Logger.Level.WARNING, "A compaction observer failed", e);
+      }
+    }
+    return System.nanoTime();
+  }
+
+  /** Traces the end of a compaction after a commit that began at {@code begun}, and tells it. */
+  private void compactionEnded(boolean landed, long begun) {
+    long nanos = System.nanoTime() - begun;
+    CommitTrace.event(CommitTrace.Kind.COMPACTED, landed ? 1 : 0,
+        TimeUnit.NANOSECONDS.toMicros(nanos));
+    for (CompactionObserver observer : compactionObservers) {
+      try {
+        observer.ended(landed, nanos);
+      } catch (RuntimeException e) {
+        LOG.log(System.Logger.Level.WARNING, "A compaction observer failed", e);
+      }
     }
   }
 
@@ -1007,6 +1063,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       return;
     }
     CommitTrace.event(CommitTrace.Kind.COMPACT, landed.intentionRecords(), input.logBytes());
+    long begun = compactionBegun();
     boolean lands = false;
     try {
       long since = System.nanoTime();
@@ -1059,6 +1116,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       LOG.log(System.Logger.Level.WARNING, "Compaction after a commit failed: " + log, e);
     } finally {
       tried(progress, lands, policy);
+      compactionEnded(lands, begun);
     }
   }
 

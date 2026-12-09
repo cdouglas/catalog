@@ -41,6 +41,15 @@ public final class ContentionAccess {
   }
 
   /**
+   * Tells {@code observer} of each compaction a commit through {@code catalog} makes after it
+   * landed, on the committing thread ({@link CatalogLog#observeCompactions}).
+   */
+  public static void observeCompactions(
+      LogCatalog catalog, org.intentlog.LogRuntime.CompactionObserver observer) {
+    catalog.log().observeCompactions(observer);
+  }
+
+  /**
    * What {@code catalog} did with manifests' content (docs/INLINE_MANIFESTS.md), as it goes: how
    * many manifests it inlined, wrote to their files and why, and how many reads it served from
    * content, by where from; keyed for a column name. The supplier holds the counts, not the

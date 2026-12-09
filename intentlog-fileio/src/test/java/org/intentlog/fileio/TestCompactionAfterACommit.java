@@ -52,6 +52,7 @@ import org.junit.jupiter.params.provider.EnumSource;
  * checkpoint; and the checkpoint it stores is the log through its position, as a fresh reader
  * replays it. On every such log: in memory, on a stream (Kafka's), on Append Blob segments.
  */
+@SuppressWarnings("unchecked")
 class TestCompactionAfterACommit {
 
   private static final EntityVersionsMachine MACHINE = EntityVersionsMachine.INSTANCE;
@@ -216,6 +217,58 @@ class TestCompactionAfterACommit {
     assertThat(requests).as("a compaction after another client's").isNotNull();
     assertThat(requests).containsEntry("object read", 1).containsEntry("object write", 1);
     assertThat(((StreamLog) w.log).catchUpLooks()).isZero();
+  }
+
+  /**
+   * An observer of the runtime's compactions after commits is told of each on the committing
+   * thread, inside the commit, as it begins and ends: the requests before it began are the
+   * commit's own (its append, no checkpoint), those until it ended the compaction's (its
+   * checkpoint's write among them), and none follow inside the commit.
+   */
+  @ParameterizedTest
+  @EnumSource(Log.class)
+  void anObserverTellsTheCompactionsRequestsFromTheCommitsOwn(Log kind) {
+    World w = new World(kind);
+    AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+    LogRuntime<State, EntityVersionsMachine.Builder, Txn> writer = runtime(w.log, clock);
+    List<String> told = new java.util.ArrayList<>();
+    Map<String, Integer>[] split = new Map[2];
+    Thread committing = Thread.currentThread();
+    writer.observeCompactions(new LogRuntime.CompactionObserver() {
+      @Override
+      public void begun() {
+        assertThat(Thread.currentThread()).isSameAs(committing);
+        told.add("begun");
+        split[0] = w.take();
+      }
+
+      @Override
+      public void ended(boolean landed, long nanos) {
+        told.add(landed ? "landed" : "not landed");
+        assertThat(nanos).isPositive();
+        split[1] = w.take();
+      }
+    });
+    writer.bootstrap(new Txn("init", Map.of(), Set.of()));
+    Replica<State> r = writer.read();
+    for (int i = 0; told.isEmpty() && i < 2 * LIMIT; i++) {
+      w.take();
+      r = commit(writer, r, "t" + i);
+    }
+    assertThat(told).containsExactly("begun", "landed");
+    Map<String, Integer> after = w.take();
+    String append = switch (kind) {
+      case MEMORY -> "APPEND";
+      case STREAM -> "stream APPEND";
+      case SEGMENTED -> "segment APPEND";
+    };
+    String checkpoint = kind == Log.MEMORY ? "PUT_CHECKPOINT" : "object write";
+    System.out.printf("COMPACTION-OBSERVED %s: the commit's %s; the compaction's %s%n", kind,
+        split[0], split[1]);
+    assertThat(split[0]).as("the commit's own requests").containsKey(append)
+        .doesNotContainKey(checkpoint);
+    assertThat(split[1]).as("the compaction's requests").containsEntry(checkpoint, 1);
+    assertThat(after).as("requests after it ended, inside the commit").isEmpty();
   }
 
   @ParameterizedTest

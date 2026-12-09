@@ -76,6 +76,29 @@ public final class CatalogLog {
     this.machine = CatalogStateMachine.forCatalog(memoizeCheckpoints, skipped);
     this.runtime = new LogRuntime<>(log, machine, config);
     this.maxRenewals = config.maxAttempts();
+    runtime.observeCompactions(new LogRuntime.CompactionObserver() {
+      @Override
+      public void begun() {
+        counts.compactions.increment();
+      }
+
+      @Override
+      public void ended(boolean landed, long nanos) {
+        if (landed) {
+          counts.compactionsLanded.increment();
+        }
+        counts.compactionNanos.add(nanos);
+      }
+    });
+  }
+
+  /**
+   * Tells {@code observer} of each compaction a commit of this catalog makes after it landed, on
+   * the committing thread ({@link LogRuntime#observeCompactions}): so that a caller that counts
+   * the store's requests by thread counts the compaction's apart from the commit's own.
+   */
+  public void observeCompactions(LogRuntime.CompactionObserver observer) {
+    runtime.observeCompactions(observer);
   }
 
   /**
@@ -374,7 +397,8 @@ public final class CatalogLog {
    * staged on, and wrote nothing), rejected otherwise, or unknown; and conflicts by their reason,
    * as replay or the commit loop explained them ({@link CatalogMutation}'s intention's {@code
    * explain}), or as the transaction's read check did ({@code read: ...}, {@link
-   * LogCatalog#readChange}).
+   * LogCatalog#readChange}). And the compactions its writer made after commits that landed, inside
+   * them ({@link #compactions}): each counted on the committing thread, as the commits are.
    */
   public static final class CommitCounts {
     /** The reason of a conflict that has none. */
@@ -390,6 +414,9 @@ public final class CatalogLog {
     private final LongAdder renewed = new LongAdder();
     private final LongAdder restagedOnRefusal = new LongAdder();
     private final LongAdder restagedOnRejection = new LongAdder();
+    private final LongAdder compactions = new LongAdder();
+    private final LongAdder compactionsLanded = new LongAdder();
+    private final LongAdder compactionNanos = new LongAdder();
 
     public long committed() {
       return committed.sum();
@@ -456,6 +483,29 @@ public final class CatalogLog {
      */
     public long restagedOnRejection() {
       return restagedOnRejection.sum();
+    }
+
+    /**
+     * The commits that landed after which their writer compacted the log, inside the commit, as
+     * the compaction policy says ({@link LogRuntime#commit}): their latency includes the
+     * compaction's, {@link #compactionNanos}, and their requests its requests ({@link
+     * CatalogLog#observeCompactions} tells them apart).
+     */
+    public long compactions() {
+      return compactions.sum();
+    }
+
+    /**
+     * The compactions of {@link #compactions} that landed: their checkpoints stored (on one
+     * object, the replace landed). The rest failed, or lost their race and were dropped.
+     */
+    public long compactionsLanded() {
+      return compactionsLanded.sum();
+    }
+
+    /** The wall time of the compactions of {@link #compactions}, in nanoseconds. */
+    public long compactionNanos() {
+      return compactionNanos.sum();
     }
 
     /** Conflicts by their reason, in its order. */
