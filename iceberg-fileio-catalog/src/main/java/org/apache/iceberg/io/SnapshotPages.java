@@ -27,7 +27,6 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.ManifestFile;
@@ -347,17 +346,51 @@ final class SnapshotPages {
       Map<Long, List<String>> lists,
       Map<String, ManifestFile> pool,
       String prefix) {
-    // The page's pool: each entry a list names, once, in the order first named
-    Map<String, Integer> index = new LinkedHashMap<>();
-    for (Snapshot snapshot : snapshots) {
-      List<String> list = lists.get(snapshot.snapshotId());
-      if (list != null) {
-        for (String path : list) {
-          Preconditions.checkState(pool.containsKey(path),
-              "Table %s lists a manifest it has not pooled: %s", tableId, path);
-          index.putIfAbsent(path, index.size());
-        }
+    return seal(tableUuid, tableId, tableVersion, block, snapshots, lists, pool, prefix, null);
+  }
+
+  /**
+   * {@link #seal(String, int, int, long, List, Map, Map, String)}, adding to {@code named}, if not
+   * null, the path of each manifest the block's lists name: the page's pool.
+   */
+  static SealedBlock seal(
+      String tableUuid,
+      int tableId,
+      int tableVersion,
+      long block,
+      List<Snapshot> snapshots,
+      Map<Long, List<String>> lists,
+      Map<String, ManifestFile> pool,
+      String prefix,
+      java.util.Collection<String> named) {
+    // The page's pool: each entry a list names, once, in the order first named, each looked up in
+    // the table's pool once; and each list as indices into it (null: no inline list)
+    Map<String, Integer> index = new HashMap<>();
+    List<ManifestFile> pooled = new ArrayList<>();
+    int[][] listedOf = new int[snapshots.size()][];
+    for (int s = 0; s < snapshots.size(); s++) {
+      List<String> list = lists.get(snapshots.get(s).snapshotId());
+      if (list == null) {
+        continue;
       }
+      int[] listed = new int[list.size()];
+      for (int i = 0; i < listed.length; i++) {
+        String path = list.get(i);
+        Integer at = index.get(path);
+        if (at == null) {
+          ManifestFile entry = pool.get(path);
+          Preconditions.checkState(entry != null,
+              "Table %s lists a manifest it has not pooled: %s", tableId, path);
+          at = pooled.size();
+          index.put(path, at);
+          pooled.add(entry);
+        }
+        listed[i] = at;
+      }
+      listedOf[s] = listed;
+    }
+    if (named != null) {
+      named.addAll(index.keySet());
     }
     try {
       ByteArrayOutputStream out = new BytesOut();
@@ -369,31 +402,22 @@ final class SnapshotPages {
       ProtoWire.writeBytes(out, PAGE_SNAPSHOTS,
           InlineMetadataIO.gzip(StructuralInlineMetadataCodec.encodeSnapshotsBlock(snapshots)));
       // Each entry encoded once: the page's pool, and the leaves of the lists that name it
-      byte[][] entries = new byte[index.size()][];
-      int entry = 0;
-      for (String path : index.keySet()) {
-        entries[entry] = ProtoCodec.encodeManifestFileEntry(pool.get(path), prefix);
+      byte[][] entries = new byte[pooled.size()][];
+      for (int entry = 0; entry < entries.length; entry++) {
+        entries[entry] = ProtoCodec.encodeManifestFileEntry(pooled.get(entry), prefix);
         ProtoWire.writeLengthDelimited(out, PAGE_POOL, entries[entry]);
-        entry++;
       }
       // Lists in page order, each whole or as a change of its parent's in the page
       Map<Long, Integer> at = new HashMap<>();
       List<int[]> encoded = new ArrayList<>();
-      // each snapshot's list as indices into the page's pool, null if it has no inline list
-      int[][] listedOf = new int[snapshots.size()][];
-      int[] scratch = new int[index.size()];
+      int[] scratch = new int[pooled.size()];
       int position = 0;
       for (int s = 0; s < snapshots.size(); s++) {
         Snapshot snapshot = snapshots.get(s);
-        List<String> list = lists.get(snapshot.snapshotId());
-        if (list == null) {
+        int[] listed = listedOf[s];
+        if (listed == null) {
           continue;
         }
-        int[] listed = new int[list.size()];
-        for (int i = 0; i < listed.length; i++) {
-          listed[i] = index.get(list.get(i));
-        }
-        listedOf[s] = listed;
         Integer base = snapshot.parentId() != null ? at.get(snapshot.parentId()) : null;
         ManifestLists.Change change = null;
         if (base != null) {

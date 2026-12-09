@@ -170,6 +170,35 @@ class TestSnapshotPages {
     assertThat(block.merkleRoot).isEqualTo(SnapshotPages.merkleRoot(hashes));
   }
 
+  @Test
+  void aSealNamesEachManifestItsListsNameOnceAndMakesThePageItWouldWithout() {
+    // A list that names a manifest twice and one that is a file (none inline)
+    Map<Long, List<String>> lists = new java.util.HashMap<>(state.snapshotManifests(tblId));
+    lists.remove(snapshots.get(2).snapshotId());
+    Snapshot last = snapshots.get(snapshots.size() - 1);
+    List<String> twice = new ArrayList<>(lists.get(last.snapshotId()));
+    twice.add(twice.get(0));
+    lists.put(last.snapshotId(), twice);
+    List<String> named = new ArrayList<>();
+    SnapshotPages.SealedBlock block = SnapshotPages.seal(
+        "uuid", tblId, 9, 0, snapshots, lists, state.manifestPool(tblId), prefix, named);
+
+    java.util.Set<String> listed = new java.util.HashSet<>();
+    for (Snapshot snapshot : snapshots) {
+      listed.addAll(lists.getOrDefault(snapshot.snapshotId(), List.of()));
+    }
+    assertThat(named).doesNotHaveDuplicates().containsExactlyInAnyOrderElementsOf(listed);
+    assertThat(block.pending.bytes()).isEqualTo(SnapshotPages.seal(
+        "uuid", tblId, 9, 0, snapshots, lists, state.manifestPool(tblId), prefix)
+        .pending.bytes());
+    SnapshotPages.Page decoded =
+        SnapshotPages.decode(block.pageName(tblId), tblId, 0, block.pending.bytes(), prefix);
+    assertThat(decoded.lists.get(last.snapshotId()))
+        .extracting(ManifestFile::path)
+        .containsExactlyElementsOf(twice);
+    assertThat(decoded.lists).doesNotContainKey(snapshots.get(2).snapshotId());
+  }
+
   private byte[] leaf(Snapshot snapshot) {
     List<String> paths = state.snapshotManifests(tblId).get(snapshot.snapshotId());
     List<ManifestFile> manifests = new ArrayList<>();

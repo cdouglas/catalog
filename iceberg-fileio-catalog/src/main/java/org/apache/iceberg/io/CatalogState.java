@@ -1571,6 +1571,16 @@ public class CatalogState {
      * list names, scanning the remaining lists once.
      */
     public Builder removeSnapshotManifests(int tblId, java.util.Collection<Long> snapshotIds) {
+      return removeSnapshotManifests(tblId, snapshotIds, null);
+    }
+
+    /**
+     * {@link #removeSnapshotManifests(int, java.util.Collection)}, where {@code named}, if not
+     * null, is every path the removed lists name, each once (a sealed block's page's pool): the
+     * candidates to drop, which are otherwise gathered from the lists path by path.
+     */
+    Builder removeSnapshotManifests(
+        int tblId, java.util.Collection<Long> snapshotIds, Set<String> named) {
       Map<Long, List<String>> refs = snapshotManifests.get(tblId);
       if (refs == null) {
         return this;
@@ -1617,8 +1627,20 @@ public class CatalogState {
         return this;
       }
       Set<String> dropped = new HashSet<>();
-      for (List<String> paths : removed) {
-        dropped.addAll(paths);
+      if (named != null) {
+        dropped.addAll(named);
+      }
+      if (named == null || POOL_CHECK) {
+        Set<String> gathered = new HashSet<>();
+        for (List<String> paths : removed) {
+          gathered.addAll(paths);
+        }
+        if (named != null && !gathered.equals(dropped)) {
+          throw new ReplayCheckError(String.format(
+              "table %d: the removed lists name %d manifests, and %d were given",
+              tblId, gathered.size(), dropped.size()));
+        }
+        dropped = gathered;
       }
       // Paths still referenced by any remaining snapshot stay
       for (List<String> snapRefs : refs.values()) {

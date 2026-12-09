@@ -87,10 +87,12 @@ final class SnapshotSealing {
     Map<String, org.apache.iceberg.ManifestFile> pool = builder.manifestPool(tblId);
     String prefix = builder.manifestListPrefix(tblId);
     List<Long> sealedIds = new ArrayList<>();
+    // the manifests the sealed lists name, each once: what leaves the pool if no list kept names it
+    Set<String> named = new HashSet<>();
     for (Map.Entry<Long, List<Snapshot>> entry : byBlock.entrySet()) {
       builder.setSealedBlock(tblId, SnapshotPages.seal(
           fields.uuid, tblId, version, entry.getKey(), entry.getValue(), lists, pool,
-          prefix != null ? prefix : ""));
+          prefix != null ? prefix : "", named));
       for (Snapshot snapshot : entry.getValue()) {
         if (lists.containsKey(snapshot.snapshotId())) {
           sealedIds.add(snapshot.snapshotId());
@@ -98,7 +100,7 @@ final class SnapshotSealing {
       }
     }
     if (!sealedIds.isEmpty()) {
-      builder.removeSnapshotManifests(tblId, sealedIds);
+      builder.removeSnapshotManifests(tblId, sealedIds, named);
     }
     return fields.withSnapshots(kept);
   }
