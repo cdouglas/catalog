@@ -1,0 +1,49 @@
+{
+  "max_ingest_s": 21600,
+  "batch": 64,
+  "rate": 0,
+  "prefill": false,
+  "compact_every": 1000,
+  "label": "u4xvs-30k",
+  "generate": {
+    "rewrite": "strip-expiries",
+    "entries": 30000,
+    "max_steps": 100000000,
+    "tables": 16,
+    "partitions": 32,
+    "preload_commits": 0,
+    "oracle": true,
+    "encoding": "partition-vector",
+    "mode": "ml",
+    "snapshot_window": 1024,
+    "mix": {
+      "merge_append": 0.85,
+      "fast_append": 0.05,
+      "validated_overwrite": 0.05,
+      "compaction": 0.05
+    },
+    "label": "u4xv-30k-trace",
+    "generator": "single",
+    "writers": 1,
+    "snapshot_block": 0,
+    "sim_rate": 1,
+    "sim_rate_per": "table",
+    "sim_arrivals": "poisson",
+    "sim_lateness_p50_ms": 585,
+    "sim_lateness_p99_ms": 2980,
+    "sim_clocks": 16,
+    "sim_clock_skew_ms": 10,
+    "expire_every": 300,
+    "expire_every_unit": "sim_s",
+    "expire_older_than_s": 900,
+    "expire_retain": 50
+  },
+  "vary": {
+    "compact_at": [
+      "",
+      "1000,3000,10000,30000"
+    ]
+  },
+  "committed": "keep",
+  "snapshot_paging": "log"
+}
