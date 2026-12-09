@@ -331,7 +331,9 @@ public abstract class SummaryMap extends AbstractMap<String, String> implements 
 
   /**
    * A summary's keys in order, shared: {@link #of} gives every list of keys it is asked for the
-   * same object while it has made fewer than {@link #INTERNED}. Looked up by hash.
+   * same object, of the last {@link #INTERNED} lists it was asked for at most (when it holds that
+   * many it forgets them all, so a process that meets many lists, such as a fuzzer's, keeps sharing
+   * those it meets again). A summary keeps its keys whatever {@link #of} forgets. Looked up by hash.
    */
   static final class Keys {
     static final int INTERNED = 4096;
@@ -366,13 +368,11 @@ public abstract class SummaryMap extends AbstractMap<String, String> implements 
         return keys;
       }
       keys = new Keys(names.clone());
-      if (MADE.size() < INTERNED) {
-        Keys made = MADE.putIfAbsent(Arrays.asList(keys.names), keys);
-        if (made != null) {
-          return made;
-        }
+      if (MADE.size() >= INTERNED) {
+        MADE.clear();
       }
-      return keys;
+      Keys made = MADE.putIfAbsent(Arrays.asList(keys.names), keys);
+      return made != null ? made : keys;
     }
 
     /** Whether {@code names} holds a key twice. */

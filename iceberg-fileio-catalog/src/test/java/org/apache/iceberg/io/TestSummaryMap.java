@@ -392,6 +392,23 @@ public class TestSummaryMap {
   }
 
   @Test
+  public void keysAreSharedAfterManyOthers() {
+    // more lists than the keys hold: a list met again after them is shared again
+    for (int i = 0; i < SummaryMap.Keys.INTERNED * 2 + 3; i++) {
+      SummaryMap.Keys.of(new String[] {"many-" + i, "other"});
+    }
+    SummaryMap first = (SummaryMap) SummaryMap.of(written(), "operation");
+    for (int i = 0; i < SummaryMap.Keys.INTERNED + 1; i++) {
+      SummaryMap.Keys.of(new String[] {"again-" + i});
+    }
+    SummaryMap second = (SummaryMap) SummaryMap.of(written(), "operation");
+    SummaryMap third = (SummaryMap) SummaryMap.of(written(), "operation");
+    assertThat(third.keys()).isSameAs(second.keys());
+    assertThat(first).isEqualTo(second).isEqualTo(third);
+    assertThat(first.keySet()).containsExactlyElementsOf(second.keySet());
+  }
+
+  @Test
   public void summariesOfNoOtherEntryOrManyAreImmutableMaps() {
     assertThat(SummaryMap.of(Map.of(), "operation")).isSameAs(ImmutableMap.of());
     assertThat(SummaryMap.of(Map.of("operation", "append"), "operation"))
