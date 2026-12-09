@@ -167,13 +167,18 @@ class TestLogTrace {
 
   private static final String CLOCKED =
       "{\"generator\": \"single\", \"writers\": 1, \"oracle\": true, \"tables\": 2,"
-          + " \"entries\": %d, \"preload_commits\": 2, \"snapshot_block\": 0, %s,"
+          + " \"entries\": %d, \"preload_commits\": 2, \"snapshot_block\": %d, %s,"
           + " \"mix\": {\"merge_append\": 0.7, \"fast_append\": 0.1,"
           + " \"validated_overwrite\": 0.1, \"compaction\": 0.1}}";
 
   private static Map<String, Object> clocked(Path dir, int entries, String keys) throws Exception {
+    return clocked(dir, entries, 0, keys);
+  }
+
+  private static Map<String, Object> clocked(Path dir, int entries, int block, String keys)
+      throws Exception {
     BenchConfig config = BenchConfig.expand(
-        BenchConfig.parse(String.format(CLOCKED, entries, keys)), LogTrace.DEFAULTS,
+        BenchConfig.parse(String.format(CLOCKED, entries, block, keys)), LogTrace.DEFAULTS,
         ContentionRun.LATER_KEYS).get(0);
     return new LogTrace(config, dir).run();
   }
@@ -236,6 +241,20 @@ class TestLogTrace {
     // each table: its last 10, and at most 19 commits since
     assertThat(((Number) timeline.get(timeline.size() - 1).get("snapshots")).longValue())
         .isLessThanOrEqualTo(2 * (10 + 19));
+  }
+
+  @Test
+  void aPagingSingleWriterExpiresItsSealedSnapshots(@TempDir Path dir) throws Exception {
+    // the writer seals blocks of 4 behind a window of 8, and expires what is older than 5
+    // simulated seconds but its last 3: its expiries read sealed snapshots, from pages no
+    // compaction has put
+    Map<String, Object> summary = clocked(dir, 300, 4, "\"snapshot_window\": 8,"
+        + " \"sim_rate\": 10, \"expire_every\": 10, \"expire_every_unit\": \"sim_s\","
+        + " \"expire_older_than_s\": 5, \"expire_retain\": 3");
+
+    assertThat(summary.get("verified")).isEqualTo(true);
+    assertThat(summary.get("rejected")).isEqualTo(0L);
+    assertThat((Long) summary.get("expired")).isPositive();
   }
 
   @Test
