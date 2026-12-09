@@ -18,6 +18,10 @@
  */
 package org.apache.iceberg.aws.s3;
 
+import org.apache.iceberg.catalog.CatalogTransaction;
+import org.apache.iceberg.io.ViewPropertyTransactionCase;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import java.net.URI;
 import java.util.Map;
 import java.util.UUID;
@@ -157,6 +161,19 @@ public class TestS3FileIOCatalogTransaction extends CatalogTransactionTests<File
   @AfterEach
   public void after() {
     // TODO
+  }
+
+  /** Where the catalog inlines: {@link ViewPropertyTransactionCase}. */
+  @Override
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aViewChangeFailsWhereTheViewChangedSince(
+      CatalogTransaction.IsolationLevel isolation) {
+    if (inlineTM()) {
+      ViewPropertyTransactionCase.landsPastAnotherWritersChange(catalog(), isolation);
+    } else {
+      super.aViewChangeFailsWhereTheViewChangedSince(isolation);
+    }
   }
 
   @Override

@@ -18,6 +18,10 @@
  */
 package org.apache.iceberg.azure.adlsv2;
 
+import org.apache.iceberg.catalog.CatalogTransaction;
+import org.apache.iceberg.io.ViewPropertyTransactionCase;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import static org.assertj.core.api.Assertions.setMaxStackTraceElementsDisplayed;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -188,6 +192,19 @@ public class ADLSFileIOCatalogTransactionTests extends CatalogTransactionTests<F
 
   private static String warehouseUrl(String path) {
     return String.format("abfs://%s@%s.dfs.core.windows.net/%s", container, account, path);
+  }
+
+  /** Where the catalog inlines: {@link ViewPropertyTransactionCase}. */
+  @Override
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aViewChangeFailsWhereTheViewChangedSince(
+      CatalogTransaction.IsolationLevel isolation) {
+    if (inlineTM()) {
+      ViewPropertyTransactionCase.landsPastAnotherWritersChange(catalog(), isolation);
+    } else {
+      super.aViewChangeFailsWhereTheViewChangedSince(isolation);
+    }
   }
 
   @Override

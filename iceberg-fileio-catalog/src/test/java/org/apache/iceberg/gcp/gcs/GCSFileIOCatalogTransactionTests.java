@@ -18,6 +18,10 @@
  */
 package org.apache.iceberg.gcp.gcs;
 
+import org.apache.iceberg.catalog.CatalogTransaction;
+import org.apache.iceberg.io.ViewPropertyTransactionCase;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import static org.assertj.core.api.Assertions.setMaxStackTraceElementsDisplayed;
 
 import com.google.cloud.NoCredentials;
@@ -194,6 +198,19 @@ public class GCSFileIOCatalogTransactionTests extends CatalogTransactionTests<Fi
     catalog =
         new FileIOCatalog("test", location, io, Maps.newHashMap());
     catalog.initialize(testName, properties);
+  }
+
+  /** Where the catalog inlines: {@link ViewPropertyTransactionCase}. */
+  @Override
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aViewChangeFailsWhereTheViewChangedSince(
+      CatalogTransaction.IsolationLevel isolation) {
+    if (inlineTM()) {
+      ViewPropertyTransactionCase.landsPastAnotherWritersChange(catalog(), isolation);
+    } else {
+      super.aViewChangeFailsWhereTheViewChangedSince(isolation);
+    }
   }
 
   @Override
