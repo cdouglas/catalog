@@ -528,35 +528,50 @@ delete by path removing every entry of the path.
 Replay seals a table's old snapshot blocks as its last sequence number passes the window
 (SNAPSHOT_PAGING.md "Blocks"), and every replica builds each sealed block whole as it folds the
 record that seals it: `SnapshotPages.seal` gzips the block's snapshots, writes the manifest entries
-its lists name and the lists into the page, takes the page's digest (its name), and builds the
-block's Merkle root from a leaf per snapshot, each leaf hashing every manifest entry of its
-snapshot's list (as the page's pool encodes it, once a block). Of that, a replica needs the page's bytes only where its compactor puts the
-page, the name only where it writes a checkpoint, and the root only where a record brings one of
-the block's snapshots back with a proof; a client that neither compacts nor meets a bring-back
-builds pages it never uses, for every table of the catalog, on every record that seals.
+its lists name and the lists into the page (each manifest looked up and encoded once a block, and a
+fast append's list indexed from its parent's), takes the page's digest (its name), and builds the
+block's Merkle root from a leaf per snapshot, each leaf hashing its snapshot and every manifest
+entry of its list. A replica needs the page's bytes only where its compactor puts the page, and the
+name and root where it writes a checkpoint (which holds both for every live block) or checks a
+bring-back's proof. Until its compactor stores a page, the replica keeps the page's bytes
+(`SnapshotPages.Pending`): a client that folds its log (the segmented and Kafka logs) holds every
+page it sealed since it last compacted.
 
 In catalog-bench's driver profile of w1 (havoc, 2026-12-09: 128 clients in one JVM at 1,000
-commits/s offered, the Kafka log, paging at its defaults), sealing was 28% of the driver's CPU (the
-leaves about 11%); with paging off a record's fold took 127-149 us rather than 364-436, and goodput
-rose 60-75%. Paging stays on; the saving is to build lazily. A sealed block would keep what its page
-is made of (its snapshots, and the pool entries and lists they name, which never change once
-pooled: Bug 136's rule) and build the page, name and root once something asks: a checkpoint's
-encode, a page put, a proof's check, a load reading past the window. The pages and checkpoints
-stay the same bytes, so it changes no format.
+commits/s offered, the Kafka log, paging at its defaults; fileio before 971882e6), sealing was 28%
+of the driver's CPU (the leaves about 11%); with paging off a record's fold took 127-149 us rather
+than 364-436, and goodput rose 60-75%. Paging stays on. On a capture of a w1-like log (40,028
+records, 10 tables, 36 blocks sealed, lists of up to 1,300 manifests), a replica's fold took
+1,665 us of CPU a record before the fixes of 2026-12-09 (sealing 79% of it) and 131 us after them
+(sealing about a quarter; allocation 1,638 KB a record to 115; best of six passes each, on a loaded
+dev box; the pages and checkpoints the same bytes): the leaves from the entries the page encoded,
+once a block (971882e6), each manifest looked up once a block (ded03fe6), and a fast append's list
+indexed from its parent's (edc41223), beside the merge check's and apply's own fixes.
 
-Its hazards: a block holds its snapshots decoded until built, rather than as gzipped bytes (the
-decoded budget, CLIENT_MEMORY.md, would need to count or drop them); the built page must be the
-bytes the sealing record would have built, whatever the table did since, so the inputs must be
-captured at that record, not read from the table later; and the replay check
+What is left is the leaves' hashing: each leaf hashes every entry of its snapshot's list, so a block
+of fast appends hashes its table's manifest entries about once a snapshot, 256 times (the leaf is
+the format's: `SnapshotPages.leaf`). Building lazily does not avoid it. Every client writes a
+checkpoint now and then (compaction after its commit), and a checkpoint needs each live block's
+root and name, so a client would build the roots of the blocks it sealed at its next compaction:
+the same hashing, from the page or from inputs it kept. Laziness saves only the blocks a client
+seals after its last compaction and those an expiry drops before it, and costs memory: a block's
+inputs (its snapshots decoded and its lists, about 20 times the page's bytes) or a decode of the
+page. A leaf that hashed each entry once a block (the list as indices into the page's pool, each
+entry hashed once) would cut the hashing to the block's distinct entries; that changes the format.
+
+The hazards of a lazy build: a block holds its snapshots decoded until built, rather than as
+gzipped bytes (the decoded budget, CLIENT_MEMORY.md, would need to count or drop them); the built
+page must be the bytes the sealing record would have built, whatever the table did since, so the
+inputs must be captured at that record, not read from the table later; and the replay check
 (`fileio.catalog.replay.check`), `CheckpointRoundTrip`'s page checks and calibration set `paging`
 must cover a block built late as one built at once.
 
 On long lists it dominates. catalog-bench's long-history w1 (driver memory pass, havoc,
 2026-12-09, config `mem-w1-deep`: 64 clients, 10 tables aged 300 s of fast appends, about 8,000
 manifests in a list), on fileio edf2552f, spent 81% of the driver's CPU sealing (the leaves 56%,
-`ProtoCodec.encodeManifestFileEntry` 55%), a record's fold 12-34 ms, and committed in bursts with
-20-40 s stalls (9.8 appends/s and 7.9 catalog transactions/s over the window; about 250 operations a second
-offered).
+`ProtoCodec.encodeManifestFileEntry` 55%: each entry encoded once a list, which 971882e6 made once a
+block), a record's fold 12-34 ms, and committed in bursts with 20-40 s stalls (9.8 appends/s and 7.9
+catalog transactions/s over the window; about 250 operations a second offered).
 
 **Trigger to revisit:** w1 above 1,000 commits/s, or a replay-cost measurement (catalog-bench's
 u1) where sealing shows.
