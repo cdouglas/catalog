@@ -882,6 +882,186 @@ Writers count their conflicts by reason
 its rejected records the same way (LOG.md §"Replay"); `TestConflictAttribution`
 races one commit ahead of another for each kind.
 
+## Property Changes
+
+Status: designed 2026-12-09, on the user's approval of the conflict change
+("w3 property changes: yes"); being built on branch `prop-deltas`, one
+commit per entity. Until it is merged, the rest of this document describes
+the catalog as it is on main.
+
+**The rule.** A change of an entity's properties alone (keys set and keys
+removed, nothing else) lands on a namespace, a view or an inline table that
+changed since its writer read it. Its record names the keys it sets, with
+their values, and the keys it removes, and replay applies them to the entity
+as it is where the record lands. Such a change commutes with every change
+that leaves its keys alone; two changes of one key apply in log order, and
+the later one's value stands (last writer wins).
+
+That is what Iceberg's own retry of the change commits on a fresh base, so
+admitting the record keeps design.md's I12:
+
+- Iceberg's `PropertiesUpdate`, for tables and views, refreshes on a
+  conflict and applies its sets and removals again
+  (`TableMetadata.replaceProperties`, `ViewMetadata.Builder`).
+- `SupportsNamespaces.setProperties` and `removeProperties` take the keys
+  whole. JDBC runs them as one database transaction, retried on a fresh read
+  (C33 (JDBC property set races)).
+- A REST server applies a table's or a view's `SetProperties` and
+  `RemoveProperties` to its current metadata, with no requirement but the
+  uuid (Polaris), which is the same.
+
+Why: w3 (Polaris' read and update workload) at 10 times its rate is bound
+by its writers' pool. A flight recording (catalog-bench
+`results/hs0-w3m-96`, `jfr-locks.txt`) found about 58 of 128 writers asleep
+in retry backoff at any moment: view property updates 5,731 thread-seconds
+(15.7k sleeps of 366 ms on average, Iceberg's view commit retries),
+namespace properties 997, table properties 213. At that rate 19% of view
+property updates and 7% of namespace property updates failed outright.
+
+### Which keys a record names
+
+- **A namespace's:** every key the caller passed to `setProperties` or
+  `removeProperties`, as now. A key set to the value it has is set again.
+- **A view's:** the keys Iceberg's view `PropertiesUpdate` sets and
+  removes: `ViewMetadata.changes()`, the whole update, as a REST client
+  sends it, where the new metadata is exactly the version read with those
+  applied. Otherwise (a catalog transaction's view changed by several
+  updates), the keys whose values differ between the version read and the
+  new metadata. An update that changes no key goes whole, as now, and
+  applies only at the version read.
+- **A table's:** the delta's `SetTableProperties`, as now: the keys whose
+  values differ between the version read and the new metadata. Iceberg's
+  `replaceProperties` records no others (`TableMetadata.changes()`, which a
+  REST client sends, holds the same). So a key that an update of several
+  keys sets to the value it had at the read, or removes where it was absent,
+  is in no record: a merge leaves another writer's change of that key since,
+  where Iceberg's client retry would apply the update's value again, and a
+  REST server would not. An update of one key that changes nothing commits
+  nothing, in Iceberg and here.
+
+### Namespaces
+
+`SetNamespaceProperty` and `RemoveNamespaceProperty` lose
+`properties_version`, and the checkpoint's `Namespace.properties_version`
+goes: nothing reads it. Each applies where its namespace exists (by id), or
+where the same record created it (a late-bound id). The one rejection is
+`namespace: gone`, which stays one: namespace ids are never reused.
+
+### Views
+
+`UpdateView`'s `metadata` oneof gains a third case, `SetViewProperties
+properties = 6` (`map<string,string> updated = 1; repeated string removed =
+2`, as `SetTableProperties`). Whole metadata still applies only at the
+version read (VIEWS.md V6). The delta applies on the version read or any
+later one, where the view:
+
+- exists (by id), else `view: gone`;
+- is inline, else `view: in a metadata file`: replay holds no metadata of a
+  pointer view to change;
+- has had its name and the form of its metadata since the version read, else
+  `view: renamed or moved`. Iceberg's retry looks the view up by its old
+  name, and a view moved to a file and back is judged as one that left.
+  `View.identity_version = 8` (new; absent while 0) is the view's version
+  when it last took its name or its form (a rename; a whole update or create
+  that moves it between a metadata file and inline); a view inline since its
+  create has 0.
+
+A version read past the view's fails the read. The rejections are stable
+(S2): ids are never reused, `identity_version` only grows, and a view in a
+file comes back inline only by an update that moves it past the version
+read.
+
+Apply moves the view to one past its version where the record lands. Its
+metadata is the view's there with the keys set and removed through
+Iceberg's builder (`ViewMetadata.buildFrom(...).setProperties(updated)
+.removeProperties(removed).build()`, which also expires versions past
+`version.history.num-entries`, as Iceberg's update does), encoded as its
+writer would (V4). A record whose `version.history.num-entries` is not a
+positive integer fails the read: no writer sends one, since the builder
+refuses it.
+
+Replay defers that work. A view's entry holds its encoded metadata and the
+property changes since, in log order, and makes the metadata when something
+reads it (a load, a checkpoint, a drop that keeps the view), or once 64
+changes have gathered. A decode, apply and encode of a w3 view takes about
+44 µs and allocates about 50 KB on the dev box, and every client folds every
+record: 128 clients folding w3's 167 view updates a second at 10 times its
+rate would spend about a core and 1 GB/s of garbage on it. The deferred
+form makes the same bytes: each change is built, in order, on the metadata
+the one before built, and a JSON round trip changes nothing the builder
+reads. Under `fileio.catalog.replay.check` each making is checked against a
+decode, apply and encode of each change in turn.
+
+A pointer writer (`fileio.catalog.inline` false), and any writer of a view
+in a metadata file, writes a metadata file and sends its location, which
+applies only at the version read: replay cannot change a file.
+
+### Tables
+
+Tables already carry the keys they set and remove (`SetTableProperties`).
+What changes is what a delta of properties alone (`TableChange.onlyProperties`)
+reads:
+
+| Encoding | Reads now | Reads |
+|---|---|---|
+| `concern-vector`, `blind-append`, `partition-vector`, `manifest-window` | properties | the table itself, and the schema if it sets a column's metrics mode |
+| `lamport-minus-properties` | the version (it touches properties) | its one stamp: anything other than properties |
+| `lamport` | the version | the version |
+
+- **The table itself** (`TABLE`): a rename, a move between pointer and
+  inline storage, a location or format change, and anything an encoding
+  cannot see into stamp it. A rename, because Iceberg's retry looks the
+  table up by its old name.
+- **The schema,** for a key `write.metadata.metrics.column.<name>`:
+  Iceberg's `PropertiesUpdate` checks those keys against the schema it
+  applies to (`MetricsConfig.validate`), and a schema change since may have
+  dropped or renamed the column.
+- **`lamport`** stays the strict arm: the version.
+- **A pointer table's** update and full metadata keep the Lamport witness:
+  their record carries the whole table.
+
+### Catalog transactions
+
+- A namespace's property changes stay writes that read nothing, bound at the
+  commit (CATALOG_TRANSACTIONS.md "One read"). With no condition left but
+  the namespace's existence, a rejection on them means the namespace is
+  gone, and the restaging that follows finds it gone.
+- A view's change of its properties alone goes as a delta from the version
+  the transaction read.
+- A table's goes as a delta judged by the encoding, as now.
+
+### Invariants
+
+- **S2:** stated for each entity above.
+- **I2:** a copy of one of these records that applied once is no longer
+  rejected by its own verify (the second line of defence): a property set
+  is idempotent alone, but not in order (A, then B, then a copy of A would
+  undo B). The committed set alone keeps a record once (I2's first line), as
+  for every record. A blind append's copy, by contrast, still fails on its
+  snapshot ids.
+- **I11:** replay's encode of a view is deterministic, and the deferred form
+  makes the bytes a step-by-step apply makes (checked under the replay
+  check).
+- **I12:** as above, but for the table keys a multi-key update leaves
+  unchanged.
+
+### Wire bytes
+
+Measured with `ProtoCodec` on w3's shapes: a view of Polaris' tree
+(`ns0.ns1.ns3.ns7.v0`, 10 columns, 10 properties, one version, `SELECT * FROM
+t0`, its location on ADLS); key `bench.key3` set to a 20-character value
+(the driver's seed). The intention, without the log record's envelope:
+
+| Record | Now | Proposed |
+|---|---:|---:|
+| view property set | 610 B: the whole view, 595 B of gzipped JSON, ~20 B more for each key the view gains | 46 B |
+| namespace property set | 42-43 B (`properties_version` 37 or 1,300) | 40 B |
+| table property set (inline delta) | unchanged | unchanged |
+
+Checkpoint rows: `Namespace.properties_version` (2-3 B on each namespace
+whose properties changed) goes; `View.identity_version` (2-3 B) is on a
+view only once it was renamed, or moved between a file and inline.
+
 ## Commits
 
 A writer stages a transaction on a read (`CatalogMutation`, on the `Replica`
