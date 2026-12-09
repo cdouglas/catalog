@@ -1516,9 +1516,18 @@ public class CatalogState {
       return pooled != null && !samePoolEntry(pooled, resolved.get());
     }
 
+    private static String[] nonNull(String[] paths) {
+      for (String path : paths) {
+        java.util.Objects.requireNonNull(path);
+      }
+      return paths;
+    }
+
     /** Sets the manifest list for a snapshot (list of manifest paths in the pool). */
     public Builder setSnapshotManifests(int tblId, long snapshotId, List<String> paths) {
-      List<String> stored = paths instanceof ManifestLists.Stored ? paths : List.copyOf(paths);
+      // one copy, kept as it is (List.copyOf's copies twice), refusing a null path as it does
+      List<String> stored = paths instanceof ManifestLists.Stored
+          ? paths : ManifestLists.whole(nonNull(paths.toArray(new String[0])));
       snapshotManifests.put(tblId, lists(tblId).plus(snapshotId, stored));
       return this;
     }

@@ -111,4 +111,38 @@ class TestManifestLists {
     assertThat(change.added).isEmpty();
     assertThat(ManifestLists.apply(list, change.removed, change.added, List.of())).isEqualTo(list);
   }
+
+  @Property(tries = 1000)
+  void aManifestInsertedIsTheListAddWouldMake(
+      @ForAll("lists") List<String> list,
+      @ForAll @net.jqwik.api.constraints.IntRange(min = 0, max = 30) int at) {
+    int position = Math.min(at, list.size());
+    List<String> expected = new ArrayList<>(list);
+    expected.add(position, "new");
+    // a whole stored list, one made on first use, and a plain list
+    List<String> whole = ManifestLists.whole(list.toArray(new String[0]));
+    List<String> made = ManifestLists.changed(List.of(), new int[0],
+        IntStream.range(0, list.size()).toArray(), list);
+    for (List<String> base : List.of(whole, made, list)) {
+      List<String> inserted = ManifestLists.inserted(base, position, "new");
+      assertThat(inserted).isEqualTo(expected).isInstanceOf(ManifestLists.Stored.class);
+      assertThat(base).isEqualTo(list);
+      // copied whole, as ArrayList and the toArray of a larger array copy it
+      assertThat(new ArrayList<>(inserted)).isEqualTo(expected);
+      assertThat(inserted.toArray()).containsExactly(expected.toArray());
+      String[] larger = inserted.toArray(new String[expected.size() + 2]);
+      assertThat(larger).hasSize(expected.size() + 2);
+      assertThat(java.util.Arrays.asList(larger).subList(0, expected.size())).isEqualTo(expected);
+      assertThat(larger[expected.size()]).isNull();
+    }
+  }
+
+  @Example
+  void anInsertOutsideTheListThrowsAsAddDoes() {
+    List<String> list = ManifestLists.whole(new String[] {"a", "b"});
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManifestLists.inserted(list, 3, "c"))
+        .isInstanceOf(IndexOutOfBoundsException.class);
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManifestLists.inserted(list, -1, "c"))
+        .isInstanceOf(IndexOutOfBoundsException.class);
+  }
 }

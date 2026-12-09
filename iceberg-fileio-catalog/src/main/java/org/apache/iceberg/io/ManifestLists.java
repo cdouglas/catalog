@@ -228,10 +228,57 @@ final class ManifestLists {
    * A list as the state holds it, immutable: {@link CatalogState.Builder#setSnapshotManifests}
    * keeps it without a copy.
    */
-  abstract static class Stored extends AbstractList<String> implements RandomAccess {}
+  abstract static class Stored extends AbstractList<String> implements RandomAccess {
+    /** Its paths, the array it keeps: not to be changed. */
+    abstract String[] paths();
+
+    // A copy of the array, not AbstractList's walk of the list (ArrayList's copy calls these)
+    @Override
+    public Object[] toArray() {
+      return Arrays.copyOf(paths(), size(), Object[].class);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <T> T[] toArray(T[] into) {
+      String[] paths = paths();
+      if (into.length < paths.length) {
+        return (T[]) Arrays.copyOf(paths, paths.length, into.getClass());
+      }
+      System.arraycopy(paths, 0, into, 0, paths.length);
+      if (into.length > paths.length) {
+        into[paths.length] = null;
+      }
+      return into;
+    }
+  }
 
   /** A whole list of {@code paths}, which it keeps. */
   static List<String> whole(String[] paths) {
+    return new Whole(paths);
+  }
+
+  /**
+   * {@code list} with {@code path} inserted at {@code at} (as {@code List.add(at, path)}), a whole
+   * list made in one copy.
+   */
+  static List<String> inserted(List<String> list, int at, String path) {
+    java.util.Objects.requireNonNull(path);
+    int size = list.size();
+    if (at < 0 || at > size) {
+      throw new IndexOutOfBoundsException("Index: " + at + ", Size: " + size);
+    }
+    String[] paths = new String[size + 1];
+    if (list instanceof Stored) {
+      String[] from = ((Stored) list).paths();
+      System.arraycopy(from, 0, paths, 0, at);
+      System.arraycopy(from, at, paths, at + 1, size - at);
+    } else {
+      for (int i = 0; i < size; i++) {
+        paths[i < at ? i : i + 1] = list.get(i);
+      }
+    }
+    paths[at] = path;
     return new Whole(paths);
   }
 
@@ -249,6 +296,11 @@ final class ManifestLists {
 
     private Whole(String[] paths) {
       this.paths = paths;
+    }
+
+    @Override
+    String[] paths() {
+      return paths;
     }
 
     @Override
@@ -279,7 +331,8 @@ final class ManifestLists {
       this.addedPaths = addedPaths;
     }
 
-    private String[] paths() {
+    @Override
+    String[] paths() {
       String[] made = paths;
       if (made == null) {
         synchronized (this) {

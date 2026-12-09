@@ -589,9 +589,10 @@ public class InlineDeltaCodec {
         added.computeIfAbsent(snapshotId, k -> new ArrayList<>()).add(path);
         positions.computeIfAbsent(snapshotId, k -> new ArrayList<>()).add(position);
       }
-      List<String> refs = refs(current, snapshotId);
-      insert(refs, path, position);
-      builder.setSnapshotManifests(tableId, snapshotId, refs);
+      // the list so far with path inserted where insert puts it, made in one copy
+      List<String> list = listSoFar(current, snapshotId);
+      int at = position != null && position <= list.size() ? position : list.size();
+      builder.setSnapshotManifests(tableId, snapshotId, ManifestLists.inserted(list, at, path));
     }
 
     /** Inserts {@code path} at {@code position}, or at the end if it is null or past the end. */
@@ -624,6 +625,16 @@ public class InlineDeltaCodec {
       List<String> refs = refs(current, snapshotId);
       ManifestSuffixes.removeEndingWith(refs, removed);
       builder.setSnapshotManifests(tableId, snapshotId, refs);
+    }
+
+    /** The snapshot's list so far, as the state holds it; one with none, its parent's. */
+    private List<String> listSoFar(MetadataView current, long snapshotId) {
+      if (!builder.hasSnapshotManifests(tableId, snapshotId)) {
+        Snapshot snap = current.snapshot(snapshotId);
+        Long parentId = snap != null ? snap.parentId() : null;
+        return parentId != null ? builder.snapshotManifestPaths(tableId, parentId) : List.of();
+      }
+      return builder.snapshotManifestPaths(tableId, snapshotId);
     }
 
     /** The snapshot's list so far; one this delta did not add starts as its parent's. */
