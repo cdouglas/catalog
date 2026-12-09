@@ -8,9 +8,10 @@
 # summaries the interned keys of any summary with as many; repeatbylength shares a decoded string
 # column's value with the one before it whenever their lengths match ("append", "delete");
 # deltaasvalue reads a delta column's deltas as its values; dictshift reads an integer
-# dictionary's indices one low. TableScript's CHECKPOINT_APPEND writes integer-looking text (ENTRY_TEXTS), so the delta
+# dictionary's indices one low; sameshapealways gives every snapshot of a block the first one's
+# shape. TableScript's CHECKPOINT_APPEND writes integer-looking text (ENTRY_TEXTS), so the delta
 # and differential properties reach intsoftext.
-MUTANTS="rowfirst packedlongrank fastcolumn intsoftext keysbysize repeatbylength deltaasvalue dictshift"
+MUTANTS="rowfirst packedlongrank fastcolumn intsoftext keysbysize repeatbylength deltaasvalue dictshift sameshapealways"
 EQUIVALENT=""
 ORACLES=TestSummaryMap,TestSummaryBlock,TestStructuralInlineMetadataCodec,TestSerializableInlineTable,TestInlineDeltaProperties,TestInlineDifferentialProperties,TestLocalCatalog
 
@@ -40,5 +41,7 @@ mutant() { # name main-dir test-dir
     deltaasvalue) mutate $M/SummaryBlock.java "        previous += c.readSignedVarint();" "        previous = c.readSignedVarint();" ;;
     # an integer dictionary's indices are read one low
     dictshift) mutate $M/SummaryBlock.java "        values[i] = dictionary[indices[i]];" "        values[i] = dictionary[Math.max(0, indices[i] - 1)];" ;;
+    # every snapshot of a block takes the first one's shape
+    sameshapealways) mutate $M/SummaryBlock.java "      if (i > 0 && sameKeys(s, snaps.get(i - 1))) {" "      if (i > 0) {" ;;
   esac
 }

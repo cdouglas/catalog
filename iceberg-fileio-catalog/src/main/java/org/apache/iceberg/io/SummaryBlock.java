@@ -21,7 +21,6 @@ package org.apache.iceberg.io;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -98,8 +97,12 @@ final class SummaryBlock {
     List<int[]> shapes = new ArrayList<>();
     int[] shapeOf = new int[n];
     for (int i = 0; i < n; i++) {
-      List<Integer> shape = new ArrayList<>();
       Snapshot s = snaps.get(i);
+      if (i > 0 && sameKeys(s, snaps.get(i - 1))) {
+        shapeOf[i] = shapeOf[i - 1]; // as a writer's run of appends has
+        continue;
+      }
+      List<Integer> shape = new ArrayList<>();
       if (s.operation() != null) {
         shape.add(keys.computeIfAbsent(OPERATION, k -> keys.size()));
       }
@@ -119,16 +122,22 @@ final class SummaryBlock {
       shapeOf[i] = id;
     }
     String[] names = keys.keySet().toArray(new String[0]);
+    int[] shapeSize = new int[shapes.size()];
+    for (int i = 0; i < n; i++) {
+      shapeSize[shapeOf[i]]++;
+    }
     boolean[][] holds = new boolean[shapes.size()][names.length];
+    int[] columnSize = new int[names.length];
     for (int s = 0; s < shapes.size(); s++) {
       for (int k : shapes.get(s)) {
         holds[s][k] = true;
+        columnSize[k] += shapeSize[s];
       }
     }
     byte[][] columns = new byte[names.length][];
     int[] forms = new int[names.length];
     for (int k = 0; k < names.length; k++) {
-      Column column = new Column(names[k]);
+      Column column = new Column(names[k], columnSize[k]);
       for (int i = 0; i < n; i++) {
         if (holds[shapeOf[i]][k]) {
           column.add(snaps.get(i));
@@ -158,28 +167,38 @@ final class SummaryBlock {
     }
   }
 
+  /**
+   * Whether {@code snapshot}'s operation and summary keys are {@code before}'s: a replica's
+   * summaries with the same keys share them, and summaries with the same keys object have them.
+   */
+  private static boolean sameKeys(Snapshot snapshot, Snapshot before) {
+    Map<String, String> summary = snapshot.summary();
+    Map<String, String> beforeSummary = before.summary();
+    return (snapshot.operation() == null) == (before.operation() == null)
+        && summary instanceof SummaryMap && beforeSummary instanceof SummaryMap
+        && ((SummaryMap) summary).keys() == ((SummaryMap) beforeSummary).keys();
+  }
+
   /** A key's values, of the snapshots that have it, as a column is written. */
   private static final class Column {
     private final String key;
     private final boolean operation;
-    private long[] ints = new long[16];
-    private String[] texts = new String[16];
+    private final long[] ints;
+    private final String[] texts;
     private int size = 0;
     private boolean integral = true;
     // the key's index in the last held summary's keys, which the next one likely shares
     private SummaryMap.Keys heldKeys = null;
     private int heldAt = -1;
 
-    Column(String key) {
+    Column(String key, int capacity) {
       this.key = key;
       this.operation = OPERATION.equals(key);
+      this.ints = new long[capacity];
+      this.texts = new String[capacity];
     }
 
     void add(Snapshot snapshot) {
-      if (size == ints.length) {
-        ints = Arrays.copyOf(ints, size * 2);
-        texts = Arrays.copyOf(texts, size * 2);
-      }
       Map<String, String> summary = snapshot.summary();
       if (!operation && summary instanceof SummaryMap) {
         // a summary a replica holds has its integers as longs
@@ -211,6 +230,10 @@ final class SummaryBlock {
     }
 
     private int writeInts(ByteArrayOutputStream out) {
+      if (size == 1) { // raw: a delta ties it, a dictionary is a byte more
+        StructuralInlineMetadataCodec.writeSignedVarint(out, ints[0]);
+        return INT_RAW;
+      }
       long raw = 0;
       long delta = 0;
       long previous = 0;
@@ -257,6 +280,11 @@ final class SummaryBlock {
     }
 
     private int writeTexts(ByteArrayOutputStream out) {
+      if (size == 1) { // raw: a dictionary is a byte more
+        StructuralInlineMetadataCodec.writeString(
+            out, texts[0] != null ? texts[0] : Long.toString(ints[0]));
+        return TEXT_RAW;
+      }
       Map<String, Integer> index = new HashMap<>();
       List<byte[]> values = new ArrayList<>();
       int[] indices = new int[size];
