@@ -93,6 +93,14 @@ public final class ContentionAccess {
       Map.entry(InlineManifests.Counts.SERVED_PAGE, "served_page"),
       Map.entry(InlineManifests.Counts.SERVED_DROPPED, "served_dropped"));
 
+  /**
+   * {@code catalog}, minting its commits' ids from {@code clockMs} (LogCatalog#clock: before it is
+   * initialized).
+   */
+  public static LogCatalog clocked(LogCatalog catalog, java.util.function.LongSupplier clockMs) {
+    return catalog.clock(clockMs);
+  }
+
   /** The newest replica {@code catalog} has read or committed in (its own state, unread). */
   public static Replica<CatalogState> newest(LogCatalog catalog) {
     return catalog.log().newest();

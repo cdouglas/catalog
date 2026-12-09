@@ -182,7 +182,8 @@ final class ContentionRun {
    * every capture in format 4 ran (runs before 2026-11-06 paged no snapshots, and hash alike, as
    * they did before these keys); max_records: none; snapshot_paging: the ingest benchmark's
    * log's, its only paging before 2026-12-08; generator: the log generator's turns, its only way
-   * before 2026-12-09): one at that value is left
+   * before 2026-12-09; expire_every_unit and sim_*: its expiries by entries and ids by the system
+   * clock, before 2026-12-09): one at that value is left
    * out of the hash, so a configuration keeps the hash its earlier runs recorded. Every driver of
    * this package's configurations hashes with them.
    */
@@ -193,7 +194,12 @@ final class ContentionRun {
           Map.entry("generate", ""), Map.entry("race_basis", "fixed"),
           Map.entry("expiry_merge", "false"), Map.entry("snapshot_block", "256"),
           Map.entry("snapshot_window", "1024"), Map.entry("max_records", "0"),
-          Map.entry("snapshot_paging", "log"), Map.entry("generator", "turns"));
+          Map.entry("snapshot_paging", "log"), Map.entry("generator", "turns"),
+          Map.entry("expire_every_unit", "entries"), Map.entry("sim_rate", "0"),
+          Map.entry("sim_rate_per", "trace"), Map.entry("sim_arrivals", "poisson"),
+          Map.entry("sim_lateness_p50_ms", "0"), Map.entry("sim_lateness_p99_ms", "0"),
+          Map.entry("sim_clocks", "1"), Map.entry("sim_clock_skew_ms", "0"),
+          Map.entry("sim_start_ms", "1767225600000"));
 
   private final BenchConfig config;
   private final Path dir;

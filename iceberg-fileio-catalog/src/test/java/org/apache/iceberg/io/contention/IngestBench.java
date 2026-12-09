@@ -78,6 +78,7 @@ public final class IngestBench {
     for (BenchConfig config : runs) {
       n++;
       BenchConfig workload = workload(config);
+      drawnAsIngested(config, workload);
       String name = config.string("label") + "-" + config.hash();
       if (dryRun) {
         System.out.printf("[%d/%d] %s (capture %s-%s) %s%n", n, runs.size(), name,
@@ -137,6 +138,20 @@ public final class IngestBench {
   /** Whether the run ingests a generated trace ({@link LogTrace}) rather than a captured log. */
   private static boolean generated(BenchConfig config) {
     return config.node().get("generate").size() > 0;
+  }
+
+  /**
+   * Refuses a run that would time a trace's ids twice: a generated trace whose ids' times its
+   * simulated clock drew ({@code sim_rate}) is ingested with them as drawn ({@code rate} 0), and
+   * with no prefill, whose steady state is the ingest rate's. Its committed set's retention and
+   * admission window then see the simulated times (snapshot paging seals by count, on no clock).
+   */
+  static void drawnAsIngested(BenchConfig config, BenchConfig workload) {
+    if (generated(config) && workload.number("sim_rate") > 0
+        && (config.number("rate") != 0 || config.bool("prefill"))) {
+      throw new IllegalArgumentException("The trace's simulated clock drew its ids' times"
+          + " (generate.sim_rate): ingest them as drawn, with rate 0 and no prefill");
+    }
   }
 
   /**

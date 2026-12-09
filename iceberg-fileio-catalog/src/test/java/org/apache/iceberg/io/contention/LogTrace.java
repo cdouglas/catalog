@@ -29,12 +29,19 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.ExpireSnapshots;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -143,11 +150,35 @@ final class LogTrace {
           + "\"commit_steps\": 0,"
           // Iceberg's commit retries, with no waits: the log has no clock
           + "\"retry_num\": 4,"
-          // maintenance: every expire_every entries (0: never), all but the last expire_retain
-          // snapshots of each table expire, with expire_retry_num retries
+          // maintenance: every expire_every (0: never) of expire_every_unit, each table's snapshots
+          // older than expire_older_than_s (0: any age) but the last expire_retain expire, with
+          // expire_retry_num retries. Units: entries (the trace's entries, every table at once, the
+          // only unit before 2026-12-09), commits (a table's own commits, that table) or sim_s
+          // (seconds of the simulated clock, each table on its own phase, drawn in the first
+          // period). All but entries, and an age, are the single writer's, an age and sim_s on the
+          // simulated clock
           + "\"expire_every\": 0,"
+          + "\"expire_every_unit\": \"entries\","
           + "\"expire_retain\": 50,"
+          + "\"expire_older_than_s\": 0,"
           + "\"expire_retry_num\": 4,"
+          // the single writer's simulated clock, which its ids' times are drawn from as the ingest
+          // benchmark draws them (IngestRun.Ids): records land at sim_rate a simulated second (0:
+          // no simulated clock, ids from the system clock as before), per trace or per table
+          // (sim_rate_per: trace or table, the trace's rate then sim_rate x tables), evenly or as a
+          // Poisson process (sim_arrivals: uniform or poisson), and an id's time is its landing
+          // less a lognormal lateness (sim_lateness_p50_ms, sim_lateness_p99_ms; 0: none) plus the
+          // offset of one of sim_clocks writers' clocks (a normal of standard deviation
+          // sim_clock_skew_ms), from sim_start_ms (the setup's commits just before it). Ingest
+          // such a trace at rate 0, its ids as drawn
+          + "\"sim_rate\": 0,"
+          + "\"sim_rate_per\": \"trace\","
+          + "\"sim_arrivals\": \"poisson\","
+          + "\"sim_lateness_p50_ms\": 0,"
+          + "\"sim_lateness_p99_ms\": 0,"
+          + "\"sim_clocks\": 1,"
+          + "\"sim_clock_skew_ms\": 0,"
+          + "\"sim_start_ms\": 1767225600000,"
           // the format of the entries (IngestBench.CAPTURE_FORMAT)
           + "\"capture_format\": 1"
           + "}";
@@ -165,6 +196,8 @@ final class LogTrace {
   private final long maxSteps;
   private Tail<?, ?, ?> tail;
   private BufferedWriter ops;
+  // the single writer's simulated clock, or null (the system's)
+  private SimClock sim;
   private long opIds = 0;
 
   LogTrace(BenchConfig config, Path dir) {
@@ -210,7 +243,15 @@ final class LogTrace {
   }
 
   private LogCatalog client(String name, SharedLog sharedLog, int retries) {
+    return client(name, sharedLog, retries, null);
+  }
+
+  /** A client minting its ids from {@code clockMs} (null: the system clock). */
+  private LogCatalog client(String name, SharedLog sharedLog, int retries, LongSupplier clockMs) {
     LogCatalog catalog = new LogCatalog(name, sharedLog, store, new HashMap<>());
+    if (clockMs != null) {
+      ContentionAccess.clocked(catalog, clockMs);
+    }
     catalog.initialize(name, catalogProperties(retries));
     return catalog;
   }
@@ -222,6 +263,11 @@ final class LogTrace {
       return runSingle();
     } else if (!generator.equals("turns")) {
       throw new IllegalArgumentException("generator is turns or single, not " + generator);
+    }
+    if (config.number("sim_rate") != 0 || config.number("expire_older_than_s") != 0
+        || !config.string("expire_every_unit").equals("entries")) {
+      throw new IllegalArgumentException("A simulated clock, an expiry by age and expiries by"
+          + " commits or simulated seconds are generator single's");
     }
     Files.createDirectories(dir);
     long started = System.nanoTime();
@@ -267,7 +313,9 @@ final class LogTrace {
    * and returns the log's checkpoint after them, where the trace starts.
    */
   private byte[] setUp() {
-    LogCatalog admin = client("admin", log, config.integer("retry_num"));
+    // with a simulated clock, the setup's commits are the millisecond before it starts
+    LogCatalog admin = client("admin", log, config.integer("retry_num"),
+        sim != null ? () -> sim.startMs - 1 : null);
     admin.createNamespace(Namespace.of("ns"));
     for (int t = 0; t < config.integer("tables"); t++) {
       Table table =
@@ -298,10 +346,14 @@ final class LogTrace {
    * staged on the replica and the table versions it holds, which are the log's tail (a commit's
    * first attempt stages on its handle's table: fileio.catalog.commit.refresh auto never refreshes
    * on a log whose appends are blind), so every record it appends applies where it lands. Nothing
-   * else reads the log: the writer folds its own records alone, and never compacts. At the end,
-   * one replay of the whole trace (its checkpoint and every entry) must reach the writer's state
-   * with no entry rejected. Writes log.bin, ops.jsonl and timeline.jsonl (per 1,000 entries and at
-   * the last, the seconds since the generator started and the heap), and returns the summary.
+   * else reads the log: the writer folds its own records alone, and never compacts. Its expiries
+   * ({@code expire_every}) run between its operations, on its handles; with a simulated clock
+   * ({@code sim_rate}) its ids' times are drawn ({@link SimClock}) and its expiries' ages are
+   * simulated ({@link SimulatedExpiry}). At the end, one replay of the whole trace (its checkpoint
+   * and every entry) must reach the writer's state, byte for byte, with no entry rejected. Writes
+   * log.bin, ops.jsonl and timeline.jsonl (per 1,000 entries and at the last: the seconds since
+   * the generator started, the heap, and the simulated seconds and live snapshots where it keeps
+   * them), and returns the summary.
    */
   private Map<String, Object> runSingle() throws Exception {
     if (config.integer("writers") != 1 || !config.bool("oracle")) {
@@ -312,17 +364,21 @@ final class LogTrace {
       throw new IllegalArgumentException(
           "generator single has no scheduler: runtime_steps and commit_steps are the turns'");
     }
+    if (config.number("sim_rate") < 0) {
+      throw new IllegalArgumentException("sim_rate is a rate, 0 for none");
+    }
+    if (config.number("sim_rate") > 0) {
+      this.sim = SimClock.of(config, seed(-2));
+    }
     Files.createDirectories(dir);
     long started = System.nanoTime();
     byte[] checkpoint = setUp();
     Operations.MANIFESTS.set(
         org.apache.iceberg.relocated.com.google.common.util.concurrent.MoreExecutors
             .newDirectExecutorService());
-    LogCatalog catalog = client("w0", new Own(), config.integer("retry_num"));
+    LogCatalog catalog = client("w0", new Own(), config.integer("retry_num"), sim);
+    Single writer = new Single(catalog);
     SplittableRandom random = new SplittableRandom(seed(0));
-    Map<Integer, Table> handles = new HashMap<>();
-    long every = config.longValue("expire_every");
-    long nextExpiry = every;
     long nextMark = 1000;
     long generated;
     try (BufferedWriter timeline =
@@ -331,32 +387,14 @@ final class LogTrace {
       while (entries.size() < target) {
         String kind = workload.pick(random);
         Map<Integer, List<Integer>> targets = workload.targets(random, kind);
-        operateSingle(catalog, handles, kind, targets, random);
-        if (every > 0 && entries.size() >= nextExpiry) {
-          nextExpiry = entries.size() + every;
-          for (int t = 0; t < config.integer("tables"); t++) {
-            handles.remove(t);
-            expireSingle(catalog, t);
-          }
-        }
+        writer.operate(kind, targets, random);
         while (entries.size() >= nextMark) {
-          Map<String, Object> row = new LinkedHashMap<>();
-          row.put("entries", nextMark);
-          row.put("elapsed_s", (System.nanoTime() - started) / 1e9);
-          row.put("heap_used",
-              Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory());
-          timeline.write(BenchConfig.MAPPER.writeValueAsString(row));
-          timeline.newLine();
+          writer.mark(timeline, nextMark, started);
           nextMark += 1000;
         }
       }
       generated = System.nanoTime();
-      Map<String, Object> last = new LinkedHashMap<>();
-      last.put("entries", entries.size());
-      last.put("elapsed_s", (generated - started) / 1e9);
-      last.put("heap_used", Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory());
-      timeline.write(BenchConfig.MAPPER.writeValueAsString(last));
-      timeline.newLine();
+      writer.mark(timeline, entries.size(), started);
     } finally {
       if (ops != null) {
         ops.close();
@@ -385,6 +423,10 @@ final class LogTrace {
     summary.put("steps", 0L);
     summary.put("mean_window", 0);
     summary.put("verified", verified);
+    summary.put("expired", writer.expired);
+    if (sim != null) {
+      summary.put("sim_s", (sim.nowMs() - sim.startMs) / 1e3);
+    }
     summary.put("generate_s", (generated - started) / 1e9);
     summary.put("verify_s", (System.nanoTime() - generated) / 1e9);
     summary.put("elapsed_s", (System.nanoTime() - started) / 1e9);
@@ -401,90 +443,308 @@ final class LogTrace {
   }
 
   /**
-   * One operation of the single writer, on the handle it holds of the table (loaded once; a
-   * catalog transaction's tables are loaded again after it, as it commits through handles of its
-   * own).
+   * The single writer: its catalog, a handle per table (loaded once; a catalog transaction's
+   * tables are loaded again after it, as it commits through handles of its own), and, with
+   * expiries, each live snapshot's time on the simulated clock (the landing of the commit that
+   * added it; the setup's, the clock's start) and the expiries' schedule.
    */
-  private void operateSingle(LogCatalog catalog, Map<Integer, Table> handles, String kind,
-      Map<Integer, List<Integer>> targets, SplittableRandom random) {
-    List<Integer> tables = new ArrayList<>(targets.keySet());
-    CatalogLog.CommitCounts counts = ContentionAccess.counts(catalog);
-    long conflicts0 = counts.conflicts();
-    Map<String, Long> reasons0 = counts.conflictReasons();
-    int landed0 = entries.size();
-    Map<String, Long> txnFailures = new TreeMap<>();
-    String outcome = "committed";
-    String error = null;
-    try {
-      Table table = kind.equals("catalog_txn")
-          ? null : handles.computeIfAbsent(tables.get(0), t -> catalog.loadTable(table(t)));
-      Operations.Skip skip = perform(catalog, table, kind, "wap-0", targets, random,
-          ignored -> { }, counts, txnFailures);
-      if (skip == Operations.Skip.NOTHING_TO_DO) {
-        outcome = "nothing_to_do";
+  private final class Single {
+    private final LogCatalog catalog;
+    private final int tables = config.integer("tables");
+    private final Map<Integer, Table> handles = new HashMap<>();
+    private final long every = config.longValue("expire_every");
+    private final String unit = config.string("expire_every_unit");
+    private final int retain = config.integer("expire_retain");
+    private final long olderThanMs = (long) (1000 * config.number("expire_older_than_s"));
+    // per table, its live snapshots' simulated times (0 without a simulated clock)
+    private final List<Map<Long, Long>> born = new ArrayList<>();
+    // unit entries: the trace's entries at which every table next expires
+    private long nextExpiry;
+    // unit commits: each table's commits since its last expiry
+    private final long[] commits;
+    // unit sim_s: when each table next expires, on the simulated clock
+    private final long[] due;
+    private long expired = 0;
+
+    Single(LogCatalog catalog) {
+      this.catalog = catalog;
+      if (every < 0 || olderThanMs < 0 || retain < 1) {
+        throw new IllegalArgumentException(
+            "expire_every and expire_older_than_s are at least 0, expire_retain at least 1");
       }
-    } catch (ValidationException e) {
-      outcome = "validation_failed";
-      error = e.getMessage();
-    } catch (CommitStateUnknownException e) {
-      outcome = "unknown";
-      error = e.getMessage();
-    } catch (CommitFailedException e) {
-      outcome = "retries_exhausted";
-      error = e.getMessage();
-    } catch (RuntimeException e) {
-      outcome = "error";
-      error = e.toString();
+      if (!unit.equals("entries") && !unit.equals("commits") && !unit.equals("sim_s")) {
+        throw new IllegalArgumentException(
+            "expire_every_unit is entries, commits or sim_s, not " + unit);
+      }
+      if (sim == null && (olderThanMs > 0 || unit.equals("sim_s"))) {
+        throw new IllegalArgumentException("An expiry by age or by simulated seconds runs on the"
+            + " simulated clock: sim_rate above 0");
+      }
+      this.nextExpiry = every;
+      this.commits = new long[tables];
+      this.due = new long[tables];
+      if (every > 0) {
+        SplittableRandom phases = new SplittableRandom(seed(-3));
+        for (int t = 0; t < tables; t++) {
+          Map<Long, Long> times = new HashMap<>();
+          born.add(times);
+          // the setup's snapshots: at the clock's start, the oldest
+          long at = sim != null ? sim.startMs - 1 : 0;
+          for (Snapshot snapshot : metadata(handle(t)).snapshots()) {
+            times.put(snapshot.snapshotId(), at);
+          }
+          if (unit.equals("sim_s")) {
+            due[t] = sim.startMs + (long) (phases.nextDouble() * every * 1000);
+          }
+        }
+      }
     }
-    if (kind.equals("catalog_txn")) {
-      tables.forEach(handles::remove);
+
+    private Table handle(int t) {
+      return handles.computeIfAbsent(t, i -> catalog.loadTable(table(i)));
     }
-    Map<String, Object> op = new LinkedHashMap<>();
-    op.put("op_id", ++opIds);
-    op.put("writer", 0);
-    op.put("kind", kind);
-    op.put("table", tables.get(0));
-    op.put("partitions", targets.get(tables.get(0)));
-    if (kind.equals("catalog_txn")) {
-      op.put("tables", tables);
-      op.put("txn_failures", txnFailures);
+
+    private TableMetadata metadata(Table table) {
+      return ((HasTableOperations) table).operations().current();
     }
-    op.put("outcome", outcome);
-    op.put("entries", entries.size() - landed0);
-    op.put("conflicts", counts.conflicts() - conflicts0);
-    op.put("conflict_reasons", ContentionRun.since(reasons0, counts.conflictReasons()));
-    if (error != null) {
-      op.put("error", error.length() > 300 ? error.substring(0, 300) : error);
+
+    /** One operation, then the expiries it makes due. */
+    void operate(String kind, Map<Integer, List<Integer>> targets, SplittableRandom random) {
+      List<Integer> tables = new ArrayList<>(targets.keySet());
+      CatalogLog.CommitCounts counts = ContentionAccess.counts(catalog);
+      long conflicts0 = counts.conflicts();
+      Map<String, Long> reasons0 = counts.conflictReasons();
+      int landed0 = entries.size();
+      Map<String, Long> txnFailures = new TreeMap<>();
+      String outcome = "committed";
+      String error = null;
+      if (sim != null) {
+        sim.arm();
+      }
+      try {
+        Table table = kind.equals("catalog_txn") ? null : handle(tables.get(0));
+        Operations.Skip skip = perform(catalog, table, kind, "wap-0", targets, random,
+            ignored -> { }, counts, txnFailures);
+        if (skip == Operations.Skip.NOTHING_TO_DO) {
+          outcome = "nothing_to_do";
+        }
+      } catch (ValidationException e) {
+        outcome = "validation_failed";
+        error = e.getMessage();
+      } catch (CommitStateUnknownException e) {
+        outcome = "unknown";
+        error = e.getMessage();
+      } catch (CommitFailedException e) {
+        outcome = "retries_exhausted";
+        error = e.getMessage();
+      } catch (RuntimeException e) {
+        outcome = "error";
+        error = e.toString();
+      }
+      List<Integer> touched = kind.equals("catalog_txn") ? tables : tables.subList(0, 1);
+      if (kind.equals("catalog_txn")) {
+        touched.forEach(handles::remove);
+      }
+      Map<String, Object> op = new LinkedHashMap<>();
+      op.put("op_id", ++opIds);
+      op.put("writer", 0);
+      op.put("kind", kind);
+      op.put("table", tables.get(0));
+      op.put("partitions", targets.get(tables.get(0)));
+      if (kind.equals("catalog_txn")) {
+        op.put("tables", tables);
+        op.put("txn_failures", txnFailures);
+      }
+      op.put("outcome", outcome);
+      op.put("entries", entries.size() - landed0);
+      op.put("conflicts", counts.conflicts() - conflicts0);
+      op.put("conflict_reasons", ContentionRun.since(reasons0, counts.conflictReasons()));
+      if (sim != null) {
+        op.put("sim_ms", sim.nowMs());
+      }
+      if (error != null) {
+        op.put("error", error.length() > 300 ? error.substring(0, 300) : error);
+      }
+      record(kind, outcome, op);
+
+      if (every == 0) {
+        return;
+      }
+      boolean committed = entries.size() > landed0;
+      if (committed) {
+        touched.forEach(this::stamp);
+      }
+      switch (unit) {
+        case "entries":
+          if (entries.size() >= nextExpiry) {
+            nextExpiry = entries.size() + every;
+            for (int t = 0; t < this.tables; t++) {
+              expire(t);
+            }
+          }
+          break;
+        case "commits":
+          if (committed) {
+            for (int t : touched) {
+              if (++commits[t] >= every) {
+                commits[t] = 0;
+                expire(t);
+              }
+            }
+          }
+          break;
+        default: // sim_s
+          long now = sim.nowMs();
+          long period = every * 1000;
+          for (int t = 0; t < this.tables; t++) {
+            if (due[t] <= now) {
+              due[t] += period * ((now - due[t]) / period + 1);
+              expire(t);
+            }
+          }
+      }
     }
-    record(kind, outcome, op);
+
+    /** Times the snapshots of table {@code t} it has no time for: the last commit added them. */
+    private void stamp(int t) {
+      TableMetadata metadata = metadata(handle(t));
+      Map<Long, Long> times = born.get(t);
+      long at = sim != null ? sim.nowMs() : 0;
+      for (SnapshotRef ref : metadata.refs().values()) {
+        Snapshot snapshot = metadata.snapshot(ref.snapshotId());
+        while (snapshot != null && !times.containsKey(snapshot.snapshotId())) {
+          times.put(snapshot.snapshotId(), at);
+          Long parent = snapshot.parentId();
+          snapshot = parent != null && !times.containsKey(parent) ? metadata.snapshot(parent) : null;
+        }
+      }
+    }
+
+    /**
+     * Expires table {@code t}'s snapshots older than {@code expire_older_than_s} on the simulated
+     * clock (any, with none) but the last {@code expire_retain}, as Iceberg's ExpireSnapshots
+     * would by their simulated times: Iceberg's expiry of exactly the ids SimulatedExpiry chose.
+     */
+    private void expire(int t) {
+      Table table = handle(t);
+      TableMetadata metadata = metadata(table);
+      Map<Long, Long> times = born.get(t);
+      long now = sim != null ? sim.nowMs() : 0;
+      long cutoff = olderThanMs > 0 ? now - olderThanMs : Long.MAX_VALUE;
+      Set<Long> chosen = SimulatedExpiry.expired(metadata,
+          id -> times.getOrDefault(id, Long.MIN_VALUE), now, cutoff, retain);
+      int landed0 = entries.size();
+      String outcome = chosen.isEmpty() ? "nothing_to_do" : "committed";
+      String error = null;
+      if (!chosen.isEmpty()) {
+        // every snapshot is younger than the epoch's start: Iceberg expires the ids alone
+        ExpireSnapshots expiry = table.expireSnapshots().expireOlderThan(0).cleanExpiredFiles(false);
+        chosen.forEach(expiry::expireSnapshotId);
+        if (sim != null) {
+          sim.arm();
+        }
+        try {
+          expiry.commit();
+          chosen.forEach(times::remove);
+          expired += chosen.size();
+        } catch (RuntimeException e) {
+          outcome = e instanceof CommitFailedException ? "retries_exhausted" : "error";
+          error = e.toString();
+        }
+      }
+      Map<String, Object> op = new LinkedHashMap<>();
+      op.put("op_id", ++opIds);
+      op.put("writer", 0);
+      op.put("kind", "expire");
+      op.put("table", t);
+      op.put("outcome", outcome);
+      op.put("entries", entries.size() - landed0);
+      op.put("expired", chosen.size());
+      if (olderThanMs > 0) {
+        op.put("cutoff_ms", cutoff);
+      }
+      if (sim != null) {
+        op.put("sim_ms", sim.nowMs());
+      }
+      if (error != null) {
+        op.put("error", error.length() > 300 ? error.substring(0, 300) : error);
+      }
+      record("expire", outcome, op);
+    }
+
+    /** A timeline row at {@code entries} entries. */
+    void mark(BufferedWriter timeline, long at, long started) throws java.io.IOException {
+      Map<String, Object> row = new LinkedHashMap<>();
+      row.put("entries", at);
+      row.put("elapsed_s", (System.nanoTime() - started) / 1e9);
+      row.put("heap_used",
+          Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory());
+      if (sim != null) {
+        row.put("sim_s", (sim.nowMs() - sim.startMs) / 1e3);
+      }
+      if (every > 0) {
+        row.put("snapshots", born.stream().mapToLong(Map::size).sum());
+      }
+      timeline.write(BenchConfig.MAPPER.writeValueAsString(row));
+      timeline.newLine();
+      timeline.flush();
+    }
   }
 
-  /** Expires all but the last {@code expire_retain} snapshots of table {@code t}. */
-  private void expireSingle(LogCatalog catalog, int t) {
-    int landed0 = entries.size();
-    String outcome = "committed";
-    String error = null;
-    try {
-      catalog.loadTable(table(t)).expireSnapshots()
-          .retainLast(config.integer("expire_retain"))
-          .expireOlderThan(Long.MAX_VALUE)
-          .cleanExpiredFiles(false)
-          .commit();
-    } catch (RuntimeException e) {
-      outcome = e instanceof CommitFailedException ? "retries_exhausted" : "error";
-      error = e.toString();
+  /**
+   * The single writer's simulated clock ({@code sim_*}): an operation's commit, at its first read
+   * of the clock after {@link #arm}, draws its landing and its id's time as the ingest benchmark
+   * draws a record's ({@link IngestRun.Clock}: its landing at the rate, less its lateness, plus
+   * its writer clock's offset); later reads in the operation return the same time, and an
+   * operation that commits nothing draws nothing. Now is the latest landing.
+   */
+  static final class SimClock implements LongSupplier {
+    final long startMs;
+    private final IngestRun.Clock clock;
+    private boolean armed = false;
+    private double landing = 0;
+    private long stamp;
+
+    private SimClock(long startMs, IngestRun.Clock clock) {
+      this.startMs = startMs;
+      this.clock = clock;
+      this.stamp = startMs;
     }
-    Map<String, Object> op = new LinkedHashMap<>();
-    op.put("op_id", ++opIds);
-    op.put("writer", 0);
-    op.put("kind", "expire");
-    op.put("table", t);
-    op.put("outcome", outcome);
-    op.put("entries", entries.size() - landed0);
-    if (error != null) {
-      op.put("error", error.length() > 300 ? error.substring(0, 300) : error);
+
+    static SimClock of(BenchConfig config, long seed) {
+      String per = config.string("sim_rate_per");
+      if (!per.equals("trace") && !per.equals("table")) {
+        throw new IllegalArgumentException("sim_rate_per is trace or table, not " + per);
+      }
+      String arrivals = config.string("sim_arrivals");
+      if (!arrivals.equals("uniform") && !arrivals.equals("poisson")) {
+        throw new IllegalArgumentException("sim_arrivals is uniform or poisson, not " + arrivals);
+      }
+      double rate = config.number("sim_rate") * (per.equals("table") ? config.integer("tables") : 1);
+      IngestRun.Ids ids = new IngestRun.Ids(rate, arrivals.equals("poisson"),
+          config.number("sim_lateness_p50_ms"), config.number("sim_lateness_p99_ms"),
+          config.integer("sim_clocks"), config.number("sim_clock_skew_ms"));
+      return new SimClock(config.longValue("sim_start_ms"), ids.clock(seed));
     }
-    record("expire", outcome, op);
+
+    void arm() {
+      armed = true;
+    }
+
+    /** The latest landing: the simulated time. */
+    long nowMs() {
+      return startMs + (long) Math.floor(landing);
+    }
+
+    @Override
+    public long getAsLong() {
+      if (armed) {
+        landing = clock.land();
+        stamp = Math.max(1L, startMs + (long) Math.floor(landing + clock.jitter()));
+        armed = false;
+      }
+      return stamp;
+    }
   }
 
   /**

@@ -48,7 +48,9 @@ import org.intentlog.wire.UuidV7;
  * reader can consume the log as the catalog grows, and how fast the catalog grows in bytes.
  *
  * <p>The log's ids are retimed to {@code rate} records/s (0: as captured): a production rate sets
- * how many ids the committed set holds within its retention. Records land at the rate, evenly or as
+ * how many ids the committed set holds within its retention. A trace whose ids' times the log
+ * generator's simulated clock drew (its {@code sim_rate}, the same model) is ingested at rate 0,
+ * as drawn (IngestBench refuses another rate, and a prefill). Records land at the rate, evenly or as
  * a Poisson process ({@code arrivals}), and an id's time is when its commit began, by its writer's
  * clock: its landing less a lognormal lateness ({@code lateness_p50_ms}, {@code lateness_p99_ms}),
  * plus the offset of one of {@code clocks} writer clocks ({@code clock_skew_ms}, the offsets'

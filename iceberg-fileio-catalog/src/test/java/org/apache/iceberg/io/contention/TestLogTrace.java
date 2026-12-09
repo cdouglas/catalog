@@ -23,6 +23,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.apache.iceberg.io.ContentionAccess;
 import org.intentlog.Intention;
@@ -30,6 +33,8 @@ import org.intentlog.LogView;
 import org.intentlog.Replay;
 import org.intentlog.StateMachine;
 import org.intentlog.fileio.AtomicFileLog;
+import org.intentlog.wire.LogEnvelope;
+import org.intentlog.wire.UuidV7;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -157,6 +162,133 @@ class TestLogTrace {
         ContentionRun.LATER_KEYS).get(0).hash();
 
     assertThat(BenchConfig.expand(BenchConfig.parse("{\"entries\": 10, \"generator\": \"turns\"}"),
+        LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0).hash()).isEqualTo(hash);
+  }
+
+  private static final String CLOCKED =
+      "{\"generator\": \"single\", \"writers\": 1, \"oracle\": true, \"tables\": 2,"
+          + " \"entries\": %d, \"preload_commits\": 2, \"snapshot_block\": 0, %s,"
+          + " \"mix\": {\"merge_append\": 0.7, \"fast_append\": 0.1,"
+          + " \"validated_overwrite\": 0.1, \"compaction\": 0.1}}";
+
+  private static Map<String, Object> clocked(Path dir, int entries, String keys) throws Exception {
+    BenchConfig config = BenchConfig.expand(
+        BenchConfig.parse(String.format(CLOCKED, entries, keys)), LogTrace.DEFAULTS,
+        ContentionRun.LATER_KEYS).get(0);
+    return new LogTrace(config, dir).run();
+  }
+
+  private static List<Map<String, Object>> rows(Path file) throws Exception {
+    List<Map<String, Object>> rows = new ArrayList<>();
+    for (String line : Files.readAllLines(file)) {
+      rows.add(BenchConfig.MAPPER.readValue(line, LinkedHashMap.class));
+    }
+    return rows;
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void aSingleWritersSimulatedClockStampsItsIdsAndAgesItsSnapshots(@TempDir Path dir)
+      throws Exception {
+    // 20 records a simulated second over 2 tables, late by ~50 ms, on 3 clocks 20 ms apart;
+    // every 5 simulated seconds each table expires what is older than 5 s but its last 3
+    Map<String, Object> summary = clocked(dir, 600, "\"sim_rate\": 10,"
+        + " \"sim_rate_per\": \"table\", \"sim_lateness_p50_ms\": 50,"
+        + " \"sim_lateness_p99_ms\": 200, \"sim_clocks\": 3, \"sim_clock_skew_ms\": 20,"
+        + " \"expire_every\": 5, \"expire_every_unit\": \"sim_s\","
+        + " \"expire_older_than_s\": 5, \"expire_retain\": 3");
+
+    assertThat(summary.get("verified")).isEqualTo(true);
+    assertThat(summary.get("rejected")).isEqualTo(0L);
+    assertThat((Long) summary.get("expired")).isPositive();
+    double simS = ((Number) summary.get("sim_s")).doubleValue();
+    assertThat(simS).isBetween(20.0, 40.0);
+    // The ids' times: from the clock's start, spread over the simulated run
+    long start = 1767225600000L;
+    List<Long> times = new ArrayList<>();
+    for (byte[] record : AtomicFileLog.decode(Files.readAllBytes(dir.resolve("log.bin")))
+        .records()) {
+      times.add(UuidV7.timestampMs(LogEnvelope.decodeRecord(record).id()));
+    }
+    assertThat(times.stream().mapToLong(Long::longValue).min().getAsLong())
+        .isBetween(start - 5_000, start + 1_000);
+    assertThat(times.stream().mapToLong(Long::longValue).max().getAsLong())
+        .isBetween(start + (long) (simS * 1000) - 5_000, start + (long) (simS * 1000) + 1_000);
+    // Each expiry left only what is younger than its cutoff, or among the last 3: at most 10
+    // simulated seconds of 10 commits a second, and 3, a table
+    List<Map<String, Object>> expiries = rows(dir.resolve("ops.jsonl")).stream()
+        .filter(op -> op.get("kind").equals("expire")).toList();
+    assertThat(expiries).hasSizeGreaterThan(8);
+    List<Map<String, Object>> timeline = rows(dir.resolve("timeline.jsonl"));
+    assertThat(((Number) timeline.get(timeline.size() - 1).get("snapshots")).longValue())
+        .isLessThan(2 * (10 * 10 + 3 + 10));
+  }
+
+  @Test
+  void aSingleWritersExpiriesByCountKeepItsTablesShort(@TempDir Path dir) throws Exception {
+    Map<String, Object> summary = clocked(dir, 400, "\"expire_every\": 20,"
+        + " \"expire_every_unit\": \"commits\", \"expire_retain\": 10");
+
+    assertThat(summary.get("verified")).isEqualTo(true);
+    assertThat(summary.get("rejected")).isEqualTo(0L);
+    assertThat((Long) summary.get("expired")).isGreaterThan(300L);
+    List<Map<String, Object>> timeline = rows(dir.resolve("timeline.jsonl"));
+    // each table: its last 10, and at most 19 commits since
+    assertThat(((Number) timeline.get(timeline.size() - 1).get("snapshots")).longValue())
+        .isLessThanOrEqualTo(2 * (10 + 19));
+  }
+
+  @Test
+  void anAgeOrASimulatedPeriodNeedsTheSimulatedClock(@TempDir Path dir) {
+    assertThatThrownBy(() -> clocked(dir, 10, "\"expire_every\": 5,"
+        + " \"expire_older_than_s\": 60"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("simulated clock");
+    assertThatThrownBy(() -> clocked(dir.resolve("b"), 10, "\"expire_every\": 5,"
+        + " \"expire_every_unit\": \"sim_s\""))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("simulated clock");
+  }
+
+  @Test
+  void theTurnsGeneratorRefusesTheSingleWritersClockAndExpiries(@TempDir Path dir) {
+    for (String keys : List.of("\"sim_rate\": 10", "\"expire_every_unit\": \"commits\"",
+        "\"expire_older_than_s\": 60")) {
+      BenchConfig config = BenchConfig.expand(
+          BenchConfig.parse("{\"writers\": 2, \"entries\": 10, " + keys + "}"),
+          LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+      assertThatThrownBy(() -> new LogTrace(config, dir).run()).as(keys)
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("generator single's");
+    }
+  }
+
+  @Test
+  void aTraceWithDrawnTimesIsIngestedAsDrawn() {
+    BenchConfig workload = BenchConfig.expand(
+        BenchConfig.parse("{\"generator\": \"single\", \"writers\": 1, \"oracle\": true,"
+            + " \"sim_rate\": 100}"), LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+    BenchConfig retimed = BenchConfig.expand(
+        BenchConfig.parse("{\"generate\": {\"sim_rate\": 100}, \"rate\": 1000}"),
+        IngestRun.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+    BenchConfig asDrawn = BenchConfig.expand(
+        BenchConfig.parse("{\"generate\": {\"sim_rate\": 100}, \"rate\": 0}"),
+        IngestRun.DEFAULTS, ContentionRun.LATER_KEYS).get(0);
+
+    assertThatThrownBy(() -> IngestBench.drawnAsIngested(retimed, workload))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("as drawn");
+    IngestBench.drawnAsIngested(asDrawn, workload);
+  }
+
+  @Test
+  void theNewKeysAtTheirDefaultsHashAsATraceWithoutThem() {
+    String hash = BenchConfig.expand(BenchConfig.parse("{\"entries\": 10}"), LogTrace.DEFAULTS,
+        ContentionRun.LATER_KEYS).get(0).hash();
+
+    assertThat(BenchConfig.expand(BenchConfig.parse("{\"entries\": 10, \"sim_rate\": 0,"
+            + " \"expire_every_unit\": \"entries\", \"expire_older_than_s\": 0,"
+            + " \"sim_start_ms\": 1767225600000}"),
         LogTrace.DEFAULTS, ContentionRun.LATER_KEYS).get(0).hash()).isEqualTo(hash);
   }
 }
