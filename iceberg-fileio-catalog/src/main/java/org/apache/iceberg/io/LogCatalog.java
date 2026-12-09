@@ -4242,7 +4242,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           && java.util.Objects.equals(made.addedRows(), parsed.addedRows())
           && java.util.Objects.equals(made.keyId(), parsed.keyId())
           && java.util.Objects.equals(made.operation(), parsed.operation())
-          && made.summary().equals(parsed.summary());
+          && (made.summary() == parsed.summary() || made.summary().equals(parsed.summary()));
     }
   }
 

@@ -792,25 +792,40 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       }
     }
     // The summary object as buildSnapshotJson writes it: the operation first, then the rest
-    Map<String, String> recon = reconstructSummary(d, i);
-    String operation = recon.get("operation");
-    if (operation == null && d.operations[i] != null && !d.operations[i].isEmpty()) {
-      operation = d.operations[i];
-    }
-    boolean empty = operation == null && recon.isEmpty();
+    String operation;
+    boolean empty;
     Map<String, String> summary = null;
-    if (!empty) {
-      ImmutableMap.Builder<String, String> rest = ImmutableMap.builder();
-      for (Map.Entry<String, String> entry : recon.entrySet()) {
-        if (!"operation".equals(entry.getKey())) {
-          rest.put(entry.getKey(), entry.getValue());
+    if (d.summaryColumns != null) {
+      // Uniform keys: the rest is the row's view of the block's columns, which every snapshot of
+      // the block shares
+      operation = d.summaryOperation >= 0 ? summaryValue(d, d.summaryOperation, i) : null;
+      if (operation == null && d.operations[i] != null && !d.operations[i].isEmpty()) {
+        operation = d.operations[i];
+      }
+      empty = operation == null && d.summaryKeys.isEmpty();
+      if (!empty) {
+        summary = d.summaryColumns.isEmpty() ? ImmutableMap.of() : d.summaryColumns.row(i);
+      }
+    } else {
+      Map<String, String> recon = reconstructSummary(d, i);
+      operation = recon.get("operation");
+      if (operation == null && d.operations[i] != null && !d.operations[i].isEmpty()) {
+        operation = d.operations[i];
+      }
+      empty = operation == null && recon.isEmpty();
+      if (!empty) {
+        ImmutableMap.Builder<String, String> rest = ImmutableMap.builder();
+        for (Map.Entry<String, String> entry : recon.entrySet()) {
+          if (!"operation".equals(entry.getKey())) {
+            rest.put(entry.getKey(), entry.getValue());
+          }
         }
+        summary = rest.build();
       }
-      summary = rest.build();
-      if (operation == null) {
-        // the parser's default for a summary without one
-        operation = DataOperations.OVERWRITE;
-      }
+    }
+    if (!empty && operation == null) {
+      // the parser's default for a summary without one
+      operation = DataOperations.OVERWRITE;
     }
     int sid = d.schemaIds[i];
     return InlineDeltaSnapshots.parsed(
@@ -893,6 +908,10 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
     long[][] summaryInts;
     String[][] summaryStrings;
     String[] summaryFallbackJson;
+    // With uniform keys: the columns but the operation's, which the snapshots' summaries are rows
+    // of (null if a key repeats), and the operation's column (the last so named; -1 if none)
+    SummaryMap.Columns summaryColumns;
+    int summaryOperation = -1;
 
     long[] snapshotIds;
     long[] parentOffsets;
@@ -994,13 +1013,11 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
           }
           d.summaryInts[ki] = vs;
         } else {
-          String[] vs = new String[d.snapshotCount];
-          for (int i = 0; i < d.snapshotCount; i++) {
-            vs[i] = c.readString();
-          }
-          d.summaryStrings[ki] = vs;
+          d.summaryStrings[ki] = c.readStrings(d.snapshotCount);
         }
       }
+      d.summaryOperation = d.summaryKeys.lastIndexOf("operation");
+      d.summaryColumns = summaryColumns(d);
     } else {
       d.summaryFallbackJson = new String[d.snapshotCount];
       for (int i = 0; i < d.snapshotCount; i++) {
@@ -1068,11 +1085,38 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       if ((flags & 4) != 0) d.keyIds[i] = c.readString();
     }
 
-    d.operations = new String[d.snapshotCount];
-    for (int i = 0; i < d.snapshotCount; i++) {
-      d.operations[i] = c.readString();
-    }
+    d.operations = c.readStrings(d.snapshotCount);
+  }
 
+  /**
+   * The columns of a uniform-keys block's summaries but the operation's, in the block's order, as a
+   * snapshot's summary holds them (the operation apart); null if a key repeats, whose summary is
+   * built as a map instead.
+   */
+  private static SummaryMap.Columns summaryColumns(Decoded d) {
+    int count = 0;
+    for (String key : d.summaryKeys) {
+      count += "operation".equals(key) ? 0 : 1;
+    }
+    String[] keys = new String[count];
+    long[][] ints = new long[count][];
+    String[][] strings = new String[count][];
+    int at = 0;
+    for (int ki = 0; ki < d.summaryKeys.size(); ki++) {
+      String key = d.summaryKeys.get(ki);
+      if (!"operation".equals(key)) {
+        keys[at] = key;
+        ints[at] = d.summaryInts[ki];
+        strings[at] = d.summaryStrings[ki];
+        at++;
+      }
+    }
+    return SummaryMap.Columns.of(keys, ints, strings);
+  }
+
+  /** The value of the {@code ki}th summary column of a uniform-keys block for snapshot {@code i}. */
+  private static String summaryValue(Decoded d, int ki, int i) {
+    return d.summaryIntLike[ki] ? Long.toString(d.summaryInts[ki][i]) : d.summaryStrings[ki][i];
   }
 
   /**
@@ -1327,6 +1371,29 @@ public final class StructuralInlineMetadataCodec implements InlineMetadataCodec 
       String s = new String(buf, pos, len, StandardCharsets.UTF_8);
       pos += len;
       return s;
+    }
+
+    /**
+     * The next {@code n} strings, each the same object as the one before it where its bytes are
+     * the same: a column of repeats (a summary's version, an operation) holds one string.
+     */
+    String[] readStrings(int n) {
+      String[] strings = new String[n];
+      int previous = -1;
+      int previousLength = -1;
+      for (int i = 0; i < n; i++) {
+        int len = readVarint32();
+        if (len == previousLength
+            && java.util.Arrays.equals(buf, pos, pos + len, buf, previous, previous + len)) {
+          strings[i] = strings[i - 1];
+        } else {
+          strings[i] = new String(buf, pos, len, StandardCharsets.UTF_8);
+        }
+        previous = pos;
+        previousLength = len;
+        pos += len;
+      }
+      return strings;
     }
   }
 }

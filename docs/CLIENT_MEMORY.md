@@ -128,6 +128,23 @@ While a handle is held it keeps what its loads made, whatever the catalog evicts
 maximum heap (provisional, as the other client knobs, errata D14), 0 keeps nothing past each use
 (the test mode), a negative value no bound (the behaviour before, for ablation).
 
+## Snapshot summaries
+
+A snapshot's summary (an append's has 14 entries, most of them counts) is most of what a replica
+holds of a snapshot. A replica keeps each as a `SummaryMap`: a read-only Map that reads as Iceberg's
+`ImmutableMap` of the same entries in the same order (its iteration order, `equals`, `hashCode` and
+`toString` are that map's, and Java serialization writes that map), whose keys are shared by every
+summary with the same keys in the same order (`SummaryMap.Keys`), and whose integer values (as the
+structural codec types one: text that `Long.toString` gives back) are longs, made into text when
+read.
+- **A snapshot decoded from a block** (a checkpoint's table, a sealed block's page) whose summaries
+  all have the same keys (the codec's uniform mode) holds a row of the block's columns: the arrays
+  the decode read, which its snapshots share. A string column's repeats (the Iceberg version, an
+  engine's name) are one string. A block whose summaries' keys differ decodes each as a map.
+
+A summary encodes as the map it reads as, so a table decoded and encoded again is the same bytes
+(I11).
+
 ## Correctness
 
 Every form evicted is made again from a canonical one by the code that made it the first time:

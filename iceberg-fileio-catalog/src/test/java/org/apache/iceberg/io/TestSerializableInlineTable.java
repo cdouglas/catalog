@@ -105,7 +105,8 @@ class TestSerializableInlineTable {
     RoundTrip roundTrip = serializer.equals("kryo")
         ? TestSerializableInlineTable::kryoRoundTrip
         : TestHelpers::roundTripSerialize;
-    LogCatalog catalog = mode.catalog(new InMemoryAtomicFileIO(), "mem:///wh", "ser", Map.of());
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog catalog = mode.catalog(io, "mem:///wh", "ser", Map.of());
     catalog.createNamespace(Namespace.of("ns"));
     Table table = catalog.buildTable(TABLE, SCHEMA)
         .withPartitionSpec(SPEC)
@@ -122,6 +123,12 @@ class TestSerializableInlineTable {
 
     Table copy = roundTrip.of(org.apache.iceberg.SerializableTable.copyOf(table));
     TestHelpers.assertSerializedAndLoadedMetadata(table, copy);
+    assertThat(summaries(copy)).isEqualTo(summaries(table));
+    // and a reader's table, whose read decodes the table from the checkpoint in a CAS mode
+    Table read = mode.catalog(io, "mem:///wh", "ser", Map.of()).loadTable(TABLE);
+    Table readCopy = roundTrip.of(org.apache.iceberg.SerializableTable.copyOf(read));
+    assertThat(summaries(readCopy)).isEqualTo(summaries(read)).isEqualTo(summaries(table));
+    assertThat(read(readCopy)).isEqualTo(read(table));
     assertThat(copy.refs()).isEqualTo(table.refs());
     assertThat(read(copy)).isEqualTo(read(table)).hasSize(2);
 
@@ -139,6 +146,43 @@ class TestSerializableInlineTable {
    * {@code value} serialized and deserialized by Kryo, set up as Iceberg's KryoHelpers sets it up;
    * the test store's FileIO goes as Java serializes it, as the store itself.
    */
+  static Stream<Arguments> casModesAndSerializers() {
+    return Stream.of("CAS_TM", "CAS_ML")
+        .flatMap(mode -> Stream.of("java", "kryo")
+            .map(serializer -> Arguments.of(LocalCatalogMode.valueOf(mode), serializer)));
+  }
+
+  /**
+   * A table whose snapshots a read decodes from a block of uniform summaries (appends alone, in a
+   * CAS mode, whose every read decodes the checkpoint before its record), each a row of the block's
+   * columns ({@link SummaryMap}), ships as the table: its summaries the maps they read as, in order.
+   */
+  @ParameterizedTest(name = "{0} {1}")
+  @MethodSource("casModesAndSerializers")
+  void aTableOfDecodedSummariesShipsAsTheTable(LocalCatalogMode mode, String serializer)
+      throws Exception {
+    RoundTrip roundTrip = serializer.equals("kryo")
+        ? TestSerializableInlineTable::kryoRoundTrip
+        : TestHelpers::roundTripSerialize;
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog writer = mode.catalog(io, "mem:///wh", "ser", Map.of());
+    writer.createNamespace(Namespace.of("ns"));
+    Table table = writer.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
+    for (int i = 0; i < 3; i++) {
+      table.newFastAppend().appendFile(file()).commit();
+    }
+    Table read = mode.catalog(io, "mem:///wh", "ser", Map.of()).loadTable(TABLE);
+    assertThat(read.snapshots()).hasSize(3).anyMatch(s -> s.summary() instanceof SummaryMap);
+    Table copy = roundTrip.of(org.apache.iceberg.SerializableTable.copyOf(read));
+    TestHelpers.assertSerializedAndLoadedMetadata(read, copy);
+    assertThat(summaries(copy)).isEqualTo(summaries(read));
+    assertThat(read(copy)).isEqualTo(read(read)).hasSize(3);
+    Table snapshots =
+        MetadataTableUtils.createMetadataTableInstance(read, MetadataTableType.SNAPSHOTS);
+    Table snapshotsCopy = roundTrip.of(org.apache.iceberg.SerializableTable.copyOf(snapshots));
+    assertThat(read(snapshotsCopy)).isEqualTo(read(snapshots)).hasSize(3);
+  }
+
   @SuppressWarnings("unchecked")
   static <T> T kryoRoundTrip(T value) {
     Kryo kryo = new Kryo();
@@ -154,6 +198,15 @@ class TestSerializableInlineTable {
     try (Input in = new Input(new ByteArrayInputStream(bytes.toByteArray()))) {
       return (T) kryo.readClassAndObject(in);
     }
+  }
+
+  /** Each of {@code table}'s snapshots' summary entries, in order. */
+  private static List<List<Map.Entry<String, String>>> summaries(Table table) {
+    List<List<Map.Entry<String, String>>> summaries = new ArrayList<>();
+    for (org.apache.iceberg.Snapshot snapshot : table.snapshots()) {
+      summaries.add(new ArrayList<>(snapshot.summary().entrySet()));
+    }
+    return summaries;
   }
 
   /** What a scan of {@code table} reads: its tasks' files, and a metadata table's rows. */
