@@ -179,6 +179,10 @@ final class LogTrace {
           + "\"sim_clocks\": 1,"
           + "\"sim_clock_skew_ms\": 0,"
           + "\"sim_start_ms\": 1767225600000,"
+          // a rewrite of the trace this configuration less the key generates (TraceRewrite):
+          // strip-expiries, the trace without its expiries, as its single writer would have written
+          // it expiring nothing; none generates the trace
+          + "\"rewrite\": \"\","
           // the format of the entries (IngestBench.CAPTURE_FORMAT)
           + "\"capture_format\": 1"
           + "}";
@@ -258,6 +262,10 @@ final class LogTrace {
 
   /** Generates the trace; writes log.bin and ops.jsonl; returns the summary. */
   Map<String, Object> run() throws Exception {
+    if (!config.string("rewrite").isEmpty()) {
+      throw new IllegalArgumentException("a rewrite (" + config.string("rewrite") + ") is made from"
+          + " the trace it rewrites (IngestBench, TraceRewrite), not generated");
+    }
     String generator = config.string("generator");
     if (generator.equals("single")) {
       return runSingle();
