@@ -2,7 +2,7 @@
   "label": "u1-capture-pv",
   "store": "none",
   "capture_log": true,
-  "capture_format": 5,
+  "capture_format": 6,
   "mode": "ml",
   "encoding": "partition-vector",
   "max_append_count": 1000,
