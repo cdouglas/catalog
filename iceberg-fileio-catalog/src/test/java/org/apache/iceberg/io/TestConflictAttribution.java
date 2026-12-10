@@ -140,10 +140,21 @@ class TestConflictAttribution {
     assertThat(rejectedInTheLog()).containsExactly(Map.entry("whole: lamport", 1L));
   }
 
-  /** Two changes of properties alone merge by key (docs/SPEC.md "Property Changes"). */
+  /** Two versioned changes of properties alone share one concern. */
   @Test
-  void twoPropertyChangesMerge() {
+  void twoPropertyChangesShareOneConcern() {
     LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
+    beforeAsWrite(() -> w[1].loadTable(ID).updateProperties().set("k1", "b").commit());
+    w[0].loadTable(ID).updateProperties().set("k2", "a").commit();
+
+    assertThat(reasons(w[0])).containsExactly(Map.entry("concern: properties", 1L));
+  }
+
+  /** Two changes of properties alone by key merge (docs/SPEC.md "Property Changes"). */
+  @Test
+  void twoPropertyChangesByKeyMerge() {
+    LogCatalog[] w = writers(ManifestWindowEncoding.NAME,
+        Map.of(LogCatalogProperties.PROPERTY_MERGE, "true"));
     beforeAsWrite(() -> w[1].loadTable(ID).updateProperties().set("k1", "b").commit());
     w[0].loadTable(ID).updateProperties().set("k2", "a").commit();
 
@@ -151,10 +162,11 @@ class TestConflictAttribution {
     assertThat(w[1].loadTable(ID).properties()).containsEntry("k1", "b").containsEntry("k2", "a");
   }
 
-  /** ... but a record that changes properties and more reads them. */
+  /** ... but a record that changes properties and more reads them, by key or not. */
   @Test
   void aTransactionThatChangesPropertiesAndAppendsReadsProperties() {
-    LogCatalog[] w = writers(ManifestWindowEncoding.NAME);
+    LogCatalog[] w = writers(ManifestWindowEncoding.NAME,
+        Map.of(LogCatalogProperties.PROPERTY_MERGE, "true"));
     beforeAsWrite(() -> w[1].loadTable(ID).updateProperties().set("k1", "b").commit());
     org.apache.iceberg.Transaction txn = w[0].loadTable(ID).newTransaction();
     txn.updateProperties().set("k2", "a").commit();

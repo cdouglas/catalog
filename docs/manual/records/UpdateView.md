@@ -8,18 +8,20 @@ property change of a view in a metadata file or by a writer that does not inline
 whole metadata, inline or as a metadata file's location, so a view may change form on any such
 commit; replay applies it only where the view is still at the version its writer read, under
 every conflict encoding. Or it changes an inline view's properties alone, by an inline writer:
-it sends the keys it sets and removes (`properties`), which replay applies where the view is as
-it lands, after any change of them since, in log order, as Iceberg's own retry of the update
-does.
+it sends the keys it sets and removes, in its writer's form (`fileio.catalog.property.merge`,
+[SPEC.md][SPEC] "Property Changes"): versioned (`versioned_properties`, the default), which replay
+applies only where the view is still at the version read, as a whole update; or by key
+(`merged_properties`), which replay applies where the view is as it lands, after any change of
+them since, in log order, as Iceberg's own retry of the update does.
 
 ## At a glance
 
 | | |
 |---|---|
 | Written by | a commit to a view through Iceberg's API (`replaceVersion`, `updateProperties`, `updateLocation`; [`LogViewOperations#doCommit`][LogViewOperations]), and a catalog transaction's view replace or property change ([`CatalogMutation#updateView`][CatalogMutation], [`CatalogMutation#changeViewProperties`][CatalogMutation]) |
-| Applies where | whole metadata: the view is at `version`. Properties: the view is inline, at `version` or later, and has had its name and form since `version` (its `identity_version` at most `version`) |
+| Applies where | whole metadata: the view is at `version`. Properties: the view is inline, and at `version` (versioned) or at `version` or later and has had its name and form since `version` (by key: its `identity_version` at most `version`) |
 | Changes | whole: sets the view's metadata, its version becomes `version` + 1, and its `identity_version` too if it moves between a metadata file and inline. Properties: sets and removes the keys on the view's metadata where it lands, its version becomes that version + 1 |
-| Rejections | `view: version`, `view: gone`; for properties `view: gone`, `view: in a metadata file`, `view: renamed or moved`; a version below 0 or past the view's, metadata that is missing or inline in a codec other than `CODEC_JSON_GZIP`, or properties no writer sends (none, a key both set and removed, `version.history.num-entries` not a positive integer, a version below 1), fail the read |
+| Rejections | `view: version`, `view: gone`; for properties `view: gone`, `view: version` (versioned), `view: in a metadata file`, `view: renamed or moved` (by key); a version below 0 or past the view's, metadata that is missing or inline in a codec other than `CODEC_JSON_GZIP`, or properties no writer sends (none, a key both set and removed, `version.history.num-entries` not a positive integer, a version below 1), fail the read |
 
 ### Fields
 
@@ -47,8 +49,9 @@ does.
 <!-- end generated -->
 
 ProtoCodec writes `id` and `version` always, then the metadata: `inline_metadata` and its `codec`
-(`CODEC_JSON_GZIP`), or `metadata_location`, or `properties`: an entry of `updated` for each key
-it sets, in the order of its keys, then each key it removes.
+(`CODEC_JSON_GZIP`), or `metadata_location`, or the properties (`versioned_properties` or
+`merged_properties`): an entry of `updated` for each key it sets, in the order of its keys, then
+each key it removes.
 
 ### Verify
 
@@ -62,6 +65,8 @@ verify(u, S)                          u: the UpdateView, S: the state where its 
     w := S.views[u.id]
     if w is gone:                      reject "view: gone"
     if w.version < u.version:          fail the read                 no writer reads one ahead
+    if p is versioned_properties and w.version ≠ u.version:
+                                       reject "view: version"        only at the version read
     if w is in a metadata file:        reject "view: in a metadata file"
     if w.identity_version > u.version: reject "view: renamed or moved"
     admit
@@ -119,9 +124,26 @@ offset  bytes                      field                              value
 
 <!-- end generated -->
 
-A property set on the same view by an inline writer: the key and its value alone:
+A property set on the same view by an inline writer: the key and its value alone, versioned:
 
 <!-- generated: dump update-view-properties -->
+
+```
+offset  bytes                      field                              value
+     0  7a 18                      Action.update_view = 15            UpdateView, 24 bytes
+     2  08 01                        id = 1                           1
+     4  10 01                        version = 2                      1
+     6  3a 12                        versioned_properties = 7         SetViewProperties, 18 bytes
+     8  0a 10 0a 07 63 6f 6d 6d …      updated = 1                    "comment": "sales"
+```
+
+26 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:7a18080110013a120a100a07636f6d6d656e74120573616c6573)
+
+<!-- end generated -->
+
+The same set by key:
+
+<!-- generated: dump update-view-properties-by-key -->
 
 ```
 offset  bytes                      field                              value
@@ -143,7 +165,7 @@ offset  bytes                      field                              value
 | Encode, decode | [`ProtoCodec#encodeAction`][ProtoCodec], [`ProtoCodec#decodeUpdateView`][ProtoCodec] |
 | Verify, apply | [`ProtoCodec.UpdateViewAction#verify`][ProtoCodec], [`ProtoCodec.UpdateViewAction#explain`][ProtoCodec], [`ProtoCodec.UpdateViewAction#apply`][ProtoCodec], [`CatalogState.Builder#updateView`][CatalogState], [`CatalogState.Builder#changeViewProperties`][CatalogState], [`ViewPropertyChange#make`][ViewPropertyChange] |
 | Staged by | [`CatalogMutation#updateView`][CatalogMutation], [`CatalogMutation#changeViewProperties`][CatalogMutation], from [`LogViewOperations#doCommit`][LogViewOperations] ([`LogViewOperations#propertyChange`][LogViewOperations]) |
-| Tests | [`TestViewActions.Updates`][TestViewActions], [`TestViewActions.PropertyChanges`][TestViewActions], [`TestCatalogRegressions.PropertyChangesOfAViewRacing`][TestCatalogRegressions], [`TestCatalogRegressions.AGoneViewSaysGone`][TestCatalogRegressions], [`TestLocalViewCatalog`][TestLocalViewCatalog] |
+| Tests | [`TestViewActions.Updates`][TestViewActions], [`TestViewActions.PropertyChanges`][TestViewActions], [`TestViewActions.VersionedPropertyChanges`][TestViewActions], [`TestCatalogRegressions.PropertyChangesOfAViewRacing`][TestCatalogRegressions], [`TestCatalogRegressions.AGoneViewSaysGone`][TestCatalogRegressions], [`TestLocalViewCatalog`][TestLocalViewCatalog] |
 
 ## Full description
 
@@ -172,7 +194,28 @@ A rejected update is Iceberg's to retry: its commit loop refreshes the view, app
 the version it finds, and commits again. A pointer view's metadata file the rejected attempt
 wrote is deleted; an attempt whose outcome is unknown keeps it.
 
-### A property change merges by key
+### A property change, versioned
+
+A versioned change of an inline view's properties alone carries its keys alone, as one by key does,
+and applies as a whole update does: only where the view is still at the version its writer read,
+so any change of the view since rejects it, a property set of another key as surely as a replace:
+
+<!-- generated: judge update-view-properties nothing w-property w-replaced w-renamed w-to-file w-dropped ns-property t-append -->
+
+| Lands first                          | Under every encoding |
+| ------------------------------------ | -------------------- |
+| nothing                              | ✓                    |
+| a property of view `ns.w` set        | `view: version`      |
+| view `ns.w` replaced                 | `view: version`      |
+| view `ns.w` renamed to `ns.z`        | `view: version`      |
+| view `ns.w` moved to a metadata file | `view: version`      |
+| view `ns.w` dropped                  | `view: gone`         |
+| a property of `ns` set               | ✓                    |
+| an append to `ns.t`                  | ✓                    |
+
+<!-- end generated -->
+
+### A property change by key
 
 A change of an inline view's properties alone is what Iceberg's retry would commit again on any
 later version of the view: its `PropertiesUpdate` refreshes and applies its sets and removals to
@@ -184,7 +227,7 @@ up by its old name, so a rename since rejects it; and replay holds no metadata o
 file, so a move there since rejects it, as does a move back, judged as a view that left
 (`identity_version`):
 
-<!-- generated: judge update-view-properties nothing w-property w-replaced w-renamed w-to-file w-dropped ns-property t-append -->
+<!-- generated: judge update-view-properties-by-key nothing w-property w-replaced w-renamed w-to-file w-dropped ns-property t-append -->
 
 | Lands first                          | Under every encoding       |
 | ------------------------------------ | -------------------------- |
@@ -216,8 +259,9 @@ metadata, as replay cannot change a file.
   it sends one [CreateView](CreateView.md), with the final metadata.
 - **A view the transaction drops.** The drop discards the transaction's update of the view.
 - **A catalog transaction's property change.** It goes as a change of properties alone, read at
-  the version the transaction read, if the transaction does not rename the view too; replay
-  judges it where the record lands.
+  the version the transaction read, if the transaction does not rename the view too: by key,
+  judged where the record lands; versioned, only where the view is the one the transaction read
+  as its commit stages it, else the commit fails as a whole update's does.
 - **The version history.** A change that lowers `version.history.num-entries` expires versions
   where it lands, as Iceberg's builder does.
 
@@ -230,3 +274,4 @@ metadata, as replay cannot change a file.
 [TestViewActions]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestViewActions.java
 [TestCatalogRegressions]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestCatalogRegressions.java
 [TestLocalViewCatalog]: ../../../iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/TestLocalViewCatalog.java
+[SPEC]: ../../SPEC.md

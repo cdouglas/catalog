@@ -709,8 +709,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * version of its namespace, or of the parent of one it drops, which any change of its children
    * bumps (a table created in it, a sibling created); of a table it renames; and, for a name it
    * binds (a namespace created, a table's new name), the namespace's removals or its version, by
-   * the catalog's create condition. A property change names only its namespace, which it needs to
-   * exist (docs/SPEC.md "Property Changes"). {@code stage} checks existence on each read.
+   * the catalog's create condition. A property change names the version of its namespace's
+   * properties, versioned, or, by key, only its namespace, which it needs to exist (docs/SPEC.md
+   * "Property Changes"). {@code stage} checks existence on each read.
    *
    * @throws ServiceUnavailableException if each of {@link #OPERATION_ATTEMPTS} commits conflicted
    *     (the callers of these operations expect no {@link CommitFailedException}): nothing was
@@ -739,7 +740,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   }
 
   /** Whether this catalog's property changes apply by key ({@code fileio.catalog.property.merge}). */
-  boolean propertyMerge() {
+  public boolean propertyMerge() {
     return propertyMerge;
   }
 
@@ -2821,8 +2822,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             if (export != null) {
               delta.add(export);
             }
-            if (org.apache.iceberg.io.TableChange.propertiesAlone(delta)) {
-              // a change of properties alone goes by key (docs/SPEC.md "Property Changes")
+            if (propertyMerge && org.apache.iceberg.io.TableChange.propertiesAlone(delta)) {
+              // a change of properties alone goes by key, as its writer sends it (docs/SPEC.md
+              // "Property Changes"); versioned, it reads the properties
               delta = org.apache.iceberg.io.TableChange.byKey(delta);
             }
             // A new snapshot's manifest counts derive from its parent's inline list where its
@@ -5193,11 +5195,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * staged with the tables' creates): each applies only to the view at the version the transaction
    * read, which must be the view {@code current} has (a view's metadata is replaced whole, V6), and
    * the record holds it until it lands; but a change of an inline view's properties alone (and no
-   * rename) goes as one, read at the version the transaction read, whatever {@code current} has
-   * of the view since, as a commit of the view sends it (V13). A drop of an inline view whose {@code gc.enabled} is false
-   * writes it to a file first, as {@link #dropView} does; a pointer view's file is deleted once the
-   * drop lands ({@code droppedViews}). An update goes inline, or to a metadata file written ahead,
-   * as a view's commit sends it.
+   * rename) goes as one, read at the version the transaction read, as a commit of the view sends
+   * it (V13): by key, whatever {@code current} has of the view since; versioned, where {@code
+   * current} has the view the transaction read. A drop of an inline view whose {@code
+   * gc.enabled} is false writes it to a file first, as {@link #dropView} does; a pointer view's
+   * file is deleted once the drop lands ({@code droppedViews}). An update goes inline, or to a
+   * metadata file written ahead, as a view's commit sends it.
    */
   private List<ViewChange> stageViewChanges(
       CatalogCommit commit,
@@ -5211,11 +5214,16 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (entry == null) {
         throw new NoSuchViewException("View does not exist: %s", viewId);
       }
+      boolean unchanged = java.util.Objects.equals(
+          LogViewOperations.location(current.state(), viewId),
+          change.base().metadataFileLocation());
       int[] read = CatalogState.inlineViewVersion(change.base().metadataFileLocation());
       if (!change.dropped() && change.updated() != null && change.renamedTo() == null
-          && read != null && read[0] == current.state().viewId(viewId)) {
+          && read != null && read[0] == current.state().viewId(viewId)
+          && (newCatalog.propertyMerge() || unchanged)) {
         // A change of an inline view's properties alone goes as one, read at the version the
-        // transaction read, which replay judges where it lands
+        // transaction read, which replay judges where it lands: by key, on that version or a
+        // later one; versioned, on that version, which current still has
         ViewPropertyChange properties = ((LogViewOperations) newViewOps(viewId))
             .propertyChange(current.state(), change.base(), change.updated());
         if (properties != null) {
@@ -5223,9 +5231,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           continue;
         }
       }
-      if (!java.util.Objects.equals(
-          LogViewOperations.location(current.state(), viewId),
-          change.base().metadataFileLocation())) {
+      if (!unchanged) {
         throw new CommitFailedException(
             "Cannot commit transaction: view %s changed since the transaction read it", viewId);
       }

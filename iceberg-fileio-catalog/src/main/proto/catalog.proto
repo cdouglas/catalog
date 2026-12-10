@@ -407,8 +407,8 @@ message DropNamespace {
 message SetNamespaceProperty {
   int32 namespace_id = 1;           // negative if created in this transaction
   oneof condition {
-    int32      properties_version = 2;
-    MergeByKey merge              = 5;
+    int32      properties_version = 2;  // versioned: must match; -1 if late-bound
+    MergeByKey merge              = 5;  // by key: the namespace exists
   }
   string key = 3;
   string value = 4;
@@ -418,8 +418,8 @@ message SetNamespaceProperty {
 message RemoveNamespaceProperty {
   int32 namespace_id = 1;           // negative if created in this transaction
   oneof condition {
-    int32      properties_version = 2;
-    MergeByKey merge              = 5;
+    int32      properties_version = 2;  // versioned: must match; -1 if late-bound
+    MergeByKey merge              = 5;  // by key: the namespace exists
   }
   string key = 3;
 }

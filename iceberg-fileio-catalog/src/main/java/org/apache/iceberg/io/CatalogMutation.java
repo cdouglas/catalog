@@ -557,9 +557,10 @@ public class CatalogMutation {
 
   /**
    * Changes an inline view's properties alone, as read at {@code version}: this transaction's
-   * read's, or a catalog transaction's own read's, which may be older. It applies on that version
-   * or a later one where the view has had its name and the form of its metadata since, after any
-   * change of its keys since (docs/SPEC.md "Property Changes").
+   * read's, or a catalog transaction's own read's, which may be older. In this transaction's form
+   * (docs/SPEC.md "Property Changes"): versioned, it applies only on that version; by key, on that
+   * version or a later one where the view has had its name and the form of its metadata since,
+   * after any change of its keys since.
    */
   public CatalogMutation changeViewProperties(
       TableIdentifier view, int version, ViewPropertyChange change) {
@@ -1224,29 +1225,38 @@ public class CatalogMutation {
           if (prop.getValue() == null) {
             continue;
           }
-          actions.add(new ProtoCodec.SetNamespacePropertyAction(
-              nsId, prop.getKey(), prop.getValue()));
+          // the namespace's late-bound id: versioned, with -1 (nothing of it to read)
+          actions.add(propertyMerge
+              ? new ProtoCodec.SetNamespacePropertyAction(nsId, prop.getKey(), prop.getValue())
+              : new ProtoCodec.SetNamespacePropertyAction(
+                  nsId, -1, prop.getKey(), prop.getValue()));
         }
       }
     }
 
-    // Process namespace property updates (for existing namespaces), each conditioned on nothing
-    // but the namespace's existence: a key's set or removal applies where it lands, after any
-    // change since of the namespace or of its other keys (docs/SPEC.md "Property Changes").
-    // updateProperties merges into the same map for both sets and removes; a null value is the
-    // remove marker.
+    // Process namespace property updates (for existing namespaces), in this transaction's form
+    // (docs/SPEC.md "Property Changes"): versioned, each on the version of the namespace's
+    // properties this transaction read, not the version of its children; by key, conditioned on
+    // nothing but the namespace's existence, a key's set or removal applying where it lands, after
+    // any change since of the namespace or of its other keys. updateProperties merges into the
+    // same map for both sets and removes; a null value is the remove marker.
     for (Map.Entry<Namespace, Map<String, String>> entry : namespaceProperties.entrySet()) {
       Namespace ns = entry.getKey();
       if (!namespaces.containsKey(ns)) {
         // Properties for existing namespace
         Integer nsId = original.namespaceId(ns);
         if (nsId != null) {
+          int read = original.namespacePropertiesVersion(nsId);
           for (Map.Entry<String, String> prop : entry.getValue().entrySet()) {
             if (prop.getValue() == null) {
-              actions.add(new ProtoCodec.RemoveNamespacePropertyAction(nsId, prop.getKey()));
+              actions.add(propertyMerge
+                  ? new ProtoCodec.RemoveNamespacePropertyAction(nsId, prop.getKey())
+                  : new ProtoCodec.RemoveNamespacePropertyAction(nsId, read, prop.getKey()));
             } else {
-              actions.add(new ProtoCodec.SetNamespacePropertyAction(
-                  nsId, prop.getKey(), prop.getValue()));
+              actions.add(propertyMerge
+                  ? new ProtoCodec.SetNamespacePropertyAction(nsId, prop.getKey(), prop.getValue())
+                  : new ProtoCodec.SetNamespacePropertyAction(
+                      nsId, read, prop.getKey(), prop.getValue()));
             }
           }
         }
@@ -1337,7 +1347,7 @@ public class CatalogMutation {
     for (Map.Entry<TableIdentifier, Map.Entry<Integer, ViewPropertyChange>> entry
         : sortedByName(viewProperties).entrySet()) {
       actions.add(ProtoCodec.UpdateViewAction.ofProperties(original.viewId(entry.getKey()),
-          entry.getValue().getKey(), entry.getValue().getValue(), true));
+          entry.getValue().getKey(), entry.getValue().getValue(), propertyMerge));
     }
 
     // Renames (in place, id-stable; SPEC_TM.md "Rename"), tables' and views', each after any rename

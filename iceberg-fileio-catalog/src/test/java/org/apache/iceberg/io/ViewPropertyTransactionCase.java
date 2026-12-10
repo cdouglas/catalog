@@ -27,15 +27,17 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
 
 /**
- * What a catalog that inlines does where the fork's {@code CatalogTransactionTests} has a view
+ * What a catalog that inlines and changes properties by key ({@code
+ * fileio.catalog.property.merge}) does where the fork's {@code CatalogTransactionTests} has a view
  * change fail because the view changed since the transaction read it
  * ({@code aViewChangeFailsWhereTheViewChangedSince}): a transaction's change of an inline view's
  * properties alone goes as one, read at the version the transaction read (docs/SPEC.md "Property
  * Changes"), and lands past another writer's property change since, both keys standing, as
  * Iceberg's retry of the update and a REST server would commit it, with the transaction's other
- * changes. A pointer catalog sends the view's whole metadata, which applies only on that version:
- * the fork's case. Each FileIOCatalog suite of the fork's transaction tests runs this one where it
- * inlines.
+ * changes. A pointer catalog sends the view's whole metadata, which applies only on that version,
+ * and a versioned change applies only there too: the fork's case. Each FileIOCatalog suite of the
+ * fork's transaction tests runs this one where its catalog inlines and merges by key, and
+ * TestPropertyMerge on the local inline modes.
  */
 public final class ViewPropertyTransactionCase {
   private static final Schema SCHEMA =

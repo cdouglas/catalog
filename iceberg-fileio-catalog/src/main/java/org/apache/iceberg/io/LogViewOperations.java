@@ -41,7 +41,9 @@ import org.intentlog.Replica;
  * fresh read again after a conflict, as a table's is; an update applies only on the version it read
  * (V6), and its conflict fails the commit, which Iceberg's view updates retry on a fresh read. But
  * a commit of an inline view that changes its properties alone, by a catalog that inlines, sends
- * that change, which applies on the view as it is where it lands ({@link #propertyChange}; V13).
+ * that change ({@link #propertyChange}; V13), in the catalog's form ({@code
+ * fileio.catalog.property.merge}): versioned, it applies only on the version read; by key, on the
+ * view as it is where it lands.
  * What a commit that definitely failed wrote goes to the catalog's cleanup ({@link
  * CommitCleanup}).
  */

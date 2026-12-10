@@ -8005,14 +8005,31 @@ public class TestCatalogRegressions {
       assertThat(catalog.namespaceExists(ns)).isFalse();
     }
 
+    /** A versioned property change that each attempt finds another landed before. */
+    @Test
+    void aPropertyChangeThatKeepsLosingIsUnavailable() {
+      LogCatalog catalog = memlog(LocalCatalogMode.MEMLOG);
+      catalog.createNamespace(ns);
+      LogCatalog other = memlog(LocalCatalogMode.MEMLOG);
+      int[] changes = {0};
+
+      Throwable thrown = raced(catalog,
+          () -> other.setProperties(ns, Map.of("k", "v" + changes[0]++)),
+          () -> catalog.removeProperties(ns, Set.of("k")));
+
+      assertThat(thrown).isInstanceOf(org.apache.iceberg.exceptions.ServiceUnavailableException.class);
+      assertThat(catalog.loadNamespaceMetadata(ns)).containsKey("k");
+    }
+
     /**
-     * A property change that each attempt finds another of its key landed before lands at its
-     * first: it reads nothing of its namespace but that it exists (docs/SPEC.md "Property
+     * A property change by key that each attempt finds another of its key landed before lands at
+     * its first: it reads nothing of its namespace but that it exists (docs/SPEC.md "Property
      * Changes"), and applies after the other, in log order.
      */
     @Test
-    void aPropertyChangeRacedByPropertyChangesLands() {
-      LogCatalog catalog = memlog(LocalCatalogMode.MEMLOG);
+    void aPropertyChangeByKeyRacedByPropertyChangesLands() {
+      LogCatalog catalog = memlog(LocalCatalogMode.MEMLOG,
+          Map.of(LogCatalogProperties.PROPERTY_MERGE, "true"));
       catalog.createNamespace(ns);
       LogCatalog other = memlog(LocalCatalogMode.MEMLOG);
       int[] changes = {0};
@@ -11175,13 +11192,12 @@ public class TestCatalogRegressions {
   }
 
   /**
-   * Bug 141 (namespace at -1 unchecked): a create or rename bound by the namespace's version
-   * gives the version its writer read of the namespace, or -1 for a namespace its own record
-   * creates, which it names by that create's late-bound id (a property change, then, gave its
-   * namespace's properties' version the same way). Replay skipped the check for any -1, whatever
-   * the id: one that named a namespace that exists applied over every change to it, and one that
-   * named a namespace that is gone put a table under an id no namespace has, or threw as it
-   * applied. A writer sends -1 only with a late-bound id, and a late-bound id only with -1; any
+   * Bug 141 (namespace at -1 unchecked): a versioned property change, and a create or rename
+   * bound by the namespace's version, gives the version its writer read of the namespace, or -1
+   * for a namespace its own record creates, which it names by that create's late-bound id. Replay
+   * skipped the check for any -1, whatever the id: one that named a namespace that exists applied
+   * over every change to it, and one that named a namespace that is gone stored a property, or put
+   * a table, under an id no namespace has, or threw as it applied. A writer sends -1 only with a late-bound id, and a late-bound id only with -1; any
    * other pairing, by version or by name, now fails the read, naming the record, as a value no
    * writer sends and a later implementation might give a meaning; an operator may skip it by its
    * id. Found writing the manual's SetNamespaceProperty page.
@@ -11193,6 +11209,32 @@ public class TestCatalogRegressions {
         .ns(1, 0, "db", 2)
         .prop(1, "owner", "alice")
         .build();
+
+    @Test
+    void aSetOnANamespaceThatIsThere() {
+      undefined(file, new ProtoCodec.SetNamespacePropertyAction(1, -1, "owner", "bob"));
+    }
+
+    @Test
+    void aRemovalOnANamespaceThatIsThere() {
+      undefined(file, new ProtoCodec.RemoveNamespacePropertyAction(1, -1, "owner"));
+    }
+
+    @Test
+    void aSetOnANamespaceThatIsGone() {
+      undefined(file, new ProtoCodec.SetNamespacePropertyAction(9, -1, "k", "v"));
+    }
+
+    @Test
+    void aLateBoundNamespaceWithAVersion() {
+      CatalogState state = TestProtoActions.apply(file).state();
+      assertThatThrownBy(() -> new ProtoCodec.SetNamespacePropertyAction(-1, 0, "k", "v")
+              .verify(state.toBuilder()))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+      assertThatThrownBy(() -> new ProtoCodec.RemoveNamespacePropertyAction(-1, 0, "k")
+              .verify(state.toBuilder()))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+    }
 
     @Test
     void aCreateByVersionInANamespaceThatIsThere() {
@@ -12244,10 +12286,10 @@ public class TestCatalogRegressions {
    */
   @Nested
   class AReadAheadOfTheState {
-    // db (namespace 1) at version 2 with removals 0, holding table t (1) at version 3, inline
-    // table i (2) at version 3 and view v (1) at version 1
+    // db (namespace 1) at version 2 with removals 0 and its properties at version 2, holding table
+    // t (1) at version 3, inline table i (2) at version 3 and view v (1) at version 1
     private final byte[] file = TestProtoActions.catalog()
-        .ns(1, 0, "db", 2)
+        .ns(1, 0, "db", 2, 2)
         .prop(1, "k", "v")
         .tbl(1, 1, "t", 3, "s3://bucket/t/v3.metadata.json")
         .inlineTbl(2, 1, "i", 3, CatalogTestSupport.newInlineTable("s3://bucket/db/i"),
@@ -12258,6 +12300,8 @@ public class TestCatalogRegressions {
     @Test
     void aNamespacesVersion() {
       undefined(file, new ProtoCodec.DropNamespaceAction(1, 3));
+      undefined(file, new ProtoCodec.SetNamespacePropertyAction(1, 3, "k", "w"));
+      undefined(file, new ProtoCodec.RemoveNamespacePropertyAction(1, 3, "k"));
       undefined(file, new ProtoCodec.CreateNamespaceAction(-1, 1, false, 3, "x"));
       undefined(file, new ProtoCodec.CreateTableAction(-1, 1, false, 3, "u", "s3://bucket/u/m.json"));
       undefined(file, new ProtoCodec.RenameTableAction(1, 3, 1, false, 3, "u"));
@@ -12756,11 +12800,11 @@ public class TestCatalogRegressions {
    * version, which every create, drop or rename in it moved, and every property change too, and a
    * property change read it. A record is staged on the versions its writer read and judged by
    * them where it lands, never restaged (docs/CATALOG_TRANSACTIONS.md "One read"), so the
-   * rejection was sound but spurious. A namespace then kept the version of its children (which
-   * creates, drops and renames move, and which its drop and a binding by version read) apart from
-   * a version of its properties, which property changes moved and read; now its properties have no
-   * version, and a property change reads nothing but that the namespace exists (docs/SPEC.md
-   * "Property Changes").
+   * rejection was sound but spurious. A namespace now keeps the version of its children (which
+   * creates, drops and renames move, and which its drop and a binding by version read) and the
+   * version of its properties (which property changes move, and a versioned one reads alone; one
+   * by key reads nothing but that the namespace exists: docs/SPEC.md "Property Changes"), as a
+   * table's concerns are stamped apart.
    */
   @Nested
   class APropertyChangeOfANamespaceAnotherWriterCreatesIn {
@@ -12823,15 +12867,39 @@ public class TestCatalogRegressions {
     }
 
     /**
-     * A property change another writer made since the read, of another key, leaves the
-     * transaction's record alone: it lands, staged once, where it was staged (docs/SPEC.md
-     * "Property Changes"; it was rejected, and staged again, while a namespace's properties had a
-     * version).
+     * A property change another writer made since the read rejects the transaction's versioned
+     * record (the namespace's properties version), which a property change, a write that reads
+     * nothing, takes at its commit: it is staged again on the read it was rejected on, and lands
+     * there (Bug 177's second case).
      */
     @ParameterizedTest
     @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
-    void aTransactionsPropertyChangeLandsPastAnotherPropertyChange(LocalCatalogMode mode) {
+    void aTransactionsPropertyChangeConflictsWithAnotherPropertyChange(LocalCatalogMode mode) {
       LogCatalog w0 = writer(mode);
+      LogCatalog w1 = writer(mode);
+      w0.createNamespace(ns, Map.of("fz.k1", "v0"));
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      namespaces(txn).removeProperties(ns, Set.of("fz.k1"));
+      w1.setProperties(ns, Map.of("fz.k2", "v1"));
+
+      txn.commitTransaction();
+
+      assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("namespace: properties");
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      assertThat(writer(mode).loadNamespaceMetadata(ns))
+          .doesNotContainKey("fz.k1").containsEntry("fz.k2", "v1");
+    }
+
+    /**
+     * A property change another writer made since the read, of another key, leaves the
+     * transaction's record by key alone: it lands, staged once, where it was staged (docs/SPEC.md
+     * "Property Changes").
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
+    void aTransactionsPropertyChangeByKeyLandsPastAnotherPropertyChange(LocalCatalogMode mode) {
+      LogCatalog w0 = mode.catalog(io, "mem:///warehouse", "c",
+          Map.of(LogCatalogProperties.PROPERTY_MERGE, "true"));
       LogCatalog w1 = writer(mode);
       w0.createNamespace(ns, Map.of("fz.k1", "v0"));
       CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
@@ -12932,13 +13000,13 @@ public class TestCatalogRegressions {
     }
 
     /**
-     * Staged again on the fresh read, a table update stays bound to the transaction's read: a
-     * pointer table's, whose table another writer changed since, fails, as it would have staged on
-     * the newest read. (An inline table's change of its properties alone lands where it lands:
-     * {@link #anInlineTablesPropertyChangeLandsPastAnotherWritersSince}.)
+     * Staged again on the fresh read, a table update stays bound to the transaction's read: one
+     * whose table another writer changed since fails, as it would have staged on the newest read:
+     * a pointer table's, and an inline table's versioned change of its properties. (One by key
+     * lands where it lands: {@link #anInlineTablesPropertyChangeLandsPastAnotherWritersSince}.)
      */
     @ParameterizedTest
-    @EnumSource(names = {"CAS", "APPEND", "MEMLOG"})
+    @EnumSource(names = {"CAS", "APPEND", "APPEND_TM", "MEMLOG", "AZLOG_TM"})
     void aTableUpdateStaysBoundToTheTransactionsRead(LocalCatalogMode mode) {
       LogCatalog w0 = writer(mode);
       LogCatalog w1 = writer(mode);
@@ -12955,10 +13023,12 @@ public class TestCatalogRegressions {
       w1.dropView(t2);
       w1.loadTable(t0).updateProperties().set("fz.k3", "w1").commit();
 
-      // A pinned update fails as the commit stages it there
+      // A pinned update fails as the commit stages it there; an inline table's delta is sent, and
+      // judged where it lands (a property another writer set since)
       assertThatThrownBy(txn::commitTransaction)
           .isInstanceOf(CommitFailedException.class)
-          .hasMessageContaining("table ns.t0 changed since the transaction read it");
+          .hasMessageMatching("(?s).*(table ns.t0 changed since the transaction read it"
+              + "|\\(concern: properties\\)).*");
       assertThat(w0.log().counts().restaged()).isEqualTo(1);
       LogCatalog reader = writer(mode);
       assertThat(reader.listTables(ns)).containsExactlyInAnyOrder(t0, t1);
@@ -12967,12 +13037,13 @@ public class TestCatalogRegressions {
 
     /**
      * An inline table's delta is sent, and judged where it lands: a change of its properties alone
-     * lands past another writer's property set since (docs/SPEC.md "Property Changes").
+     * by key lands past another writer's property set since (docs/SPEC.md "Property Changes").
      */
     @ParameterizedTest
     @EnumSource(names = {"APPEND_TM", "AZLOG_TM", "MEMLOG_ML"})
     void anInlineTablesPropertyChangeLandsPastAnotherWritersSince(LocalCatalogMode mode) {
-      LogCatalog w0 = writer(mode);
+      LogCatalog w0 = mode.catalog(io, "mem:///warehouse", "c",
+          Map.of(LogCatalogProperties.PROPERTY_MERGE, "true"));
       LogCatalog w1 = writer(mode);
       w0.createNamespace(ns);
       w0.createTable(t0, SCHEMA);
@@ -14645,21 +14716,63 @@ public class TestCatalogRegressions {
    * read and update workload) at 10 times its rate kept writers asleep in retry backoff on
    * namespace property sets (997 thread-seconds over 120 s, catalog-bench hs0-w3m-96), and 7% of
    * them failed outright: a set read the version of the namespace's properties, which every other
-   * set or removal moved. A set or removal now reads only that its namespace exists, and applies
-   * where it lands; two of one key apply in log order.
+   * set or removal moved. By key ({@code fileio.catalog.property.merge}), a set or removal reads
+   * only that its namespace exists, and applies where it lands; two of one key apply in log order.
+   * Versioned, the default, it reads the version of the namespace's properties still.
    */
   @Nested
   class PropertyChangesOfANamespaceRacing {
     private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     private final Namespace ns = Namespace.of("ns");
 
+    /** A writer whose property changes apply by key. */
     private LogCatalog writer(LocalCatalogMode mode) {
+      return mode.catalog(io, "mem:///warehouse", "c",
+          Map.of(LogCatalogProperties.PROPERTY_MERGE, "true"));
+    }
+
+    /** A writer whose property changes are versioned, the default. */
+    private LogCatalog versionedWriter(LocalCatalogMode mode) {
       return mode.catalog(io, "mem:///warehouse", "c", Map.of());
     }
 
-    /** {@code w}'s change of {@code ns}'s properties ({@code null} removes), staged on {@code read}. */
+    /**
+     * A versioned writer's change staged before another writer's change of another key since, of
+     * either form, conflicts; a change by key staged before a versioned one since lands.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"CAS", "APPEND", "MEMLOG", "AZLOG", "KAFLOG"})
+    void aVersionedChangeConflictsWithAnyChangeSince(LocalCatalogMode mode) {
+      LogCatalog byKey = writer(mode);
+      LogCatalog versioned = versionedWriter(mode);
+      byKey.createNamespace(ns, Map.of("k0", "v0"));
+      Replica<CatalogState> readByKey = byKey.log().read();
+      Replica<CatalogState> readVersioned = versioned.log().read();
+
+      change(byKey, readByKey, Map.of("k1", "by key"));
+      assertThatThrownBy(() -> new CatalogMutation(readVersioned)
+              .updateProperties(ns, Map.of("k2", "versioned")).commit(versioned.log()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(versioned.log().counts().conflictReasons())
+          .containsOnlyKeys("namespace: properties");
+
+      Replica<CatalogState> again = versioned.log().read();
+      Replica<CatalogState> stale = byKey.log().read();
+      new CatalogMutation(again).updateProperties(ns, Map.of("k2", "versioned"))
+          .commit(versioned.log());
+      change(byKey, stale, Map.of("k3", "by key"));
+      assertThat(byKey.log().counts().conflicts()).isZero();
+      assertThat(versionedWriter(mode).loadNamespaceMetadata(ns)).containsEntry("k1", "by key")
+          .containsEntry("k2", "versioned").containsEntry("k3", "by key");
+    }
+
+    /**
+     * {@code w}'s change by key of {@code ns}'s properties ({@code null} removes), staged on {@code
+     * read}.
+     */
     private void change(LogCatalog w, Replica<CatalogState> read, Map<String, String> properties) {
-      new CatalogMutation(read).updateProperties(ns, properties).commit(w.log());
+      new CatalogMutation(read, CatalogMutation.CreateCondition.NAME, true)
+          .updateProperties(ns, properties).commit(w.log());
     }
 
     private static Map<String, String> removal(String key) {
@@ -14741,7 +14854,8 @@ public class TestCatalogRegressions {
    * concern, which every property change moved; under lamport-minus-properties it had the Lamport
    * witness. w3 at 10 times its rate spent 213 thread-seconds over 120 s in retry backoff on table
    * property sets (catalog-bench hs0-w3m-96). It still reads the table itself, which a rename
-   * moves, and a pointer table's change carries the whole table.
+   * moves, and a pointer table's change carries the whole table. So by key ({@code
+   * fileio.catalog.property.merge}); a versioned change, the default, reads the properties still.
    */
   @Nested
   class PropertyChangesOfATableRacing {
@@ -14749,14 +14863,42 @@ public class TestCatalogRegressions {
     private final Namespace ns = Namespace.of("ns");
     private final TableIdentifier t = TableIdentifier.of(ns, "t");
 
+    /** A writer whose property changes apply by key. */
     private LogCatalog writer(LocalCatalogMode mode, String encoding) {
-      return mode.catalog(io, "mem:///warehouse", "c",
-          Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding));
+      return mode.catalog(io, "mem:///warehouse", "c", Map.of(
+          LogCatalogProperties.CONFLICT_ENCODING, encoding,
+          LogCatalogProperties.PROPERTY_MERGE, "true"));
     }
 
     /** A handle to {@code t} that stages its commits on the read it loaded the table from. */
     private org.apache.iceberg.TableOperations handle(LogCatalog w) {
       return ((org.apache.iceberg.HasTableOperations) w.loadTable(t)).operations();
+    }
+
+    /**
+     * A versioned writer's change conflicts with another writer's change of another key since,
+     * which a change by key lands past.
+     */
+    @ParameterizedTest
+    @MethodSource("org.apache.iceberg.io.TestCatalogRegressions#inlinePropertyRaces")
+    void aVersionedChangeConflictsWithAnotherSince(LocalCatalogMode mode, String encoding) {
+      LogCatalog byKey = writer(mode, encoding);
+      LogCatalog versioned = mode.catalog(io, "mem:///warehouse", "c",
+          Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding));
+      byKey.createNamespace(ns);
+      byKey.buildTable(t, SCHEMA).withProperty("k0", "v0").create();
+      org.apache.iceberg.TableOperations stale = handle(versioned);
+      org.apache.iceberg.TableOperations staleByKey = handle(byKey);
+
+      change(handle(byKey), Map.of("k1", "by key"), Set.of());
+      assertThatThrownBy(() -> change(stale, Map.of("k2", "versioned"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(versioned.log().counts().conflictReasons()).containsOnlyKeys(
+          encoding.equals(LamportMinusPropertiesEncoding.NAME)
+              ? "whole: touches properties" : "concern: properties");
+      change(staleByKey, Map.of("k3", "by key"), Set.of());
+      assertThat(properties(mode, encoding)).containsEntry("k1", "by key")
+          .containsEntry("k3", "by key").doesNotContainKey("k2");
     }
 
     /** Commits {@code sets} and {@code removals} through {@code ops}, on the table it holds. */
@@ -14857,7 +14999,9 @@ public class TestCatalogRegressions {
    * whole metadata and applied only on the version its writer read, so two writers' property sets
    * of one view landed one at a time: w3 at 10 times its rate spent 5,731 thread-seconds over 120
    * s in Iceberg's view commit retries, and 19% of its view property updates failed (catalog-bench
-   * hs0-w3m-96). A view renamed, or moved to a metadata file, since still rejects it.
+   * hs0-w3m-96). A view renamed, or moved to a metadata file, since still rejects it. So by key
+   * ({@code fileio.catalog.property.merge}); a versioned change, the default, applies only on the
+   * version read, as a whole update does, though it too carries the keys alone.
    */
   @Nested
   class PropertyChangesOfAViewRacing {
@@ -14865,8 +15009,33 @@ public class TestCatalogRegressions {
     private final Namespace ns = Namespace.of("ns");
     private final TableIdentifier v = TableIdentifier.of(ns, "v");
 
+    /** A writer whose property changes apply by key. */
     private LogCatalog writer(LocalCatalogMode mode) {
-      return mode.catalog(io, "mem:///warehouse", "c", Map.of());
+      return mode.catalog(io, "mem:///warehouse", "c",
+          Map.of(LogCatalogProperties.PROPERTY_MERGE, "true"));
+    }
+
+    /**
+     * A versioned writer's change, which carries the keys alone, conflicts with another writer's
+     * change since, of either form ({@code view: version}); a change by key lands past it.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"APPEND_TM", "MEMLOG_TM", "AZLOG_TM"})
+    void aVersionedChangeConflictsWithAnotherSince(LocalCatalogMode mode) {
+      LogCatalog byKey = writer(mode);
+      LogCatalog versioned = mode.catalog(io, "mem:///warehouse", "c", Map.of());
+      create(byKey);
+      org.apache.iceberg.view.ViewOperations stale = handle(versioned);
+      org.apache.iceberg.view.ViewOperations staleByKey = handle(byKey);
+
+      change(handle(byKey), Map.of("k1", "by key"), Set.of());
+      assertThatThrownBy(() -> change(stale, Map.of("k2", "versioned"), Set.of()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(versioned.log().counts().conflictReasons()).containsOnlyKeys("view: version");
+      change(handle(versioned), Map.of("k2", "versioned"), Set.of());
+      change(staleByKey, Map.of("k3", "by key"), Set.of());
+      assertThat(writer(mode).loadView(v).properties()).containsEntry("k1", "by key")
+          .containsEntry("k2", "versioned").containsEntry("k3", "by key");
     }
 
     private void create(LogCatalog w) {

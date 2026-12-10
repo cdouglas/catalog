@@ -1113,10 +1113,13 @@ committed.
   back and the set tries again on a fresh read, up to five attempts,
   then fails with `CommitFailedException`.
 - **In fileio-catalog:** nothing to work around. FileIOCatalog commits a
-  property change as a record that applies wherever the namespace exists,
-  its keys after any change of them since, in log order (SPEC.md "Property
-  Changes"): two racing property changes both land, as JDBC's fixed
-  transaction makes them.
+  property change as one record, in its writer's form (SPEC.md "Property
+  Changes"): versioned, the default, it applies only on the namespace's
+  properties as read, and a racing one is retried on a fresh read, up to
+  five attempts; by key (`fileio.catalog.property.merge`), it applies
+  wherever the namespace exists, its keys after any change of them since,
+  in log order. Either way two racing property changes both land whole, as
+  JDBC's fixed transaction makes them.
 - **Canary:** `aJdbcPropertySetRacingAnotherWriterLandsWhole`: two
   `JdbcCatalog`s on one SQLite database, the second inserting, then
   removing, a key just before the first's write.

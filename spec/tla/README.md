@@ -1332,15 +1332,17 @@ carry a named action (`nm`), which the writer stages on its read (`NamedOn`) and
 |---|---|---|---|
 | create of a table or a view, name n in namespace p | p's removals and version as read | by name: p not dropped, its removals unchanged, n held by no table or view (V7); by version: p's version unchanged | a new entity, its id bound at replay; p's version + 1 (V8) |
 | a view's update | the view's id and version | the view at that version (V6) | the version read + 1 |
-| a change of a view's properties alone | the view's id and version | the view at that version or later, its name taken (`iv`, `View.identity_version`) at most at that version (V13) | the view's version where it lands + 1 |
+| a change of a view's properties alone, by key | the view's id and version | the view at that version or later, its name taken (`iv`, `View.identity_version`) at most at that version (V13) | the view's version where it lands + 1 |
 | drop | the entity's id and version | the entity at that version | removes it; p's version + 1, p's removals + 1 |
 | rename to name tn in namespace tp | the entity's id and version; tp's removals and version | the entity at that version, and tn bound in tp as a create's name | moves it; the version read + 1; both namespaces' versions + 1; p's removals + 1 |
 | a namespace's drop | p's version | p's version unchanged | p dropped; p's version + 1 |
 
 A namespace's version here is the catalog's `Namespace.version`, the version of its children,
-which these actions move and read. Its properties have no version: a property change reads only
-that the namespace exists (docs/SPEC.md "Property Changes"); no scenario changes a namespace's
-properties, so the models leave them out.
+which these actions move and read. Its properties' version is apart from it: a versioned
+property change reads that, one by key only that the namespace exists (docs/SPEC.md "Property
+Changes"); no scenario changes a namespace's properties, so the models leave them out. The
+`props` op is a view's change of its properties alone by key; a versioned one applies only at
+the version read, as an `update` does, which the models cover.
 
 The writer checks its read first, as `CatalogMutation` does (`Refused`): a name held, an
 entity absent, or a namespace dropped or not empty ends the operation with no record

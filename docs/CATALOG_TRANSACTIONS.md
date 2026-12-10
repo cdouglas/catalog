@@ -144,15 +144,18 @@ name of a free name would hold. (A table's create of a name its transaction drop
 stages, for every catalog: `BaseCatalogTransaction` creates through the origin's table builder,
 which still finds the table.)
 
-FileIOCatalog stages a namespace's property change conditioned on nothing but the namespace's
-existence (SPEC.md "Property Changes"): another writer's property change since, of another key or
-of the same one (which the transaction's then follows, in log order), and a change of the
-namespace's children (a table created there) leave it alone; only the namespace's drop rejects it.
-A namespace's drop reads the version of its children alone, so a record staged on an old read,
-judged by what it read where it lands, is rejected only on what changed of what it read; and a
-drop, a write that reads nothing, rejected so is staged again on the read the rejection was judged
-on ("One read" below), as is a property change whose namespace is gone there (which that staging
-then finds gone).
+FileIOCatalog stages a namespace's property change in the catalog's form
+(`fileio.catalog.property.merge`, SPEC.md "Property Changes"): versioned, the default, on the
+version of the namespace's properties the read holds, which another writer's property change since
+moves, not a change of the namespace's children (a table created there); by key, conditioned on
+nothing but the namespace's existence, so that another writer's property change since, of another
+key or of the same one (which the transaction's then follows, in log order), leaves it alone too,
+and only the namespace's drop rejects it. A namespace's drop reads the version of its children
+alone, so a record staged on an old read, judged by what it read where it lands, is rejected only
+on what changed of what it read; and a drop or a property change, writes that read nothing,
+rejected so are staged again on the read the rejection was judged on ("One read" below), which a
+versioned property change then holds as it lands, unless another changes the properties first,
+and one whose namespace is gone there finds it gone.
 
 **Staging checks.** `BaseCatalogTransaction` checks what it stages as it stages it, as early
 failures: a create's name free and its namespace present, a rename's target free, a namespace
@@ -214,8 +217,8 @@ the commit and bind to the versions of the read it stages on; its table updates,
 reads stay bound to the transaction's read, which that read must still hold as it does
 (`TableRead.unchangedIn`). So a
 record the log rejects as a conflict only on the conditions of those writes (a drop's or rename's
-table version, a namespace's version or removals, or its existence for a property change, a name's
-binding:
+table version, a namespace's version or removals, its properties' version or existence for a
+property change, a name's binding:
 `CatalogIntention.failsOnBlindWritesAlone`, which asks each failing action), where a newer read
 binds them to versions that hold, is staged again on the read it was rejected on, with no read of
 its own, and sent under a new id: the same drop lands past an append its own catalog made, which
@@ -289,8 +292,9 @@ the table to its metadata directory before the commit (SPEC.md, "Commits"); if i
 the transaction fails and deletes what it wrote, unless `fileio.catalog.drop.force`, which drops the table anyway and leaves
 its files as a purge interrupted after its commit does. Views stage as tables do
 (docs/VIEWS.md "Stage 2"): a view's create, replace, property change, rename and drop, each on the
-version the transaction read; a change of an inline view's properties alone (and no rename) lands
-on a later version too, its keys after any change of them since (SPEC.md "Property Changes").
+version the transaction read; a change of an inline view's properties alone (and no rename) by a
+catalog that changes properties by key lands on a later version too, its keys after any change of
+them since (SPEC.md "Property Changes").
 Replace transactions, `registerTable` and `registerView` stay
 unsupported in a catalog transaction and throw.
 

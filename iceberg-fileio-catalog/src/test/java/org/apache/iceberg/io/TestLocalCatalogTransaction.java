@@ -98,13 +98,15 @@ public class TestLocalCatalogTransaction {
       return true;
     }
 
-    /** Where the catalog inlines: {@link ViewPropertyTransactionCase}. */
+    /**
+     * Where the catalog inlines and merges properties by key: {@link ViewPropertyTransactionCase}.
+     */
     @Override
     @ParameterizedTest
     @EnumSource(CatalogTransaction.IsolationLevel.class)
     public void aViewChangeFailsWhereTheViewChangedSince(
         CatalogTransaction.IsolationLevel isolation) {
-      if (mode().inlineTM) {
+      if (mode().inlineTM && catalog.propertyMerge()) {
         ViewPropertyTransactionCase.landsPastAnotherWritersChange(catalog, isolation);
       } else {
         super.aViewChangeFailsWhereTheViewChangedSince(isolation);

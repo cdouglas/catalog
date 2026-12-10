@@ -476,6 +476,10 @@ class ManualFixtures {
         m -> m.changeViewProperties(W, 1,
             new ViewPropertyChange(Map.of("comment", "sales"), List.of())),
         ProtoCodec.UpdateViewAction.class));
+    EXAMPLES.put("update-view-properties-by-key", encoding -> stageByKey(encoding,
+        ManualFixtures::viewSetup, m -> m.changeViewProperties(W, 1,
+            new ViewPropertyChange(Map.of("comment", "sales"), List.of())),
+        ProtoCodec.UpdateViewAction.class));
     EXAMPLES.put("drop-view", encoding -> stage(encoding, ManualFixtures::viewSetup,
         m -> m.dropView(W), ProtoCodec.DropViewAction.class));
     byCondition("rename-view", ManualFixtures::viewSetup, m -> m.renameView(W, Y),
@@ -501,6 +505,14 @@ class ManualFixtures {
         m -> m.updateProperties(NS, Map.of("comment", "sales")),
         ProtoCodec.SetNamespacePropertyAction.class));
     EXAMPLES.put("remove-property", encoding -> stage(encoding,
+        a -> a.setProperties(NS, Map.of("comment", "sales")),
+        m -> m.updateProperties(NS, removal("comment")),
+        ProtoCodec.RemoveNamespacePropertyAction.class));
+    // ... and by key (docs/SPEC.md "Property Changes")
+    EXAMPLES.put("set-property-by-key", encoding -> stageByKey(encoding, a -> { },
+        m -> m.updateProperties(NS, Map.of("comment", "sales")),
+        ProtoCodec.SetNamespacePropertyAction.class));
+    EXAMPLES.put("remove-property-by-key", encoding -> stageByKey(encoding,
         a -> a.setProperties(NS, Map.of("comment", "sales")),
         m -> m.updateProperties(NS, removal("comment")),
         ProtoCodec.RemoveNamespacePropertyAction.class));
@@ -589,6 +601,21 @@ class ManualFixtures {
     LogCatalog a = tableSetup(io, encoding);
     before.accept(a);
     CatalogMutation mutation = new CatalogMutation(a.log().read());
+    change.accept(mutation);
+    return new Staged(io, only(mutation.intention().actions(), kind));
+  }
+
+  /**
+   * {@link #stage(String, Consumer, Consumer, Class)} by a writer that changes properties by key
+   * ({@code fileio.catalog.property.merge}).
+   */
+  private static Staged stageByKey(String encoding, Consumer<LogCatalog> before,
+      Consumer<CatalogMutation> change, Class<? extends ProtoCodec.Action> kind) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    LogCatalog a = tableSetup(io, encoding);
+    before.accept(a);
+    CatalogMutation mutation =
+        new CatalogMutation(a.log().read(), CatalogMutation.CreateCondition.NAME, true);
     change.accept(mutation);
     return new Staged(io, only(mutation.intention().actions(), kind));
   }

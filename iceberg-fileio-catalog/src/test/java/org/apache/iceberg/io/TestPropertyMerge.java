@@ -334,6 +334,143 @@ class TestPropertyMerge {
     }
   }
 
+  /** Writers stage their changes of properties alone in their own form. */
+  @Nested
+  class TheWriters {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final Namespace ns = Namespace.of("ns");
+    private final TableIdentifier table = TableIdentifier.of(ns, "t");
+    private final TableIdentifier view = TableIdentifier.of(ns, "v");
+    private final Schema schema =
+        new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()));
+
+    private LogCatalog writer(LocalCatalogMode mode, boolean merge) {
+      return mode.catalog(io, "mem:///warehouse", "c",
+          Map.of(LogCatalogProperties.PROPERTY_MERGE, String.valueOf(merge)));
+    }
+
+    /** The actions of the catalog's last record. */
+    private List<ProtoCodec.Action> lastRecord() {
+      byte[] file;
+      try (java.io.InputStream in = io.newInputFile("mem:///warehouse/catalog-c").newStream()) {
+        file = in.readAllBytes();
+      } catch (java.io.IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      List<ProtoCodec.Transaction> records = CatalogTestSupport.decodeRecords(file);
+      return records.get(records.size() - 1).actions();
+    }
+
+    @ParameterizedTest(name = "by key {0}")
+    @CsvSource({"false", "true"})
+    void aNamespacesChangeGoesInItsWritersForm(boolean merge) {
+      LogCatalog w = writer(LocalCatalogMode.APPEND, merge);
+      w.createNamespace(ns, Map.of("k0", "v0"));
+      ProtoCodec.SetNamespacePropertyAction created =
+          (ProtoCodec.SetNamespacePropertyAction) lastRecord().get(1);
+      assertThat(created.merge).isEqualTo(merge);
+      if (!merge) {
+        assertThat(created.propertiesVersion).as("a late-bound namespace's").isEqualTo(-1);
+      }
+      w.setProperties(ns, Map.of("k1", "v1"));
+      w.removeProperties(ns, Set.of("k0"));
+      ProtoCodec.RemoveNamespacePropertyAction removed =
+          (ProtoCodec.RemoveNamespacePropertyAction) lastRecord().get(0);
+      assertThat(removed.merge).isEqualTo(merge);
+      if (!merge) {
+        // the create's property, then the set: the properties' version the removal read
+        assertThat(removed.propertiesVersion).isEqualTo(2);
+      }
+      assertThat(w.loadNamespaceMetadata(ns)).containsEntry("k1", "v1").doesNotContainKey("k0");
+    }
+
+    @ParameterizedTest(name = "by key {0}")
+    @CsvSource({"false", "true"})
+    void anInlineViewsChangeGoesAsItsKeysInItsWritersForm(boolean merge) {
+      LogCatalog w = writer(LocalCatalogMode.APPEND_TM, merge);
+      w.createNamespace(ns);
+      w.buildView(view).withSchema(schema).withDefaultNamespace(ns)
+          .withQuery("spark", "select 1").create();
+      w.loadView(view).updateProperties().set("k", "v").commit();
+      ProtoCodec.UpdateViewAction update = (ProtoCodec.UpdateViewAction) lastRecord().get(0);
+      assertThat(update.metadata).isNull();
+      assertThat(update.properties.updated).isEqualTo(Map.of("k", "v"));
+      assertThat(update.mergeProperties).isEqualTo(merge);
+      assertThat(w.loadView(view).properties()).containsEntry("k", "v");
+    }
+
+    @ParameterizedTest(name = "by key {0}")
+    @CsvSource({"false", "true"})
+    void aPointerWritersViewChangeGoesWhole(boolean merge) {
+      LogCatalog w = writer(LocalCatalogMode.APPEND, merge);
+      w.createNamespace(ns);
+      w.buildView(view).withSchema(schema).withDefaultNamespace(ns)
+          .withQuery("spark", "select 1").create();
+      w.loadView(view).updateProperties().set("k", "v").commit();
+      ProtoCodec.UpdateViewAction update = (ProtoCodec.UpdateViewAction) lastRecord().get(0);
+      assertThat(update.properties).isNull();
+      assertThat(update.metadata).isNotNull();
+    }
+
+    @ParameterizedTest(name = "by key {0}")
+    @CsvSource({"false", "true"})
+    void anInlineTablesChangeGoesInItsWritersForm(boolean merge) {
+      LogCatalog w = writer(LocalCatalogMode.APPEND_TM, merge);
+      w.createNamespace(ns);
+      w.createTable(table, schema);
+      w.loadTable(table).updateProperties().set("k", "v").commit();
+      assertThat(setProperties(lastRecord()).merge).isEqualTo(merge);
+
+      // with an append, a change of properties is versioned whatever the writer's setting
+      org.apache.iceberg.Transaction txn = w.loadTable(table).newTransaction();
+      txn.updateProperties().set("j", "w").commit();
+      txn.newFastAppend().appendFile(org.apache.iceberg.DataFiles.builder(
+              org.apache.iceberg.PartitionSpec.unpartitioned())
+          .withPath("mem:///data/a.parquet").withFileSizeInBytes(1).withRecordCount(1)
+          .build()).commit();
+      txn.commitTransaction();
+      assertThat(setProperties(lastRecord()).merge).isFalse();
+      assertThat(w.loadTable(table).properties()).containsEntry("k", "v").containsEntry("j", "w");
+    }
+
+    /**
+     * A catalog transaction's change of an inline view's properties alone: by key, it lands past
+     * another writer's change since ({@link ViewPropertyTransactionCase}); versioned, it fails
+     * there, as a whole update does.
+     */
+    @ParameterizedTest(name = "{0}, by key {1}, {2}")
+    @CsvSource({"APPEND_TM, true, SNAPSHOT", "MEMLOG_TM, true, SERIALIZABLE",
+        "AZLOG_TM, true, SNAPSHOT", "APPEND_TM, false, SNAPSHOT",
+        "MEMLOG_TM, false, SERIALIZABLE"})
+    void aTransactionsInlineViewChange(LocalCatalogMode mode, boolean merge,
+        org.apache.iceberg.catalog.CatalogTransaction.IsolationLevel isolation) {
+      LogCatalog w = writer(mode, merge);
+      if (merge) {
+        ViewPropertyTransactionCase.landsPastAnotherWritersChange(w, isolation);
+        return;
+      }
+      w.createNamespace(ns);
+      w.buildView(view).withSchema(schema).withDefaultNamespace(ns)
+          .withQuery("spark", "select 1").create();
+      org.apache.iceberg.catalog.CatalogTransaction txn = w.createTransaction(isolation);
+      txn.asViewCatalog().loadView(view).updateProperties().set("k", "tx").commit();
+      w.loadView(view).updateProperties().set("other", "1").commit();
+
+      assertThatThrownBy(txn::commitTransaction).isInstanceOf(CommitFailedException.class);
+      assertThat(w.loadView(view).properties()).containsEntry("other", "1").doesNotContainKey("k");
+    }
+
+    private InlineDeltaCodec.SetPropertiesUpdate setProperties(List<ProtoCodec.Action> actions) {
+      ProtoCodec.UpdateTableInlineAction update =
+          (ProtoCodec.UpdateTableInlineAction) actions.get(0);
+      assertThat(update.deltaBytes).as("a delta").isNotNull();
+      return InlineDeltaCodec.decodeDelta(update.deltaBytes).updates.stream()
+          .filter(InlineDeltaCodec.SetPropertiesUpdate.class::isInstance)
+          .map(InlineDeltaCodec.SetPropertiesUpdate.class::cast)
+          .findFirst().orElseThrow();
+    }
+  }
+
   static String hex(ProtoCodec.Action action) {
     StringBuilder hex = new StringBuilder();
     for (byte b : ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(action)))) {

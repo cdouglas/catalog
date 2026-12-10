@@ -194,13 +194,13 @@ public class ADLSFileIOCatalogTransactionTests extends CatalogTransactionTests<F
     return String.format("abfs://%s@%s.dfs.core.windows.net/%s", container, account, path);
   }
 
-  /** Where the catalog inlines: {@link ViewPropertyTransactionCase}. */
+  /** Where the catalog inlines and merges properties by key: {@link ViewPropertyTransactionCase}. */
   @Override
   @ParameterizedTest
   @EnumSource(CatalogTransaction.IsolationLevel.class)
   public void aViewChangeFailsWhereTheViewChangedSince(
       CatalogTransaction.IsolationLevel isolation) {
-    if (inlineTM()) {
+    if (inlineTM() && catalog().propertyMerge()) {
       ViewPropertyTransactionCase.landsPastAnotherWritersChange(catalog(), isolation);
     } else {
       super.aViewChangeFailsWhereTheViewChangedSince(isolation);

@@ -805,8 +805,10 @@ no data or deletes were added in it.
 | append, property change | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
 | property change, property change (another key or the same), versioned | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
 | property change, property change (another key or the same), by key | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| added column renamed, its metrics mode set | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| added column renamed, another column's metrics mode set | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| added column renamed, its metrics mode set (either form) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| added column renamed, another column's metrics mode set (either form) | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| property change, a column's metrics mode set, versioned | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| property change, a column's metrics mode set, by key | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | sort-order change, append | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
 | statistics, append | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
 | append to a branch, append to main | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |

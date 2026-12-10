@@ -1105,9 +1105,10 @@ class TestRebaseProperties {
     ClockSteps clock = new ClockSteps();
     CLOCK.set(clock);
     StringBuilder trace = new StringBuilder(String.format(
-        "v%d %s, %s, %s%s%s%s%nprefix %s%nwindow %s%s%s%nR %s%n", formatVersion,
+        "v%d %s, %s, %s%s%s%s%s%nprefix %s%nwindow %s%s%s%nR %s%n", formatVersion,
         partitioned ? "partitioned" : "unpartitioned", mode, encoding,
         pinned ? "" : ", R's writer leaves commit-once unpinned",
+        PROPERTY_MERGE.get() ? ", R's writer changes properties by key" : "",
         merging ? ", merging manifests of several files" : "",
         twin == null ? ""
             : String.format(
@@ -1115,12 +1116,22 @@ class TestRebaseProperties {
         prefix, window, writers.isEmpty() ? "" : " by " + writers,
         inner.isEmpty() ? "" : ", its last step raced by " + inner,
         step.size() == 1 ? r : step));
+    Map<String, String> form = PROPERTY_MERGE.get()
+        ? Map.of(LogCatalogProperties.PROPERTY_MERGE, "true") : Map.of();
+    Map<String, String> unpaged = new java.util.HashMap<>(form);
+    if (twin != null) {
+      unpaged.putAll(paging(0, 0));
+    }
     Run subject = Run.of(encoding, mode, formatVersion, partitioned, pinned, merging, writers,
-        prefix, window, inner, step, trace, twin == null ? Map.of() : paging(0, 0));
+        prefix, window, inner, step, trace, unpaged);
     StringBuilder twinTrace = new StringBuilder();
+    Map<String, String> paged0 = new java.util.HashMap<>(form);
+    if (twin != null) {
+      paged0.putAll(paging(twin[0], twin[1]));
+    }
     Run paged = twin == null ? null
         : Run.of(encoding, mode, formatVersion, partitioned, pinned, merging, writers, prefix,
-            window, inner, step, twinTrace, paging(twin[0], twin[1]));
+            window, inner, step, twinTrace, paged0);
     Run retried = Run.of(LamportEncoding.NAME, mode, formatVersion, partitioned, true, merging,
         writers, prefix, window, inner, step, new StringBuilder(), Map.of());
     // An expiry merged where it landed: the window, then what R chose on the prefix's table,
@@ -1216,6 +1227,23 @@ class TestRebaseProperties {
    * compared only where it did not step back. Runs look at it after each of their steps.
    */
   private static final ThreadLocal<ClockSteps> CLOCK = new ThreadLocal<>();
+
+  /**
+   * Whether this thread's tries' subjects (R's writer, and its paged twin) change properties by
+   * key ({@link LogCatalogProperties#PROPERTY_MERGE}), not versioned, the default.
+   */
+  private static final ThreadLocal<Boolean> PROPERTY_MERGE = ThreadLocal.withInitial(() -> false);
+
+  /** Runs {@code body} with this thread's subjects changing properties by key if {@code byKey}. */
+  static void withPropertyMerge(boolean byKey, Runnable body) {
+    boolean before = PROPERTY_MERGE.get();
+    PROPERTY_MERGE.set(byKey);
+    try {
+      body.run();
+    } finally {
+      PROPERTY_MERGE.set(before);
+    }
+  }
 
   /** Looks at this thread's clock watch, if any: a step since the last look marks it. */
   private static void lookAtClock() {
