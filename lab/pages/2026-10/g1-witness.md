@@ -65,22 +65,6 @@ txn = q("""
 txn["client_share"] = txn.failed_client_side / (
     txn.committed + txn.failed_client_side + txn.retries_exhausted)
 
-fold = q("""
-    SELECT t.trace_label AS workload, t.trace_writers AS writers, t.trace_encoding AS encoding,
-           CASE WHEN t.trace_oracle THEN 'oracle' ELSE 'contended' END AS trace,
-           CASE WHEN f.run_id LIKE '%proto' THEN 'prototype' ELSE '8d9277a' END AS build,
-           f.records_s, f.records_s_error,
-           f.records_s * (t.entries - t.rejected) / t.entries AS goodput_s
-    FROM trace_fold f JOIN trace_ingest t USING (trace_dir)
-    JOIN canonical_runs c ON c.run_id = f.run_id
-    WHERE list_contains(c.campaigns, 'g1-witness')""")
-fold["workload_name"] = fold.workload.map(WORKLOADS)
-
-def fold_at(workload, writers, encoding, trace, build, col="records_s"):
-    row = fold[(fold.workload == workload) & (fold.writers == writers)
-               & (fold.encoding == encoding) & (fold.trace == trace) & (fold.build == build)]
-    return float(row[col].iloc[0]) if len(row) else float("nan")
-
 txn16 = txn[txn.writers == 16]
 ```
 
@@ -167,51 +151,24 @@ table's version.
 
 ## The fold: what replay costs per entry
 
-JMH (`IngestFoldBench.fold`, batches of 64, a steady-state committed set) folds each trace on two
+JMH (`IngestFoldBench.fold`, batches of 64, a steady-state committed set) folded each trace on two
 builds: 8d9277a, the code that generated them, and the three fixes found by profiling these folds
 (the prototype, committed as 9446029): manifest-window's window walked every window snapshot's whole inline
 manifest list even for a blind append on v2, which checks nothing in it; the merge (`Landing`)
 resolved the head's whole list for a blind append on v2, which reads nothing of it; and an expiry's
 pool cleanup unioned every removed snapshot's list. Fast appends never merge manifests, so a hot
 table's list grows to thousands of entries in `t1-fa`; the mix's compactions keep lists short.
-
-```{code-cell} ipython3
-:label: g1-fold
-:tags: [remove-input]
-:class: col-page-right
-
-alt.Chart(fold[fold.trace == "oracle"]).mark_point(filled=True, size=60).encode(
-    x=alt.X("records_s:Q", title="fold rate of the oracle trace (entries/s)"),
-    y=alt.Y("encoding:N", sort=ENCODINGS, title=None),
-    color=alt.Color("build:N", title="build"),
-    shape=alt.Shape("writers:O", title="writers"),
-    row=alt.Row("workload_name:N", title=None, sort=list(WORKLOADS.values())))
-```
-
-```{code-cell} ipython3
-:tags: [remove-input]
-
-table(fold.sort_values(["workload", "writers", "encoding", "trace", "build"],
-                       key=lambda s: s.map(ENCODINGS.index) if s.name == "encoding" else s))
-```
-
-On 8d9277a, folding the fast-append oracle trace at 16 writers, manifest-window ran at
-{eval}`f"{fold_at('t1-fa', 16, 'manifest-window', 'oracle', '8d9277a'):,.0f}"` entries/s against
-lamport's {eval}`f"{fold_at('t1-fa', 16, 'lamport', 'oracle', '8d9277a'):,.0f}"`; with the prototype,
-{eval}`f"{fold_at('t1-fa', 16, 'manifest-window', 'oracle', 'prototype'):,.0f}"` against
-{eval}`f"{fold_at('t1-fa', 16, 'lamport', 'oracle', 'prototype'):,.0f}"`. The gap was the
-implementation's, not the witness's. Replaying the 20 fast-append traces on both builds gave the
-same rejections and byte-identical final states.
+Replaying the 20 fast-append traces on both builds gave the same rejections and byte-identical
+final states. The folds' rates are archived with bench/results/jmh in the backup bucket, and this
+lab does not read them (NOTES.md).
 
 An oracle trace's fold rate does not bound its contended trace's goodput (entries that apply per
 second of folding) where an entry's cost grows with the state: lamport's contended fast-append trace
 at 16 writers applies {eval}`f"{at('t1-fa', 16, 'lamport', 'applied'):,.0f}"` of its entries, its
 oracle trace all {eval}`f"{at('t1-fa', 16, 'lamport', 'oracle_entries'):,.0f}"`, so the contended
-trace's tables end with about half the snapshots and shorter lists, and its goodput
-({eval}`f"{fold_at('t1-fa', 16, 'lamport', 'contended', 'prototype', 'goodput_s'):,.0f}"`
-entries/s on the prototype) exceeds its own oracle trace's rate. Compare encodings' fold costs at
-equal state, and read the log's efficiency above as what each encoding buys.
+trace's tables end with about half the snapshots and shorter lists. Compare encodings' fold costs
+at equal state, and read the log's efficiency above as what each encoding buys.
 
-Caveats: the JMH runs are one fork each on a laptop (errors in the table, often 10-20%); the ingest
-runs of the campaign (one pass per trace on havoc beside other jobs) are noisier still. At 4 writers
-the windows are short (under one entry on average): most entries meet no change.
+Caveats: the ingest runs of the campaign are one pass per trace on havoc beside other jobs,
+noisy. At 4 writers the windows are short (under one entry on average): most entries meet no
+change.

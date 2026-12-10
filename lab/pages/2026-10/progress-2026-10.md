@@ -296,17 +296,6 @@ fa_merging = eff16[(eff16.workload == "t1-fa") & eff16.encoding.isin(MERGING)]
 eff_table = eff16.pivot(index="encoding", columns="workload_name", values="applied_share") \
     .reindex(f.ENCODINGS)[list(WORKLOADS.values())].reset_index()
 
-witness = q("""
-    SELECT t.trace_encoding AS encoding, f.records_s,
-           CASE WHEN f.run_id LIKE '%proto' THEN '9446029' ELSE '8d9277a' END AS build
-    FROM trace_fold f JOIN trace_ingest t USING (trace_dir) JOIN canonical_runs c ON c.run_id = f.run_id
-    WHERE list_contains(c.campaigns, 'g1-witness') AND t.trace_label = 't1-fa'
-      AND t.trace_writers = 16 AND t.trace_oracle""")
-
-def wfold(encoding, build):
-    row = witness[(witness.encoding == encoding) & (witness.build == build)]
-    return float(row.records_s.iloc[0])
-
 # Catalog transactions: g1's client-side failures and c9-txn by width
 txn_g1 = q("""
     SELECT t.trace_encoding AS encoding,
@@ -377,11 +366,9 @@ expiry. In the mix of fast appends, validated overwrites, compactions, property 
 transactions, `manifest-window` applies {eval}`f"{100 * applied('t1-mix', 'manifest-window'):.1f}"`%
 of entries against {eval}`f"{100 * applied('t1-mix', 'lamport'):.1f}"`% for `lamport`.
 
-The finer witness costs replay little once implemented with care: one thread folds the fast-append
-log (16 writers, every entry applied) at {eval}`f"{wfold('manifest-window', '9446029'):,.0f}"`
-entries/s under `manifest-window` against `lamport`'s {eval}`f"{wfold('lamport', '9446029'):,.0f}"`
-(JMH on a laptop, 10-20% errors); before the fixes profiling these folds found (9446029) it was
-{eval}`f"{wfold('manifest-window', '8d9277a'):,.0f}"`.
+What the finer witness costs replay, JMH's folds of the fast-append log on 8d9277a and on the
+fixes profiling them found (9446029), is archived with bench/results/jmh in the backup bucket; this
+lab does not read it ([g1-witness](g1-witness.md)).
 
 ### Throughput under contention
 
@@ -468,8 +455,7 @@ table's version.
 - The contention campaigns ran on builds of 2026-10-27, before the replay-cost fixes since; at 16
   and 32 writers the merging encodings kept their havoc shards' CPUs busy, reading a catalog object
   that grows with the table (`cpu_bound` in the table above).
-- Each contention point is two runs of 60 s; the JMH folds are one fork each (errors in their
-  tables).
+- Each contention point is two runs of 60 s.
 - Correctness is not measured on this page: the protocol is checked by TLA+ models, fuzzers
   calibrated against mutants, invariants I1-I12 and the real-cloud suites (docs/design.md,
   spec/tla/README.md).
