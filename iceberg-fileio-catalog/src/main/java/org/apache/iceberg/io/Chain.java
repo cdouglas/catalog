@@ -205,6 +205,12 @@ final class Chain<T> extends AbstractList<T> implements RandomAccess {
     return item(buffer, at);
   }
 
+  /** The index of the element whose key is {@code k}, or -1, without making it; keyed lists. */
+  int indexOfKey(long k) {
+    Integer at = buffer.lookup(k);
+    return at == null || at >= size ? -1 : at;
+  }
+
   /** Whether the list holds an element whose key is {@code k}, without making it. */
   boolean containsKey(long k) {
     Integer at = buffer.lookup(k);

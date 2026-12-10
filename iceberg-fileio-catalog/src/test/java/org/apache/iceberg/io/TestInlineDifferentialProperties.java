@@ -309,6 +309,23 @@ class TestInlineDifferentialProperties {
             + " CHECKPOINT_APPEND(5,6,8) PARTITION_STATISTICS(0,8,10)"));
   }
 
+  /**
+   * A transaction's commit after a replace holds the properties its builder made, which iterate in
+   * another order than the catalog's form of the table: the replay check compares an adopted head
+   * with the load it replaces as JSON values, since no order of a map is part of a table (the
+   * module suite's paged differential failure on the adoption commit, shrunk).
+   */
+  @Example
+  void aCommitHoldingItsPropertiesInAnotherOrderReadsAlike() {
+    aPagedCatalogReadsLikeOneThatNeverPages(
+        3, false, LocalCatalogMode.CAS_TM, 8192, false, LocalCatalogMode.CAS_ML, false, 2,
+        schedule("STALE(0,10,0) LONG_OVERWRITE(7,10,11) REMOVE_PROPERTY(8,0,10)"
+            + " FAST_APPEND(11,11,0) STALE(2,1,1) CATALOG_TXN(1,2,6) FAST_APPEND(0,0,11)"
+            + " PARTITION_STATISTICS(1,0,11) ADD_PARTITION_FIELD(10,11,6) MERGE_APPEND(9,3,4)"
+            + " EQUALITY_DELETE(0,2,6) TRANSACTION(4,0,1) BIG_PROPERTY(6,1,1) MERGE_APPEND(0,5,6)"
+            + " STALE(2,1,2) REPLACE(11,9,1) CATALOG_TXN(1,8,0) DELETE_COLUMN(4,0,5)"));
+  }
+
   @Example
   void aPagedArmThatWritesAFileAtAnotherStepReadsAlike() {
     aPagedCatalogReadsLikeOneThatNeverPages(

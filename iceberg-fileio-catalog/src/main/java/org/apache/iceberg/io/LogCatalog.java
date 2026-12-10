@@ -1377,6 +1377,43 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   }
 
   /**
+   * Whether two tables' JSON heads (TableMetadataParser's) are one table's: the same JSON values,
+   * but for the order of what Iceberg's builder keeps in hash maps, which is no part of a table and
+   * differs between a writer's builder and the catalog's form of the same version: properties (a
+   * JSON object, whose keys compare unordered), and statistics and partition statistics files,
+   * kept by snapshot (compared by snapshot and path, whatever their order).
+   */
+  static boolean sameHead(String one, String other) {
+    try {
+      com.fasterxml.jackson.databind.ObjectMapper mapper = org.apache.iceberg.util.JsonUtil.mapper();
+      return unordered(mapper.readTree(one)).equals(unordered(mapper.readTree(other)));
+    } catch (java.io.IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
+  }
+
+  private static com.fasterxml.jackson.databind.JsonNode unordered(
+      com.fasterxml.jackson.databind.JsonNode head) {
+    if (head instanceof com.fasterxml.jackson.databind.node.ObjectNode) {
+      com.fasterxml.jackson.databind.node.ObjectNode object =
+          (com.fasterxml.jackson.databind.node.ObjectNode) head;
+      for (String field : List.of("statistics", "partition-statistics")) {
+        com.fasterxml.jackson.databind.JsonNode files = object.get(field);
+        if (files != null && files.isArray()) {
+          List<com.fasterxml.jackson.databind.JsonNode> sorted = new ArrayList<>();
+          files.forEach(sorted::add);
+          sorted.sort(Comparator.comparingLong(
+                  (com.fasterxml.jackson.databind.JsonNode file) -> file.path("snapshot-id").asLong())
+              .thenComparing(file -> file.path("statistics-path").asText()));
+          com.fasterxml.jackson.databind.node.ArrayNode array = object.putArray(field);
+          sorted.forEach(array::add);
+        }
+      }
+    }
+    return head;
+  }
+
+  /**
    * Operations on a table of the catalog. Each holds the read of the catalog's log its table was
    * loaded from, which a commit to the table is staged on.
    */
@@ -1400,6 +1437,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // The metadata file this commit wrote, as TableMetadataParser.read returns it: adoptLanded
     // takes it where the landed catalog names that file instead of reading it back (errata D26)
     private TableMetadata written = null;
+    // The read this commit staged a delta of the inline table on, or null if it staged another
+    // form: adoptLanded adopts the commit's metadata where the record applied on it (adoptable)
+    private Replica<CatalogState> stagedOn = null;
+    // Whether the last update staged through these operations was a delta (stageOn)
+    private boolean stagedDelta = false;
     // The snapshots the commit that just ended added: the load of the table it landed in holds them
     // besides its refs' targets, since the producer looks its own up there after the commit
     // (SnapshotProducer.commit), which a lazy load not holding it answers by reading every snapshot,
@@ -1833,17 +1875,20 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * (Bug 78: an update read a null base) and whose commit creates it.
      */
     private synchronized void loadFrom(CatalogState state) {
-      loadFrom(state, null, false);
+      loadFrom(state, null, false, null);
     }
 
     /**
      * As {@link #loadFrom(CatalogState)}, taking {@code written} (the metadata of a file this
      * table's operations wrote) as the pointer table's metadata where {@code state} names its file.
      * {@code ownCommit}: {@code state} is where a commit through these operations landed, whose
-     * cleanup may read what the table's pool dropped ({@link #serveHeldManifests}).
+     * cleanup may read what the table's pool dropped ({@link #serveHeldManifests}). {@code
+     * committed}: the metadata Iceberg's builder made for that commit, if its record landed on the
+     * version it read and nothing changed the table after it in {@code state}, which a lazy load
+     * of the inline table adopts ({@link #adopted}); else null.
      */
     private synchronized void loadFrom(
-        CatalogState state, TableMetadata written, boolean ownCommit) {
+        CatalogState state, TableMetadata written, boolean ownCommit, TableMetadata committed) {
       Replica<CatalogState> newest = log.newest();
       if (inlineSnapshots != null && newest != null && newest.state() == state) {
         inlineSnapshots.forgetGone(state);
@@ -1897,9 +1942,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         refreshFromMetadataLocation(syntheticLoc, null, 0, loc -> {
           TableMetadata made = inline.lazyLoads || sealed
               ? inlineTable.loadedAs(loc, at -> {
-                  TableMetadata lazy = lazyMetadata(
-                      state, tblId, inlineTable.fields(), at,
-                      ownCommit ? ownSnapshots : Set.of());
+                  Set<Long> own = ownCommit ? ownSnapshots : Set.of();
+                  TableMetadata lazy = committed != null
+                      ? adopted(state, tblId, inlineTable.fields(), at, committed, own)
+                      : null;
+                  if (lazy == null) {
+                    lazy = lazyMetadata(state, tblId, inlineTable.fields(), at, own);
+                  }
                   if (!inline.lazyLoads) {
                     lazy.snapshots();
                   }
@@ -2222,6 +2271,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       landed = null;
       written = null;
+      stagedOn = null;
       inlining.clear();
       ownSnapshots = addedSnapshots(metadata);
       try {
@@ -2234,7 +2284,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       TableMetadata adopted;
       try {
-        adopted = adoptLanded();
+        adopted = adoptLanded(metadata);
       } finally {
         ownSnapshots = Set.of();
       }
@@ -2283,18 +2333,23 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * loaded from the replica (a pointer table's metadata file unreadable, or the table dropped
      * just after the commit, which a read through it can see), the next {@link #current()}
      * refreshes instead. Returns the table as the replica holds it, or null if it was not loaded.
+     * An inline table whose record landed on the version it read, with nothing after it in the
+     * replica, holds {@code metadata}, which Iceberg's builder made for the commit ({@link
+     * #adoptable}).
      */
-    private TableMetadata adoptLanded() {
+    private TableMetadata adoptLanded(TableMetadata metadata) {
       Replica<CatalogState> committed = landed;
       TableMetadata wrote = written;
+      TableMetadata adoptable = adoptable(stagedOn, committed, metadata);
       landed = null;
       written = null;
+      stagedOn = null;
       if (committed != null) {
         // The commit landed, so the table was there: one gone from the replica (a read through a
         // write reads on to the log's end) was dropped since, not yet to be created (Bug 92)
         loaded = true;
         try {
-          loadFrom(committed.state(), wrote, true);
+          loadFrom(committed.state(), wrote, true, adoptable);
           lastRead = committed;
           lastReadNanos = System.nanoTime();
           return current();
@@ -2306,6 +2361,34 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       requestRefresh();
       return null;
+    }
+
+    /**
+     * {@code metadata}, which Iceberg's builder made for the commit that just landed as {@code
+     * committed}, if the table there is the version it describes: the commit staged a delta on
+     * {@code read}, which held the table inline, and its record is the one record that changed the
+     * table since (the table's version is the next), so the record applied on the version it read,
+     * with nothing merged into it, and no later record its read through its write folded changed
+     * the table. Else null, and the table is loaded from the catalog's form of it, as any load is:
+     * a record admitted onto a table changed since its read (a merge, a merged expiry) lands as
+     * replay made it, and later records come with the replica. Replay leaves a record applied on
+     * its base as its writer built it (sequence numbers, row ids, the metadata log, snapshots it
+     * seals into pages and brings back alike), which the replay check holds it to ({@link
+     * #checkAdopted}).
+     */
+    private TableMetadata adoptable(
+        Replica<CatalogState> read, Replica<CatalogState> committed, TableMetadata metadata) {
+      if (read == null || committed == null || metadata == null) {
+        return null;
+      }
+      CatalogState before = read.state();
+      CatalogState after = committed.state();
+      Integer tblId = before.tableId(tableId);
+      if (tblId == null || !tblId.equals(after.tableId(tableId))
+          || !before.isInlineTable(tblId) || !after.isInlineTable(tblId)) {
+        return null;
+      }
+      return after.tableVersion(tblId) == before.tableVersion(tblId) + 1 ? metadata : null;
     }
 
     /**
@@ -2358,7 +2441,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       CatalogMutation mut = new CatalogMutation(read, createCondition);
       try {
+        stagedDelta = false;
         stageUpdate(mut, base, metadata);
+        stagedOn = stagedDelta ? read : null;
         if ((pinsCommitOnce && (replaces || commitsOnce(metadata.changes())))
             || (pinsExpiries && removesSnapshots(metadata.changes()))) {
           mut.pin(tableId);
@@ -2679,6 +2764,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                 return toFile(mut, metadata, orFile);
               }
               mut.updateTableInlineDelta(tableId, deltaBytes);
+              stagedDelta = true;
               mut.bringingBack(tableId, back);
               mut.holdingContent(tableId, contentBytes(delta), shedding(delta,
                   updates -> InlineDeltaCodec.encodeDelta(
@@ -3369,7 +3455,6 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private TableMetadata lazyMetadata(
         CatalogState state, int tblId, TableFields fields, String location, Set<Long> own) {
       Map<Long, List<String>> lists = state.snapshotManifests(tblId);
-      Map<String, ManifestFile> pool = state.manifestPool(tblId);
       Set<Long> targets = new HashSet<>();
       if (fields.currentSnapshotId >= 0) {
         targets.add(fields.currentSnapshotId);
@@ -3391,12 +3476,28 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
       }
       // A table with no list has nothing to wrap: its snapshots' checks wait for the supplier
-      boolean listed = !lists.isEmpty();
-      if (listed) {
+      if (!lists.isEmpty()) {
         checkInlineSnapshots(lists, unlisted, true);
       } else {
         checkInlineSnapshots(lists, held, false);
       }
+      return lazyOf(state, tblId, fields, held,
+          (wrapped, all) -> fields.toMetadata(location, wrapped, all));
+    }
+
+    /**
+     * The metadata of a lazy load of inline table {@code tblId} in {@code state}, whose fields are
+     * {@code fields}, that holds {@code held} (its refs' targets, and the snapshots a commit through
+     * these operations added), each with a list as an InlineSnapshot, and a supplier of every
+     * snapshot: {@code make} makes it of those.
+     */
+    private TableMetadata lazyOf(
+        CatalogState state, int tblId, TableFields fields, List<Snapshot> held,
+        java.util.function.BiFunction<List<Snapshot>, LazySnapshots, TableMetadata> make) {
+      Map<Long, List<String>> lists = state.snapshotManifests(tblId);
+      Map<String, ManifestFile> pool = state.manifestPool(tblId);
+      Chain<Snapshot> snapshots = fields.snapshots;
+      boolean listed = !lists.isEmpty();
       boolean lazy = inline.lazyLoads;
       InlineSnapshots made = inlineSnapshots;
       List<Snapshot> wrapped = listed ? made.wrap(tblId, lists, pool, held, lazy, false) : held;
@@ -3419,7 +3520,139 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           allSnapshots(log, tableId, pagesIO, inline, made, tblId, state.tableVersion(tblId),
               snapshots, listed, lists, pool, lazy, sealed, store, prefix),
           shipped);
-      return fields.toMetadata(location, wrapped, all);
+      return make.apply(wrapped, all);
+    }
+
+    /**
+     * {@code committed}, the metadata Iceberg's builder made for the commit through these
+     * operations whose record landed on the version it read as inline table {@code tblId}'s
+     * version in {@code state} ({@link #adoptable}), adopted as that version's metadata at {@code
+     * location}: what {@link #lazyMetadata} makes of the version, without making it again from
+     * {@code fields}, the catalog's form of it. It holds the snapshots that a lazy load holds, its
+     * refs' targets and {@code own} (those the commit added), as the catalog holds them: wrapped
+     * from the state's lists, which hold the sequence numbers the commit assigned (a producer's own
+     * snapshot holds its new manifests as it wrote them, unassigned); and the same supplier of every
+     * snapshot. The rest are {@code committed}'s fields, not copies. Null where the state holds
+     * one of those snapshots in no inline form (a load makes the version then). Under the replay
+     * check, it must hold what the load holds ({@link #checkAdopted}).
+     */
+    private TableMetadata adopted(
+        CatalogState state, int tblId, TableFields fields, String location,
+        TableMetadata committed, Set<Long> own) {
+      Set<Long> targets = new HashSet<>(own);
+      Snapshot current = committed.currentSnapshot();
+      if (current != null) {
+        targets.add(current.snapshotId());
+      }
+      for (SnapshotRef ref : committed.refs().values()) {
+        targets.add(ref.snapshotId());
+      }
+      Chain<Snapshot> snapshots = fields.snapshots;
+      List<Snapshot> held = new ArrayList<>(targets.size());
+      for (long id : targets) {
+        Snapshot snapshot = snapshots.byKey(id);
+        if (snapshot == null) {
+          return null;
+        }
+        held.add(snapshot);
+      }
+      // in the table's order, as a load holds them
+      held.sort(Comparator.comparingInt(snapshot -> snapshots.indexOfKey(snapshot.snapshotId())));
+      Map<Long, List<String>> lists = state.snapshotManifests(tblId);
+      if (!lists.isEmpty()) {
+        // the snapshots the version before held were checked as it was loaded: the commit's own
+        List<Snapshot> unlisted = new ArrayList<>();
+        for (Snapshot snapshot : held) {
+          if (own.contains(snapshot.snapshotId()) && !lists.containsKey(snapshot.snapshotId())) {
+            unlisted.add(snapshot);
+          }
+        }
+        checkInlineSnapshots(lists, unlisted, true);
+      } else {
+        checkInlineSnapshots(lists, held, false);
+      }
+      TableMetadata adopted;
+      try {
+        adopted = lazyOf(state, tblId, fields, held,
+            (wrapped, all) -> org.apache.iceberg.InlineTableMetadata.adopt(
+                committed, location, wrapped, all));
+      } catch (RuntimeException e) {
+        if (NativeDelta.CHECK) {
+          throw new org.intentlog.ReplayCheckError(
+              "The metadata a commit built does not make the version it landed as", e);
+        }
+        throw e; // the commit landed: the table is refreshed (adoptLanded)
+      }
+      if (NativeDelta.CHECK) {
+        checkAdopted(adopted, lazyMetadata(state, tblId, fields, location, own), fields, own);
+      }
+      return adopted;
+    }
+
+    /**
+     * The replay check of an adoption: {@code adopted} must be {@code load}, the lazy load of the
+     * same version, but for the objects that hold its fields: the same location and head, holding
+     * the same snapshots (the same InlineSnapshots, which both made of the state's lists). The heads
+     * compare as {@link #sameHead} compares them.
+     */
+    private static void checkAdopted(
+        TableMetadata adopted, TableMetadata load, TableFields fields, Set<Long> own) {
+      String problem = null;
+      if (!java.util.Objects.equals(adopted.metadataFileLocation(), load.metadataFileLocation())
+          || !adopted.changes().isEmpty()) {
+        problem = "location " + adopted.metadataFileLocation() + " with "
+            + adopted.changes().size() + " changes, not " + load.metadataFileLocation();
+      } else {
+        List<Long> adoptedIds = heldIds(adopted, own);
+        List<Long> loadIds = heldIds(load, own);
+        if (!adoptedIds.equals(loadIds)) {
+          problem = "holds " + adoptedIds + ", not " + loadIds;
+        } else {
+          List<Snapshot> states = new ArrayList<>();
+          for (long id : adoptedIds) {
+            Snapshot held = org.apache.iceberg.InlineTableMetadata.heldSnapshot(adopted, id);
+            if (held == null
+                || held != org.apache.iceberg.InlineTableMetadata.heldSnapshot(load, id)) {
+              problem = "holds another snapshot " + id;
+              break;
+            }
+            states.add(fields.snapshots.byKey(id));
+          }
+          if (problem == null) {
+            String head = headJson(adopted, states);
+            String loaded = headJson(load, states);
+            if (!sameHead(head, loaded)) {
+              problem = "head\n  adopted: " + head + "\n  loaded:  " + loaded;
+            }
+          }
+        }
+      }
+      if (problem != null) {
+        throw new org.intentlog.ReplayCheckError(
+            "The metadata a commit adopted is not the version it landed as: " + problem);
+      }
+    }
+
+    /** The ids of {@code metadata}'s refs' targets and {@code own}, in order. */
+    private static List<Long> heldIds(TableMetadata metadata, Set<Long> own) {
+      java.util.TreeSet<Long> ids = new java.util.TreeSet<>(own);
+      Snapshot current = metadata.currentSnapshot();
+      if (current != null) {
+        ids.add(current.snapshotId());
+      }
+      for (SnapshotRef ref : metadata.refs().values()) {
+        ids.add(ref.snapshotId());
+      }
+      return new ArrayList<>(ids);
+    }
+
+    /** {@link org.apache.iceberg.InlineTableMetadata#headJson}, or what made it fail. */
+    private static String headJson(TableMetadata metadata, List<Snapshot> held) {
+      try {
+        return org.apache.iceberg.InlineTableMetadata.headJson(metadata, held);
+      } catch (RuntimeException e) {
+        return e.toString();
+      }
     }
 
     /**

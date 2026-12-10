@@ -682,6 +682,35 @@ fetch more in each case where its append landed with nothing before it: it
 reads through every append it makes, where the segmented log learns the
 append's place from its reply and one object from its conditional write.
 
+## The table a commit leaves
+
+A commit's table operations take the replica its record landed in as the
+table's state (D20), so a look at the table after the commit, and the next
+commit's first attempt, read nothing. A pointer table whose landed catalog
+names the metadata file the commit wrote holds that file's metadata as written
+(D26). An inline table whose record landed on the version it read holds the
+metadata Iceberg's builder made for the commit (`FileIOTableOperations.adopted`,
+`InlineTableMetadata.adopt`): at the version's location, with no changes,
+holding what a lazy load holds of its snapshots (its refs' targets and the
+commit's own, as `InlineSnapshot`s of the landed state's lists, whose manifests
+carry the sequence numbers the commit assigned, and the same supplier of every
+snapshot), and the builder's own objects for the rest. A load of the version
+would make the table again from replay's fields: copy its snapshot log, walk
+its inline snapshots for the refs' targets, validate it all. The record landed
+on its base where the commit staged a delta on a read that held the table
+inline and the table's version where it landed is the next: no record merged
+into it, and no later record that its read through its write folded changed
+the table, whose changes come with the next refresh. Anything else (a merged
+record or expiry, a later record of the table, a create, a full update, a
+table leaving inline storage, an eager load) loads the landed version as any
+load does. Under the replay check each adoption is compared with that load
+(`checkAdopted`: the location, the head as JSON, the same snapshots held), and
+a builder's metadata that cannot make the version fails the check; without
+it, the table is refreshed. The heads compare as one table (`sameHead`): the
+builder keeps properties and statistics files in hash maps, so the commit's
+metadata may list them in another order than the catalog's form of the same
+version.
+
 ## Pricing
 
 The latency model must price a ranged GET by its bytes. `LatencyFileIO`

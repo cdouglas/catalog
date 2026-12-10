@@ -165,6 +165,76 @@ public final class InlineTableMetadata {
         ImmutableList.of());
   }
 
+  /**
+   * {@code metadata}, which Iceberg's builder made for a commit (with no location, and its
+   * changes), as the table that commit left: at {@code metadataFileLocation}, with no changes,
+   * holding only {@code held} (which must include every ref's target) until something asks for
+   * the others, when it takes them all from {@code snapshotsSupplier}. Its other fields are {@code
+   * metadata}'s own objects, not copies: what a catalog whose commit landed on the version it read
+   * holds, instead of making the same table again from its own form of it.
+   */
+  public static TableMetadata adopt(
+      TableMetadata metadata,
+      String metadataFileLocation,
+      List<Snapshot> held,
+      SerializableSupplier<List<Snapshot>> snapshotsSupplier) {
+    return withSnapshots(metadata, metadataFileLocation, held, snapshotsSupplier);
+  }
+
+  /**
+   * The JSON of {@code metadata} holding only {@code held} (every ref's target among them), its
+   * snapshots not loaded: its head, and those snapshots, without making the others. For comparing
+   * two forms of one version of a table, as a check.
+   */
+  public static String headJson(TableMetadata metadata, List<Snapshot> held) {
+    return TableMetadataParser.toJson(withSnapshots(metadata, null, held, null));
+  }
+
+  private static TableMetadata withSnapshots(
+      TableMetadata metadata,
+      String metadataFileLocation,
+      List<Snapshot> held,
+      SerializableSupplier<List<Snapshot>> snapshotsSupplier) {
+    Snapshot current = metadata.currentSnapshot();
+    return new TableMetadata(
+        metadataFileLocation,
+        metadata.formatVersion(),
+        metadata.uuid(),
+        metadata.location(),
+        metadata.lastSequenceNumber(),
+        metadata.lastUpdatedMillis(),
+        metadata.lastColumnId(),
+        metadata.currentSchemaId(),
+        metadata.schemas(),
+        metadata.lastSchemaId(),
+        metadata.defaultSpecId(),
+        metadata.specs(),
+        metadata.lastSpecId(),
+        metadata.lastAssignedPartitionId(),
+        metadata.defaultSortOrderId(),
+        metadata.sortOrders(),
+        metadata.properties(),
+        current != null ? current.snapshotId() : -1L,
+        held,
+        snapshotsSupplier,
+        metadata.snapshotLog(),
+        metadata.previousFiles(),
+        metadata.refs(),
+        metadata.statisticsFiles(),
+        metadata.partitionStatisticsFiles(),
+        metadata.nextRowId(),
+        metadata.encryptionKeys(),
+        ImmutableList.of());
+  }
+
+  /**
+   * The snapshot {@code metadata} holds by {@code snapshotId}, or null if it holds none, without
+   * making the snapshots a lazy load has not made (it holds every ref's target).
+   */
+  public static Snapshot heldSnapshot(TableMetadata metadata, long snapshotId) {
+    return metadata.snapshotIfKnown(snapshotId);
+  }
+
   /** A snapshot-log entry: {@code snapshotId} became current at {@code timestampMillis}. */
   public static HistoryEntry snapshotLogEntry(long timestampMillis, long snapshotId) {
     return new TableMetadata.SnapshotLogEntry(timestampMillis, snapshotId);
