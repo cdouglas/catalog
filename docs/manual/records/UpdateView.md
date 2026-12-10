@@ -25,14 +25,15 @@ does.
 
 <!-- generated: fields UpdateView -->
 
-|   # | Field               | Type                                | catalog.proto says   |
-| --: | ------------------- | ----------------------------------- | -------------------- |
-|   1 | `id`                | int32                               |                      |
-|   2 | `version`           | int32                               | the view's, as read  |
-|   3 | `inline_metadata`   | bytes, oneof `metadata`             |                      |
-|   4 | `metadata_location` | string, oneof `metadata`            |                      |
-|   6 | `properties`        | SetViewProperties, oneof `metadata` |                      |
-|   5 | `codec`             | InlineMetadataCodec                 | with inline_metadata |
+|   # | Field                  | Type                                | catalog.proto says       |
+| --: | ---------------------- | ----------------------------------- | ------------------------ |
+|   1 | `id`                   | int32                               |                          |
+|   2 | `version`              | int32                               | the view's, as read      |
+|   3 | `inline_metadata`      | bytes, oneof `metadata`             |                          |
+|   4 | `metadata_location`    | string, oneof `metadata`            |                          |
+|   6 | `merged_properties`    | SetViewProperties, oneof `metadata` | by key                   |
+|   7 | `versioned_properties` | SetViewProperties, oneof `metadata` | only at the version read |
+|   5 | `codec`                | InlineMetadataCodec                 | with inline_metadata     |
 
 <!-- end generated -->
 
@@ -127,7 +128,7 @@ offset  bytes                      field                              value
      0  7a 18                      Action.update_view = 15            UpdateView, 24 bytes
      2  08 01                        id = 1                           1
      4  10 01                        version = 2                      1
-     6  32 12                        properties = 6                   SetViewProperties, 18 bytes
+     6  32 12                        merged_properties = 6            SetViewProperties, 18 bytes
      8  0a 10 0a 07 63 6f 6d 6d …      updated = 1                    "comment": "sales"
 ```
 

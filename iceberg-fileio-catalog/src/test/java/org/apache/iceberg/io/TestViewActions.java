@@ -316,12 +316,12 @@ public class TestViewActions {
   class PropertyChanges {
     private ProtoCodec.Transaction set(int version, String key, String value) {
       return txn(ProtoCodec.UpdateViewAction.ofProperties(
-          1, version, new ViewPropertyChange(Map.of(key, value), List.of())));
+          1, version, new ViewPropertyChange(Map.of(key, value), List.of()), true));
     }
 
     private ProtoCodec.Transaction remove(int version, String key) {
       return txn(ProtoCodec.UpdateViewAction.ofProperties(
-          1, version, new ViewPropertyChange(Map.of(), List.of(key))));
+          1, version, new ViewPropertyChange(Map.of(), List.of(key)), true));
     }
 
     private Map<String, String> properties(Replica<CatalogState> result) {
@@ -446,9 +446,9 @@ public class TestViewActions {
           set(1, org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "0"),
           set(1, org.apache.iceberg.view.ViewProperties.VERSION_HISTORY_SIZE, "ten"),
           txn(ProtoCodec.UpdateViewAction.ofProperties(
-              1, 1, new ViewPropertyChange(Map.of(), List.of()))),
+              1, 1, new ViewPropertyChange(Map.of(), List.of()), true)),
           txn(ProtoCodec.UpdateViewAction.ofProperties(
-              1, 1, new ViewPropertyChange(Map.of("k", "v"), List.of("k")))),
+              1, 1, new ViewPropertyChange(Map.of("k", "v"), List.of("k")), true)),
           set(0, "k", "v"),
           set(2, "k", "v"));
       for (ProtoCodec.Transaction t : undefined) {

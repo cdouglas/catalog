@@ -70,6 +70,7 @@ Each update is one `TableMetadataUpdate`, which holds one of:
 |  18 | `set_partition_statistics`    | SetPartitionStatistics, oneof `update`    |                    |
 |  19 | `remove_partition_statistics` | RemovePartitionStatistics, oneof `update` |                    |
 |  20 | `export_manifests`            | ExportManifests, oneof `update`           |                    |
+|  21 | `merged_properties`           | SetTableProperties, oneof `update`        | by key             |
 
 <!-- end generated -->
 

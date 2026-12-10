@@ -125,6 +125,8 @@ public class InlineDeltaCodec {
 
   // Manifests a writer wrote to their files, whose content the pool drops (MD4), by name
   private static final int UPDATE_EXPORT_MANIFESTS = 20;
+  // A delta's change of properties alone, by key (docs/SPEC.md "Property Changes")
+  private static final int UPDATE_MERGED_PROPERTIES = 21;
   private static final int EXPORT_MF_MANIFESTS = 1;
   private static final int MF_NAME_MANIFEST_UUID = 1;
   private static final int MF_NAME_MANIFEST_NUMBER = 2;
@@ -1659,13 +1661,25 @@ public class InlineDeltaCodec {
     void applyTo(TableMetadata.Builder builder);
   }
 
+  /**
+   * The keys a delta sets, with their values, and the keys it removes: versioned (catalog.proto's
+   * {@code set_properties}), as in every delta that changes more than properties, or, in a delta of
+   * properties alone, by key ({@code merged_properties}; docs/SPEC.md "Property Changes").
+   */
   public static class SetPropertiesUpdate implements DeltaUpdate {
     public final Map<String, String> updated;
     public final Set<String> removed;
+    /** Whether it applies by key, in a delta of properties alone. */
+    public final boolean merge;
 
     public SetPropertiesUpdate(Map<String, String> updated, Set<String> removed) {
+      this(updated, removed, false);
+    }
+
+    public SetPropertiesUpdate(Map<String, String> updated, Set<String> removed, boolean merge) {
       this.updated = updated;
       this.removed = removed;
+      this.merge = merge;
     }
 
     @Override
@@ -2564,7 +2578,8 @@ public class InlineDeltaCodec {
       for (String key : u.removed) {
         writeString(inner, SET_PROPS_REMOVED, key);
       }
-      writeLengthDelimited(out, UPDATE_SET_PROPERTIES, inner.toByteArray());
+      writeLengthDelimited(
+          out, u.merge ? UPDATE_MERGED_PROPERTIES : UPDATE_SET_PROPERTIES, inner.toByteArray());
 
     } else if (update instanceof SetLocationUpdate) {
       SetLocationUpdate u = (SetLocationUpdate) update;
@@ -2795,7 +2810,9 @@ public class InlineDeltaCodec {
 
     switch (updateType) {
       case UPDATE_SET_PROPERTIES:
-        return decodeSetProperties(updateBytes);
+        return decodeSetProperties(updateBytes, false);
+      case UPDATE_MERGED_PROPERTIES:
+        return decodeSetProperties(updateBytes, true);
       case UPDATE_SET_TABLE_LOCATION:
         return decodeSetLocation(updateBytes);
       case UPDATE_ADD_SCHEMA:
@@ -2975,7 +2992,8 @@ public class InlineDeltaCodec {
         snapshotId, pathSuffix, indices.stream().mapToInt(Integer::intValue).toArray());
   }
 
-  private static SetPropertiesUpdate decodeSetProperties(byte[] bytes) throws IOException {
+  private static SetPropertiesUpdate decodeSetProperties(byte[] bytes, boolean merge)
+      throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
     Map<String, String> updated = new HashMap<>();
     Set<String> removed = new HashSet<>();
@@ -2994,7 +3012,7 @@ public class InlineDeltaCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new SetPropertiesUpdate(updated, removed);
+    return new SetPropertiesUpdate(updated, removed, merge);
   }
 
   private static SetLocationUpdate decodeSetLocation(byte[] bytes) throws IOException {

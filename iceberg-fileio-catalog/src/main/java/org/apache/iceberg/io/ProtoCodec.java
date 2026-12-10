@@ -129,6 +129,7 @@ public class ProtoCodec {
   private static final int NS_PARENT_ID = 3;
   private static final int NS_NAME = 4;
   private static final int NS_REMOVALS = 5;
+  private static final int NS_PROPERTIES_VERSION = 6;
 
   // Table field numbers
   private static final int TBL_ID = 1;
@@ -253,12 +254,16 @@ public class ProtoCodec {
 
   // SetNamespaceProperty field numbers
   private static final int SET_NSPROP_NS_ID = 1;
+  private static final int SET_NSPROP_PROPERTIES_VERSION = 2;
   private static final int SET_NSPROP_KEY = 3;
   private static final int SET_NSPROP_VALUE = 4;
+  private static final int SET_NSPROP_MERGE = 5;
 
   // RemoveNamespaceProperty field numbers
   private static final int REMOVE_NSPROP_NS_ID = 1;
+  private static final int REMOVE_NSPROP_PROPERTIES_VERSION = 2;
   private static final int REMOVE_NSPROP_KEY = 3;
+  private static final int REMOVE_NSPROP_MERGE = 5;
 
   // CreateTable field numbers
   private static final int CREATE_TBL_ID = 1;
@@ -350,7 +355,8 @@ public class ProtoCodec {
   private static final int UPDATE_VIEW_INLINE_METADATA = 3;
   private static final int UPDATE_VIEW_METADATA_LOCATION = 4;
   private static final int UPDATE_VIEW_CODEC = 5;
-  private static final int UPDATE_VIEW_PROPERTIES = 6;
+  private static final int UPDATE_VIEW_MERGED_PROPERTIES = 6;
+  private static final int UPDATE_VIEW_VERSIONED_PROPERTIES = 7;
 
   // SetViewProperties: an UpdateView's change of the view's properties alone
   private static final int SET_VIEW_PROPERTIES_UPDATED = 1;
@@ -709,7 +715,7 @@ public class ProtoCodec {
 
     void namespace(
         CatalogState.Builder builder, int id, int parentId, String name, int version,
-        int removals) {
+        int removals, int propertiesVersion) {
       if (lastNamespace < 0) {
         check(id == CatalogState.ROOT_ID && parentId == CatalogState.ROOT_ID && name.isEmpty(),
             "its first namespace row is " + id + " under " + parentId + ", not the root's");
@@ -720,8 +726,9 @@ public class ProtoCodec {
         check(namespaceNames.add(parentId + "/" + name),
             "two namespaces named " + name + " under " + parentId);
       }
-      check(version >= 0 && removals >= 0,
-          "namespace " + id + " at version " + version + " with removals " + removals);
+      check(version >= 0 && removals >= 0 && propertiesVersion >= 0,
+          "namespace " + id + " at version " + version + " with removals " + removals
+              + " and properties at version " + propertiesVersion);
       lastNamespace = id;
     }
 
@@ -790,13 +797,17 @@ public class ProtoCodec {
       // absent while the namespace has freed no name, as in every catalog without a drop
       writeVarint(out, NS_REMOVALS, entry.removals);
     }
+    if (entry.propertiesVersion != 0) {
+      // absent while no property of the namespace was set or removed
+      writeVarint(out, NS_PROPERTIES_VERSION, entry.propertiesVersion);
+    }
     return out.toByteArray();
   }
 
   private static void decodeNamespace(
       byte[] bytes, CatalogState.Builder builder, CheckpointRows rows) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int id = 0, version = 0, parentId = 0, removals = 0;
+    int id = 0, version = 0, parentId = 0, removals = 0, propertiesVersion = 0;
     String name = "";
 
     while (in.available() > 0) {
@@ -818,12 +829,15 @@ public class ProtoCodec {
         case NS_REMOVALS:
           removals = readVarint(in);
           break;
+        case NS_PROPERTIES_VERSION:
+          propertiesVersion = readVarint(in);
+          break;
         default:
           skipField(in, tag & 0x7);
       }
     }
-    rows.namespace(builder, id, parentId, name, version, removals);
-    builder.addNamespace(id, parentId, name, version, removals);
+    rows.namespace(builder, id, parentId, name, version, removals, propertiesVersion);
+    builder.addNamespace(id, parentId, name, version, removals, propertiesVersion);
   }
 
   private static byte[] encodeTable(int id, CatalogState.TblEntry entry, byte[] conflictState)
@@ -1560,6 +1574,11 @@ public class ProtoCodec {
       SetNamespacePropertyAction a = (SetNamespacePropertyAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, SET_NSPROP_NS_ID, a.namespaceId);
+      if (a.merge) {
+        writeBytes(inner, SET_NSPROP_MERGE, new byte[0]);
+      } else {
+        writeVarint(inner, SET_NSPROP_PROPERTIES_VERSION, a.propertiesVersion);
+      }
       writeString(inner, SET_NSPROP_KEY, a.key);
       writeString(inner, SET_NSPROP_VALUE, a.value);
       writeLengthDelimited(out, ACTION_SET_NS_PROPERTY, inner.toByteArray());
@@ -1567,6 +1586,11 @@ public class ProtoCodec {
       RemoveNamespacePropertyAction a = (RemoveNamespacePropertyAction) action;
       ByteArrayOutputStream inner = new BytesOut();
       writeVarint(inner, REMOVE_NSPROP_NS_ID, a.namespaceId);
+      if (a.merge) {
+        writeBytes(inner, REMOVE_NSPROP_MERGE, new byte[0]);
+      } else {
+        writeVarint(inner, REMOVE_NSPROP_PROPERTIES_VERSION, a.propertiesVersion);
+      }
       writeString(inner, REMOVE_NSPROP_KEY, a.key);
       writeLengthDelimited(out, ACTION_REMOVE_NS_PROPERTY, inner.toByteArray());
     } else if (action instanceof CreateTableAction) {
@@ -1706,7 +1730,9 @@ public class ProtoCodec {
       writeVarint(inner, UPDATE_VIEW_ID, a.id);
       writeVarint(inner, UPDATE_VIEW_VERSION, a.version);
       if (a.properties != null) {
-        writeBytes(inner, UPDATE_VIEW_PROPERTIES, encodeViewProperties(a.properties));
+        writeBytes(inner,
+            a.mergeProperties ? UPDATE_VIEW_MERGED_PROPERTIES : UPDATE_VIEW_VERSIONED_PROPERTIES,
+            encodeViewProperties(a.properties));
       } else {
         writeViewMetadata(inner, a.metadata, UPDATE_VIEW_INLINE_METADATA,
             UPDATE_VIEW_METADATA_LOCATION, UPDATE_VIEW_CODEC);
@@ -1958,6 +1984,7 @@ public class ProtoCodec {
     byte[] inline = null;
     String location = null;
     ViewPropertyChange properties = null;
+    boolean mergeProperties = false;
     Integer codec = null;
     while (in.available() > 0) {
       int tag = readVarint(in);
@@ -1978,8 +2005,10 @@ public class ProtoCodec {
           inline = null;
           properties = null;
           break;
-        case UPDATE_VIEW_PROPERTIES:
+        case UPDATE_VIEW_MERGED_PROPERTIES:
+        case UPDATE_VIEW_VERSIONED_PROPERTIES:
           properties = decodeViewProperties(readLengthDelimitedBytes(in));
+          mergeProperties = (tag >>> 3) == UPDATE_VIEW_MERGED_PROPERTIES;
           inline = null;
           location = null;
           break;
@@ -1991,7 +2020,7 @@ public class ProtoCodec {
       }
     }
     if (properties != null) {
-      return UpdateViewAction.ofProperties(id, version, properties);
+      return UpdateViewAction.ofProperties(id, version, properties, mergeProperties);
     }
     return new UpdateViewAction(
         id, version, viewMetadata(inline, location, codec, "UpdateView action (view " + id + ")"));
@@ -2163,7 +2192,8 @@ public class ProtoCodec {
 
   private static SetNamespacePropertyAction decodeSetNamespaceProperty(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int nsId = 0;
+    int nsId = 0, propertiesVersion = 0;
+    boolean merge = false; // neither member of the oneof: properties version 0
     String key = "", value = "";
 
     while (in.available() > 0) {
@@ -2172,6 +2202,14 @@ public class ProtoCodec {
       switch (fieldNumber) {
         case SET_NSPROP_NS_ID:
           nsId = readVarint(in);
+          break;
+        case SET_NSPROP_PROPERTIES_VERSION:
+          propertiesVersion = readVarint(in);
+          merge = false;
+          break;
+        case SET_NSPROP_MERGE:
+          readLengthDelimitedBytes(in); // an empty message
+          merge = true;
           break;
         case SET_NSPROP_KEY:
           key = readString(in);
@@ -2183,12 +2221,15 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new SetNamespacePropertyAction(nsId, key, value);
+    return merge
+        ? new SetNamespacePropertyAction(nsId, key, value)
+        : new SetNamespacePropertyAction(nsId, propertiesVersion, key, value);
   }
 
   private static RemoveNamespacePropertyAction decodeRemoveNamespaceProperty(byte[] bytes) throws IOException {
     ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-    int nsId = 0;
+    int nsId = 0, propertiesVersion = 0;
+    boolean merge = false; // neither member of the oneof: properties version 0
     String key = "";
 
     while (in.available() > 0) {
@@ -2198,6 +2239,14 @@ public class ProtoCodec {
         case REMOVE_NSPROP_NS_ID:
           nsId = readVarint(in);
           break;
+        case REMOVE_NSPROP_PROPERTIES_VERSION:
+          propertiesVersion = readVarint(in);
+          merge = false;
+          break;
+        case REMOVE_NSPROP_MERGE:
+          readLengthDelimitedBytes(in); // an empty message
+          merge = true;
+          break;
         case REMOVE_NSPROP_KEY:
           key = readString(in);
           break;
@@ -2205,7 +2254,9 @@ public class ProtoCodec {
           skipField(in, tag & 0x7);
       }
     }
-    return new RemoveNamespacePropertyAction(nsId, key);
+    return merge
+        ? new RemoveNamespacePropertyAction(nsId, key)
+        : new RemoveNamespacePropertyAction(nsId, propertiesVersion, key);
   }
 
   private static CreateTableAction decodeCreateTable(byte[] bytes) throws IOException {
@@ -3685,17 +3736,37 @@ public class ProtoCodec {
   }
 
   /**
-   * Sets a property of a namespace wherever the namespace exists ({@link #propertiesProblem}): it
-   * reads nothing of the namespace, and two sets of one key apply in log order, the later one's
-   * value standing (docs/SPEC.md "Property Changes").
+   * Sets a property of a namespace, in the form its writer sent (catalog.proto's oneof of the two,
+   * {@code fileio.catalog.property.merge}; docs/SPEC.md "Property Changes"): versioned, on the
+   * version of the namespace's properties its writer read; or by key, wherever the namespace
+   * exists ({@link #propertiesProblem}), two sets of one key applying in log order, the later
+   * one's value standing. Either moves the namespace's properties version, not its children's.
    */
   public static class SetNamespacePropertyAction implements Action {
     final int namespaceId;
+    /** By key; else versioned, on {@link #propertiesVersion}. */
+    final boolean merge;
+    /** The version of the namespace's properties its writer read; -1: late-bound. */
+    final int propertiesVersion;
     final String key;
     final String value;
 
+    /** A set by key of {@code key} on namespace {@code namespaceId}. */
     public SetNamespacePropertyAction(int namespaceId, String key, String value) {
+      this(namespaceId, true, -1, key, value);
+    }
+
+    /** A versioned set, on the namespace's properties at {@code propertiesVersion}. */
+    public SetNamespacePropertyAction(
+        int namespaceId, int propertiesVersion, String key, String value) {
+      this(namespaceId, false, propertiesVersion, key, value);
+    }
+
+    private SetNamespacePropertyAction(
+        int namespaceId, boolean merge, int propertiesVersion, String key, String value) {
       this.namespaceId = namespaceId;
+      this.merge = merge;
+      this.propertiesVersion = propertiesVersion;
       this.key = key;
       this.value = value;
     }
@@ -3712,22 +3783,41 @@ public class ProtoCodec {
 
     @Override
     public Action bind(IdBinding ids) {
-      return new SetNamespacePropertyAction(ids.namespace(namespaceId), key, value);
+      return new SetNamespacePropertyAction(
+          ids.namespace(namespaceId), merge, propertiesVersion, key, value);
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
       builder.setNamespaceProperty(namespaceId, key, value);
+      builder.bumpNamespacePropertiesVersion(namespaceId);
     }
   }
 
   /** Removes a property of a namespace, as {@link SetNamespacePropertyAction} sets one. */
   public static class RemoveNamespacePropertyAction implements Action {
     final int namespaceId;
+    /** By key; else versioned, on {@link #propertiesVersion}. */
+    final boolean merge;
+    /** The version of the namespace's properties its writer read; -1: late-bound. */
+    final int propertiesVersion;
     final String key;
 
+    /** A removal by key of {@code key} from namespace {@code namespaceId}. */
     public RemoveNamespacePropertyAction(int namespaceId, String key) {
+      this(namespaceId, true, -1, key);
+    }
+
+    /** A versioned removal, on the namespace's properties at {@code propertiesVersion}. */
+    public RemoveNamespacePropertyAction(int namespaceId, int propertiesVersion, String key) {
+      this(namespaceId, false, propertiesVersion, key);
+    }
+
+    private RemoveNamespacePropertyAction(
+        int namespaceId, boolean merge, int propertiesVersion, String key) {
       this.namespaceId = namespaceId;
+      this.merge = merge;
+      this.propertiesVersion = propertiesVersion;
       this.key = key;
     }
 
@@ -3743,12 +3833,14 @@ public class ProtoCodec {
 
     @Override
     public Action bind(IdBinding ids) {
-      return new RemoveNamespacePropertyAction(ids.namespace(namespaceId), key);
+      return new RemoveNamespacePropertyAction(
+          ids.namespace(namespaceId), merge, propertiesVersion, key);
     }
 
     @Override
     public void apply(CatalogState.Builder builder) {
       builder.removeNamespaceProperty(namespaceId, key);
+      builder.bumpNamespacePropertiesVersion(namespaceId);
     }
   }
 
@@ -4797,22 +4889,29 @@ public class ProtoCodec {
     final CatalogState.ViewMetadataRef metadata;
     /** A change of properties alone; null for whole metadata. */
     final ViewPropertyChange properties;
+    /** Whether {@link #properties} applies by key; else only at {@link #version}. */
+    final boolean mergeProperties;
 
     public UpdateViewAction(int id, int version, CatalogState.ViewMetadataRef metadata) {
-      this(id, version, metadata, null);
+      this(id, version, metadata, null, false);
     }
 
     private UpdateViewAction(int id, int version, CatalogState.ViewMetadataRef metadata,
-        ViewPropertyChange properties) {
+        ViewPropertyChange properties, boolean mergeProperties) {
       this.id = id;
       this.version = version;
       this.metadata = metadata;
       this.properties = properties;
+      this.mergeProperties = mergeProperties;
     }
 
-    /** A change of view {@code id}'s properties alone, read at {@code version}. */
-    static UpdateViewAction ofProperties(int id, int version, ViewPropertyChange properties) {
-      return new UpdateViewAction(id, version, null, properties);
+    /**
+     * A change of view {@code id}'s properties alone, read at {@code version}: by key if {@code
+     * merge}, else versioned (docs/SPEC.md "Property Changes").
+     */
+    static UpdateViewAction ofProperties(
+        int id, int version, ViewPropertyChange properties, boolean merge) {
+      return new UpdateViewAction(id, version, null, properties, merge);
     }
 
     @Override

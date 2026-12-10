@@ -20,10 +20,12 @@ the namespace still exists, after whatever changed of it since its writer's read
 
 <!-- generated: fields RemoveNamespaceProperty -->
 
-|   # | Field          | Type   | catalog.proto says                      |
-| --: | -------------- | ------ | --------------------------------------- |
-|   1 | `namespace_id` | int32  | negative if created in this transaction |
-|   3 | `key`          | string |                                         |
+|   # | Field                | Type                          | catalog.proto says                      |
+| --: | -------------------- | ----------------------------- | --------------------------------------- |
+|   1 | `namespace_id`       | int32                         | negative if created in this transaction |
+|   2 | `properties_version` | int32, oneof `condition`      |                                         |
+|   5 | `merge`              | MergeByKey, oneof `condition` |                                         |
+|   3 | `key`                | string                        |                                         |
 
 <!-- end generated -->
 
@@ -58,12 +60,13 @@ apply(r, S)
 
 ```
 offset  bytes                      field                                 value
-     0  22 0b                      Action.remove_namespace_property = 4  RemoveNamespaceProperty, 11 bytes
+     0  22 0d                      Action.remove_namespace_property = 4  RemoveNamespaceProperty, 13 bytes
      2  08 01                        namespace_id = 1                    1
-     4  1a 07 63 6f 6d 6d 65 6e …    key = 3                             "comment"
+     4  2a 00                        merge = 5                           MergeByKey, 0 bytes
+     6  1a 07 63 6f 6d 6d 65 6e …    key = 3                             "comment"
 ```
 
-13 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:220b08011a07636f6d6d656e74)
+15 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:220d08012a001a07636f6d6d656e74)
 
 <!-- end generated -->
 

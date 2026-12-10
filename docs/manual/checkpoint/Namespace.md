@@ -23,13 +23,14 @@ that change its properties read only that it exists.
 
 <!-- generated: fields Namespace -->
 
-|   # | Field       | Type   | catalog.proto says                                                                                                                                                                                                                                                        |
-| --: | ----------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-|   1 | `id`        | int32  |                                                                                                                                                                                                                                                                           |
-|   2 | `version`   | int32  | The version of its children: each create, drop and rename (in or out) of a table, a view or a child namespace in it adds one. Read by its drop and by a binding by version (CreateTable.namespace_version).                                                               |
-|   3 | `parent_id` | int32  | 0 = root                                                                                                                                                                                                                                                                  |
-|   4 | `name`      | string | single level name, not full path                                                                                                                                                                                                                                          |
-|   5 | `removals`  | int32  | The names the namespace has freed: each drop of a table, a view or a child namespace, and each rename of a table or a view out of its name there, adds one. It only grows, so a create by name (CreateTable.namespace_removals) that failed stays failed. Absent while 0. |
+|   # | Field                | Type   | catalog.proto says                                                                                                                                                                                                                                                        |
+| --: | -------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|   1 | `id`                 | int32  |                                                                                                                                                                                                                                                                           |
+|   2 | `version`            | int32  | The version of its children: each create, drop and rename (in or out) of a table, a view or a child namespace in it adds one. Read by its drop and by a binding by version (CreateTable.namespace_version).                                                               |
+|   3 | `parent_id`          | int32  | 0 = root                                                                                                                                                                                                                                                                  |
+|   4 | `name`               | string | single level name, not full path                                                                                                                                                                                                                                          |
+|   5 | `removals`           | int32  | The names the namespace has freed: each drop of a table, a view or a child namespace, and each rename of a table or a view out of its name there, adds one. It only grows, so a create by name (CreateTable.namespace_removals) that failed stays failed. Absent while 0. |
+|   6 | `properties_version` | int32  | The version of its properties (NamespaceProperty): each property set or removed, in either form, adds one. Read by versioned property changes alone (SetNamespaceProperty.properties_version), which read nothing else of it. Absent while 0.                             |
 
 <!-- end generated -->
 
@@ -61,9 +62,10 @@ offset  bytes                      field                              value
      2  10 05                      Namespace.version = 2              5
      4  18 00                      Namespace.parent_id = 3            0
      6  22 02 6e 73                Namespace.name = 4                 "ns"
+    10  30 01                      Namespace.properties_version = 6   1
 ```
 
-10 bytes. [Open in the explorer](../../format-explorer/index.html#build=Namespace:08011005180022026e73)
+12 bytes. [Open in the explorer](../../format-explorer/index.html#build=Namespace:08011005180022026e733001)
 
 <!-- end generated -->
 

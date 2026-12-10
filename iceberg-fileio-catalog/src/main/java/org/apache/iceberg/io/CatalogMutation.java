@@ -1337,7 +1337,7 @@ public class CatalogMutation {
     for (Map.Entry<TableIdentifier, Map.Entry<Integer, ViewPropertyChange>> entry
         : sortedByName(viewProperties).entrySet()) {
       actions.add(ProtoCodec.UpdateViewAction.ofProperties(original.viewId(entry.getKey()),
-          entry.getValue().getKey(), entry.getValue().getValue()));
+          entry.getValue().getKey(), entry.getValue().getValue(), true));
     }
 
     // Renames (in place, id-stable; SPEC_TM.md "Rename"), tables' and views', each after any rename

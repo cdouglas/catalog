@@ -138,8 +138,6 @@ message SnapshotPaging {
 
 // Every checkpoint holds the root namespace as a row: id 0, parent 0, empty
 // name. Its version orders top-level creates and drops like any parent's.
-// Its properties (NamespaceProperty) have no version: a property change reads
-// nothing of the namespace but that it exists (SetNamespaceProperty).
 message Namespace {
   int32 id = 1;
   // The version of its children: each create, drop and rename (in or out) of
@@ -153,6 +151,11 @@ message Namespace {
   // there, adds one. It only grows, so a create by name
   // (CreateTable.namespace_removals) that failed stays failed. Absent while 0.
   int32 removals = 5;
+  // The version of its properties (NamespaceProperty): each property set or
+  // removed, in either form, adds one. Read by versioned property changes
+  // alone (SetNamespaceProperty.properties_version), which read nothing else
+  // of it. Absent while 0.
+  int32 properties_version = 6;
 }
 
 message Table {
@@ -388,12 +391,25 @@ message DropNamespace {
   int32 version = 2;                // must match for commit
 }
 
-// Applies wherever the namespace exists, after any change of it since its
-// writer read it (its children, its other properties, this key), so two sets
-// of one key apply in log order, the later one's value standing. A namespace
-// the same record creates is named by its late-bound id. Apply bumps nothing.
+// A property change says its form in a oneof the writer chooses
+// (fileio.catalog.property.merge), its member written even when 0; neither
+// member reads as properties_version 0:
+//   properties_version  versioned: the namespace's properties are at the
+//                       version the writer read (Namespace.properties_version),
+//                       which every property change moves; -1 if the
+//                       namespace is late-bound;
+//   merge               by key: the namespace exists; the key applies after
+//                       any change of the namespace since (its children, its
+//                       other properties, this key), so two of one key apply
+//                       in log order, the later one's value standing.
+// A namespace the same record creates is named by its late-bound id. Apply
+// bumps the namespace's properties_version, not its version.
 message SetNamespaceProperty {
   int32 namespace_id = 1;           // negative if created in this transaction
+  oneof condition {
+    int32      properties_version = 2;
+    MergeByKey merge              = 5;
+  }
   string key = 3;
   string value = 4;
 }
@@ -401,7 +417,15 @@ message SetNamespaceProperty {
 // As SetNamespaceProperty.
 message RemoveNamespaceProperty {
   int32 namespace_id = 1;           // negative if created in this transaction
+  oneof condition {
+    int32      properties_version = 2;
+    MergeByKey merge              = 5;
+  }
   string key = 3;
+}
+
+// The by-key member of a property change's condition: it carries nothing.
+message MergeByKey {
 }
 
 message CreateTable {
@@ -463,7 +487,7 @@ message RenameTable {
 // codec, required, CODEC_JSON_GZIP only) or metadata_location; an action with
 // neither, or with another codec, fails the read. A view action applies only
 // on the version its writer read, under every conflict encoding, but an
-// UpdateView that changes the view's properties alone.
+// UpdateView that changes the view's properties alone by key.
 
 // Binds its name as CreateTable does, across tables and views. Apply bumps
 // its namespace's version.
@@ -484,17 +508,20 @@ message CreateView {
 
 // The view's whole next metadata (a replace, a location change), which
 // applies only at the version read; or a change of an inline view's properties
-// alone, which applies at that version or a later one where the view is inline
-// and its identity_version is at most the version read, its keys after any
-// change of them since, in log order, the view moving to one past its version
-// there (docs/SPEC.md "Property Changes").
+// alone, in its writer's form (fileio.catalog.property.merge): versioned, which
+// applies only at the version read, where the view is inline; or by key, which
+// applies at that version or a later one where the view is inline and its
+// identity_version is at most the version read, its keys after any change of
+// them since, in log order. Either moves the view to one past its version where
+// it lands (docs/SPEC.md "Property Changes").
 message UpdateView {
   int32 id = 1;
   int32 version = 2;                 // the view's, as read
   oneof metadata {
     bytes  inline_metadata   = 3;
     string metadata_location = 4;
-    SetViewProperties properties = 6;
+    SetViewProperties merged_properties    = 6;  // by key
+    SetViewProperties versioned_properties = 7;  // only at the version read
   }
   InlineMetadataCodec codec = 5;     // with inline_metadata
 }
@@ -670,6 +697,15 @@ message TableMetadataDelta {
 }
 
 // An update of a type the reader does not know fails the read.
+//
+// A change of properties alone goes in its writer's form
+// (fileio.catalog.property.merge): set_properties, versioned, which reads the
+// table's properties, as in every delta that changes more than properties; or
+// merged_properties, by key, whose keys apply where the delta lands, after any
+// change of them since, in log order (docs/SPEC.md "Property Changes").
+// merged_properties only comes in a delta of properties alone (and manifest
+// updates of no new snapshot), with no set_properties beside it; in any other
+// delta it fails the read.
 message TableMetadataUpdate {
   oneof update {
     AddSnapshot             add_snapshot              = 1;
@@ -692,6 +728,7 @@ message TableMetadataUpdate {
     SetPartitionStatistics  set_partition_statistics  = 18;
     RemovePartitionStatistics remove_partition_statistics = 19;
     ExportManifests         export_manifests          = 20;
+    SetTableProperties      merged_properties         = 21;  // by key
   }
 }
 

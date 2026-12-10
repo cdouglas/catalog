@@ -67,6 +67,11 @@ final class TableChange {
   final EnumSet<Concern> concerns;
   /** The property keys it sets (not those it removes). */
   final Set<String> propertiesSet;
+  /**
+   * Whether its property changes were sent by key ({@code merged_properties}), which only a delta
+   * of properties alone carries ({@link #byKey}; docs/SPEC.md "Property Changes").
+   */
+  final boolean mergedProperties;
   final Set<String> advanced;
   final Set<String> reset;
   /** The refs it gives new retention, on the snapshot each had. */
@@ -110,6 +115,7 @@ final class TableChange {
   private TableChange(
       EnumSet<Concern> concerns,
       Set<String> propertiesSet,
+      boolean mergedProperties,
       Set<String> advanced,
       Set<String> reset,
       Set<String> retained,
@@ -126,6 +132,7 @@ final class TableChange {
       Map<String, Long> chainParents) {
     this.concerns = concerns;
     this.propertiesSet = propertiesSet;
+    this.mergedProperties = mergedProperties;
     this.advanced = advanced;
     this.reset = reset;
     this.retained = retained;
@@ -159,6 +166,7 @@ final class TableChange {
     }
     EnumSet<Concern> concerns = EnumSet.noneOf(Concern.class);
     Set<String> propertiesSet = new HashSet<>();
+    boolean mergedProperties = false;
     Set<String> advanced = new HashSet<>();
     Set<String> reset = new HashSet<>();
     Set<String> retained = new HashSet<>();
@@ -204,6 +212,7 @@ final class TableChange {
       if (update instanceof InlineDeltaCodec.SetPropertiesUpdate) {
         concerns.add(Concern.PROPERTIES);
         propertiesSet.addAll(((InlineDeltaCodec.SetPropertiesUpdate) update).updated.keySet());
+        mergedProperties |= ((InlineDeltaCodec.SetPropertiesUpdate) update).merge;
       } else if (update instanceof InlineDeltaCodec.SetStatisticsUpdate
           || update instanceof InlineDeltaCodec.RemoveStatisticsUpdate
           || update instanceof InlineDeltaCodec.SetPartitionStatisticsUpdate
@@ -283,7 +292,8 @@ final class TableChange {
             chainParents.put(ref, s);
           }
         });
-    return new TableChange(concerns, propertiesSet, advanced, reset, retained, !added.isEmpty(),
+    return new TableChange(concerns, propertiesSet, mergedProperties, advanced, reset, retained,
+        !added.isEmpty(),
         stages,
         commitOnce, drops, written, blind, validated, checks, action.addedSnapshots(),
         action.delta().baseLastSequenceNumber, chainParents);
@@ -314,8 +324,8 @@ final class TableChange {
       return null;
     }
     return new TableChange(
-        concerns, Set.of(), Set.of(), Set.of(), Set.of(), false, false, false, Set.of(), List.of(),
-        false, false, List.of(), List.of(), null, Map.of());
+        concerns, Set.of(), false, Set.of(), Set.of(), Set.of(), false, false, false, Set.of(),
+        List.of(), false, false, List.of(), List.of(), null, Map.of());
   }
 
   private static com.fasterxml.jackson.databind.node.ObjectNode json(TableMetadata metadata) {
@@ -410,6 +420,77 @@ final class TableChange {
         && reset.isEmpty()
         && retained.isEmpty()
         && !addsSnapshots;
+  }
+
+  /**
+   * Whether it changes nothing but properties, by key ({@code merged_properties}): its keys apply
+   * where it lands, after any change of them since (docs/SPEC.md "Property Changes"). A change of
+   * properties alone sent versioned ({@code set_properties}) reads the properties.
+   */
+  boolean byKey() {
+    return mergedProperties && onlyProperties();
+  }
+
+  /**
+   * Whether {@code updates}, a delta's, change nothing but the table's properties ({@link
+   * #onlyProperties}, read from the updates alone): a property change, and manifest updates of no
+   * new snapshot (an export of pooled content), nothing else.
+   */
+  static boolean propertiesAlone(List<DeltaUpdate> updates) {
+    boolean properties = false;
+    for (DeltaUpdate update : updates) {
+      if (update instanceof InlineDeltaCodec.SetPropertiesUpdate) {
+        properties = true;
+      } else if (!InlineDeltaCodec.isManifestUpdate(update)) {
+        return false;
+      }
+    }
+    return properties;
+  }
+
+  /**
+   * {@code updates}, a delta of properties alone ({@link #propertiesAlone}), with its property
+   * changes by key ({@code merged_properties}): a writer that merges sends them so.
+   */
+  static List<DeltaUpdate> byKey(List<DeltaUpdate> updates) {
+    List<DeltaUpdate> merged = new ArrayList<>(updates.size());
+    for (DeltaUpdate update : updates) {
+      if (update instanceof InlineDeltaCodec.SetPropertiesUpdate) {
+        InlineDeltaCodec.SetPropertiesUpdate set = (InlineDeltaCodec.SetPropertiesUpdate) update;
+        merged.add(new InlineDeltaCodec.SetPropertiesUpdate(set.updated, set.removed, true));
+      } else {
+        merged.add(update);
+      }
+    }
+    return merged;
+  }
+
+  /**
+   * Why {@code updates}, a delta's, carry a property change by key that no writer sends, or null:
+   * one in a delta that changes more than properties ({@link #propertiesAlone}), or beside a
+   * versioned one. A writer sends its property changes by key only in a delta of properties alone,
+   * all of them so.
+   */
+  static String mergedPropertiesProblem(List<DeltaUpdate> updates) {
+    boolean merged = false;
+    boolean versioned = false;
+    for (DeltaUpdate update : updates) {
+      if (update instanceof InlineDeltaCodec.SetPropertiesUpdate) {
+        if (((InlineDeltaCodec.SetPropertiesUpdate) update).merge) {
+          merged = true;
+        } else {
+          versioned = true;
+        }
+      }
+    }
+    if (!merged) {
+      return null;
+    } else if (versioned) {
+      return "a property change by key beside a versioned one";
+    } else if (!propertiesAlone(updates)) {
+      return "a property change by key in a delta that changes more than properties";
+    }
+    return null;
   }
 
   @Override

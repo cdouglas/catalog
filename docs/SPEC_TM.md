@@ -271,9 +271,18 @@ message TableMetadataUpdate {
     RemoveStatistics        remove_statistics          = 17;
     SetPartitionStatistics  set_partition_statistics   = 18;
     RemovePartitionStatistics remove_partition_statistics = 19;
+    ExportManifests         export_manifests           = 20;  // INLINE_MANIFESTS
+    SetTableProperties      merged_properties          = 21;  // by key
   }
 }
 ```
+
+A change of properties alone goes in its writer's form
+(`fileio.catalog.property.merge`): `set_properties`, versioned, as in every
+delta that changes more than properties, or `merged_properties`, by key,
+only in a delta of properties alone and none beside it `set_properties`; in
+any other delta it fails the read. What each reads where it lands is in
+[SPEC.md](SPEC.md#property-changes) "Property Changes".
 
 ### AddSnapshot
 

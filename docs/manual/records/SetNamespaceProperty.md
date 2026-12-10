@@ -20,11 +20,13 @@ read: two sets of one key apply in log order, and the later one's value stands.
 
 <!-- generated: fields SetNamespaceProperty -->
 
-|   # | Field          | Type   | catalog.proto says                      |
-| --: | -------------- | ------ | --------------------------------------- |
-|   1 | `namespace_id` | int32  | negative if created in this transaction |
-|   3 | `key`          | string |                                         |
-|   4 | `value`        | string |                                         |
+|   # | Field                | Type                          | catalog.proto says                      |
+| --: | -------------------- | ----------------------------- | --------------------------------------- |
+|   1 | `namespace_id`       | int32                         | negative if created in this transaction |
+|   2 | `properties_version` | int32, oneof `condition`      |                                         |
+|   5 | `merge`              | MergeByKey, oneof `condition` |                                         |
+|   3 | `key`                | string                        |                                         |
+|   4 | `value`              | string                        |                                         |
 
 <!-- end generated -->
 
@@ -61,13 +63,14 @@ apply(s, S)
 
 ```
 offset  bytes                      field                              value
-     0  1a 12                      Action.set_namespace_property = 3  SetNamespaceProperty, 18 bytes
+     0  1a 14                      Action.set_namespace_property = 3  SetNamespaceProperty, 20 bytes
      2  08 01                        namespace_id = 1                 1
-     4  1a 07 63 6f 6d 6d 65 6e …    key = 3                          "comment"
-    13  22 05 73 61 6c 65 73         value = 4                        "sales"
+     4  2a 00                        merge = 5                        MergeByKey, 0 bytes
+     6  1a 07 63 6f 6d 6d 65 6e …    key = 3                          "comment"
+    15  22 05 73 61 6c 65 73         value = 4                        "sales"
 ```
 
-20 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:1a1208011a07636f6d6d656e74220573616c6573)
+22 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:1a1408012a001a07636f6d6d656e74220573616c6573)
 
 <!-- end generated -->
 

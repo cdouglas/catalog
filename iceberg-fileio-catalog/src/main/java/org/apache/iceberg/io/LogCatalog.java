@@ -2821,6 +2821,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             if (export != null) {
               delta.add(export);
             }
+            if (org.apache.iceberg.io.TableChange.propertiesAlone(delta)) {
+              // a change of properties alone goes by key (docs/SPEC.md "Property Changes")
+              delta = org.apache.iceberg.io.TableChange.byKey(delta);
+            }
             // A new snapshot's manifest counts derive from its parent's inline list where its
             // record lands, which on its base is the list in proto, or the one it brings back
             java.util.function.LongToIntFunction listSizes = parentId -> {
