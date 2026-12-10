@@ -473,6 +473,26 @@ since its replica and its own, so its cost follows those, not the log since
 the checkpoint. A whole view (a checkpoint that covers the replica's tail, a
 fresh read) is replayed afresh.
 
+A commit looks for its record only among the ids of the records it read since
+it staged (`LogRuntime.holds`), not among every id after the checkpoint. Its
+id is a UUIDv7 drawn after the read it stages on (its base), with 74 random
+bits, so no record of the log at that read carries it; and a record of it
+lands only through the commit's own sends, every one of which follows that
+read: the throttled sends rule 1 below speaks of, a resend after a lost race
+or an ambiguous write, an append landing late, a transport retry. So none of
+base's ids can be a copy, and the commit starts with all of them known clean.
+Each read it adopts after that was replayed watching for the id (`seen`), so
+the commit knows the clean prefix of the replica it holds without looking: all
+of a read whose replay saw no copy, else those of the replica it was folded
+onto (a fold is made only onto a replica whose records hold none), or none of a
+whole replay. A fold looks only past that prefix, the newest first, which in
+practice is nothing: a read the commit adopts holds a record of it only where
+replay rejected that record. Under the replay check each search is compared
+with one of every id. Replay's own handling of copies is
+unchanged: it skips a copy of an applied id (in the committed set, or at or
+below the floor) and judges a copy of a rejected one again where it lands
+(S2).
+
 ### Catching up
 
 A reader that folds only what follows its replica never needs a checkpoint,

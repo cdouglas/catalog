@@ -84,6 +84,19 @@ class TestIntentionIds {
   }
 
   @Test
+  void aSearchFromAnIdLooksOnlyAtTheIdsFromIt() {
+    IntentionIds held = ids(id(1), id(2), id(3)).plus(ids(id(4), id(5)));
+    assertThat(held.containsFrom(id(1), 3)).as("before the first looked at").isFalse();
+    assertThat(held.containsFrom(id(3), 3)).as("before the first looked at").isFalse();
+    assertThat(held.containsFrom(id(4), 3)).isTrue();
+    assertThat(held.containsFrom(id(5), 3)).isTrue();
+    assertThat(held.containsFrom(id(5), 5)).as("from past the last: none").isFalse();
+    assertThat(held.containsFrom(id(1), 0)).isTrue();
+    assertThat(held.containsFrom(id(6), 0)).isFalse();
+    assertThat(IntentionIds.EMPTY.containsFrom(id(1), 0)).isFalse();
+  }
+
+  @Test
   void manyFoldsKeepEveryId() {
     IntentionIds ids = IntentionIds.EMPTY;
     List<UUID> all = new ArrayList<>();

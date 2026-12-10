@@ -196,6 +196,32 @@ class TestLogRuntime {
     assertThat(folded.intentionIds().size()).isEqualTo(folded.intentionRecords());
   }
 
+  /**
+   * A commit looks for its own record only among the ids of the records it read since it staged:
+   * the ids of the replica it staged on cannot be one, and under the replay check a copy there
+   * fails the check (the premise, docs/LOG.md "Unconditional appends").
+   */
+  @Test
+  void aCommitLooksForItsRecordOnlyPastTheIdsItStagedOn() {
+    Replica<Map<String, Integer>> base = created();
+    otherWriterBumps("a");
+    Replica<Map<String, Integer>> read = runtime.read(base);
+    UUID staged = LogEnvelope.decodeRecord(read.view().records().get(0)).id();
+    UUID since = LogEnvelope.decodeRecord(read.view().records().get(1)).id();
+    int clean = base.intentionIds().size();
+    assertThat(clean).isEqualTo(1);
+    assertThat(LogRuntime.holds(read, since, clean)).isTrue();
+    assertThat(LogRuntime.holds(read, UuidV7.newUuidV7(), clean)).isFalse();
+    assertThat(LogRuntime.holds(read, staged, 0)).isTrue();
+    if (LogRuntime.CHECK) {
+      assertThatThrownBy(() -> LogRuntime.holds(read, staged, clean))
+          .isInstanceOf(ReplayCheckError.class)
+          .hasMessageContaining("among a replica's first 1 intention ids");
+    } else {
+      assertThat(LogRuntime.holds(read, staged, clean)).isFalse();
+    }
+  }
+
   @Test
   void aReadOfALogReplacedSinceTheFloorReplaysItWhole() {
     Replica<Map<String, Integer>> floor = created();
