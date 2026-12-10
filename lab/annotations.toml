@@ -312,6 +312,27 @@ select = ["histscan-fold-base/20261210T111306Z-58bc", "histscan-u4sp-c/20261210T
 mark = "excluded"
 note = "another session's work ran during the run, outside the lock (an ADLS contract suite, 11:13:10 to 11:14:45 UTC; Maven builds of generator arms from 11:30 UTC, others' CPU 3.1 on average): rerun as histscan-fold-base/20261210T114641Z-3f8e and histscan-u4sp-c/20261210T115234Z-341c"
 
+[campaigns.addedtolog]
+parent = "u4-genprof"
+title = "A commit's new snapshot-log entry judged without reading its base's log (InlineDeltaCodec.addedToLog): u4sp's single writer (16 inline-ML tables, no expiry, 100k entries) on fileio a6a48dc9 (base) and a99e11b0 (fix, the code of the commits d2fc80fa and 36d7ef01 on self/main f6336b22), both on fork publish 2026-12-10-d124c4d698"
+select = ["addedtolog-u4sp-*/*"]
+compares = [{ campaign = "u4-genprof", note = "addedToLog, the frame u4-genprof's successors found growing with history, gone" }]
+finding = "JFR (DebugNonSafepoints, 100k entries, others' CPU 0.65 and 0.85): addedToLog 593 of 4,662 samples on the base (12.7%; 17, 104, 123, 153, 196 by fifths), 1 of 4,659 with the fix. The log is still walked once a commit: TableMetadata's constructor checks the order of the whole snapshot log when the catalog adopts the commit's metadata (InlineTableMetadata.adopt, TableMetadata.<init> line 525), which now takes the cache misses the scan took: 190 samples (4.1%) on the base, 421 (9.0%; 19 to 133 by fifths) with the fix. Per-entry cost at 50k-100k entries, runs with others' CPU under 0.5 on average: base 0.891, 0.909, 0.915, 0.857 ms (mean 0.893), fix 0.882, 0.829, 0.839, 0.808 (mean 0.840), 6% less; 90k-100k 0.915 and 0.860 on average."
+
+[[annotate]]
+select = ["addedtolog-u4sp-base/20261210T202144Z-1f55", "addedtolog-u4sp-base/20261210T202507Z-29bb", "addedtolog-u4sp-base/20261210T202651Z-5702", "addedtolog-u4sp-fix/20261210T201128Z-8b9a", "addedtolog-u4sp-fix/20261210T202000Z-6bab", "addedtolog-u4sp-fix/20261210T202326Z-8184"]
+mark = "excluded"
+note = "the lock held, but another session's module suite ran on the box: others' CPU 0.52 to 0.89 on average, over the 0.5 these runs accept"
+
+[[annotate]]
+select = ["addedtolog-u4sp-base/20261210T215012Z-9c50", "addedtolog-u4sp-fix/20261210T215157Z-5902"]
+mark = "excluded"
+note = "the host suspended for about half an hour from 21:52 UTC, during the base's last tenth and before the fix's run (its samples resume at 22:25 UTC): its wall times are not the code's"
+
+[[annotate]]
+select = ["addedtolog-u4sp-base-prof/*", "addedtolog-u4sp-fix-prof/*"]
+note = "JFR profiles (others' CPU 0.65 and 0.85 on average): for their samples, not their per-entry times"
+
 # d17-expiry rerun after Bug 117 (merged expiry cleans stale base): an expiry no longer merges
 # past another snapshot removal (fileio 6a4c762, havoc, 2026-11-18)
 [campaigns.d17-expiry-b117]
