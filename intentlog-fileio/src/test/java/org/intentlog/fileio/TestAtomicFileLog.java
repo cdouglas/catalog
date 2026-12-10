@@ -653,6 +653,51 @@ class TestAtomicFileLog {
   }
 
   /**
+   * Where the store takes no append (an Azure catalog object kept as a Block Blob), an append is a
+   * replace of the version its tail names that writes the version's bytes and the frame: the object
+   * an append would have left, byte for byte, so the view and a tail read (where reads record the
+   * version they find, as ADLS's do) continue across it; a replace since fails it as a lost race;
+   * and from a tail whose bytes the log did not read it is not sent.
+   */
+  @Test
+  void anAppendWhereTheStoreTakesNoneReplacesWithTheBytesAnAppendLeaves() {
+    InMemoryAtomicFileIO noAppends = new InMemoryAtomicFileIO(false);
+    noAppends.setReadsRecordVersion(true); // as ADLS's reads do: a read is one GET, a tail one too
+    AtomicFileLog writer = new AtomicFileLog(noAppends, LOCATION, () -> INCARNATION);
+    AtomicFileLog reader = new AtomicFileLog(noAppends, LOCATION, () -> INCARNATION);
+    LogView created =
+        writer.readThrough(writer.replace(AtomicFileLog.tailOf(noAppends.newInputFile(LOCATION)),
+            bytes("chk"), List.of(bytes("r1"))), Duration.ZERO);
+    LogView held = reader.read();
+    byte[] before = noAppends.bytes(LOCATION);
+
+    LogView appended = writer.readThrough(writer.append(bytes("r2"), created.tail()),
+        Duration.ZERO);
+    InMemoryAtomicFileIO.Write last = noAppends.history().get(noAppends.history().size() - 1);
+    assertThat(last.strategy()).isEqualTo(AtomicOutputFile.Strategy.CAS);
+    assertThat(noAppends.bytes(LOCATION)).isEqualTo(AtomicFileLog.extend(before, bytes("r2")));
+    assertThat(appended.records()).extracting(TestAtomicFileLog::string)
+        .containsExactly("r1", "r2");
+    assertSameView(appended, writer.read());
+    LogView after = reader.readAfter(held.tail());
+    assertThat(after.checkpoint().orElseThrow()).isSameAs(held.checkpoint().orElseThrow());
+    assertThat(after.records()).extracting(TestAtomicFileLog::string)
+        .containsExactly("r1", "r2");
+
+    // a replace since: the append from the older tail loses, and writes nothing
+    writer.replace(appended.tail(), bytes("chk2"), List.of());
+    byte[] replaced = noAppends.bytes(LOCATION);
+    assertThatThrownBy(() -> writer.append(bytes("r3"), appended.tail()))
+        .isInstanceOf(LogConflictException.class);
+    assertThat(noAppends.bytes(LOCATION)).isEqualTo(replaced);
+
+    // a probed tail's bytes are unknown
+    assertThatThrownBy(() -> writer.append(bytes("r3"), writer.probe()))
+        .isInstanceOf(LogNotSentException.class);
+    assertThat(noAppends.bytes(LOCATION)).isEqualTo(replaced);
+  }
+
+  /**
    * Bug 111 (S3 standard buckets never commit): a FileIO that appends at some locations only (S3:
    * directory buckets) says so by location, and the log asks for its own. Before, it asked the
    * FileIO-wide question, which S3FileIO answered true for every bucket, so on a general-purpose

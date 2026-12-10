@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import org.apache.iceberg.io.AtomicOutputFile;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
 import org.intentlog.CommitTrace;
 import org.intentlog.CompactionPolicy;
@@ -148,6 +150,48 @@ class TestSegmentedLog {
     assertThat(end.ordinal()).isEqualTo(1);
     assertThat(end.records()).isEqualTo(1);
     assertThat(view.start()).isEqualTo(SegmentPosition.START.encode());
+  }
+
+  /**
+   * A catalog object whose store takes no append (an Azure Block Blob, which every change replaces
+   * whole): each Install is a replace of the version it extends, writing the bytes an append of the
+   * Install would have left, so the log moves on from segment to segment as it does by appends, and
+   * a checkpoint replaces it as before.
+   */
+  @Test
+  void aCatalogObjectThatTakesNoAppendInstallsByReplace() {
+    InMemoryAtomicFileIO blockBlobs = new InMemoryAtomicFileIO(false);
+    SegmentedLog log = new SegmentedLog(AtomicFileLog.segmented(blockBlobs, LOCATION, () -> 7L,
+        false), store, "segs", SegmentedLog.Options.defaults().withLimit(2).withRetireTtlMs(0)
+            .withClock(() -> 0L));
+    LogTail absent = log.probe();
+    log.putCheckpoint(absent, checkpoint(0, absent));
+    List<byte[]> written = new ArrayList<>();
+    for (int i = 0; i < 7; i++) {
+      byte[] r = record();
+      written.add(r);
+      log.readThrough(log.append(r, null), Duration.ZERO);
+    }
+    List<InMemoryAtomicFileIO.Write> writes = blockBlobs.history().stream()
+        .filter(w -> w.location().equals(LOCATION)).toList();
+    assertThat(writes).extracting(InMemoryAtomicFileIO.Write::strategy)
+        .as("the catalog object's writes: its creation, then an Install a segment")
+        .containsOnly(AtomicOutputFile.Strategy.CAS);
+    assertThat(writes).hasSizeGreaterThanOrEqualTo(4);
+    for (int i = 1; i < writes.size(); i++) {
+      byte[] before = writes.get(i).before();
+      assertThat(Arrays.copyOf(writes.get(i).after(), before.length))
+          .as("an Install extends the version it replaces")
+          .isEqualTo(before);
+    }
+    LogView view = new SegmentedLog(AtomicFileLog.segmented(blockBlobs, LOCATION, () -> 7L, false),
+        store, "segs", SegmentedLog.Options.defaults().withLimit(2)).read();
+    assertThat(view.records()).containsExactlyElementsOf(written);
+    SegmentPosition end = SegmentPosition.decode(view.tail().position());
+    assertThat(end.ordinal()).isEqualTo(3);
+
+    log.putCheckpoint(view.tail(), checkpoint(1, view.tail()));
+    assertThat(log.read().records()).isEmpty();
   }
 
   /**

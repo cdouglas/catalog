@@ -68,7 +68,7 @@ public class TestLocalCatalogTransaction {
 
     @BeforeEach
     public void before() {
-      io = new InMemoryAtomicFileIO();
+      io = mode().store();
       warehouse = "mem:///warehouse-" + UUID.randomUUID();
       catalog = mode().catalog(io, warehouse, "test", logProperties(warehouse, "test"));
     }
