@@ -4,13 +4,15 @@
 # dropmetadataalways the metadata of a table made of metadata alone; leavewithoutbytes has a
 # checkpoint leave a table it gave no bytes without its fields; neverevict holds every table
 # whatever the budget, nopromote never moves a table used twice to protected, and evictkeepsmade
-# drops a table's InlineTable forms but keeps the snapshots and pages its loads made.
+# drops a table's InlineTable forms but keeps the snapshots and pages its loads made;
+# lengthholdsversion has the length a table's FileIO keeps of an earlier version hold that version
+# (InlineTable.encodedLength), and with it the metadata a load made of it.
 #
 # A test JVM's replay check encodes every fold, which gives each table its bytes, so the suites and
 # fuzzers (which run with it) evict through the bytes branch only: the no-bytes branches
 # (dropfieldsalways, dropmetadataalways, leavewithoutbytes) are TestClientMemory's
 # anInlineTableKeepsItsCanonicalForm's to catch.
-MUTANTS="dropfieldsalways dropmetadataalways leavewithoutbytes neverevict nopromote evictkeepsmade"
+MUTANTS="dropfieldsalways dropmetadataalways leavewithoutbytes neverevict nopromote evictkeepsmade lengthholdsversion"
 EQUIVALENT=""
 ORACLES=TestClientMemory,TestDecodedResidency,TestInlineSnapshotReuse,TestLocalCatalog,TestCatalogFaultProperties
 
@@ -52,5 +54,8 @@ mutant() { # name main-dir test-dir
     # an eviction keeps the snapshots and pages the table's loads made
     evictkeepsmade) mutate $M/LogCatalog.java "        TableSnapshots held = tables.remove(tblId);" \
       "        TableSnapshots held = tables.get(tblId);" ;;
+    # an earlier version's length holds the version, and the metadata a load made of it
+    lengthholdsversion) mutate $M/InlineTable.java "      InlineTable held = version.get();" \
+      "      InlineTable held = InlineTable.this;" ;;
   esac
 }

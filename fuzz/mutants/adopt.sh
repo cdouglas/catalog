@@ -11,14 +11,25 @@
 # aTableLeavingInlineStorageHoldsItsFile, aWriterThatDoesNotInlineHoldsTheFileItWrote), and
 # TestCatalogRaceProperties' racer D, just after A's write lands, then A's second commit through
 # its handle, reaches adoptany (try 174 of 4,000 on the laptop, 2026-11-17).
-MUTANTS="adoptany adoptunlisted"
+#
+# A commit to an inline table whose record landed on the version it read holds the metadata its
+# builder made (LogCatalog.adopted; anchors as of that commit): adoptlater adopts it whatever the
+# replica holds, after a record merged onto a changed table or with a later record of the table
+# folded into the replica its commit landed in; leftunpinned has a made InlineSnapshot that a
+# load drops before its list is made (InlineSnapshots.wrap's diff of lists) make its list of the
+# newest pool rather than of the one it was made of; diffshallow has PersistentMap.diff skip a
+# node both maps hold in one slot, so the snapshots made of lists changed below it are kept.
+# TestAdoptedMetadata, TestInlineSnapshotReuse and TestPersistentMap hold a case each, and the
+# replay check (on in every oracle) holds each adoption to the load it replaces.
+MUTANTS="adoptany adoptunlisted adoptlater leftunpinned diffshallow"
 EQUIVALENT=""
-ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestCommitReads
+ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestRebaseProperties,TestCommitReads,TestAdoptedMetadata,TestInlineSnapshotReuse,TestPersistentMap
 
 prepare() {
   tries $1/$T/TestCatalogFaultProperties.java each 1500
   tries $1/$T/TestCatalogRaceProperties.java 20000 1000
   tries $1/$T/TestInlineDifferentialProperties.java each 600
+  tries $1/$T/TestRebaseProperties.java each 300
 }
 
 mutant() { # name main-dir test-dir
@@ -28,5 +39,18 @@ mutant() { # name main-dir test-dir
     adoptany) mutate $M/LogCatalog.java "        if (written != null && metadataFile.equals(written.metadataFileLocation())) {" "        if (written != null) {" ;;
     # the held metadata is the commit's, before its inline-ML snapshots' lists were written
     adoptunlisted) mutate $M/LogCatalog.java "      written = TableMetadata.buildFrom(file)" "      written = TableMetadata.buildFrom(metadata)" ;;
+    # a commit adopts the metadata it built whatever the replica it landed in holds of the table
+    adoptlater) mutate $M/LogCatalog.java "      return after.tableVersion(tblId) == before.tableVersion(tblId) + 1 ? metadata : null;" \
+      "      return metadata;" ;;
+    # a made snapshot dropped before its list is made takes no pool along
+    leftunpinned) mutate $M/LogCatalog.java "        madeEntries -= dropped.paths.size();
+        if (dropped.pending) {
+          dropped.pool = pool;
+        }" "        madeEntries -= dropped.paths.size();" ;;
+    # a diff of two maps skips a slot both hold as a node
+    diffshallow) mutate $M/PersistentMap.java "          if (wasKey == null && nowKey == null) {
+            diff((Node) wasValue, (Node) nowValue, shift + BITS, difference);
+            continue;" "          if (wasKey == null && nowKey == null) {
+            continue;" ;;
   esac
 }
