@@ -119,14 +119,16 @@ enum LocalCatalogMode {
   }
 
   /**
-   * The store a suite runs this mode's catalogs on. With {@code
-   * -Dfileio.catalog.test.azure.block-blobs=true}, an {@code AZLOG*} mode's takes no append, as an
-   * Azure catalog object kept as a Block Blob (the fork's {@code adls.atomic.blob-type}
-   * block-blob) takes none: its segments' Installs are replaces then.
+   * The store a suite runs this mode's catalogs on. An {@code AZLOG*} mode's takes no append, as
+   * the catalog object of a segmented log's {@link FileIOCatalog} on Azure takes none (a Block
+   * Blob: the fork's {@code adls.atomic.blob-type} {@code block-blob}, which such a catalog gives
+   * its FileIO), so its segments' Installs are replaces; with {@code
+   * -Dfileio.catalog.test.azure.block-blobs=false} it appends, as an Append Blob would (errata D58
+   * (Block Blob catalog object)). The fuzzers draw both.
    */
   InMemoryAtomicFileIO store() {
-    return new InMemoryAtomicFileIO(
-        !(azureLog && Boolean.getBoolean("fileio.catalog.test.azure.block-blobs")));
+    return new InMemoryAtomicFileIO(!(azureLog && Boolean.parseBoolean(
+        System.getProperty("fileio.catalog.test.azure.block-blobs", "true"))));
   }
 
   /** The blocks a segment of the {@code AZLOG*} modes' store holds. */

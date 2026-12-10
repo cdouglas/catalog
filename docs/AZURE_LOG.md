@@ -230,8 +230,10 @@ segment changes, so under appends it fails where the store's own reading on succ
   count or don't; calibrated by `fuzz/mutants/segments.sh`. A fuzz round's `azure` job runs it.
 - **The catalog's suites** in the `AZLOG` modes of `TestLocalCatalog` and
   `TestLocalCatalogTransaction`, every checkpoint checked against a replay of the log's history
-  (`SegmentedLogHistory`); and `TestCatalogFaultProperties` and `TestCatalogRaceProperties`,
-  which draw this log.
+  (`SegmentedLogHistory`), the catalog object on a store without appends (a Block Blob's;
+  `-Dfileio.catalog.test.azure.block-blobs=false`, one with); and `TestCatalogFaultProperties`
+  and `TestCatalogRaceProperties`, which draw this log, and its catalog object's store with
+  appends or without, as does `TestSegmentedCommitProtocol`.
 - **Clients configured alike or not** (`TestAzureLogs`): catalogs given another location, or
   none, share the log its creator made; a catalog object on Azure keeps its segments at the
   default and records nothing; a client without credentials for the recorded account fails,

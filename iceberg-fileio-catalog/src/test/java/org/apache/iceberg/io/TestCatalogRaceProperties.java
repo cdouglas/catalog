@@ -160,7 +160,7 @@ class TestCatalogRaceProperties {
         new Setup(5, 0, 10, 0, 8, 0), new Op(Kind.CATALOG_TXN, 17, 0), new Op(Kind.CREATE_TABLE, 0, 0),
         new Op(null, 0, 0), false, true, List.of(0L, 300L, 3L, 0L), "partition-vector",
         InMemoryAtomicFileIO.ReadMode.SPLICE, true, true, false, LocalCatalogMode.CAS,
-        new Op(null, 0, 0), false, 13, 0, WriterKnobs.defaults(4), 0);
+        new Op(null, 0, 0), false, 13, 0, WriterKnobs.defaults(4), 0, true);
   }
 
   /**
@@ -181,7 +181,7 @@ class TestCatalogRaceProperties {
           new Op(Kind.SET_NAMESPACE_PROPERTY, 0, 1), new Op(null, 0, 0), true, false,
           List.of(0L, 0L, 0L, ahead), "manifest-window", InMemoryAtomicFileIO.ReadMode.OPEN,
           true, true, true, LocalCatalogMode.COMPACT_ML, new Op(Kind.FAST_APPEND, 0, 0), true, 0,
-          0, WriterKnobs.defaults(4), 0);
+          0, WriterKnobs.defaults(4), 0, true);
     }
   }
 
@@ -210,7 +210,8 @@ class TestCatalogRaceProperties {
       @ForAll @IntRange(min = 0, max = 15) int namespaceWriters,
       @ForAll("blockBytes") int blockBytes,
       @ForAll("knobs") List<WriterKnobs> knobs,
-      @ForAll @IntRange(min = 0, max = 31) int contentWriters) {
+      @ForAll @IntRange(min = 0, max = 31) int contentWriters,
+      @ForAll boolean catalogAppends) {
     // The writers' modes on one catalog object, or on a shared log or Append Blobs with the same
     // table metadata storage.
     LocalCatalogMode modeA = fileModeA.on(catalogLog);
@@ -261,7 +262,14 @@ class TestCatalogRaceProperties {
     Statistics.label("clocks off").collect(clockOffsets.stream().anyMatch(o -> o != 0));
 
     // The race: the k-th racer runs just before A's k-th write to the catalog.
-    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    // A segmented log's catalog object takes appends (an Append Blob), or none (a Block Blob, as a
+    // segmented log's FileIOCatalog keeps it: an Install extends it by a replace), for every writer
+    // of the catalog alike (errata D58 (Block Blob catalog object))
+    boolean blockBlob = catalogLog == LocalCatalogMode.Log.AZURE && !catalogAppends;
+    if (catalogLog == LocalCatalogMode.Log.AZURE) {
+      Statistics.label("catalog object").collect(blockBlob ? "Block Blob" : "Append Blob");
+    }
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO(!blockBlob);
     // Reads bind at the open, or are pinned, live or spliced after a lookup (TAIL_READS.md); and
     // record the version they find, one GET a read with no lookup, or not (step 7)
     io.readMode(reads);
@@ -939,7 +947,8 @@ class TestCatalogRaceProperties {
       @ForAll("blockBytes") int blockBytes,
       @ForAll("knobs") List<WriterKnobs> knobs,
       @ForAll @IntRange(min = 0, max = 31) int contentWriters,
-      @ForAll @IntRange(min = 0, max = 8) int aim) {
+      @ForAll @IntRange(min = 0, max = 8) int aim,
+      @ForAll boolean catalogAppends) {
     LocalCatalogMode storage = fileModeA.inlineML ? LocalCatalogMode.APPEND_ML
         : fileModeA.inlineTM ? LocalCatalogMode.APPEND_TM : LocalCatalogMode.APPEND;
     // A third of the time, A's change aimed at what B changes just before A's first write (aims
@@ -966,7 +975,8 @@ class TestCatalogRaceProperties {
     Op c = twoRacers ? new Op(racerC, a.y, a.x) : new Op(null, 0, 0);
     aRaceEndsAsASerialRun(fileModeA, fileModeB, fileModeC, storage, catalogLog, setup, a, b, c,
         gc, paging, clockOffsets, encoding, reads, recordingReads, tailReads, compactAfter,
-        fileModeA, new Op(null, 0, 0), false, 0, blockBytes, knobs, contentWriters);
+        fileModeA, new Op(null, 0, 0), false, 0, blockBytes, knobs, contentWriters,
+        catalogAppends);
   }
 
   /**
@@ -1048,7 +1058,7 @@ class TestCatalogRaceProperties {
             new WriterKnobs(0, 0, false, false, true, false, true, true, every, 0, true, false,
                 0, false, 0, "", false),
             new WriterKnobs(0, 0, false, false, true, false, true, false, every, 0, true, false,
-                0, false, 0, "", false)), 9, 3);
+                0, false, 0, "", false)), 9, 3, true);
   }
 
   /**

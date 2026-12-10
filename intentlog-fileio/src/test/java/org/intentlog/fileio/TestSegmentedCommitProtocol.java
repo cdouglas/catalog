@@ -74,11 +74,21 @@ class TestSegmentedCommitProtocol {
       @ForAll("prefixes") String prefixes,
       @ForAll("ttls") long ttl,
       @ForAll("listings") boolean listable,
+      @ForAll boolean catalogAppends,
       @ForAll long seed,
       @ForAll("settings") CommitProtocol.Settings settings,
       @ForAll("schedules") List<CommitProtocol.Cmd> schedule) {
+    Statistics.label("catalog object").collect(catalogAppends ? "Append Blob" : "Block Blob");
     run(limit, extraBlocks, copies, ownLimits, otherCopiers, margins, stores, instances, prefixes,
-        ttl, listable, seed, settings, schedule);
+        ttl, listable, catalogAppends, seed, settings, schedule);
+  }
+
+  static void run(long limit, long extraBlocks, boolean copies, List<Long> ownLimits,
+      int otherCopiers, List<Long> margins, String stores, int instances, String prefixes,
+      long ttl, boolean listable, long seed, CommitProtocol.Settings settings,
+      List<CommitProtocol.Cmd> schedule) {
+    run(limit, extraBlocks, copies, ownLimits, otherCopiers, margins, stores, instances, prefixes,
+        ttl, listable, true, seed, settings, schedule);
   }
 
   /**
@@ -87,13 +97,16 @@ class TestSegmentedCommitProtocol {
    * {@code ownLimits.get(i)} where that is not 0, at most the block limit; and each copies an
    * append near its segment's end to the next as {@code copies} says, or the other way if bit
    * {@code i} of {@code otherCopiers} is set; and each installs ahead in a margin of
-   * {@code margins.get(i)} indices (0: the default).
+   * {@code margins.get(i)} indices (0: the default). The catalog object takes appends where
+   * {@code catalogAppends} (an Append Blob), else none (a Block Blob, which a catalog on Azure
+   * keeps it as: each Install is a replace that extends it; errata D58 (Block Blob catalog
+   * object)).
    */
   static void run(long limit, long extraBlocks, boolean copies, List<Long> ownLimits,
       int otherCopiers, List<Long> margins, String stores, int instances, String prefixes,
-      long ttl, boolean listable, long seed, CommitProtocol.Settings settings,
-      List<CommitProtocol.Cmd> schedule) {
-    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      long ttl, boolean listable, boolean catalogAppends, long seed,
+      CommitProtocol.Settings settings, List<CommitProtocol.Cmd> schedule) {
+    InMemoryAtomicFileIO io = new InMemoryAtomicFileIO(catalogAppends);
     SegmentedLogHarness.Segments segments = stores.equals("segments")
         ? SegmentedLogHarness.Segments.of(
             new InMemorySegmentStore(limit + extraBlocks, 1L << 20, 64L << 20))

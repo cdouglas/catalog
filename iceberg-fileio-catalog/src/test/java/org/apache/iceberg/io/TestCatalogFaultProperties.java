@@ -312,6 +312,7 @@ class TestCatalogFaultProperties {
   @Property(tries = 100)
   void catalogMatchesModel(
       @ForAll("logs") LocalCatalogMode.Log log,
+      @ForAll boolean catalogAppends,
       @ForAll("modes") List<LocalCatalogMode> modes,
       @ForAll @IntRange(min = 2, max = 3) int writers,
       @ForAll("maxUpdateSizes") int maxUpdateSize,
@@ -332,7 +333,8 @@ class TestCatalogFaultProperties {
       @ForAll("encodings") String encoding,
       @ForAll("knobs") List<WriterKnobs> knobs,
       @ForAll("schedules") List<Cmd> schedule) {
-    new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, false, strictVersions,
+    new Run(onLog(log, modes.subList(0, writers)), catalogAppends, maxUpdateSize, false,
+        strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
         namespaceWriters, contentWriters, contentLimit, clockOffsets,
         segmentLimit, blockBytes, encoding, knobs)
@@ -342,6 +344,7 @@ class TestCatalogFaultProperties {
   @Property(tries = 100)
   void faultyStorageNeverMisreportsACommit(
       @ForAll("logs") LocalCatalogMode.Log log,
+      @ForAll boolean catalogAppends,
       @ForAll("modes") List<LocalCatalogMode> modes,
       @ForAll @IntRange(min = 2, max = 3) int writers,
       @ForAll("maxUpdateSizes") int maxUpdateSize,
@@ -362,7 +365,8 @@ class TestCatalogFaultProperties {
       @ForAll("encodings") String encoding,
       @ForAll("knobs") List<WriterKnobs> knobs,
       @ForAll("schedules") List<Cmd> schedule) {
-    new Run(onLog(log, modes.subList(0, writers)), maxUpdateSize, true, strictVersions,
+    new Run(onLog(log, modes.subList(0, writers)), catalogAppends, maxUpdateSize, true,
+        strictVersions,
         reads, recordingReads, gzipWriters, gcWriters, pagingWriters, wholeReaders, fusedWriters,
         namespaceWriters, contentWriters, contentLimit, clockOffsets,
         segmentLimit, blockBytes, encoding, knobs)
@@ -1864,7 +1868,7 @@ class TestCatalogFaultProperties {
     private final boolean faults;
     // whether a writer compacts with a retention of 0, which can leave a commit's outcome unknown
     private final boolean gc;
-    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final InMemoryAtomicFileIO io;
     private final Writer[] writers;
     private final LogCatalog checker;
     // Whether a writer holds its manifests in the catalog (INLINE_MANIFESTS.md)
@@ -1991,7 +1995,8 @@ class TestCatalogFaultProperties {
      * {@link #AZURE_SEGMENT_RECORDS}; at an inline limit past {@link #AZURE_BLOCK_BYTES}, its
      * blocks take at most {@code blockBytes}.
      */
-    Run(List<LocalCatalogMode> modes, int maxUpdateSize, boolean faults, boolean strictVersions,
+    Run(List<LocalCatalogMode> modes, boolean catalogAppends, int maxUpdateSize, boolean faults,
+        boolean strictVersions,
         InMemoryAtomicFileIO.ReadMode reads, boolean recordingReads, int gzipWriters,
         int gcWriters, int pagingWriters,
         int wholeReaders, int fusedWriters, int namespaceWriters, int contentWriters,
@@ -2001,6 +2006,14 @@ class TestCatalogFaultProperties {
         String encoding, List<WriterKnobs> knobs) {
       this.faults = faults;
       this.gc = (gcWriters & ((1 << modes.size()) - 1)) != 0;
+      // A segmented log's catalog object takes appends (an Append Blob), or none (a Block Blob,
+      // which a segmented log's FileIOCatalog keeps it as: an Install extends it by a replace),
+      // for every writer of the catalog alike (errata D58 (Block Blob catalog object))
+      boolean blockBlob = modes.get(0).azureLog && !catalogAppends;
+      this.io = new InMemoryAtomicFileIO(!blockBlob);
+      if (modes.get(0).azureLog) {
+        Statistics.label("catalog object").collect(blockBlob ? "Block Blob" : "Append Blob");
+      }
       io.failSupersededReads(strictVersions);
       // Reads bind at the open, or are pinned, live or spliced after a lookup that a preempting
       // command can follow (TAIL_READS.md, errata T6)

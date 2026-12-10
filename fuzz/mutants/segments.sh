@@ -44,11 +44,24 @@
 # try 52 (a P5 failure), both also by TestSegmentedLog; ckheldlive by TestSegmentedLog (the Install
 # its replace dropped) and by the fuzzer at try 85 of a 20,000-try run (SG4: two Installs of an
 # ordinal), not in a run of 2,000; ckunguarded by TestSegmentedLog's request count alone.
-MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid retireendless gccopy ckheldlive sweepunlanded ckunguarded trimuncovered"
+# A catalog object that takes no append (a Block Blob: errata D58 (Block Blob catalog object)) takes each Install as a replace that writes the bytes the append would have left, of
+# the same incarnation, conditioned on the version the Install's tail names (AtomicFileLog's
+# append; the fuzzer draws the catalog object's store with appends or without). replacedrops
+# leaves out the version's last record (but the position after the checkpoint, its first: the
+# previous Install, or a Retired entry); replacereorders puts the Install before the version's
+# records; both objects check, frame by frame. replaceincarnation frames the
+# Install as another incarnation's, after the version's bytes (a read's frame check fails);
+# reincarnate writes the whole object again under another incarnation, which every frame checks:
+# a reader of an object that takes no append reads a longer version whole, whatever its
+# incarnation, so the fuzzer cannot tell it, and only TestSegmentedLog's byte comparison does.
+# replacelive conditions the replace on the live version, read afresh, not the version the tail
+# names: an Install or checkpoint that landed since is overwritten (a lost update).
+MUTANTS="readahead voidack createonmissing sweepearly sweepinflight sweepothers sdkretry overlimit fastvoid lastcopy dropretired nolocation creationleak kbound shortvoid retireendless gccopy ckheldlive sweepunlanded ckunguarded trimuncovered replacedrops replacereorders replaceincarnation reincarnate replacelive"
 EQUIVALENT="fastvoid"
 ORACLES=TestSegmentedCommitProtocol,TestSegmentedLog
 
 SL=intentlog-fileio/src/main/java/org/intentlog/fileio/SegmentedLog.java
+AF=intentlog-fileio/src/main/java/org/intentlog/fileio/AtomicFileLog.java
 
 prepare() {
   tries $1/intentlog-fileio/src/test/java/org/intentlog/fileio/TestSegmentedCommitProtocol.java 100000
@@ -154,6 +167,24 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
     ckunguarded) mutate $SL "    if (gc != null && gc.compareTo(c.ck()) > 0) {" "    if (gc != null && gc.compareTo(c.ck()) > 0 && gc == null) {" ;;
     # a trim that sweeps from the catalog object held, though its checkpoint does not cover the trim
     trimuncovered) mutate $SL "    if (c == null || !c.logId().equals(t.logId) || c.ck().compareTo(t.position) < 0) {" "    if (c == null || !c.logId().equals(t.logId)) {" ;;
+    # an append by replace (no appends at the catalog object) drops the version's last record
+    replacedrops) mutate $AF "        : write(at.file, extended(before, offset, frame), AtomicOutputFile.Strategy.CAS);" "        : write(at.file, encode(format, incarnation, before.checkpoint,
+            java.util.stream.Stream.concat(before.records.subList(0,
+                Math.max(1, before.records.size() - 1)).stream(), java.util.stream.Stream.of(record))
+                .toList()), AtomicOutputFile.Strategy.CAS);" ;;
+    # an append by replace puts its record before the records it follows
+    replacereorders) mutate $AF "        : write(at.file, extended(before, offset, frame), AtomicOutputFile.Strategy.CAS);" "        : write(at.file, encode(format, incarnation, before.checkpoint,
+            java.util.stream.Stream.concat(java.util.stream.Stream.of(record),
+                before.records.stream()).toList()), AtomicOutputFile.Strategy.CAS);" ;;
+    # an append by replace frames its record as another incarnation's
+    replaceincarnation) mutate $AF "        : write(at.file, extended(before, offset, frame), AtomicOutputFile.Strategy.CAS);" "        : write(at.file, extended(before, offset, frame(record, incarnation + 1, offset)),
+            AtomicOutputFile.Strategy.CAS);" ;;
+    # an append by replace writes the whole object again under another incarnation
+    reincarnate) mutate $AF "        : write(at.file, extended(before, offset, frame), AtomicOutputFile.Strategy.CAS);" "        : write(at.file, encode(format, incarnation + 1, before.checkpoint,
+            GrowingList.extend(before.records, List.of(record))), AtomicOutputFile.Strategy.CAS);" ;;
+    # an append by replace conditioned on the live version, read afresh
+    replacelive) mutate $AF "        : write(at.file, extended(before, offset, frame), AtomicOutputFile.Strategy.CAS);" "        : write(((FileTail) read().tail()).file, extended(before, offset, frame),
+            AtomicOutputFile.Strategy.CAS);" ;;
     # the read through an append decides by the last copy the log holds
     lastcopy) mutate $SL "    for (Copy cp : r.copies) {" "    List<Copy> order = new ArrayList<>(r.copies);
     java.util.Collections.reverse(order);
