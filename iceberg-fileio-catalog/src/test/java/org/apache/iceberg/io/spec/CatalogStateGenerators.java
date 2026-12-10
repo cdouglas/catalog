@@ -430,8 +430,10 @@ final class CatalogStateGenerators {
           return bare(new ProtoCodec.SetSnapshotPagingAction(2, 1), "setSnapshotPaging(2, 1)");
       }
     }
+    // its property changes versioned or by key (fileio.catalog.property.merge), as drawn
+    boolean byKey = rng.nextBoolean();
     CatalogMutation mutation =
-        new CatalogMutation(CatalogTestSupport.replicaOf(read), condition);
+        new CatalogMutation(CatalogTestSupport.replicaOf(read), condition, byKey);
     List<String> staged = new ArrayList<>();
     List<Object> bound = new ArrayList<>();
     Map<TableIdentifier, Boolean> updated = new HashMap<>();
@@ -445,6 +447,9 @@ final class CatalogStateGenerators {
     }
     if (staged.isEmpty()) {
       return null;
+    }
+    if (byKey) {
+      staged.add(0, "properties by key:");
     }
     if (condition == CatalogMutation.CreateCondition.NAMESPACE) {
       staged.add(0, "by namespace:");
@@ -533,9 +538,11 @@ final class CatalogStateGenerators {
           if (!read.isInlineTable(existing) || updated.put(existing, true) != null) {
             return null;
           }
-          mutation.updateTableInlineDelta(existing,
-              CatalogTestSupport.propertyDelta(key, value, System.currentTimeMillis()));
-          if (rng.nextInt(4) == 0) {
+          // a pinned delta is versioned: no writer pins one by key
+          boolean pin = rng.nextInt(4) == 0;
+          mutation.updateTableInlineDelta(existing, CatalogTestSupport.propertyDelta(
+              key, value, System.currentTimeMillis(), mutation.propertyMerge() && !pin));
+          if (pin) {
             mutation.pin(existing);
             return "updateTableInlineDelta(" + existing + ", pinned)";
           }
