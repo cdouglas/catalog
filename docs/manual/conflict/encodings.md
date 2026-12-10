@@ -166,7 +166,8 @@ has three stamps, one per kind of change to a ref in it:
   sets a column's metrics mode (`write.metadata.metrics.column.*`, which Iceberg's update checks
   against the schema it applies to): its keys apply where it lands, after any change of them
   since, in log order (docs/SPEC.md "Property Changes"); a versioned one, and a property change
-  with other changes, reads properties; a sort-order change reads sort orders and the schema;
+  with other changes, reads properties, and the schema too for a column's metrics mode; a
+  sort-order change reads sort orders and the schema;
 - an expiry reads the table, the schema, the specs, snapshot removal, and `RESET` of every ref
   bucket: it lands after commits that only add snapshots, and removes what it chose on the table
   it read;

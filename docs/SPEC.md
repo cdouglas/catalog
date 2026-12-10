@@ -1084,7 +1084,7 @@ delta of properties alone reads, where it lands:
 
 | Encoding | Versioned (`set_properties`) | By key (`merged_properties`) |
 |---|---|---|
-| `concern-vector`, `blind-append`, `partition-vector`, `manifest-window` | the properties | the table itself, and the schema if it sets a column's metrics mode (`ConcernVectorEncoding.propertiesAlone`) |
+| `concern-vector`, `blind-append`, `partition-vector`, `manifest-window` | the properties, and the schema if it sets a column's metrics mode | the table itself, and the schema if it sets a column's metrics mode (`ConcernVectorEncoding.propertiesAlone`) |
 | `lamport-minus-properties` | the version | its one stamp: anything other than properties |
 | `lamport` | the version | the version |
 
@@ -1137,19 +1137,29 @@ property set) reads the properties too, whatever its writer's setting.
 
 ### Exactly the earlier rule
 
-The versioned form is the rule property changes had before changes by key,
-conflict for conflict: a namespace's `properties_version`, field for field
-and byte for byte; a table's delta (the witness and the bytes); a view's
-version. A view's record differs in its payload: it carries the keys, not
-the view's whole next metadata, and replay makes that metadata (the view at
-the version read, the keys applied through Iceberg's builder) where its
-writer sent it whole. The metadata is the one the writer committed, its
-properties perhaps in another order (a writer sends the keys only where the
-view read with them applied is its new metadata). And an inline view's
-metadata is held to `fileio.catalog.inline.max.update.size` only where a
-writer sends it whole: a change of its properties alone, in either form,
-leaves the view inline whatever its size, where a whole update past the
-bound moved it to a metadata file.
+The versioned form is the rule property changes had before changes by key:
+a namespace's `properties_version`, field for field and byte for byte; a
+table's delta, its bytes and its witness; a view's version. It differs in
+three places:
+
+- **A table's column metrics mode.** A versioned delta that sets one
+  (`write.metadata.metrics.column.<name>`) reads the schema too, which the
+  earlier rule did not. Iceberg's retry of such an update fails where a
+  schema change since renamed or dropped the column (`MetricsConfig.validate`),
+  so the earlier rule admitted a record the retry would not commit (I12);
+  the conflict matrix holds both forms to the retry
+  (`TestConflictMatrix.metricsModeOutcomes`).
+- **A view's payload.** Its record carries the keys, not the view's whole
+  next metadata, and replay makes that metadata (the view at the version
+  read, the keys applied through Iceberg's builder) where its writer sent it
+  whole. The metadata is the one the writer committed, its properties
+  perhaps in another order (a writer sends the keys only where the view read
+  with them applied is its new metadata).
+- **A view's size.** An inline view's metadata is held to
+  `fileio.catalog.inline.max.update.size` only where a writer sends it
+  whole: a change of its properties alone, in either form, leaves the view
+  inline whatever its size, where a whole update past the bound moved it to
+  a metadata file.
 
 ### Wire bytes
 

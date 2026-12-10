@@ -260,6 +260,34 @@ class TestPropertyMerge {
       assertThat(after("property", encoding, true)).isEqualTo(byKey);
     }
 
+    /**
+     * A change that sets a column's metrics mode reads the schema in either form, alone or with
+     * other changes: Iceberg's update checks the key against the schema it applies to ({@code
+     * MetricsConfig.validate}), which a column's rename since fails.
+     */
+    @ParameterizedTest(name = "{0}, by key {1}")
+    @CsvSource({"false, false", "true, false", "false, true"})
+    void aColumnsMetricsModeReadsTheSchema(boolean merge, boolean withLocation) {
+      LogCatalog w = LocalCatalogMode.APPEND_TM.catalog(new InMemoryAtomicFileIO(),
+          "mem:///warehouse", "c", Map.of());
+      w.createNamespace(Namespace.of("ns"));
+      w.createTable(table, schema);
+      Replica<CatalogState> stale = w.log().read();
+      w.loadTable(table).updateSchema().renameColumn("id", "key").commit();
+      List<InlineDeltaCodec.DeltaUpdate> updates = new java.util.ArrayList<>();
+      updates.add(new InlineDeltaCodec.SetPropertiesUpdate(
+          Map.of(org.apache.iceberg.TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "id", "full"),
+          Set.of(), merge));
+      if (withLocation) {
+        updates.add(new InlineDeltaCodec.SetLocationUpdate("mem:///warehouse/ns/t2"));
+      }
+      byte[] delta = InlineDeltaCodec.encodeDelta(updates, System.currentTimeMillis());
+      assertThatThrownBy(() ->
+          new CatalogMutation(stale).updateTableInlineDelta(table, delta).commit(w.log()))
+          .isInstanceOf(CommitFailedException.class);
+      assertThat(w.log().counts().conflictReasons()).containsOnlyKeys("concern: schema");
+    }
+
     /** A rename since stamps the whole table, which both forms read. */
     @ParameterizedTest(name = "{0}")
     @CsvSource({"concern-vector", "lamport-minus-properties"})

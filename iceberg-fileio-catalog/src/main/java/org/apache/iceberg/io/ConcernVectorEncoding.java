@@ -43,8 +43,8 @@ import org.apache.iceberg.SnapshotRef;
  *   <li>a change of properties alone by key reads the table itself, and the schema if it sets a
  *       column's metrics mode ({@link #propertiesAlone}): its keys apply where it lands, last
  *       writer winning; a versioned one, and a property change with other changes, reads
- *       properties, a location change the table, a sort-order change the sort orders and the
- *       schema.
+ *       properties (and the schema, for a column's metrics mode), a location change the table, a
+ *       sort-order change the sort orders and the schema.
  * </ul>
  *
  * So it admits a commit racing property, statistics and sort-order changes and commits and tags on
@@ -140,8 +140,12 @@ class ConcernVectorEncoding extends ConcernEncoding {
     }
     if (change.concerns.contains(TableChange.Concern.PROPERTIES)) {
       // a versioned change of properties, alone or with more (a transaction's append and
-      // property set)
+      // property set); and the schema, which a column's metrics mode is checked against, as a
+      // change by key reads it (propertiesAlone)
       witness.concern(TableChange.Concern.PROPERTIES);
+      if (change.setsMetricsModes()) {
+        witness.concern(TableChange.Concern.SCHEMA);
+      }
     }
     if (change.concerns.contains(TableChange.Concern.TABLE)) {
       witness.concern(TableChange.Concern.TABLE);
@@ -154,12 +158,11 @@ class ConcernVectorEncoding extends ConcernEncoding {
 
   /**
    * What a change of properties alone by key reads (docs/SPEC.md "Property Changes"): not
-   * properties, since
-   * its keys apply where it lands, after any change of them since, in log order (last writer wins),
-   * as Iceberg's retry of the update and a REST server apply them. It reads the table itself, which
-   * a rename stamps (Iceberg's retry looks the table up by its old name), as do a move between
-   * pointer and inline storage, a location or format change and anything an encoding cannot see
-   * into; and, if it sets a column's metrics mode, the schema ({@link
+   * properties, since its keys apply where it lands, after any change of them since, in log order
+   * (last writer wins), as Iceberg's retry of the update and a REST server apply them. It reads the
+   * table itself, which a rename stamps (Iceberg's retry looks the table up by its old name), as do
+   * a move between pointer and inline storage, a location or format change and anything an
+   * encoding cannot see into; and, if it sets a column's metrics mode, the schema ({@link
    * TableChange#setsMetricsModes}).
    */
   static Witness propertiesAlone(int base, TableChange change) {
