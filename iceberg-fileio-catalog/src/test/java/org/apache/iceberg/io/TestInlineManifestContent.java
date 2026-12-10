@@ -170,6 +170,53 @@ class TestInlineManifestContent {
     assertThat(catalog.inlineManifestBuffers().size()).isZero();
   }
 
+  /**
+   * A table's operations serve, after each commit and load, the content of exactly the manifests
+   * its pool holds content for: as appends pool it, a merge replaces it, a writer that does not
+   * inline adds a file, and an expiry drops what only the snapshots it removed named. Each load
+   * looks only at the pool entries that changed since its operations' last.
+   */
+  @Test
+  void aHandleServesWhatItsPoolHoldsAfterEachCommit() throws IOException {
+    LogCatalog catalog = catalog(Map.of());
+    Table table = table(catalog, Map.of(
+        org.apache.iceberg.TableProperties.MANIFEST_MIN_MERGE_COUNT, "3"));
+    LogCatalog plain = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c", Map.of());
+    Table other = null;
+    for (int i = 0; i < 8; i++) {
+      if (i == 5) {
+        other = plain.loadTable(id);
+        other.newFastAppend().appendFile(file(100 + i)).commit();
+        table.refresh();
+      } else {
+        table.newAppend().appendFile(file(i)).commit();
+      }
+      assertServesItsPool(table);
+    }
+    org.apache.iceberg.ExpireSnapshots expiry = table.expireSnapshots().cleanExpiredFiles(false);
+    long current = table.currentSnapshot().snapshotId();
+    for (Snapshot snapshot : table.snapshots()) {
+      if (snapshot.snapshotId() != current) {
+        expiry.expireSnapshotId(snapshot.snapshotId());
+      }
+    }
+    expiry.commit();
+    assertServesItsPool(table);
+    assertThat(scanned(table)).isEqualTo(scanned(catalog(Map.of()).loadTable(id)));
+  }
+
+  private void assertServesItsPool(Table table) {
+    java.util.Set<String> held = new java.util.HashSet<>();
+    for (ManifestFile manifest : pool(table)) {
+      if (InlineManifests.contentOf(manifest) != null) {
+        held.add(manifest.path());
+      }
+    }
+    InlineMetadataFileIO tableIO =
+        (InlineMetadataFileIO) ((HasTableOperations) table).operations().io();
+    assertThat(tableIO.servedPaths()).isEqualTo(held);
+  }
+
   @Test
   void aMergedManifestIsInlineToo() throws IOException {
     LogCatalog catalog = catalog(Map.of());

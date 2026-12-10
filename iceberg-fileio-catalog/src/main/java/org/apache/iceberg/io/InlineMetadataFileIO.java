@@ -627,6 +627,11 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     return !served.manifests.isEmpty();
   }
 
+  /** The paths of the manifests whose content the table's pool held when last loaded (tests). */
+  java.util.Set<String> servedPaths() {
+    return java.util.Set.copyOf(served.manifests.keySet());
+  }
+
   /** Whether the table holds manifests' content: in its pool, or in the sealed pages it reads. */
   private boolean holdsContent() {
     PagedManifests pages = paged;

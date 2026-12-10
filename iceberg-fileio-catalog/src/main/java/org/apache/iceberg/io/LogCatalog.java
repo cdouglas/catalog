@@ -1442,6 +1442,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private Replica<CatalogState> stagedOn = null;
     // Whether the last update staged through these operations was a delta (stageOn)
     private boolean stagedDelta = false;
+    // The pool the last load looked at for the content it holds, and that content (heldOf)
+    private Map<String, ManifestFile> heldPool = null;
+    private Map<String, InlineMetadataFileIO.Held> poolHeld = Map.of();
     // The snapshots the commit that just ended added: the load of the table it landed in holds them
     // besides its refs' targets, since the producer looks its own up there after the commit
     // (SnapshotProducer.commit), which a lazy load not holding it answers by reading every snapshot,
@@ -1577,16 +1580,66 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * sealed snapshot's manifests come from its page with their content
      * (InlineManifests.contentOf), which they regenerate.
      */
-    private static InlineMetadataFileIO.Served heldManifests(
+    private InlineMetadataFileIO.Served heldManifests(
         CatalogState state, int tblId, TableMetadata metadata) {
-      Map<String, InlineMetadataFileIO.Held> held = new java.util.HashMap<>();
-      for (ManifestFile manifest : state.manifestPool(tblId).values()) {
-        InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
-        if (content != null) {
-          held.put(manifest.path(), content);
+      return new InlineMetadataFileIO.Served(
+          heldOf(state.manifestPool(tblId)), metadata.schemasById(), metadata.specsById());
+    }
+
+    /**
+     * The content {@code pool}'s manifests hold, by path. Of the pool the last load through these
+     * operations looked at, it looks only at the entries that changed since
+     * ({@link PersistentMap#diff}), as a pool one commit on from it changes few: a load after each
+     * commit cost a walk of the whole pool, every manifest the table's inline lists name.
+     */
+    private synchronized Map<String, InlineMetadataFileIO.Held> heldOf(
+        Map<String, ManifestFile> pool) {
+      Map<String, ManifestFile> last = heldPool;
+      Map<String, InlineMetadataFileIO.Held> held;
+      if (last == pool) {
+        held = poolHeld;
+      } else if (last instanceof PersistentMap && pool instanceof PersistentMap) {
+        Map<String, InlineMetadataFileIO.Held> before = poolHeld;
+        Map<String, InlineMetadataFileIO.Held> after = new java.util.HashMap<>(before);
+        PersistentMap.diff(
+            (PersistentMap<String, ManifestFile>) last,
+            (PersistentMap<String, ManifestFile>) pool,
+            (path, was, now) -> {
+              InlineMetadataFileIO.Held content =
+                  now != null ? InlineMetadataFileIO.Held.of(now) : null;
+              if (content != null) {
+                after.put(path, content);
+              } else {
+                after.remove(path);
+              }
+            });
+        held = after.equals(before) ? before : java.util.Collections.unmodifiableMap(after);
+      } else {
+        Map<String, InlineMetadataFileIO.Held> all = new java.util.HashMap<>();
+        for (ManifestFile manifest : pool.values()) {
+          InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
+          if (content != null) {
+            all.put(manifest.path(), content);
+          }
+        }
+        held = java.util.Collections.unmodifiableMap(all);
+      }
+      if (NativeDelta.CHECK) {
+        Map<String, InlineMetadataFileIO.Held> all = new java.util.HashMap<>();
+        for (ManifestFile manifest : pool.values()) {
+          InlineMetadataFileIO.Held content = InlineMetadataFileIO.Held.of(manifest);
+          if (content != null) {
+            all.put(manifest.path(), content);
+          }
+        }
+        if (!all.keySet().equals(held.keySet())) {
+          throw new org.intentlog.ReplayCheckError("A pool's content, as its last load's changed,"
+              + " is not what the pool holds: " + held.keySet() + ", not " + all.keySet());
         }
       }
-      return new InlineMetadataFileIO.Served(held, metadata.schemasById(), metadata.specsById());
+      heldPool = pool;
+      poolHeld = held;
+      return held;
     }
 
     /**

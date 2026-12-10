@@ -18,12 +18,15 @@
 # folded into the replica its commit landed in; leftunpinned has a made InlineSnapshot that a
 # load drops before its list is made (InlineSnapshots.wrap's diff of lists) make its list of the
 # newest pool rather than of the one it was made of; diffshallow has PersistentMap.diff skip a
-# node both maps hold in one slot, so the snapshots made of lists changed below it are kept.
-# TestAdoptedMetadata, TestInlineSnapshotReuse and TestPersistentMap hold a case each, and the
+# node both maps hold in one slot, so the snapshots made of lists changed below it are kept;
+# heldkeepsdropped has a load keep serving the content of a manifest its pool dropped or holds
+# without content now (the operations' diff of pools, LogCatalog.heldOf).
+# TestAdoptedMetadata, TestInlineSnapshotReuse, TestPersistentMap and TestInlineManifestContent
+# hold a case each, and the
 # replay check (on in every oracle) holds each adoption to the load it replaces.
-MUTANTS="adoptany adoptunlisted adoptlater leftunpinned diffshallow"
+MUTANTS="adoptany adoptunlisted adoptlater leftunpinned diffshallow heldkeepsdropped"
 EQUIVALENT=""
-ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestRebaseProperties,TestCommitReads,TestAdoptedMetadata,TestInlineSnapshotReuse,TestPersistentMap
+ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestRebaseProperties,TestCommitReads,TestAdoptedMetadata,TestInlineSnapshotReuse,TestPersistentMap,TestInlineManifestContent
 
 prepare() {
   tries $1/$T/TestCatalogFaultProperties.java each 1500
@@ -47,6 +50,14 @@ mutant() { # name main-dir test-dir
         if (dropped.pending) {
           dropped.pool = pool;
         }" "        madeEntries -= dropped.paths.size();" ;;
+    # a load keeps serving the content of a manifest its pool no longer holds content for
+    heldkeepsdropped) mutate $M/LogCatalog.java "              if (content != null) {
+                after.put(path, content);
+              } else {
+                after.remove(path);
+              }" "              if (content != null) {
+                after.put(path, content);
+              }" ;;
     # a diff of two maps skips a slot both hold as a node
     diffshallow) mutate $M/PersistentMap.java "          if (wasKey == null && nowKey == null) {
             diff((Node) wasValue, (Node) nowValue, shift + BITS, difference);
