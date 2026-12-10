@@ -56,9 +56,17 @@ final class IntentionIds {
   }
 
   boolean contains(UUID id) {
+    return containsFrom(id, 0);
+  }
+
+  /**
+   * Whether {@code id} is among these ids from the {@code from}th on (the newest first): a commit
+   * looks for its own record only among the ids read since it staged (LogRuntime#holds).
+   */
+  boolean containsFrom(UUID id, int from) {
     long most = id.getMostSignificantBits();
     long least = id.getLeastSignificantBits();
-    for (int i = 0; i < 2 * size; i += 2) {
+    for (int i = 2 * (size - 1); i >= 2 * Math.max(from, 0); i -= 2) {
       if (bits[i] == most && bits[i + 1] == least) {
         return true;
       }
