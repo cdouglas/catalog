@@ -50,7 +50,11 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
  * seen none, creates it only if it does not exist. {@link AtomicOutputFile.Strategy#APPEND} adds
  * the bytes at the end under the same condition, as S3 Express does with {@code ifMatch} plus
  * {@code writeOffsetBytes}; from a snapshot that has seen no version it looks the object up first,
- * and extends the version it finds if that is still the live one. With {@link
+ * and extends the version it finds if that is still the live one. {@link
+ * AtomicOutputFile.Strategy#CREATE} creates the object only if it does not exist, whatever its
+ * snapshot has seen, and the version it writes takes no APPEND, as an Azure Block Blob takes no
+ * {@code AppendBlock}: an APPEND to it throws {@link IllegalStateException} (not an append race
+ * a caller would retry) until a CAS replaces it. With {@link
  * #failSupersededReads}, reading a bound generation that a later write replaced fails instead of
  * returning its bytes, as on real storage: GCS reads by generation, and S3 and ADLS with If-Match;
  * and looking it up ({@code exists}) finds nothing, as GCS's lookup of a generation does.
@@ -78,11 +82,11 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
  * <p>Plain {@link OutputFile} writes are unconditional, as for table metadata and data files.
  *
  * <p>A log's pages ({@code AtomicFileLog}'s, at {@code <log>.committed/<name>}: {@link #pages}) are
- * put by a conditional create, a CAS from a snapshot that has seen no version, which creates the
- * page only if it is absent. Such a create is a page put, not a write of the log: it meets the
- * plain-request faults ({@link PlainRequest#PUT}; and {@link Fault#THROTTLED}), not {@link
- * #injectFaults}, and stays out of {@link #history}, so a fuzzer's plan of the log's writes and an
- * oracle that decodes them see the log's alone. {@link #pagePuts} counts them.
+ * put by a {@link AtomicOutputFile.Strategy#CREATE}, which creates the page only if it is absent.
+ * A CREATE there is a page put, not a write of the log: it meets the plain-request faults ({@link
+ * PlainRequest#PUT}; and {@link Fault#THROTTLED}), not {@link #injectFaults}, and stays out of
+ * {@link #history}, so a fuzzer's plan of the log's writes and an oracle that decodes them see the
+ * log's alone. {@link #pagePuts} counts them. A CAS there is a write like any other.
  *
  * <p>{@link #injectFaults} makes conditional writes fail the way remote storage can: before the
  * write lands, or after it lands with the reply lost (an {@link IOException} or a runtime error, as
@@ -132,7 +136,7 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
   public enum PlainRequest {
     /**
      * The write of an object through {@link #newOutputFile(String)}, as its stream closes; or a
-     * page put, a conditional create of a page (the class comment), as it is sent.
+     * page put, a CREATE of a page (the class comment), as it is sent.
      */
     PUT,
     DELETE,
@@ -225,21 +229,25 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
     /** Writes the object holds: 1 for the write that made it, plus 1 per append since. */
     final int segments;
     final long length;
+    /** Whether an APPEND may extend it: not if a CREATE wrote it (the class comment). */
+    final boolean appendable;
 
-    Version(byte[] bytes, long generation, int segments) {
-      this(bytes, generation, segments, bytes.length);
+    Version(byte[] bytes, long generation, int segments, boolean appendable) {
+      this(bytes, generation, segments, bytes.length, appendable);
     }
 
-    private Version(byte[] bytes, long generation, int segments, long length) {
+    private Version(
+        byte[] bytes, long generation, int segments, long length, boolean appendable) {
       this.bytes = bytes;
       this.generation = generation;
       this.segments = segments;
       this.length = length;
+      this.appendable = appendable;
     }
 
     /** This version without its bytes. */
     Version tag() {
-      return bytes == null ? this : new Version(null, generation, segments, length);
+      return bytes == null ? this : new Version(null, generation, segments, length, appendable);
     }
 
     /** Whether {@code other} is this version (or a tag of it). */
@@ -680,11 +688,12 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
   }
 
   private synchronized Version put(String location, byte[] bytes) {
-    return put(location, bytes, 1);
+    return put(location, bytes, 1, true);
   }
 
-  private synchronized Version put(String location, byte[] bytes, int segments) {
-    Version v = new Version(bytes, generations.incrementAndGet(), segments);
+  private synchronized Version put(
+      String location, byte[] bytes, int segments, boolean appendable) {
+    Version v = new Version(bytes, generations.incrementAndGet(), segments, appendable);
     objects.put(location, v);
     return v;
   }
@@ -915,13 +924,13 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
         throw new IllegalStateException("prepare() was not called");
       }
       String location = location();
-      if (strategy == Strategy.CAS && pages.test(location)
-          && replace.expected(strategy) == null) {
+      if (strategy == Strategy.CREATE && pages.test(location)) {
         return putPage(location, readAll(source.get()));
       }
       Fault fault = faults.next(location, strategy);
       byte[] data = readAll(source.get());
-      Version expected = replace.expected(strategy);
+      // a CREATE expects no object, whatever its snapshot has seen
+      Version expected = strategy == Strategy.CREATE ? null : replace.expected(strategy);
       synchronized (InMemoryAtomicFileIO.this) {
         if (fault != Fault.NONE) {
           injected.merge(fault, 1, Integer::sum);
@@ -945,6 +954,11 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
           throw new StorageRefusedException(msg, new IOException(msg));
         }
         Version live = objects.get(location);
+        if (strategy == Strategy.APPEND && live != null && !live.appendable) {
+          // the store's own error (Azure: 409 InvalidBlobType), which no retry of the append mends
+          throw new IllegalStateException(
+              "injected: an APPEND at " + location + ", which a CREATE wrote, takes no append");
+        }
         long expectedGen = expected == null ? 0 : expected.generation;
         long liveGen = live == null ? 0 : live.generation;
         if (expectedGen != liveGen) {
@@ -974,7 +988,9 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
         if (recordHistory) {
           history.add(new Write(location, strategy, live == null ? null : live.bytes, next));
         }
-        BoundInputFile written = new BoundInputFile(location, put(location, next, segments));
+        BoundInputFile written =
+            new BoundInputFile(
+                location, put(location, next, segments, strategy != Strategy.CREATE));
         WriteListener seen = listener;
         if (seen != null) {
           seen.landed(location, strategy, data);
@@ -1002,8 +1018,8 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
   }
 
   /**
-   * A page put: a conditional create of {@code location} with {@code data}, as the plain-request
-   * faults say ({@link Fault#THROTTLED} too); out of {@link #history}.
+   * A page put: a CREATE of {@code location} with {@code data}, as the plain-request faults say
+   * ({@link Fault#THROTTLED} too); out of {@link #history}.
    */
   private InputFile putPage(String location, byte[] data) {
     Fault fault = plainFaults.next(PlainRequest.PUT, location);
@@ -1025,7 +1041,7 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
         throw new StorageInvariantException(msg, new IOException(msg));
       }
       pagesCreated += 1;
-      written = put(location, data);
+      written = put(location, data, 1, false);
     }
     if (fault == Fault.LOST_REPLY) {
       failPlain(fault, PlainRequest.PUT, location);

@@ -251,9 +251,14 @@ object holds no intention record.
 ([COMMITTED_PAGING.md](COMMITTED_PAGING.md)), and snapshot pages beside them
 ([SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md)). A page's name is a content address,
 so another writer may put a page that exists: a put creates the page only if
-no object has its name, in one conditional write (a CAS from a file that has
-seen no version, as the log's creation is), and one that finds the page there
-writes nothing and succeeds. It never writes a page in place: on a GCS zonal
+no object has its name, in one conditional write (a CREATE: a write that
+requires the name to be free, for an object nothing appends to), and one that
+finds the page there writes nothing and succeeds. A store may keep a page in a
+form that takes no append: on Azure a CREATE is one Put Blob of a Block Blob,
+where the catalog object's CAS stages an Append Blob and renames it onto the
+object (a rename is billed as about a hundred writes); S3 and GCS write a page
+as they create the catalog object, with one conditional PUT. It never writes a
+page in place: on a GCS zonal
 bucket a plain write is an appendable upload, visible before it is finalized,
 so a reader of a page a checkpoint names, during another writer's put of it,
 found it short, and a writer that crashed in the put left it short (Bug 116

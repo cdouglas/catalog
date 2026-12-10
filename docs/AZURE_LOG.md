@@ -162,7 +162,8 @@ sweep's listing, with no read of the catalog object where its writer holds the c
 | limits | 50,000 blocks a blob; blocks of 4 MiB before service version 2022-11-02, 100 MiB since; a blob of 50,000 × 4 MiB |
 
 The catalog object's requests are its FileIO's (on Azure, the fork's ADLS FileIO: conditional
-appends, and CAS by rename), and its pages are under `<warehouse>/catalog.committed/`. A segment
+appends, and CAS by rename), and its pages are under `<warehouse>/catalog.committed/`, each put
+by one conditional Put Blob of a Block Blob (a CREATE). A segment
 is named by its Blob URL (`BlobUrlSegments`), and its requests go to the container that URL
 names, through a store opened for it on first use, signed by the key or signature the
 catalog's properties give for its account.

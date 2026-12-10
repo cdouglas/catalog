@@ -36,7 +36,16 @@
 # appendlimitlands lands an append a byte past it; appendlimitcas caps a CAS too.
 # appendPastMaxAppendBytesIsRefusedAndLandsNothing fails the first two, and the suite's CASes of
 # more than the cap the third (2026-11-24).
-MUTANTS="casoverappend appendoverreplace pageplain fixedinc appendlimitlost appendlimitlands appendlimitcas"
+#
+# CREATE (a write that requires the name to be free, for an object nothing appends to; the fork's
+# AtomicOutputFile.Strategy.CREATE): pagecas puts a page by a CAS from a file that has seen no
+# version, which atomically creates it too but, on Azure, by a staged Append Blob and a rename (a
+# hundred writes' cost, D58 (Azure needs hierarchical namespace)); TestAtomicFileLog's
+# aPageIsPutByACreate fails it. createascas makes the store's CREATE a CAS from the file's snapshot,
+# which replaces an object the file looked up; the contract's createFailsWhereTheObjectExists fails
+# it (2026-12-10).
+MUTANTS="casoverappend appendoverreplace pageplain fixedinc appendlimitlost appendlimitlands appendlimitcas
+  pagecas createascas"
 EQUIVALENT=""
 ORACLES=TestAtomicFileLogContract,TestInMemorySharedLogContract,TestSegmentedLogContract,TestAtomicFileLog,TestInMemoryAtomicFileIOContract*
 
@@ -68,9 +77,16 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
     appendlimitcas) mutate $IO "        if (strategy == Strategy.APPEND && appendByteLimit > 0 && data.length > appendByteLimit) {" "        if (appendByteLimit > 0 && data.length > appendByteLimit) {" ;;
     # a page put rewrites the page in place, a plain write
     pageplain) mutate $FILELOG "        AtomicOutputFile out = io.newOutputFile(io.newInputFile(prefix + name));
-        CAS token = out.prepare(() -> new ByteArrayInputStream(page), AtomicOutputFile.Strategy.CAS);
+        CAS token =
+            out.prepare(() -> new ByteArrayInputStream(page), AtomicOutputFile.Strategy.CREATE);
         out.writeAtomic(token, () -> new ByteArrayInputStream(page));" "        try (java.io.OutputStream plain = io.newOutputFile(prefix + name).createOrOverwrite()) {
           plain.write(page);
         }" ;;
+    # a page put by a CAS from a file that has seen no version, not a CREATE
+    pagecas) mutate $FILELOG "            out.prepare(() -> new ByteArrayInputStream(page), AtomicOutputFile.Strategy.CREATE);" \
+      "            out.prepare(() -> new ByteArrayInputStream(page), AtomicOutputFile.Strategy.CAS);" ;;
+    # the store's CREATE expects what its snapshot has seen, as a CAS does
+    createascas) mutate $IO "      Version expected = strategy == Strategy.CREATE ? null : replace.expected(strategy);" \
+      "      Version expected = replace.expected(strategy);" ;;
   esac
 }

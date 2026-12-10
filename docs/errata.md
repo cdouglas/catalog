@@ -448,12 +448,13 @@ runs.
 
 ### D58. The catalog on Azure needs a hierarchical namespace, whose operations cost more
 
-The fork's `ADLSOutputFile` makes every conditional write a temp Append Blob renamed onto its
-target, with the write's condition on the rename. A rename is atomic only on an account with a
-hierarchical namespace (Data Lake Storage), and it keeps the catalog object an Append Blob, so
-that commits can `AppendBlock` to it (the one-object log's appends; the segmented log's Installs).
-So the catalog runs only on hierarchical-namespace accounts, Standard or Premium. It does not run
-on a flat-namespace account.
+The fork's `ADLSOutputFile` makes every conditional replace (a CAS) a temp Append Blob renamed
+onto its target, with the write's condition on the rename. A rename is atomic only on an account
+with a hierarchical namespace (Data Lake Storage), and it keeps the catalog object an Append Blob,
+so that commits can `AppendBlock` to it (the one-object log's appends; the segmented log's
+Installs). So the catalog runs only on hierarchical-namespace accounts, Standard or Premium. It
+does not run on a flat-namespace account. A page, which nothing appends to, is put by a CREATE:
+one Blob API Put Blob of a Block Blob conditioned on `If-None-Match: *`, with no rename.
 
 Those accounts cost more per operation. Westus list prices read 2026-12-10, per 10,000 operations:
 
@@ -463,15 +464,17 @@ Those accounts cost more per operation. Westus list prices read 2026-12-10, per 
 | Premium | $0.0228 | $0.0296 | $0.00182 | $0.00237 |
 
 A rename is an iterative write: $0.0715 per 100 on Standard and $0.0296 per 100 on Premium, about
-100 times a write. Every conditional replace pays one rename: a compaction, a checkpoint, and each
-page put. At w1's 300 commits a second on Standard, page puts were $6.83 of Batavia's $15.59 per
-million commits (catalog-bench's `run_prices`). The baselines' metadata files are on the same
-accounts, so their requests would get the same discount.
+100 times a write. Only the catalog object's conditional replaces pay one: a compaction, a
+checkpoint. A page put is one write, which at w1's 300 commits a second on Standard saves about
+$6.8 of Batavia's $15.59 per million commits (catalog-bench's `run_prices` priced 344 page puts
+as renames there, 210 of them refused because another writer had put the page). The baselines'
+metadata files are on the same accounts, so their requests would get the same discount.
 
 Atomicity does not need the rename everywhere. On either kind of account, a Blob API Put Blob
 conditioned on `If-None-Match: *` or `If-Match` lands whole or not at all, as one write. But it
 makes a Block Blob, which takes no `AppendBlock`. That fits what is written once and never
-appended: pages, and a catalog object that nothing appends to. A flat-namespace catalog would need:
+appended: pages, which are put so, and a catalog object that nothing appends to. A
+flat-namespace catalog would need:
 
 - the catalog object never appended. On the segmented log, its Installs would become conditional
   replaces of the object, one per K records, rather than conditional appends. That changes

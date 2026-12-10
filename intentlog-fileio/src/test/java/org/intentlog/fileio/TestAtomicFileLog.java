@@ -21,6 +21,7 @@ package org.intentlog.fileio;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -36,7 +37,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32C;
 import org.apache.iceberg.io.AtomicOutputFile;
+import org.apache.iceberg.io.CAS;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
+import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.SupportsAtomicOperations;
 import org.intentlog.CompactionPolicy;
 import org.intentlog.GrowingList;
@@ -879,6 +882,32 @@ class TestAtomicFileLog {
     assertThat(io.pagePuts(false)).as("found there, nothing written").isEqualTo(1);
     assertThat(log.pages().get("p0")).hasValueSatisfying(
         page -> assertThat(string(page)).isEqualTo("page"));
+  }
+
+  /**
+   * A page is put by a CREATE, which a store may keep in a form that takes no append (on Azure one
+   * Put Blob of a Block Blob, where a CAS stages an Append Blob and renames it onto the name, a
+   * rename costing about a hundred writes). Nothing appends to a page: the store refuses an append
+   * to one, and a page put is no write of the log.
+   */
+  @Test
+  void aPageIsPutByACreate() throws Exception {
+    int logWrites = io.history().size();
+    log.pages().put("p0", bytes("page"));
+    assertThat(io.pagePuts(true)).as("a CREATE of a page is a page put").isEqualTo(1);
+    assertThat(io.history()).as("the log's writes").hasSize(logWrites);
+
+    InputFile page = io.newInputFile(LOCATION + ".committed/p0");
+    page.getLength();
+    AtomicOutputFile out = io.newOutputFile(page);
+    byte[] more = bytes("more");
+    CAS token =
+        out.prepare(() -> new ByteArrayInputStream(more), AtomicOutputFile.Strategy.APPEND);
+    assertThatThrownBy(() -> out.writeAtomic(token, () -> new ByteArrayInputStream(more)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("CREATE");
+    assertThat(log.pages().get("p0")).hasValueSatisfying(
+        p -> assertThat(string(p)).isEqualTo("page"));
   }
 
   /** A put that loses the page's creation to another writer's put of it succeeds (Bug 116). */
