@@ -116,7 +116,9 @@ a writer whose record landed past the limit knows it with no read.
   ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)): the checkpoint, the position it covers, where the
   segments are (unless at the default), the Installs of the segments from its own on (each
   setting its segment's record limit K), and the retired segments. An Install is a conditional
-  append; a checkpoint, a CAS replace.
+  append; a checkpoint, a CAS replace. Where the catalog object is a Block Blob (on an account
+  without a hierarchical namespace, or by the fork's `adls.atomic.blob-type`), each is one
+  conditional Put Blob of the whole object (errata D58 (flat namespace: Block Blob object)).
 - **The segments** are Append Blobs under the prefix the catalog object records (LOG_SEGMENTS.md
   D13): the `fileio.catalog.log.location` its creator was given, or by default, for a catalog
   object on Azure, beside it: `https://<account>.blob.<suffix>/<container>/<path>.segments` for
@@ -162,8 +164,10 @@ sweep's listing, with no read of the catalog object where its writer holds the c
 | limits | 50,000 blocks a blob; blocks of 4 MiB before service version 2022-11-02, 100 MiB since; a blob of 50,000 × 4 MiB |
 
 The catalog object's requests are its FileIO's (on Azure, the fork's ADLS FileIO: conditional
-appends, and CAS by rename), and its pages are under `<warehouse>/catalog.committed/`, each put
-by one conditional Put Blob of a Block Blob (a CREATE). A segment
+appends, and CAS by rename, where it is an Append Blob; one conditional Put Blob for each change,
+where it is a Block Blob: errata D58 (flat namespace: Block Blob object)), and its pages are under
+`<warehouse>/catalog.committed/`, each put by one conditional Put Blob of a Block Blob (a CREATE).
+A segment
 is named by its Blob URL (`BlobUrlSegments`), and its requests go to the container that URL
 names, through a store opened for it on first use, signed by the key or signature the
 catalog's properties give for its account.
