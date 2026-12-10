@@ -148,6 +148,7 @@ class TestRebaseProperties {
   static final List<String> WINDOW_NAMES = List.of(
       "mem:///data/w/f0.parquet", "mem:///data/w/f1.parquet", "mem:///data/w/f2.parquet");
 
+  /** R's writer's form of property changes ({@code propertyMerge}: by key) is drawn. */
   @Property(tries = 300)
   void anAdmittedCommitIsWhatItsRetryWouldCommit(
       @ForAll("encodings") String encoding,
@@ -159,9 +160,10 @@ class TestRebaseProperties {
       @ForAll("windows") List<TableScript.Cmd> window,
       @ForAll("operations") TableScript.Cmd r,
       @ForAll boolean merging,
-      @ForAll("twins") int twin) {
-    check(twin, encoding, formatVersion, partitioned, mode, pinned, merging, List.of(), prefix,
-        window, r);
+      @ForAll("twins") int twin,
+      @ForAll boolean propertyMerge) {
+    withPropertyMerge(propertyMerge, () -> check(twin, encoding, formatVersion, partitioned, mode,
+        pinned, merging, List.of(), prefix, window, r));
   }
 
   @Property(tries = 300)
@@ -410,9 +412,10 @@ class TestRebaseProperties {
       @ForAll("dataWindows") List<TableScript.Cmd> window,
       @ForAll("transactions") List<TableScript.Cmd> r,
       @ForAll boolean merging,
-      @ForAll("twins") int twin) {
-    check(twin, encoding, formatVersion, partitioned, mode, pinned, merging, List.of(), prefix,
-        window, r);
+      @ForAll("twins") int twin,
+      @ForAll boolean propertyMerge) {
+    withPropertyMerge(propertyMerge, () -> check(twin, encoding, formatVersion, partitioned, mode,
+        pinned, merging, List.of(), prefix, window, r));
   }
 
   /**

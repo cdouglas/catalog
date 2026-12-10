@@ -73,6 +73,9 @@ import net.jqwik.api.Tuple;
  *       (the default: as {@code never} where the log's appends are blind, else as {@code stale});
  *       empty keeps the run's, which the catalog module's test JVM sets to {@code never} (every
  *       first attempt stages on what its handle holds).
+ *   <li>{@code propertyMerge}: its changes of a namespace's, a view's or an inline table's
+ *       properties alone go by key, else versioned ({@code fileio.catalog.property.merge}, docs/SPEC.md
+ *       "Property Changes"): half the time, each form a setting writers mix in practice.
  * </ul>
  *
  * <p>Not drawn: {@code fileio.catalog.drop.materialize} and {@code .drop.force}, whose ablations
@@ -95,7 +98,8 @@ record WriterKnobs(
     int contentBudget,
     boolean mismatched,
     long decodedBudget,
-    String commitRefresh) {
+    String commitRefresh,
+    boolean propertyMerge) {
 
   /** The committed set's admission window A and page threshold T of a writer that pages. */
   record Paging(long admissionMs, long thresholdBytes) {
@@ -110,13 +114,13 @@ record WriterKnobs(
   /** Every knob at its default: what a writer was before the fuzzers drew them. */
   static final WriterKnobs DEFAULTS = new WriterKnobs(
       0, 0, false, false, true, true, true, true, Paging.EVERY_BLOCK, 0, false, false, 0, false,
-      0, "");
+      0, "", false);
 
   /** These knobs, with properties that name the catalog's own settings: a creating writer's. */
   WriterKnobs matched() {
     return new WriterKnobs(maxUpdateSize, maxAppendSize, objectBasis, readLookup, lazyLoad,
         memoize, expiryMerge, readWitness, paging, segmentRecords, copies, retireAtOnce,
-        contentBudget, false, decodedBudget, commitRefresh);
+        contentBudget, false, decodedBudget, commitRefresh, propertyMerge);
   }
 
   /** {@code n} writers', each at {@link #DEFAULTS}. */
@@ -158,12 +162,14 @@ record WriterKnobs(
         Arbitraries.frequencyOf(
             Tuple.of(4, Arbitraries.just("")),
             Tuple.of(1, Arbitraries.of("always", "stale", "auto")))
-            .asGeneric());
+            .asGeneric(),
+        Arbitraries.of(false, true).asGeneric());
     return Combinators.combine(knobs).as(v -> new WriterKnobs(
         (Integer) v.get(0), (Long) v.get(1), (Boolean) v.get(2), (Boolean) v.get(3),
         (Boolean) v.get(4), (Boolean) v.get(5), (Boolean) v.get(6), (Boolean) v.get(7),
         (Paging) v.get(8), (Integer) v.get(9), (Boolean) v.get(10), (Boolean) v.get(11),
-        (Integer) v.get(12), (Boolean) v.get(13), (Long) v.get(14), (String) v.get(15)));
+        (Integer) v.get(12), (Boolean) v.get(13), (Long) v.get(14), (String) v.get(15),
+        (Boolean) v.get(16)));
   }
 
   /**
@@ -220,6 +226,9 @@ record WriterKnobs(
     }
     if (!commitRefresh.isEmpty()) {
       properties.put(LogCatalogProperties.COMMIT_REFRESH, commitRefresh);
+    }
+    if (propertyMerge) {
+      properties.put(LogCatalogProperties.PROPERTY_MERGE, "true");
     }
     if (pages) {
       properties.put(LogCatalogProperties.COMMITTED_ADMISSION_MS,

@@ -72,8 +72,9 @@ import org.intentlog.wire.LogEnvelope;
  *
  * <p>A generated schedule interleaves, on one thread, the steps of several writers. Each writer
  * reads a snapshot, stages a transaction of namespace, property and table operations against it,
- * and commits, binding the names it creates by name or by the namespace's version, as drawn per
- * writer ({@code fileio.catalog.create.condition}). The format's knobs are drawn per schedule, so commits mix appends, CAS and
+ * and commits, binding the names it creates by name or by the namespace's version, and changing
+ * properties versioned or by key, as drawn per writer ({@code fileio.catalog.create.condition},
+ * {@code fileio.catalog.property.merge}). The format's knobs are drawn per schedule, so commits mix appends, CAS and
  * compaction by count and by size. Every commit that changes the file is checked as one step from
  * the version it replaced ({@code pre}) to the version it wrote ({@code post}). Successive writes
  * chain, so the steps together cover the whole history:
@@ -194,10 +195,10 @@ class TestMultiWriterProperties {
       @ForAll("segmentLimits") int segmentLimit,
       @ForAll("encodings") String encoding,
       @ForAll("schedules") List<Cmd> schedule,
-      @ForAll @IntRange(min = 0, max = 15) int namespaceWriters) {
+      @ForAll @IntRange(min = 0, max = 255) int writerForms) {
     new Run(new MultiWriterStorage.File(
         strictVersions, reads, recordingReads, segmentLimit, tailReads), writers,
-        maxAppendCount, appendHeadroom, false, gc, encoding, compactAfter, namespaceWriters)
+        maxAppendCount, appendHeadroom, false, gc, encoding, compactAfter, writerForms)
         .execute(schedule);
   }
 
@@ -215,10 +216,10 @@ class TestMultiWriterProperties {
       @ForAll("segmentLimits") int segmentLimit,
       @ForAll("encodings") String encoding,
       @ForAll("schedules") List<Cmd> schedule,
-      @ForAll @IntRange(min = 0, max = 15) int namespaceWriters) {
+      @ForAll @IntRange(min = 0, max = 255) int writerForms) {
     new Run(new MultiWriterStorage.File(
         strictVersions, reads, recordingReads, segmentLimit, tailReads), writers,
-        maxAppendCount, appendHeadroom, true, gc, encoding, compactAfter, namespaceWriters)
+        maxAppendCount, appendHeadroom, true, gc, encoding, compactAfter, writerForms)
         .execute(schedule);
   }
 
@@ -232,10 +233,10 @@ class TestMultiWriterProperties {
       @ForAll boolean gc,
       @ForAll("encodings") String encoding,
       @ForAll("schedules") List<Cmd> schedule,
-      @ForAll @IntRange(min = 0, max = 15) int namespaceWriters) {
+      @ForAll @IntRange(min = 0, max = 255) int writerForms) {
     new Run(new MultiWriterStorage.Memory(conditional, tailReads), writers, maxAppendCount,
         appendHeadroom,
-        false, gc, encoding, true, namespaceWriters).execute(schedule);
+        false, gc, encoding, true, writerForms).execute(schedule);
   }
 
   /**
@@ -291,10 +292,10 @@ class TestMultiWriterProperties {
       @ForAll boolean gc,
       @ForAll("encodings") String encoding,
       @ForAll("schedules") List<Cmd> schedule,
-      @ForAll @IntRange(min = 0, max = 15) int namespaceWriters) {
+      @ForAll @IntRange(min = 0, max = 255) int writerForms) {
     new Run(new MultiWriterStorage.Memory(conditional, tailReads), writers, maxAppendCount,
         appendHeadroom,
-        true, gc, encoding, true, namespaceWriters).execute(schedule);
+        true, gc, encoding, true, writerForms).execute(schedule);
   }
 
   /**
@@ -318,9 +319,9 @@ class TestMultiWriterProperties {
       @ForAll boolean tailReads,
       @ForAll("encodings") String encoding,
       @ForAll("bindingSchedules") List<Cmd> schedule,
-      @ForAll @IntRange(min = 0, max = 15) int namespaceWriters) {
+      @ForAll @IntRange(min = 0, max = 255) int writerForms) {
     new Run(new MultiWriterStorage.Memory(false, tailReads), writers, maxAppendCount, -1L,
-        faults, false, encoding, true, namespaceWriters, FEW_NAMES, true).execute(schedule);
+        faults, false, encoding, true, writerForms, FEW_NAMES, true).execute(schedule);
   }
 
   /**
@@ -563,14 +564,14 @@ class TestMultiWriterProperties {
     }
 
     /**
-     * A delta of an inline table: a property set to {@code value}, or the location moved to it. It
-     * names no base: a conflict encoding may apply it on a table changed since the writer read it,
-     * which its re-execution judges.
+     * A delta of an inline table: a property set to {@code value} (by key if {@code merge}, else
+     * versioned), or the location moved to it. It names no base: a conflict encoding may apply it
+     * on a table changed since the writer read it, which its re-execution judges.
      */
-    static Op delta(OpKind kind, TableIdentifier table, String key, String value) {
+    static Op delta(OpKind kind, TableIdentifier table, String key, String value, boolean merge) {
       long now = System.currentTimeMillis();
       byte[] delta = kind == OpKind.SET_TABLE_PROPERTY
-          ? CatalogTestSupport.propertyDelta(key, value, now)
+          ? CatalogTestSupport.propertyDelta(key, value, now, merge)
           : CatalogTestSupport.locationDelta(value, now);
       return new Op(kind, null, table, null, key, value, null, delta);
     }
@@ -954,13 +955,16 @@ class TestMultiWriterProperties {
     final int id;
     // What the names it creates require of their namespaces (fileio.catalog.create.condition)
     final CatalogMutation.CreateCondition condition;
+    // Whether it changes properties by key, else versioned (fileio.catalog.property.merge)
+    final boolean propertyMerge;
     Replica<CatalogState> snapshot; // null when idle
     byte[] snapshotBytes;
     List<Op> ops;
 
-    Writer(int id, CatalogMutation.CreateCondition condition) {
+    Writer(int id, CatalogMutation.CreateCondition condition, boolean propertyMerge) {
       this.id = id;
       this.condition = condition;
+      this.propertyMerge = propertyMerge;
     }
   }
 
@@ -1061,9 +1065,9 @@ class TestMultiWriterProperties {
      * compacts, and its outcome is never unknown for it.
      */
     Run(MultiWriterStorage storage, int writers, int maxAppendCount, long appendHeadroom,
-        boolean faults, boolean gc, String encoding, boolean compactAfter, int namespaceWriters) {
+        boolean faults, boolean gc, String encoding, boolean compactAfter, int writerForms) {
       this(storage, writers, maxAppendCount, appendHeadroom, faults, gc, encoding, compactAfter,
-          namespaceWriters, EVERY_NAME, false);
+          writerForms, EVERY_NAME, false);
     }
 
     /**
@@ -1072,7 +1076,7 @@ class TestMultiWriterProperties {
      * and half the copies of records are of the newest rejected bindings.
      */
     Run(MultiWriterStorage storage, int writers, int maxAppendCount, long appendHeadroom,
-        boolean faults, boolean gc, String encoding, boolean compactAfter, int namespaceWriters,
+        boolean faults, boolean gc, String encoding, boolean compactAfter, int writerForms,
         Universe universe, boolean copiesOfRejected) {
       this.storage = storage;
       this.universe = universe;
@@ -1126,19 +1130,26 @@ class TestMultiWriterProperties {
             () -> System.currentTimeMillis() + 1_000L));
       }
       this.writers = new Writer[writers];
+      int namespaceWriters = writerForms & 15;
+      int mergingWriters = writerForms >> 4 & 15;
       for (int i = 0; i < writers; i++) {
-        // Writer i binds the names it creates by the namespace's version if bit i is set
+        // Writer i binds the names it creates by the namespace's version if bit i is set, and
+        // changes properties by key if bit 4 + i is (fileio.catalog.property.merge)
         this.writers[i] = new Writer(i, (namespaceWriters >> i & 1) == 1
-            ? CatalogMutation.CreateCondition.NAMESPACE : CatalogMutation.CreateCondition.NAME);
+            ? CatalogMutation.CreateCondition.NAMESPACE : CatalogMutation.CreateCondition.NAME,
+            (mergingWriters >> i & 1) == 1);
       }
       Statistics.label("writers creating by namespace")
           .collect(Integer.bitCount(namespaceWriters & ((1 << writers) - 1)));
+      Statistics.label("writers changing properties by key")
+          .collect(Integer.bitCount(mergingWriters & ((1 << writers) - 1)));
       trace.append(String.format(
           "log: %s, maxAppendCount=%d maxAppendSize=%d (seed %d bytes)%s, compaction %s,"
-              + " writers creating by namespace %s%n",
+              + " writers creating by namespace %s, changing properties by key %s%n",
           storage.describe(), maxAppendCount, maxAppendSize, seedLength,
           gc ? ", retention 0" : "", compactAfter ? "after commits" : "with them",
-          Integer.toBinaryString(namespaceWriters & ((1 << writers) - 1))));
+          Integer.toBinaryString(namespaceWriters & ((1 << writers) - 1)),
+          Integer.toBinaryString(mergingWriters & ((1 << writers) - 1))));
       Statistics.label("compaction").collect(compactAfter ? "after commits" : "with them");
       Statistics.label("gc").collect(gc);
       trace.append("seed: ").append(View.of(read().state())).append('\n');
@@ -1243,7 +1254,7 @@ class TestMultiWriterProperties {
             break;
           case OP:
             if (w.snapshot != null) {
-              Op interpreted = interpret(cmd, w.snapshot.state());
+              Op interpreted = interpret(cmd, w.snapshot.state(), w.propertyMerge);
               // a writer stages one update of a table or a view per transaction
               Op op = interpreted != null && changes(interpreted) && w.ops.stream()
                   .anyMatch(o -> changes(o) && o.table.equals(interpreted.table))
@@ -1445,7 +1456,7 @@ class TestMultiWriterProperties {
     }
 
     /** Concrete operands for {@code cmd} from the writer's snapshot, or null if none fit. */
-    private Op interpret(Cmd cmd, CatalogState snap) {
+    private Op interpret(Cmd cmd, CatalogState snap, boolean propertyMerge) {
       List<Namespace> namespaces = new ArrayList<>(snap.namespaces());
       namespaces.sort(NS_ORDER);
       List<TableIdentifier> tables = new ArrayList<>(snap.tables());
@@ -1481,8 +1492,8 @@ class TestMultiWriterProperties {
             return null; // a delta changes an inline table
           }
           Op delta = cmd.op == OpKind.SET_TABLE_PROPERTY
-              ? Op.delta(cmd.op, inline, KEYS.get(cmd.b % 2), value)
-              : Op.delta(cmd.op, inline, null, "mem:///" + inline + "/" + value);
+              ? Op.delta(cmd.op, inline, KEYS.get(cmd.b % 2), value, propertyMerge)
+              : Op.delta(cmd.op, inline, null, "mem:///" + inline + "/" + value, false);
           delta.read = snap.tableVersion(snap.tableId(inline));
           return delta;
         case DROP_TABLE:
@@ -1553,7 +1564,7 @@ class TestMultiWriterProperties {
       String reason = "";
       try {
         ctx.active = true;
-        mut(w.snapshot, ops, w.condition).commit(log);
+        mut(w.snapshot, ops, w.condition, w.propertyMerge).commit(log);
         outcome = Outcome.ACKNOWLEDGED;
       } catch (CommitFailedException | AlreadyExistsException | NoSuchTableException
           | NoSuchViewException e) {
@@ -1773,7 +1784,12 @@ class TestMultiWriterProperties {
 
     private CatalogMutation mut(
         Replica<CatalogState> base, List<Op> ops, CatalogMutation.CreateCondition condition) {
-      CatalogMutation mut = new CatalogMutation(base, condition);
+      return mut(base, ops, condition, LogCatalogProperties.DEFAULT_PROPERTY_MERGE);
+    }
+
+    private CatalogMutation mut(Replica<CatalogState> base, List<Op> ops,
+        CatalogMutation.CreateCondition condition, boolean propertyMerge) {
+      CatalogMutation mut = new CatalogMutation(base, condition, propertyMerge);
       ops.forEach(op -> op.stage(mut));
       return mut;
     }

@@ -1677,9 +1677,11 @@ class TestCatalogFaultProperties {
     }
 
     /**
-     * Whether the commit sends it as a change of the view's properties alone (LogCatalog's
-     * stageViewChanges, docs/SPEC.md "Property Changes"): by a writer that inlines, of a view
-     * inline as the transaction loaded it, changed by property sets alone, kept and not renamed.
+     * Whether the commit sends it as a change of the view's properties alone by key (LogCatalog's
+     * stageViewChanges, docs/SPEC.md "Property Changes"): by a writer that inlines and changes
+     * properties by key ({@code inline}), of a view inline as the transaction loaded it, changed
+     * by property sets alone, kept and not renamed. A versioned writer's goes on the version
+     * loaded, as a whole change does, with the same effect.
      */
     boolean asProperties(boolean inline) {
       return inline && start != null && updated && !replaced && !dropped && name.equals(start)
@@ -4053,7 +4055,8 @@ class TestCatalogFaultProperties {
               (m, actual) -> renameAll(m, renames, viewRenames)));
           if (!viewChanges.isEmpty()) {
             effects.add(new Staged("views " + viewChanges, Staged.VIEWS,
-                (m, actual) -> changeViews(m, viewChanges, w.inline)));
+                (m, actual) -> changeViews(m, viewChanges,
+                    w.inline && w.catalog.propertyMerge())));
             effects.add(new Staged("views created", Staged.VIEW_CREATES,
                 (m, actual) -> createViews(m, viewChanges)));
           }
@@ -4081,7 +4084,8 @@ class TestCatalogFaultProperties {
             }
           });
           // The counters of namespaces its record conditions on (the namespace witness): the
-          // existence of each namespace whose properties it changes; the version (its
+          // properties' version (versioned) or existence (by key) of each namespace whose
+          // properties it changes; the version (its
           // children's) of each it drops; and where it binds a name (a namespace's, a table's or
           // a view's create, a rename's new name), in a namespace it does not create, the
           // namespace's version if its catalog binds by it or the name is one the read holds (one
@@ -4099,6 +4103,7 @@ class TestCatalogFaultProperties {
             }
           });
           boolean byVersion = w.bindsByVersion;
+          boolean byKey = w.catalog.propertyMerge();
           CommitStagings stagings = new CommitStagings();
           w.closeTxn();
           boolean[] landed = {false};
@@ -4135,7 +4140,7 @@ class TestCatalogFaultProperties {
           commit.changesViews = !viewChanges.isEmpty();
           commit.stagings = stagings;
           commit.misattributed = () -> misattributed(stagings, propertyNamespaces,
-              droppedNamespaces, createdNamespaces, bindings, byVersion);
+              droppedNamespaces, createdNamespaces, bindings, byVersion, byKey);
           return commit;
         default:
           throw new IllegalStateException("Unknown kind " + cmd.kind);
@@ -4422,8 +4427,8 @@ class TestCatalogFaultProperties {
      * stages them (stageViewChanges), but their renames ({@link #renameAll}): each only on the
      * version it first loaded (VIEWS.md V6), or none of the transaction applies; drops and
      * updates. A change of a view's properties alone ({@link TxnView#asProperties}, by a writer
-     * that inlines, {@code inline}) applies instead to the view as it is, inline, of the id the
-     * transaction loaded, which has had its name and form since (its identity version at most the
+     * that inlines and changes properties by key, {@code inline}) applies instead to the view as it
+     * is, inline, of the id the transaction loaded, which has had its name and form since (its identity version at most the
      * version loaded; docs/SPEC.md "Property Changes"). A kept view's drop ({@code gc.enabled}
      * false) leaves a metadata file to register, which {@link #resolve} finds once the commit
      * took effect.
@@ -5045,8 +5050,9 @@ class TestCatalogFaultProperties {
     /**
      * The reasons of the counters of namespaces a catalog transaction's record conditions on that
      * moved between {@code stagedOn}, the read its commit staged it on, and {@code now}, the read
-     * it was rejected on. The counters: the existence of each of {@code propertyNamespaces}, whose
-     * properties it changes ({@code namespace: gone}); the version (its children's) of each of
+     * it was rejected on. The counters: of each of {@code propertyNamespaces}, whose properties it
+     * changes, the version of its properties ({@code namespace: properties}), or with {@code
+     * byKey} its existence alone ({@code namespace: gone}); the version (its children's) of each of
      * {@code droppedNamespaces} ({@code namespace: version}); and for each name it binds (each of
      * {@code bound}, and each namespace it creates, which it binds under its parent), in a
      * namespace it does not create, the namespace's version if {@code byVersion} or the read holds
@@ -5056,7 +5062,8 @@ class TestCatalogFaultProperties {
      */
     private Set<String> namespaceMoved(CatalogState stagedOn, CatalogState now,
         List<Namespace> propertyNamespaces, List<Namespace> droppedNamespaces,
-        Set<Namespace> createdNamespaces, List<TableIdentifier> bound, boolean byVersion) {
+        Set<Namespace> createdNamespaces, List<TableIdentifier> bound, boolean byVersion,
+        boolean byKey) {
       Set<String> moved = new java.util.LinkedHashSet<>();
       for (Namespace ns : propertyNamespaces) {
         Integer id = stagedOn.namespaceId(ns);
@@ -5065,6 +5072,9 @@ class TestCatalogFaultProperties {
         }
         if (now.namespaceEntry(id) == null) {
           moved.add("namespace: gone");
+        } else if (!byKey
+            && now.namespacePropertiesVersion(id) != stagedOn.namespacePropertiesVersion(id)) {
+          moved.add("namespace: properties");
         }
       }
       for (Namespace ns : droppedNamespaces) {
@@ -5123,7 +5133,7 @@ class TestCatalogFaultProperties {
      */
     private String misattributed(CommitStagings stagings, List<Namespace> propertyNamespaces,
         List<Namespace> droppedNamespaces, Set<Namespace> createdNamespaces,
-        List<TableIdentifier> bound, boolean byVersion) {
+        List<TableIdentifier> bound, boolean byVersion, boolean byKey) {
       if (stagings.rejections != 1 || stagings.conflicts != 1 || stagings.reasons.size() != 1
           || stagings.on.size() != 2) {
         return null;
@@ -5134,7 +5144,7 @@ class TestCatalogFaultProperties {
         return null;
       }
       Set<String> moved = namespaceMoved(stagings.on.get(0), stagings.on.get(1),
-          propertyNamespaces, droppedNamespaces, createdNamespaces, bound, byVersion);
+          propertyNamespaces, droppedNamespaces, createdNamespaces, bound, byVersion, byKey);
       Statistics.label("a transaction staged again after a namespace's counter moved")
           .collect(reason);
       return moved.contains(reason) ? null : String.format(
