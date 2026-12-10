@@ -812,7 +812,11 @@ catalog's alone. A commit whose new schema or spec is named only by inline manif
 lists could send it unbound, as a create sends a late-bound table id, and replay would bind it
 past the counter where the record lands, the manifests and lists inheriting it. A commit that
 writes any manifest or list to a file would still bind the id itself. Data files hold field ids,
-not schema ids, so they constrain nothing here.
+not schema ids, so they constrain nothing here. A read makes an inline manifest's header from the
+table's schema of the id the content names, which is that writer's schema because no id is ever
+assigned twice; a header digest that would check it instead (`InlineManifest.header_digest`, a
+format change; Bug 189 (reused schema id regenerates)) is kept, unmerged, as tag
+`archive/bug189-im-header-digest`, should ids ever be reassigned or bound by replay.
 
 **Trigger to revisit:** inline manifest content (`fileio.catalog.inline.manifest.content`) on by
 default, or a workload whose commits carry schema or spec changes often enough for their merging
