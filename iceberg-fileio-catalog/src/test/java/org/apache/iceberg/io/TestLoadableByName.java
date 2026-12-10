@@ -103,6 +103,31 @@ class TestLoadableByName {
   }
 
   /**
+   * A catalog on the segmented log loads its FileIO with the ADLS blob type {@code block-blob}, so
+   * that its catalog object is a Block Blob that one conditional Put Blob replaces, on any account
+   * (errata D58 (Block Blob catalog object)); unless its properties name a type. Other logs
+   * leave the FileIO's default.
+   */
+  @Test
+  void aSegmentedLogsCatalogLoadsItsFileIOWithBlockBlobs() {
+    Map<String, String> segmented = Map.of(LogCatalogProperties.LOG,
+        LogCatalogProperties.LOG_AZURE_APPEND, "warehouse", "abfss://c@a.dfs.core.windows.net/w");
+    assertThat(FileIOCatalog.ioProperties(segmented))
+        .containsAllEntriesOf(segmented)
+        .containsEntry(LogCatalogProperties.ADLS_ATOMIC_BLOB_TYPE, "block-blob");
+    Map<String, String> named = Map.of(LogCatalogProperties.LOG,
+        LogCatalogProperties.LOG_AZURE_APPEND, LogCatalogProperties.ADLS_ATOMIC_BLOB_TYPE,
+        "append-blob");
+    assertThat(FileIOCatalog.ioProperties(named)).isEqualTo(named);
+    for (String log :
+        List.of(LogCatalogProperties.LOG_ATOMIC_FILE, LogCatalogProperties.LOG_KAFKA)) {
+      Map<String, String> other = Map.of(LogCatalogProperties.LOG, log);
+      assertThat(FileIOCatalog.ioProperties(other)).as(log).isEqualTo(other);
+    }
+    assertThat(FileIOCatalog.ioProperties(Map.of())).isEmpty();
+  }
+
+  /**
    * Spark's {@code SparkCatalog} offers namespace operations only on a {@link SupportsNamespaces}
    * and views only on a {@link ViewCatalog}, and Hadoop's configuration, which Spark passes, must
    * not be needed.

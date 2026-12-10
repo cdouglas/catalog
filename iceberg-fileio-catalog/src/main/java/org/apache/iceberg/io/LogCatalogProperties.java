@@ -583,6 +583,20 @@ public final class LogCatalogProperties {
   public static final String LOG_KAFKA = "kafka";
 
   /**
+   * The Iceberg fork's ADLS FileIO property choosing the blob type its atomic writes keep an
+   * object as: {@code append-blob} (appended with Append Block, replaced by a staged rename, which
+   * needs a hierarchical namespace), {@code block-blob} (replaced whole by one conditional Put
+   * Blob, on any account; no appends), or {@code auto} (the FileIO's default: block-blob without a
+   * hierarchical namespace, else append-blob). A catalog on {@link #LOG_AZURE_APPEND} that loads
+   * its FileIO ({@code io-impl}) gives it {@link #ADLS_BLOCK_BLOB} unless its properties name one:
+   * the segmented log's catalog object takes a conditional replace for each change, checkpoints
+   * and Installs alike, and needs no append (errata D58 (Block Blob catalog object)).
+   */
+  public static final String ADLS_ATOMIC_BLOB_TYPE = "adls.atomic.blob-type";
+
+  public static final String ADLS_BLOCK_BLOB = "block-blob";
+
+  /**
    * The Kafka log's settings' prefix (docs/KAFKA_LOG.md "Configuration"). Every property under it
    * but the log's own ({@code topic.*}, {@code trim.lag.ms}) is a Kafka client setting, passed to
    * its producer, consumers and admin client over the log's defaults: {@code bootstrap.servers},

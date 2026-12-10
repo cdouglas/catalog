@@ -115,10 +115,11 @@ a writer whose record landed past the limit knows it with no read.
 - **The catalog object** is the catalog's FileIO's object at `<warehouse>/catalog`, in format 4
   ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)): the checkpoint, the position it covers, where the
   segments are (unless at the default), the Installs of the segments from its own on (each
-  setting its segment's record limit K), and the retired segments. An Install is a conditional
-  append; a checkpoint, a CAS replace. Where the catalog object is a Block Blob (on an account
-  without a hierarchical namespace, or by the fork's `adls.atomic.blob-type`), each is one
-  conditional Put Blob of the whole object (errata D58 (flat namespace: Block Blob object)).
+  setting its segment's record limit K), and the retired segments. It is a Block Blob, on any
+  account: a catalog on this log gives the fork's ADLS FileIO `adls.atomic.blob-type`
+  `block-blob` unless its properties name a type, and each change, a checkpoint or an Install,
+  is one Put Blob of the whole object conditioned on the version read (an Install writes the
+  bytes an append would have left: errata D58 (Block Blob catalog object)).
 - **The segments** are Append Blobs under the prefix the catalog object records (LOG_SEGMENTS.md
   D13): the `fileio.catalog.log.location` its creator was given, or by default, for a catalog
   object on Azure, beside it: `https://<account>.blob.<suffix>/<container>/<path>.segments` for
@@ -163,11 +164,11 @@ sweep's listing, with no read of the catalog object where its writer holds the c
 | list (the sweep, for unnamed blobs) | List Blobs under `<prefix>/<log id>/seg-` |
 | limits | 50,000 blocks a blob; blocks of 4 MiB before service version 2022-11-02, 100 MiB since; a blob of 50,000 × 4 MiB |
 
-The catalog object's requests are its FileIO's (on Azure, the fork's ADLS FileIO: conditional
-appends, and CAS by rename, where it is an Append Blob; one conditional Put Blob for each change,
-where it is a Block Blob: errata D58 (flat namespace: Block Blob object)), and its pages are under
-`<warehouse>/catalog.committed/`, each put by one conditional Put Blob of a Block Blob (a CREATE).
-A segment
+The catalog object's requests are its FileIO's (on Azure, the fork's ADLS FileIO: one
+conditional Put Blob of a Block Blob for each change; with `adls.atomic.blob-type` `append-blob`,
+conditional appends and CAS by rename, on a hierarchical account only: errata D58 (Block Blob
+catalog object)), and its pages are under `<warehouse>/catalog.committed/`, each put by one
+conditional Put Blob of a Block Blob (a CREATE). A segment
 is named by its Blob URL (`BlobUrlSegments`), and its requests go to the container that URL
 names, through a store opened for it on first use, signed by the key or signature the
 catalog's properties give for its account.
@@ -201,6 +202,7 @@ segment changes, so under appends it fails where the store's own reading on succ
 |---|---|---|
 | `fileio.catalog.log` | `atomic-file` | `azure-append`: the segmented log on Azure Append Blobs |
 | `fileio.catalog.log.location` | the default: beside the catalog object | where a log this catalog creates keeps its segments, `https://<account>.blob.core.windows.net/<container>/<path>`; each log's segments are under `<path>/<log id>/`, so catalogs may share one. The catalog object records it (LOG_SEGMENTS.md D13), so a client opening a log needs none, and one given another is warned that it is ignored. Its default, for a catalog object `abfs[s]://<container>@<account>.dfs.<suffix>/<path>` (or `wasb[s]://`, `.blob.`), is `https://<account>.blob.<suffix>/<container>/<path>.segments`, which the object doesn't record; a catalog object elsewhere has none, and a client creating its log needs this |
+| `adls.atomic.blob-type` | `block-blob` | the fork's ADLS FileIO's blob type for the catalog object, which a catalog on this log gives the FileIO it loads (`io-impl`) unless its properties name one: `block-blob`, a Block Blob each change replaces with one conditional Put Blob, on any account; `append-blob`, an Append Blob that Installs append to and a staged rename replaces, on a hierarchical account only (errata D58 (Block Blob catalog object)). The writers of one catalog must agree: neither blob type replaces the other |
 | `adls.auth.shared-key.account.name`, `.key` | one of these two: required | the account key a container's requests are signed with, if the container is of that account |
 | `adls.sas-token.<account>` (or `.<account>.dfs.core.windows.net`, `.blob.`) | | a shared access signature for the account's containers, used where no key of the account is given |
 | `fileio.catalog.log.segment.records` | 5,000 (provisional; at most the blob's 50,000 blocks) | K, the record limit each Install sets: Azure's reads of an Append Blob slow as it gains blocks under appends (Measurements) |
@@ -241,10 +243,15 @@ segment changes, so under appends it fails where the store's own reading on succ
   also the block-count limit, lowered), on Azurite (`TestAzureAppendBlobStore`, with
   `AZURITE_BLOB_ENDPOINT`) and on a real account (`AzureAppendBlobStoreIT`, an account key), so
   the store every fuzzer runs on answers as the service does.
-- **A real account:** `AzureAppendBlobStoreIT` (the store's requests), and `AzureLogCatalogIT`
+- **A real account:** `AzureAppendBlobStoreIT` (the store's requests); `AzureLogCatalogIT`
   (the catalog suites with their segments on the account, its catalog objects in memory, so each
   records its prefix; run explicitly with `AZURE_LOG_IT_CONTAINER_URL` and `AZURE_STORAGE_KEY` or
-  `AZURE_STORAGE_SAS`).
+  `AZURE_STORAGE_SAS`); and `ADLS*Segmented*` (Iceberg's `CatalogTests` and
+  `CatalogTransactionTests` on catalogs loaded by name on this log, the catalog object through the
+  fork's ADLS FileIO, checked a Block Blob beside its segments' Append Blobs, at the default
+  prefix: `mvn verify` with the ADLS suites' `AZURE_STORAGE_ACCOUNT`, `AZURE_TEST_CONTAINER` and
+  `AZURE_STORAGE_SAS_TOKEN`, `-Dit.test='ADLS*Segmented*'`; on a flat-namespace account and on a
+  hierarchical Standard one, 2026-12-10).
 
 ## Measurements
 

@@ -85,6 +85,39 @@ public class ADLSFileIOCatalogTransactionTests extends CatalogTransactionTests<F
     return false;
   }
 
+  /**
+   * The catalog's log beyond its object's: none here (the one-object log); the segmented log's
+   * suites give {@link SegmentedLogSuites#properties()}.
+   */
+  protected Map<String, String> logProperties() {
+    return Map.of();
+  }
+
+  /**
+   * Whether the catalog loads its FileIO by name ({@code io-impl}, the account's signature among
+   * its properties), as a deployment does, rather than being given one.
+   */
+  protected boolean loadsByName() {
+    return false;
+  }
+
+  /** The account, container and signature of a real-account run; null on the emulator. */
+  protected static String account() {
+    return azureProperties == null ? null : account;
+  }
+
+  protected static String container() {
+    return container;
+  }
+
+  protected static Map<String, String> azureProperties() {
+    return azureProperties;
+  }
+
+  protected static String warehouseLocation() {
+    return warehouseLocation;
+  }
+
   @BeforeAll
   public static void initStorage() throws IOException {
     uniqTestRun = UUID.randomUUID().toString();
@@ -155,6 +188,12 @@ public class ADLSFileIOCatalogTransactionTests extends CatalogTransactionTests<F
     properties.put("fileio.catalog.max.append.count", String.valueOf(maxAppendCount()));
     properties.put("fileio.catalog.inline", String.valueOf(inlineTM()));
     properties.put("fileio.catalog.inline.manifests", String.valueOf(inlineML()));
+    properties.putAll(logProperties());
+    if (loadsByName()) {
+      io.close();
+      catalog = byName(testName, properties);
+      return;
+    }
     final String location = warehouseLocation + "/catalog";
     catalog = new FileIOCatalog("test", location, io, Maps.newHashMap());
     catalog.initialize(testName, properties);
@@ -188,6 +227,19 @@ public class ADLSFileIOCatalogTransactionTests extends CatalogTransactionTests<F
 
   static void cleanupWarehouseLocation() {
     // TODO: remove test data if test passed
+  }
+
+  /**
+   * A catalog loaded as an engine loads one: by its no-arg constructor, its FileIO by name, with
+   * the account's signature among its properties, at {@code <warehouse>/catalog}.
+   */
+  static FileIOCatalog byName(String name, Map<String, String> catalogProperties) {
+    Map<String, String> properties = Maps.newHashMap(catalogProperties);
+    properties.putAll(azureProperties);
+    properties.put(CatalogProperties.FILE_IO_IMPL, ADLSFileIO.class.getName());
+    FileIOCatalog byName = new FileIOCatalog();
+    byName.initialize(name, properties);
+    return byName;
   }
 
   private static String warehouseUrl(String path) {

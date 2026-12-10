@@ -48,10 +48,12 @@ import org.intentlog.fileio.AtomicFileLog;
  *       azure-append}, a segmented log: the catalog object at {@code <warehouse>/catalog}, its
  *       segments Azure Append Blobs where the catalog object says, which its creator set from
  *       {@code fileio.catalog.log.location}, or by default beside the object (docs/LOG_SEGMENTS.md
- *       D13, docs/AZURE_LOG.md "Configuration"; {@link AzureLogs}); or {@code kafka}, a stream
- *       log: the catalog object at {@code <warehouse>/catalog}, its records in the Kafka topic the
- *       catalog object names, on the cluster {@code fileio.catalog.log.kafka.bootstrap.servers}
- *       (docs/KAFKA_LOG.md "Configuration"; {@link KafkaLogs})
+ *       D13, docs/AZURE_LOG.md "Configuration"; {@link AzureLogs}), whose catalog object a
+ *       FileIO the catalog loads keeps as a Block Blob ({@link #ioProperties}); or {@code kafka},
+ *       a stream log: the catalog object at {@code <warehouse>/catalog}, its records in the Kafka
+ *       topic the catalog object names, on the cluster {@code
+ *       fileio.catalog.log.kafka.bootstrap.servers} (docs/KAFKA_LOG.md "Configuration"; {@link
+ *       KafkaLogs})
  * </ul>
  */
 public class FileIOCatalog extends LogCatalog {
@@ -94,7 +96,7 @@ public class FileIOCatalog extends LogCatalog {
             + "(org.apache.iceberg.aws.s3.S3FileIO, org.apache.iceberg.gcp.gcs.GCSFileIO, "
             + "org.apache.iceberg.azure.adlsv2.ADLSFileIO)",
         CatalogProperties.FILE_IO_IMPL);
-    FileIO io = CatalogUtil.loadFileIO(impl, properties, null);
+    FileIO io = CatalogUtil.loadFileIO(impl, ioProperties(properties), null);
     if (io instanceof SupportsAtomicOperations) {
       return (SupportsAtomicOperations) io;
     }
@@ -103,6 +105,23 @@ public class FileIOCatalog extends LogCatalog {
         String.format(
             "Cannot initialize FileIOCatalog: %s=%s has no atomic operations (%s)",
             CatalogProperties.FILE_IO_IMPL, impl, SupportsAtomicOperations.class.getName()));
+  }
+
+  /**
+   * The properties the catalog loads its FileIO with: its own, and, on a segmented log ({@code
+   * azure-append}), the ADLS FileIO's blob type {@code block-blob} unless they name one: the
+   * catalog object is then a Block Blob that each change replaces with one conditional Put Blob, on
+   * any account (errata D58 (Block Blob catalog object)).
+   */
+  static Map<String, String> ioProperties(Map<String, String> properties) {
+    if (!LogCatalogProperties.log(properties).equals(LogCatalogProperties.LOG_AZURE_APPEND)
+        || properties.containsKey(LogCatalogProperties.ADLS_ATOMIC_BLOB_TYPE)) {
+      return properties;
+    }
+    Map<String, String> withBlockBlobs = Maps.newHashMap(properties);
+    withBlockBlobs.put(LogCatalogProperties.ADLS_ATOMIC_BLOB_TYPE,
+        LogCatalogProperties.ADLS_BLOCK_BLOB);
+    return withBlockBlobs;
   }
 
   @Override
