@@ -168,11 +168,14 @@ table's is. Its shape must be one that the table sentinel's parser refuses
 **V13. A change of its properties alone is a delta** ([SPEC.md](SPEC.md) "Property Changes";
 it amends V2 and V6).
 - An inline writer's change of an inline view's properties alone sends the keys it sets and
-  removes (`UpdateView.properties`), not the whole view: 46 B for w3's update, against 611 B.
-- It applies on the version read or any later one where the view is still inline and has kept
-  its name and form since (`View.identity_version`), last writer winning on a key, as Iceberg's
-  retry of the update and a REST server apply it. Replay builds the new metadata through
-  Iceberg's `ViewMetadata.Builder` when something reads it.
+  removes (a `SetViewProperties`), not the whole view: 46 B for w3's update, against 611 B.
+- It goes in its writer's form (`fileio.catalog.property.merge`), which the record says
+  (`UpdateView.versioned_properties` or `.merged_properties`). Versioned, the default, it
+  applies only at the version read, as a whole update does. By key, it applies on the version
+  read or any later one where the view is still inline and has kept its name and form since
+  (`View.identity_version`), last writer winning on a key, as Iceberg's retry of the update and
+  a REST server apply it. Either way replay builds the new metadata through Iceberg's
+  `ViewMetadata.Builder` when something reads it.
 - A replace still carries the whole view and applies only at the version read (errata D49
   (view replace not a delta)).
 

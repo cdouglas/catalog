@@ -895,15 +895,33 @@ races one commit ahead of another for each kind.
 
 ## Property Changes
 
-**The rule.** A change of an entity's properties alone (keys set and keys
-removed, nothing else) lands on a namespace, a view or an inline table that
-changed since its writer read it. Its record names the keys it sets, with
-their values, and the keys it removes, and replay applies them to the entity
-as it is where the record lands. Such a change commutes with every change
-that leaves its keys alone; two changes of one key apply in log order, and
-the later one's value stands (last writer wins).
+A change of an entity's properties alone (keys set and keys removed, nothing
+else) of a namespace, a view or an inline table carries the keys it sets,
+with their values, and the keys it removes, in one of two forms, its writer's
+choice (`fileio.catalog.property.merge`). Each record says which form it was
+sent in, so writers with different settings share a catalog, and replay
+judges each record by its own form:
 
-That is what Iceberg's own retry of the change commits on a fresh base, so
+- **Versioned** (the default): it applies only where the entity's
+  properties are as its writer read them. Any property change since, of any
+  key and in either form, rejects it, and Iceberg's retry of the update (or
+  the catalog's own retry of a namespace's, on a fresh read) applies it
+  again on the properties as they are. A change that read the properties to
+  decide on itself (set a key from another's value, say) never lands on
+  properties it did not read.
+- **By key** (`merge`): it applies on the entity as it is where it lands,
+  after any change since that leaves the entity itself alone (its name, the
+  form of its metadata). It commutes with every change of other keys; two
+  changes of one key apply in log order, and the later one's value stands
+  (last writer wins).
+
+Both forms move the same counters (a namespace's `properties_version`, a
+view's version, a table's properties concern and version), so a versioned
+change fails after a change by key since, and a change by key ignores a
+versioned one. A record of either form names the keys alone: neither resends
+an entity's metadata.
+
+By key is what Iceberg's own retry of the change commits on a fresh base, so
 admitting the record keeps design.md's I12:
 
 - Iceberg's `PropertiesUpdate`, for tables and views, refreshes on a
@@ -916,68 +934,104 @@ admitting the record keeps design.md's I12:
   `RemoveProperties` to its current metadata, with no requirement but the
   uuid (Polaris), which is the same.
 
-Why: w3 (Polaris' read and update workload) at 10 times its rate is bound
-by its writers' pool. A flight recording (catalog-bench
-`results/hs0-w3m-96`, `jfr-locks.txt`) found about 58 of 128 writers asleep
-in retry backoff at any moment: view property updates 5,731 thread-seconds
-(15.7k sleeps of 366 ms on average, Iceberg's view commit retries),
-namespace properties 997, table properties 213. At that rate 19% of view
-property updates and 7% of namespace property updates failed outright.
+Versioned is the default because it is the stricter of the two: a change
+lands only on what its writer read. By key is for a catalog compared with
+Polaris and JDBC (catalog-bench's w3, Polaris' read and update workload, set
+it: catalog-bench docs/DESIGN.md), and for contention on one entity's
+properties. Versioned, w3 at 10 times its rate is bound by its writers' pool:
+a flight recording (catalog-bench `results/hs0-w3m-96`, `jfr-locks.txt`)
+found about 58 of 128 writers asleep in retry backoff at any moment: view
+property updates 5,731 thread-seconds (15.7k sleeps of 366 ms on average,
+Iceberg's view commit retries), namespace properties 997, table properties
+213. At that rate 19% of view property updates and 7% of namespace property
+updates failed outright.
 
 ### Which keys a record names
 
+The same in both forms:
+
 - **A namespace's:** every key the caller passed to `setProperties` or
-  `removeProperties`, as now. A key set to the value it has is set again.
+  `removeProperties`. A key set to the value it has is set again.
 - **A view's:** the keys Iceberg's view `PropertiesUpdate` sets and
   removes: `ViewMetadata.changes()`, the whole update, as a REST client
   sends it, where the new metadata is exactly the version read with those
   applied. Otherwise (a catalog transaction's view changed by several
   updates), the keys whose values differ between the version read and the
-  new metadata. An update that changes no key goes whole, as now, and
-  applies only at the version read.
-- **A table's:** the delta's `SetTableProperties`, as now: the keys whose
-  values differ between the version read and the new metadata. Iceberg's
-  `replaceProperties` records no others (`TableMetadata.changes()`, which a
-  REST client sends, holds the same). So a key that an update of several
-  keys sets to the value it had at the read, or removes where it was absent,
-  is in no record: a merge leaves another writer's change of that key since,
-  where Iceberg's client retry would apply the update's value again, and a
-  REST server would not. An update of one key that changes nothing commits
-  nothing, in Iceberg and here.
+  new metadata. An update that changes no key goes whole, and applies only
+  at the version read.
+- **A table's:** the delta's keys whose values differ between the version
+  read and the new metadata. Iceberg's `replaceProperties` records no others
+  (`TableMetadata.changes()`, which a REST client sends, holds the same). So
+  a key that an update of several keys sets to the value it had at the read,
+  or removes where it was absent, is in no record: by key, a merge leaves
+  another writer's change of that key since, where Iceberg's client retry
+  would apply the update's value again, and a REST server would not. An
+  update of one key that changes nothing commits nothing, in Iceberg and
+  here.
 
 ### Namespaces
 
-`SetNamespaceProperty` and `RemoveNamespaceProperty` carry no version of
-the namespace, and the checkpoint's `Namespace` keeps none of its
-properties: nothing would read one. Each applies where its namespace exists
-(by id), or where the same record created it (a late-bound id). The one
-rejection is `namespace: gone`, which stays one: namespace ids are never
-reused.
+`SetNamespaceProperty` and `RemoveNamespaceProperty` say their form in a
+oneof, its member written even when 0:
+
+```protobuf
+oneof condition {
+  int32      properties_version = 2;  // versioned: must match; -1 if the
+                                      //   namespace is late-bound
+  MergeByKey merge              = 5;  // by key (an empty message)
+}
+```
+
+The checkpoint's `Namespace.properties_version = 6` (absent while 0) counts
+the changes of the namespace's properties: each property set or removed, in
+either form, adds one, and nothing else moves it. Only a versioned property
+change reads it; a namespace's drop and a binding by version read the
+version of its children, so a property change and a change of the children
+never conflict.
+
+- **Versioned:** applies where the namespace's `properties_version` is the
+  one read, else `namespace: properties`, or `namespace: gone`. A namespace
+  the same record creates (a late-bound id, with -1) has nothing to check;
+  a concrete namespace with -1, a late-bound one with a version, or a
+  version past the namespace's fails the read.
+- **By key:** applies wherever its namespace exists (by id), or where the
+  same record created it (a late-bound id). The one rejection is
+  `namespace: gone`.
+
+A record with neither member reads as `properties_version` 0, as a create
+whose condition names neither member reads as version 0. Both forms'
+rejections are stable (S2): `properties_version` only grows, and namespace
+ids are never reused.
 
 ### Views
 
-`UpdateView`'s `metadata` oneof has a third case, `SetViewProperties
-properties = 6` (`map<string,string> updated = 1; repeated string removed =
-2`, as `SetTableProperties`). Whole metadata applies only at the version
-read (VIEWS.md V6). The change of properties applies on the version read or
-any later one, where the view:
+`UpdateView`'s `metadata` oneof holds, besides the whole metadata
+(`inline_metadata`, `metadata_location`), a change of an inline view's
+properties alone in either form, a `SetViewProperties`
+(`map<string,string> updated = 1; repeated string removed = 2`, as
+`SetTableProperties`): `versioned_properties = 7` or `merged_properties =
+6`. Whole metadata applies only at the version read (VIEWS.md V6).
 
-- exists (by id), else `view: gone`;
-- is inline, else `view: in a metadata file`: replay holds no metadata of a
-  pointer view to change;
-- has had its name and the form of its metadata since the version read, else
-  `view: renamed or moved`. Iceberg's retry looks the view up by its old
-  name, and a view moved to a file and back is judged as one that left.
-  `View.identity_version = 8` (absent while 0) is the view's version
-  when it last took its name or its form (a rename; a whole update or create
-  that moves it between a metadata file and inline); a view inline since its
-  create has 0.
+- **Versioned:** applies only where the view is at the version read (`view:
+  version`, `view: gone`) and inline there (`view: in a metadata file`),
+  the condition a whole update has.
+- **By key:** applies on the version read or any later one, where the view:
+  - exists (by id), else `view: gone`;
+  - is inline, else `view: in a metadata file`: replay holds no metadata of
+    a pointer view to change;
+  - has had its name and the form of its metadata since the version read,
+    else `view: renamed or moved`. Iceberg's retry looks the view up by its
+    old name, and a view moved to a file and back is judged as one that
+    left. `View.identity_version = 8` (absent while 0) is the view's
+    version when it last took its name or its form (a rename; a whole
+    update or create that moves it between a metadata file and inline); a
+    view inline since its create has 0.
 
-A version read past the view's, or below 1, fails the read, as does a
-change that names no key or sets a key it removes. The rejections are stable
-(S2): ids are never reused, `identity_version` only grows, and a view in a
-file comes back inline only by an update that moves it past the version
-read.
+In either form, a version read past the view's, or below 1, fails the read,
+as does a change that names no key or sets a key it removes. The rejections
+are stable (S2): ids are never reused, a view's version and
+`identity_version` only grow, and a view in a file comes back inline only by
+an update that moves it past the version read.
 
 Apply moves the view to one past its version where the record lands. Its
 metadata is the view's there with the keys set and removed through
@@ -1006,18 +1060,21 @@ applies only at the version read: replay cannot change a file.
 
 ### Tables
 
-An inline table's delta carries the keys it sets and removes
-(`SetTableProperties`). A delta of properties alone
-(`TableChange.onlyProperties`) reads, where it lands:
+An inline table's delta carries the keys it sets and removes in a
+`SetTableProperties`, as `TableMetadataUpdate.set_properties = 10`
+(versioned, and in every delta that changes more than properties) or
+`merged_properties = 21` (by key, only in a delta of properties alone:
+`TableChange.onlyProperties`; in any other delta it fails the read). A
+delta of properties alone reads, where it lands:
 
-| Encoding | It reads |
-|---|---|
-| `concern-vector`, `blind-append`, `partition-vector`, `manifest-window` | the table itself, and the schema if it sets a column's metrics mode (`ConcernVectorEncoding.propertiesAlone`) |
-| `lamport-minus-properties` | its one stamp: anything other than properties |
-| `lamport` | the version |
+| Encoding | Versioned (`set_properties`) | By key (`merged_properties`) |
+|---|---|---|
+| `concern-vector`, `blind-append`, `partition-vector`, `manifest-window` | the properties | the table itself, and the schema if it sets a column's metrics mode (`ConcernVectorEncoding.propertiesAlone`) |
+| `lamport-minus-properties` | the version | its one stamp: anything other than properties |
+| `lamport` | the version | the version |
 
 A delta that changes properties and more (a table transaction's append and
-property set) reads properties too, as it did.
+property set) reads the properties too, whatever its writer's setting.
 
 - **The table itself** (`TABLE`): a rename, a move between pointer and
   inline storage, a location or format change, and anything an encoding
@@ -1034,43 +1091,73 @@ property set) reads properties too, as it did.
 ### Catalog transactions
 
 - A namespace's property changes stay writes that read nothing, bound at the
-  commit (CATALOG_TRANSACTIONS.md "One read"). With no condition left but
-  the namespace's existence, a rejection on them means the namespace is
-  gone, and the restaging that follows finds it gone.
-- A view's change of its properties alone goes as a delta from the version
-  the transaction read.
-- A table's goes as a delta judged by the encoding, as a table commit's does.
+  commit (CATALOG_TRANSACTIONS.md "One read"): versioned, on the properties
+  version of the read the commit stages on, and staged again on the read a
+  rejection on them alone was judged on; by key, on the namespace's
+  existence alone, so a rejection means it is gone, and the restaging that
+  follows finds it gone.
+- A view's change of its properties alone goes as one, read at the version
+  the transaction read. Versioned, the commit's read must still hold the
+  view at that version, or the transaction fails as it stages, as for a
+  view's replace; by key, it lands on a later version too.
+- A table's goes as a delta judged by the encoding, as a table commit's
+  does.
 
 ### Invariants
 
 - **S2:** stated for each entity above.
-- **I2:** a copy of one of these records that applied once is no longer
+- **I2:** a copy of a versioned record that applied once fails its own
+  verify (the version it read has moved). A copy of a record by key is not
   rejected by its own verify (the second line of defence): a property set
   is idempotent alone, but not in order (A, then B, then a copy of A would
-  undo B). The committed set alone keeps a record once (I2's first line), as
-  for every record. A blind append's copy, by contrast, still fails on its
+  undo B). The committed set alone keeps it once (I2's first line), as for
+  every record. A blind append's copy, by contrast, still fails on its
   snapshot ids.
 - **I11:** replay's encode of a view is deterministic, and the deferred form
   makes the bytes a step-by-step apply makes (checked under the replay
   check).
-- **I12:** as above, but for the table keys a multi-key update leaves
-  unchanged.
+- **I12:** a versioned record is admitted only where its writer's read
+  holds; one by key as above, but for the table keys a multi-key update
+  leaves unchanged.
+
+### Exactly the earlier rule
+
+The versioned form is the rule property changes had before changes by key,
+conflict for conflict: a namespace's `properties_version`, field for field
+and byte for byte; a table's delta (the witness and the bytes); a view's
+version. A view's record differs in its payload: it carries the keys, not
+the view's whole next metadata, and replay makes that metadata (the view at
+the version read, the keys applied through Iceberg's builder) where its
+writer sent it whole. The metadata is the one the writer committed, its
+properties perhaps in another order (a writer sends the keys only where the
+view read with them applied is its new metadata). And an inline view's
+metadata is held to `fileio.catalog.inline.max.update.size` only where a
+writer sends it whole: a change of its properties alone, in either form,
+leaves the view inline whatever its size, where a whole update past the
+bound moved it to a metadata file.
 
 ### Wire bytes
 
-Measured with `ProtoCodec` on w3's shapes: a view of Polaris' tree
-(`ns0.ns1.ns3.ns7.v0`, 10 columns, 10 properties, one version, `SELECT * FROM
-t0`, its location on ADLS); key `bench.key3` set to a 20-character value
-(the driver's seed). The intention, without the log record's envelope:
+Measured with `ProtoCodec` on w3's shapes: a namespace of Polaris' tree
+(`ns0.ns1.ns3.ns7`); a view there (10 columns, 10 properties, one version,
+`SELECT * FROM t0`, its location on ADLS); an inline table (10 columns, 10
+properties, no snapshots); key `bench.key3` set to a 20-character value,
+ids and versions below 128 (one byte each). The intention, without the log
+record's envelope:
 
-| Record | With whole metadata | As a change of properties alone |
-|---|---:|---:|
-| view property set | 611 B: the whole view, 596 B of gzipped JSON, ~20 B more for each key the view gains (a pointer writer's, or a view in a file) | 46 B |
-| namespace property set | | 40 B |
-| table property set | | an inline table's delta, as any commit's |
+| Record | Before changes by key (versioned) | By key alone (prop-deltas) | Versioned | By key |
+|---|---:|---:|---:|---:|
+| namespace property set | 42 B | 40 B | 42 B (43 B past properties version 127) | 42 B |
+| view property set | 576 B: the whole view (611 B on catalog-bench's w3 view), ~20 B more for each key the view gains | 46 B | 46 B | 46 B |
+| table property set (an inline delta) | 59 B | 59 B | 59 B | 60 B |
 
-Checkpoint rows: `View.identity_version` (2-3 B) is on a view only once it
-was renamed, or moved between a file and inline.
+A versioned namespace change carries its `properties_version` (2-3 B); a
+namespace change by key its empty `merge` (2 B). The view's two forms differ
+only in the oneof's field number; the table's by key takes a field number
+past 15, whose tag is two bytes. Checkpoint rows: `Namespace.properties_version`
+(2-3 B) is on a namespace only once a property of it changed;
+`View.identity_version` (2-3 B) on a view only once it was renamed, or moved
+between a file and inline.
 
 ## Commits
 
