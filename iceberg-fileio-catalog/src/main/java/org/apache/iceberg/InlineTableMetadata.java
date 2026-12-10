@@ -240,6 +240,15 @@ public final class InlineTableMetadata {
     return new TableMetadata.SnapshotLogEntry(timestampMillis, snapshotId);
   }
 
+  /**
+   * Whether {@code log}'s first {@code base.size()} entries are {@code base}'s, the same objects,
+   * because Iceberg's builder appended {@code log}'s others to {@code base} (its {@code
+   * AppendedList}), known without reading an entry. False says nothing: they may still be.
+   */
+  public static boolean extendsLog(List<HistoryEntry> log, List<HistoryEntry> base) {
+    return log instanceof AppendedList && ((AppendedList<HistoryEntry>) log).extendsList(base);
+  }
+
   /** A metadata-log entry: {@code file} was the table's metadata until {@code timestampMillis}. */
   public static TableMetadata.MetadataLogEntry metadataLogEntry(long timestampMillis, String file) {
     return new TableMetadata.MetadataLogEntry(timestampMillis, file);

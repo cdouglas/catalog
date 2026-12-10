@@ -1183,6 +1183,8 @@ public class TestInlineDelta {
   @Nested
   class SnapshotLogFromItsTail {
     private final List<org.apache.iceberg.HistoryEntry> old = new java.util.ArrayList<>();
+    // the snapshots the commits here add: none the base's log names (0-19)
+    private final java.util.function.LongPredicate adds = id -> id >= 100;
 
     SnapshotLogFromItsTail() {
       for (int i = 0; i < 20; i++) {
@@ -1203,14 +1205,15 @@ public class TestInlineDelta {
     }
 
     private void assertAdded(List<org.apache.iceberg.HistoryEntry> log) {
-      assertThat(InlineDeltaCodec.addedToLog(old, log)).isEqualTo(whole(log));
+      assertThat(InlineDeltaCodec.addedToLog(old, log, adds)).isEqualTo(whole(log));
     }
 
     @Test
     void aWriterKeepsTheBaseEntriesAndAppends() {
       List<org.apache.iceberg.HistoryEntry> log = new java.util.ArrayList<>(old);
       log.add(new Entry(2000L, 100));
-      assertThat(InlineDeltaCodec.addedToLog(old, log)).containsExactly(new Entry(2000L, 100));
+      assertThat(InlineDeltaCodec.addedToLog(old, log, adds))
+          .containsExactly(new Entry(2000L, 100));
       // an expiry dropped the oldest entries, the rest the same objects
       List<org.apache.iceberg.HistoryEntry> trimmed = new java.util.ArrayList<>(old.subList(5, 20));
       trimmed.add(new Entry(2000L, 100));
@@ -1226,7 +1229,190 @@ public class TestInlineDelta {
       log.add(new Entry(1003L, 3)); // equal to an old entry, another object
       log.add(new Entry(2000L, 100));
       assertAdded(log);
-      assertThat(InlineDeltaCodec.addedToLog(old, log)).containsExactly(new Entry(2000L, 100));
+      assertThat(InlineDeltaCodec.addedToLog(old, log, adds))
+          .containsExactly(new Entry(2000L, 100));
+    }
+
+    /**
+     * Main moved back onto a snapshot the base holds (a rollback, a ref set onto an older
+     * snapshot) is logged anew at the commit's time, unless the base logged that snapshot at that
+     * time: such an entry is looked for in the base, by equality, wherever the base holds it.
+     */
+    @Test
+    void mainMovedBackOntoAnOlderSnapshotIsLookedForInTheBase() {
+      List<org.apache.iceberg.HistoryEntry> rolledBack = new java.util.ArrayList<>(old);
+      rolledBack.add(new Entry(2000L, 7));
+      assertAdded(rolledBack);
+      assertThat(InlineDeltaCodec.addedToLog(old, rolledBack, adds))
+          .containsExactly(new Entry(2000L, 7));
+      // the base's own entry for snapshot 2, far from its tail, again: not added
+      List<org.apache.iceberg.HistoryEntry> again = new java.util.ArrayList<>(old);
+      again.add(new Entry(1002L, 2));
+      assertAdded(again);
+      assertThat(InlineDeltaCodec.addedToLog(old, again, adds)).isEmpty();
+      // a new snapshot, then main moved back onto the base's, then onto its earliest at its time
+      List<org.apache.iceberg.HistoryEntry> both = new java.util.ArrayList<>(old);
+      both.add(new Entry(2000L, 100));
+      both.add(new Entry(2001L, 19));
+      both.add(new Entry(1000L, 0));
+      assertAdded(both);
+      assertThat(InlineDeltaCodec.addedToLog(old, both, adds))
+          .containsExactly(new Entry(2000L, 100), new Entry(2001L, 19));
+    }
+
+    /**
+     * An entry for a snapshot the commit adds is new without a look at the base: the base's log
+     * names only snapshots its table holds. Only an entry for one it holds is looked for.
+     */
+    @Test
+    void anEntryForASnapshotTheCommitAddsIsNotLookedFor() {
+      int[] lookups = {0};
+      List<org.apache.iceberg.HistoryEntry> base = new java.util.AbstractList<>() {
+        @Override
+        public org.apache.iceberg.HistoryEntry get(int index) {
+          return old.get(index);
+        }
+
+        @Override
+        public int size() {
+          return old.size();
+        }
+
+        @Override
+        public boolean contains(Object entry) {
+          lookups[0] += 1;
+          return super.contains(entry);
+        }
+      };
+      List<org.apache.iceberg.HistoryEntry> log = new java.util.ArrayList<>(old);
+      log.add(new Entry(2000L, 100));
+      assertThat(InlineDeltaCodec.addedAfterRun(base, log, adds))
+          .containsExactly(new Entry(2000L, 100));
+      assertThat(lookups[0]).as("an added snapshot's entry looked for").isZero();
+      log.add(new Entry(2001L, 7));
+      assertThat(InlineDeltaCodec.addedAfterRun(base, log, adds))
+          .containsExactly(new Entry(2000L, 100), new Entry(2001L, 7));
+      assertThat(lookups[0]).as("a rollback's entry looked for").isEqualTo(1);
+    }
+
+    /**
+     * What the tail takes as given: a base log naming a snapshot its table lacks (Iceberg's builder
+     * and replay make none; a metadata file another writer wrote may hold one) can hold an entry
+     * equal to the one of a commit that adds that snapshot. The tail counts it new, as replay logs
+     * it; the whole comparison finds it. The replay check, which holds the two to agree, fails it.
+     */
+    @Test
+    void aBaseLogNamingASnapshotTheCommitAddsIsOutsideWhatTheTailTakesAsGiven() {
+      List<org.apache.iceberg.HistoryEntry> base = new java.util.ArrayList<>(old);
+      base.add(new Entry(2000L, 100));
+      base.add(new Entry(2001L, 19));
+      List<org.apache.iceberg.HistoryEntry> log = new java.util.ArrayList<>(base);
+      log.add(new Entry(2000L, 100));
+      assertThat(InlineDeltaCodec.addedAfterRun(base, log, adds))
+          .containsExactly(new Entry(2000L, 100));
+      if (NativeDelta.CHECK) {
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> InlineDeltaCodec.addedToLog(base, log, adds))
+            .isInstanceOf(org.intentlog.ReplayCheckError.class);
+      }
+    }
+
+    /**
+     * A commit that adds main's snapshot to a table its builder made from the base reads none of
+     * the base's log entries, however many: Iceberg's builder appended the commit's log to the
+     * base's (the fork's AppendedList), which says the run is the base's without a read.
+     */
+    @Test
+    void aCommitAddingMainsSnapshotReadsNoEntryOfTheBasesLog() {
+      for (int entries : new int[] {10, 10_000}) {
+        CountingLog log = new CountingLog();
+        List<org.apache.iceberg.Snapshot> snapshots = new java.util.ArrayList<>();
+        for (int i = 0; i < entries; i++) {
+          snapshots.add(snapshot(i, i == 0 ? null : (long) i - 1, 1000L + i));
+          log.entries.add(org.apache.iceberg.InlineTableMetadata.snapshotLogEntry(1000L + i, i));
+        }
+        TableMetadata base = withLog(entries, snapshots, log);
+        org.apache.iceberg.Snapshot next = snapshot(entries, entries - 1L, 1000L + entries);
+        TableMetadata built = TableMetadata.buildFrom(base)
+            .addSnapshot(next)
+            .setBranchSnapshot(next.snapshotId(), org.apache.iceberg.SnapshotRef.MAIN_BRANCH)
+            .build();
+        SnapshotChange change = SnapshotChange.of(base, built);
+        org.apache.iceberg.HistoryEntry logged =
+            built.snapshotLog().get(built.snapshotLog().size() - 1);
+        log.reads = 0;
+        assertThat(InlineDeltaCodec.addedAfterRun(base.snapshotLog(), built.snapshotLog(),
+            change::adds)).containsExactly(logged);
+        assertThat(log.reads).as("entries read of a base log of %s", entries).isZero();
+        assertThat(InlineDeltaCodec.addedToLog(base.snapshotLog(), built.snapshotLog(),
+            change::adds)).containsExactly(logged);
+      }
+    }
+
+    /**
+     * What a commit through Iceberg's producers to an inline table judges: its builder appended
+     * the log to the base's, which the catalog then holds as built, so the next commit's is too.
+     */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(
+        value = LocalCatalogMode.class, names = {"APPEND_ML", "MEMLOG_TM"})
+    void aCommitThroughIcebergsProducersExtendsItsBasesLog(LocalCatalogMode mode) {
+      LogCatalog catalog = mode.catalog(new InMemoryAtomicFileIO(), "mem:///warehouse", "c",
+          Map.of());
+      org.apache.iceberg.catalog.TableIdentifier id =
+          org.apache.iceberg.catalog.TableIdentifier.of("db", "t");
+      catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("db"));
+      org.apache.iceberg.Table table =
+          catalog.createTable(id, baseMetadata().schema(), PartitionSpec.unpartitioned());
+      org.apache.iceberg.TableOperations ops =
+          ((org.apache.iceberg.HasTableOperations) table).operations();
+      for (int i = 0; i < 6; i++) {
+        TableMetadata before = ops.current();
+        org.apache.iceberg.DataFile file =
+            org.apache.iceberg.DataFiles.builder(PartitionSpec.unpartitioned())
+                .withPath("mem:///warehouse/db/t/data/f" + i + ".parquet")
+                .withFileSizeInBytes(10)
+                .withRecordCount(1)
+                .build();
+        switch (i % 3) {
+          case 0:
+            table.newFastAppend().appendFile(file).commit();
+            break;
+          case 1:
+            table.newAppend().appendFile(file).commit();
+            break;
+          default:
+            table.newOverwrite().addFile(file).commit();
+        }
+        TableMetadata after = ops.current();
+        assertThat(after.snapshotLog()).hasSize(before.snapshotLog().size() + 1);
+        assertThat(org.apache.iceberg.InlineTableMetadata.extendsLog(
+            after.snapshotLog(), before.snapshotLog())).as("commit %s", i).isTrue();
+      }
+    }
+
+    private org.apache.iceberg.Snapshot snapshot(long id, Long parentId, long timestampMillis) {
+      return new org.apache.iceberg.InlineSnapshot(
+          id + 1, id, parentId, timestampMillis, "append", Map.of("operation", "append"),
+          baseMetadata().currentSchemaId(), null, null, null, List.of());
+    }
+
+    /** {@link #baseMetadata} with {@code snapshots}, the last current, and {@code log}. */
+    private TableMetadata withLog(
+        int entries, List<org.apache.iceberg.Snapshot> snapshots,
+        List<org.apache.iceberg.HistoryEntry> log) {
+      TableMetadata m = baseMetadata();
+      long current = entries - 1L;
+      return org.apache.iceberg.InlineTableMetadata.create(
+          null, m.formatVersion(), m.uuid(), m.location(), entries, m.lastUpdatedMillis(),
+          m.lastColumnId(), m.currentSchemaId(), m.schemas(), m.lastSchemaId(),
+          m.defaultSpecId(), m.specs(), m.lastSpecId(), m.lastAssignedPartitionId(),
+          m.defaultSortOrderId(), m.sortOrders(), m.properties(), current, snapshots, log,
+          m.previousFiles(),
+          Map.of(org.apache.iceberg.SnapshotRef.MAIN_BRANCH,
+              org.apache.iceberg.SnapshotRef.branchBuilder(current).build()),
+          m.statisticsFiles(), m.partitionStatisticsFiles(), m.nextRowId(),
+          m.encryptionKeys());
     }
 
     @Test
@@ -1250,8 +1436,26 @@ public class TestInlineDelta {
       }
       assertAdded(many);
       // an empty base, and an empty log
-      assertThat(InlineDeltaCodec.addedToLog(List.of(), many)).isEqualTo(many);
+      assertThat(InlineDeltaCodec.addedToLog(List.of(), many, adds)).isEqualTo(many);
       assertAdded(List.of());
+    }
+  }
+
+  /** A snapshot log that counts the reads of its entries. */
+  private static final class CountingLog
+      extends java.util.AbstractList<org.apache.iceberg.HistoryEntry> {
+    private final List<org.apache.iceberg.HistoryEntry> entries = new java.util.ArrayList<>();
+    private int reads = 0;
+
+    @Override
+    public org.apache.iceberg.HistoryEntry get(int index) {
+      reads += 1;
+      return entries.get(index);
+    }
+
+    @Override
+    public int size() {
+      return entries.size();
     }
   }
 

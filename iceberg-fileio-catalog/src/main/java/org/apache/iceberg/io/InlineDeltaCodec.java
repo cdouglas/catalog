@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongPredicate;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.Schema;
@@ -46,6 +47,7 @@ import org.apache.iceberg.SortOrderParser;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.InlineDeltaSnapshots;
+import org.apache.iceberg.InlineTableMetadata;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.UnboundPartitionSpec;
 import org.apache.iceberg.UnboundSortOrder;
@@ -1311,7 +1313,8 @@ public class InlineDeltaCodec {
   private static boolean replayLogsAsTheWriterDid(
       TableMetadata oldMeta, TableMetadata newMeta, SnapshotChange change) {
     List<org.apache.iceberg.HistoryEntry> log = newMeta.snapshotLog();
-    List<org.apache.iceberg.HistoryEntry> added = addedToLog(oldMeta.snapshotLog(), log);
+    List<org.apache.iceberg.HistoryEntry> added =
+        addedToLog(oldMeta.snapshotLog(), log, change::adds);
     org.apache.iceberg.Snapshot main = newMeta.currentSnapshot();
     org.apache.iceberg.Snapshot was = oldMeta.currentSnapshot();
     if (main == null || (was != null && was.snapshotId() == main.snapshotId())) {
@@ -1328,16 +1331,67 @@ public class InlineDeltaCodec {
   }
 
   /**
-   * The entries of {@code log} that {@code old} lacks (by HistoryEntry's equality), in order. A
-   * writer's builder copies the base's entries it keeps, the same objects, and appends its own: so
-   * where {@code log} is a run of {@code old}'s last entries, the same objects in order, followed
-   * by a few others, only those others are looked for in {@code old}; else every entry is, in a
-   * set of {@code old}'s.
+   * The entries of {@code log} that {@code old} lacks (by HistoryEntry's equality), in order, for a
+   * commit that adds the snapshots {@code adds} accepts. A writer's builder copies the base's
+   * entries it keeps, the same objects, and appends its own: so where {@code log} is a run of
+   * {@code old}'s last entries, the same objects in order, followed by a few others, only those
+   * others are judged ({@link #addedAfterRun}); else every entry is looked for in a set of {@code
+   * old}'s.
    */
   static List<org.apache.iceberg.HistoryEntry> addedToLog(
-      List<org.apache.iceberg.HistoryEntry> old, List<org.apache.iceberg.HistoryEntry> log) {
+      List<org.apache.iceberg.HistoryEntry> old, List<org.apache.iceberg.HistoryEntry> log,
+      LongPredicate adds) {
     if (old.isEmpty()) {
       return new ArrayList<>(log);
+    }
+    List<org.apache.iceberg.HistoryEntry> added = addedAfterRun(old, log, adds);
+    if (added == null) {
+      return addedToLogWhole(old, log);
+    }
+    if (NativeDelta.CHECK && !added.equals(addedToLogWhole(old, log))) {
+      throw new org.intentlog.ReplayCheckError("The snapshot log's new entries from its tail differ"
+          + " from its whole: " + added);
+    }
+    return added;
+  }
+
+  /**
+   * The entries of {@code log} after its run of {@code old}'s last entries that {@code old} lacks,
+   * or null where {@code log} is not such a run followed by at most {@link #TAIL_ENTRIES} others.
+   * The run is known without reading it where the builder appended {@code log} to {@code old}
+   * ({@link InlineTableMetadata#extendsLog}). An entry for a snapshot the commit adds is new
+   * unread: its snapshot is one {@code old}'s table lacks, and Iceberg's builder logs main's moves
+   * only onto snapshots it holds and drops a removed snapshot's entries, as replay does, so no log
+   * either made names it (a log read from a metadata file another writer wrote may; the replay
+   * check, which holds this answer to the whole comparison's, fails one that does). Only an entry
+   * for a snapshot {@code old}'s table holds (main moved back onto it) is looked for in {@code
+   * old}. So a commit that adds main's snapshot reads none of {@code old}'s entries, however many.
+   */
+  static List<org.apache.iceberg.HistoryEntry> addedAfterRun(
+      List<org.apache.iceberg.HistoryEntry> old, List<org.apache.iceberg.HistoryEntry> log,
+      LongPredicate adds) {
+    int from = afterRun(old, log);
+    if (from < 0 || log.size() - from > TAIL_ENTRIES) {
+      return null;
+    }
+    List<org.apache.iceberg.HistoryEntry> added = new ArrayList<>();
+    for (int i = from; i < log.size(); i++) {
+      org.apache.iceberg.HistoryEntry entry = log.get(i);
+      if (adds.test(entry.snapshotId()) || !old.contains(entry)) {
+        added.add(entry);
+      }
+    }
+    return added;
+  }
+
+  /**
+   * The position in {@code log} just after its run of {@code old}'s last entries, the same objects
+   * in order, through {@code old}'s last; or -1 if it has none.
+   */
+  private static int afterRun(
+      List<org.apache.iceberg.HistoryEntry> old, List<org.apache.iceberg.HistoryEntry> log) {
+    if (InlineTableMetadata.extendsLog(log, old)) {
+      return old.size();
     }
     // the last entry of log that is old's last entry, the same object
     int kept = -1;
@@ -1350,24 +1404,12 @@ public class InlineDeltaCodec {
     }
     if (kept < 0 || kept >= old.size() || log.size() - kept - 1 > TAIL_ENTRIES
         || !sameRun(log, kept, old)) {
-      return addedToLogWhole(old, log);
+      return -1;
     }
-    int from = kept + 1;
-    List<org.apache.iceberg.HistoryEntry> added = new ArrayList<>();
-    for (int i = from; i < log.size(); i++) {
-      org.apache.iceberg.HistoryEntry entry = log.get(i);
-      if (!old.contains(entry)) {
-        added.add(entry);
-      }
-    }
-    if (NativeDelta.CHECK && !added.equals(addedToLogWhole(old, log))) {
-      throw new org.intentlog.ReplayCheckError("The snapshot log's new entries from its tail differ"
-          + " from its whole: " + added);
-    }
-    return added;
+    return kept + 1;
   }
 
-  /** The most entries after the run {@link #addedToLog} looks for one by one in the old log. */
+  /** The most entries after the run {@link #addedToLog} judges one by one. */
   private static final int TAIL_ENTRIES = 8;
 
   /** Whether {@code log}'s entries through {@code through} are {@code old}'s last, as objects. */
