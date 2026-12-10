@@ -466,12 +466,16 @@ a read with a floor, `refresh`, a commit's reads after a lost race and its read
 through its own write (`readThrough(receipt, current.tail)`) each read the
 records after the replica's tail alone, which the runtime folds onto it once
 their start is the replica's tail (`checkFollows`). A replica keeps the ids of
-its intention records after its checkpoint (`IntentionIds`), by which a
-commit's fold tells whether its record was among those the replica held, and
-none of the records it replayed; a commit folds the records others appended
-since its replica and its own, so its cost follows those, not the log since
-the checkpoint. A whole view (a checkpoint that covers the replica's tail, a
-fresh read) is replayed afresh.
+the intention records its last read replayed, and where they start among those
+after its checkpoint (`IntentionIds`), by which a commit's fold tells whether
+its record was among those the replica held (below), and none of the records
+it replayed; a commit folds the records others appended since its replica and
+its own, so its cost follows those, not the log since the checkpoint. A whole
+view (a checkpoint that covers the replica's tail, a fresh read) is replayed
+afresh. A client that keeps up with a log that keeps its checkpoints apart
+folds only what follows its replica and never replays a newer checkpoint, so
+the records its replica counts after its checkpoint grow as long as it runs;
+the ids it keeps stay those of one read.
 
 A commit looks for its record only among the ids of the records it read since
 it staged (`LogRuntime.holds`), not among every id after the checkpoint. Its
@@ -485,13 +489,14 @@ Each read it adopts after that was replayed watching for the id (`seen`), so
 the commit knows the clean prefix of the replica it holds without looking: all
 of a read whose replay saw no copy, else those of the replica it was folded
 onto (a fold is made only onto a replica whose records hold none), or none of a
-whole replay. A fold looks only past that prefix, the newest first, which in
-practice is nothing: a read the commit adopts holds a record of it only where
-replay rejected that record. Under the replay check each search is compared
-with one of every id. Replay's own handling of copies is
-unchanged: it skips a copy of an applied id (in the committed set, or at or
-below the floor) and judges a copy of a rejected one again where it lands
-(S2).
+whole replay. So the ids past that prefix are always among those of the
+replica's last read, the only ones it keeps. A fold looks only past that
+prefix, the newest first, which in practice is nothing: a read the commit
+adopts holds a record of it only where replay rejected that record. Under the
+replay check each search is compared with one of every id the replica's ids
+and view hold. Replay's own handling of copies is unchanged: it skips a copy
+of an applied id (in the committed set, or at or below the floor) and judges a
+copy of a rejected one again where it lands (S2).
 
 ### Catching up
 

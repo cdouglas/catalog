@@ -104,17 +104,18 @@ class TestReplay {
     Replay.Result<ToyMachine.Versions> result = Replay.replay(MACHINE, null, log, null);
     IntentionIds ids = result.ids();
     assertThat(ids.size()).isEqualTo(4).isEqualTo(result.intentionRecords());
-    assertThat(ids.contains(a)).isTrue();
-    assertThat(ids.contains(b)).as("rejected").isTrue();
-    assertThat(ids.contains(c)).isTrue();
-    assertThat(ids.contains(d)).isFalse();
+    assertThat(ids.containsFrom(a, 0)).isTrue();
+    assertThat(ids.containsFrom(b, 0)).as("rejected").isTrue();
+    assertThat(ids.containsFrom(c, 0)).isTrue();
+    assertThat(ids.containsFrom(d, 0)).isFalse();
 
     List<byte[]> more = List.of(record(d, "i", 0));
     Replay.Result<ToyMachine.Versions> folded = Replay.replayOnto(MACHINE, result.builder(),
         result.committed(), null, result.intentionRecords(), more, null);
     List<byte[]> whole = new ArrayList<>(log);
     whole.addAll(more);
-    assertThat(ids.plus(folded.ids())).isEqualTo(Replay.replay(MACHINE, null, whole, null).ids());
+    assertThat(ids.plus(folded.ids()).agrees(Replay.replay(MACHINE, null, whole, null).ids()))
+        .isTrue();
   }
 
   @Test

@@ -40,8 +40,9 @@ public final class Replica<S> {
   // runtime replayed it from one: a later read whose view continues it byte for byte replays only
   // the records after it (LogRuntime#replay).
   private final LogView view;
-  // The ids of the view's intention records, as replay decoded them, if a runtime replayed it: what
-  // a later fold looks a commit's record up in (LogRuntime#continued); null if unknown
+  // The ids of the intention records the replica's last read replayed, as replay decoded them, and
+  // where they start among those after its checkpoint (IntentionIds), if a runtime replayed it:
+  // what a later fold looks a commit's record up in (LogRuntime#holds); null if unknown
   private final IntentionIds intentionIds;
 
   public Replica(
@@ -133,7 +134,10 @@ public final class Replica<S> {
     return view;
   }
 
-  /** The ids of {@link #view}'s intention records, in log order; null if unknown. */
+  /**
+   * The ids of the intention records the last read of this replica replayed, in log order, placed
+   * among those after its checkpoint; null if unknown.
+   */
   IntentionIds intentionIds() {
     return intentionIds;
   }

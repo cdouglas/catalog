@@ -192,7 +192,8 @@ class TestLogRuntime {
     Replica<Map<String, Integer>> folded = runtime.read(floor);
     Replica<Map<String, Integer>> whole = runtime.read();
     assertThat(folded.view()).isNotNull();
-    assertThat(folded.intentionIds()).isNotNull().isEqualTo(whole.intentionIds());
+    assertThat(folded.intentionIds()).isNotNull();
+    assertThat(folded.intentionIds().agrees(whole.intentionIds())).isTrue();
     assertThat(folded.intentionIds().size()).isEqualTo(folded.intentionRecords());
   }
 
@@ -208,7 +209,7 @@ class TestLogRuntime {
     Replica<Map<String, Integer>> read = runtime.read(base);
     UUID staged = LogEnvelope.decodeRecord(read.view().records().get(0)).id();
     UUID since = LogEnvelope.decodeRecord(read.view().records().get(1)).id();
-    int clean = base.intentionIds().size();
+    long clean = base.intentionIds().size();
     assertThat(clean).isEqualTo(1);
     assertThat(LogRuntime.holds(read, since, clean)).isTrue();
     assertThat(LogRuntime.holds(read, UuidV7.newUuidV7(), clean)).isFalse();
@@ -216,7 +217,7 @@ class TestLogRuntime {
     if (LogRuntime.CHECK) {
       assertThatThrownBy(() -> LogRuntime.holds(read, staged, clean))
           .isInstanceOf(ReplayCheckError.class)
-          .hasMessageContaining("among a replica's first 1 intention ids");
+          .hasMessageContaining(staged.toString());
     } else {
       assertThat(LogRuntime.holds(read, staged, clean)).isFalse();
     }
