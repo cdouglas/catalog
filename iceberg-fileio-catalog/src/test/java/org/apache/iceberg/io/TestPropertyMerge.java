@@ -434,6 +434,32 @@ class TestPropertyMerge {
     }
 
     /**
+     * A replace that changes the properties of an empty inline table alone (its schema and spec
+     * the same), which its writer pins as it pins every replace Iceberg commits once, goes
+     * versioned whatever the writer's form: its delta restates the schema, spec and sort order
+     * (LogCatalog's restateReplacement), so it is not of properties alone. A pinned delta by key
+     * is a value no writer sends, which would fail every read of the catalog.
+     */
+    @ParameterizedTest(name = "by key {0}")
+    @CsvSource({"false", "true"})
+    void aReplaceOfPropertiesAloneGoesVersioned(boolean merge) {
+      LogCatalog w = writer(LocalCatalogMode.APPEND_TM, merge);
+      w.createNamespace(ns);
+      w.createTable(table, schema);
+      w.newReplaceTableTransaction(table, schema, org.apache.iceberg.PartitionSpec.unpartitioned(),
+          Map.of("k", "v"), false).commitTransaction();
+
+      assertThat(writer(LocalCatalogMode.APPEND_TM, false).loadTable(table).properties())
+          .containsEntry("k", "v");
+      ProtoCodec.UpdateTableInlineAction update =
+          (ProtoCodec.UpdateTableInlineAction) lastRecord().get(0);
+      assertThat(update.deltaBytes).as("a delta").isNotNull();
+      assertThat(InlineDeltaCodec.decodeDelta(update.deltaBytes).updates)
+          .noneMatch(u -> u instanceof InlineDeltaCodec.SetPropertiesUpdate
+              && ((InlineDeltaCodec.SetPropertiesUpdate) u).merge);
+    }
+
+    /**
      * A catalog transaction's change of an inline view's properties alone: by key, it lands past
      * another writer's change since ({@link ViewPropertyTransactionCase}); versioned, it fails
      * there, as a whole update does.
