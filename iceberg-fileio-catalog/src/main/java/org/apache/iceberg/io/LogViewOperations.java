@@ -54,6 +54,8 @@ final class LogViewOperations extends BaseViewOperations {
   private final int maxUpdateSize;
   private final CommitCleanup cleanup;
   private final CatalogMutation.CreateCondition createCondition;
+  // Whether a change of the view's properties alone applies by key (fileio.catalog.property.merge)
+  private final boolean propertyMerge;
   private volatile Replica<CatalogState> lastRead = null;
   // The replica the last commit through these operations landed in, and the metadata it sent,
   // until commit() adopts them
@@ -69,7 +71,8 @@ final class LogViewOperations extends BaseViewOperations {
       boolean inline,
       int maxUpdateSize,
       CommitCleanup cleanup,
-      CatalogMutation.CreateCondition createCondition) {
+      CatalogMutation.CreateCondition createCondition,
+      boolean propertyMerge) {
     this.view = view;
     this.fullName = fullName;
     this.log = log;
@@ -78,6 +81,7 @@ final class LogViewOperations extends BaseViewOperations {
     this.maxUpdateSize = maxUpdateSize;
     this.cleanup = cleanup;
     this.createCondition = createCondition;
+    this.propertyMerge = propertyMerge;
   }
 
   @Override
@@ -176,7 +180,7 @@ final class LogViewOperations extends BaseViewOperations {
       throw new CommitFailedException(
           "Cannot commit %s: stale view metadata (not the version last read)", view);
     }
-    CatalogMutation mut = new CatalogMutation(read, createCondition);
+    CatalogMutation mut = new CatalogMutation(read, createCondition, propertyMerge);
     try {
       ViewPropertyChange change = propertyChange(read.state(), base, metadata);
       if (change != null) {
@@ -210,7 +214,7 @@ final class LogViewOperations extends BaseViewOperations {
       CatalogState.ViewMetadataRef staged = stage(metadata, written::add);
       Replica<CatalogState> read = lastRead != null ? lastRead : log.read();
       for (int attempt = 1; ; attempt++) {
-        mut = new CatalogMutation(read, createCondition);
+        mut = new CatalogMutation(read, createCondition, propertyMerge);
         mut.createView(view, staged);
         evictable(mut, staged, metadata);
         try {

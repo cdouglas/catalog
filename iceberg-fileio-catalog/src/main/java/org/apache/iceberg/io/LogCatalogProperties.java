@@ -235,6 +235,31 @@ public final class LogCatalogProperties {
   }
 
   /**
+   * How a writer's change of a namespace's, a view's or an inline table's properties alone applies
+   * where its record lands (docs/SPEC.md "Property Changes"). Each record says which form it was
+   * sent in, so writers may differ, and replay judges each by its own.
+   *
+   * <ul>
+   *   <li>{@code false}, versioned: only where the entity's properties are as the writer read them
+   *       (a namespace's properties version, a view's version, a table's properties as its
+   *       catalog's conflict encoding stamps them), so any property change since rejects it and
+   *       Iceberg's retry applies it again on a fresh read.
+   *   <li>{@code true}, by key: on the entity as it is, after any change since that leaves the
+   *       entity itself alone, its keys applying in log order (last writer wins), as Iceberg's
+   *       retry of the update, JDBC's property set and a REST server commit them.
+   * </ul>
+   *
+   * <p>Default: {@code false}.
+   */
+  public static final String PROPERTY_MERGE = "fileio.catalog.property.merge";
+  public static final boolean DEFAULT_PROPERTY_MERGE = false;
+
+  /** Whether {@code properties} have a writer's property changes apply by key. */
+  public static boolean propertyMerge(Map<String, String> properties) {
+    return booleanProperty(properties, PROPERTY_MERGE, DEFAULT_PROPERTY_MERGE);
+  }
+
+  /**
    * Whether a drop of an inline table that does not purge it first writes the table to its
    * metadata directory as a pointer table's is (a metadata file, and a manifest list file for each
    * snapshot whose list the catalog holds inline), so that {@code registerTable} with that file

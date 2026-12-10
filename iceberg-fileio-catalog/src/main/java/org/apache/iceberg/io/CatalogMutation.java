@@ -93,6 +93,9 @@ public class CatalogMutation {
 
   private final Replica<CatalogState> base;
   private final CreateCondition createCondition;
+  // Whether its property changes apply by key, else on the properties as read
+  // (fileio.catalog.property.merge; docs/SPEC.md "Property Changes")
+  private final boolean propertyMerge;
   private final CatalogState original;
   // Tables a serializable transaction read: the refs it read (a read witness), or none, a read of
   // the whole version (a read pin)
@@ -177,10 +180,23 @@ public class CatalogMutation {
     this(base, CreateCondition.NAME);
   }
 
-  /** A transaction staged on {@code base}, whose names bind by {@code createCondition}. */
+  /**
+   * A transaction staged on {@code base}, whose names bind by {@code createCondition} and whose
+   * property changes are versioned, the catalog's default.
+   */
   public CatalogMutation(Replica<CatalogState> base, CreateCondition createCondition) {
+    this(base, createCondition, LogCatalogProperties.DEFAULT_PROPERTY_MERGE);
+  }
+
+  /**
+   * A transaction staged on {@code base}, whose names bind by {@code createCondition}, and whose
+   * property changes apply by key if {@code propertyMerge}, else only on the properties as read.
+   */
+  public CatalogMutation(
+      Replica<CatalogState> base, CreateCondition createCondition, boolean propertyMerge) {
     this.base = base;
     this.createCondition = createCondition;
+    this.propertyMerge = propertyMerge;
     this.original = base.state();
     this.tables = Maps.newHashMap();
     this.tableDrops = Sets.newHashSet();
@@ -219,6 +235,11 @@ public class CatalogMutation {
   /** What the names this transaction binds require of their namespaces. */
   public CreateCondition createCondition() {
     return createCondition;
+  }
+
+  /** Whether this transaction's property changes apply by key, else on the properties as read. */
+  public boolean propertyMerge() {
+    return propertyMerge;
   }
 
   // What a name bound in existing namespace nsId requires of it, as this transaction read it

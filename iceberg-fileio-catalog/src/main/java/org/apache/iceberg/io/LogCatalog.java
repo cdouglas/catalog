@@ -180,6 +180,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   private LongSupplier snapshotIds = null;
   // What the names its writes bind require of their namespaces (fileio.catalog.create.condition)
   private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
+  // Whether its property changes apply by key, else on the properties as read
+  // (fileio.catalog.property.merge)
+  private boolean propertyMerge = LogCatalogProperties.DEFAULT_PROPERTY_MERGE;
   // When a commit's first attempt refreshes the table it stages on (fileio.catalog.commit.refresh)
   private LogCatalogProperties.CommitRefresh commitRefresh = LogCatalogProperties.CommitRefresh.AUTO;
   // The InlineSnapshots this catalog's loads of inline tables made, for later loads to reuse
@@ -308,6 +311,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     inlineSettings(); // validates the inline properties
     LogCatalogProperties.dropForce(catalogProperties); // validates it
     createCondition = LogCatalogProperties.createCondition(catalogProperties);
+    propertyMerge = LogCatalogProperties.propertyMerge(catalogProperties);
     commitRefresh = LogCatalogProperties.commitRefresh(catalogProperties);
     ConflictEncodings.Config conflictEncoding =
         LogCatalogProperties.conflictEncoding(catalogProperties);
@@ -726,9 +730,17 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     }
   }
 
-  /** A transaction staged on {@code read}, whose names bind by the catalog's create condition. */
+  /**
+   * A transaction staged on {@code read}, whose names bind by the catalog's create condition and
+   * whose property changes go in the catalog's form ({@link #propertyMerge}).
+   */
   private CatalogMutation mutation(Replica<CatalogState> read) {
-    return new CatalogMutation(read, createCondition);
+    return new CatalogMutation(read, createCondition, propertyMerge);
+  }
+
+  /** Whether this catalog's property changes apply by key ({@code fileio.catalog.property.merge}). */
+  boolean propertyMerge() {
+    return propertyMerge;
   }
 
   /**
@@ -851,6 +863,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     ops.tableIO.reaches(reach());
     ops.pinsExpiries = !LogCatalogProperties.expiryMerge(catalogProperties);
     ops.createCondition = createCondition;
+    ops.propertyMerge = propertyMerge;
     ops.commitRefresh = commitRefresh;
     return ops;
   }
@@ -919,7 +932,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   protected ViewOperations newViewOps(TableIdentifier identifier) {
     InlineSettings inline = inlineSettings();
     return new LogViewOperations(identifier, ViewUtil.fullViewName(name(), identifier), log, io,
-        inline.metadata, inline.maxUpdateSize, cleanup, createCondition);
+        inline.metadata, inline.maxUpdateSize, cleanup, createCondition, propertyMerge);
   }
 
   @Override
@@ -1468,6 +1481,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     private boolean replaces = false;
     // What a create through these operations requires of its namespace
     private CatalogMutation.CreateCondition createCondition = CatalogMutation.CreateCondition.NAME;
+    // Whether a commit of its properties alone sends them by key (fileio.catalog.property.merge)
+    private boolean propertyMerge = LogCatalogProperties.DEFAULT_PROPERTY_MERGE;
     // When a commit's first attempt may stage on the table these hold (canStageOnCurrent)
     private LogCatalogProperties.CommitRefresh commitRefresh =
         LogCatalogProperties.CommitRefresh.AUTO;
@@ -2503,7 +2518,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (newest != null && newest != read && holds(newest, base)) {
         read = newest;
       }
-      CatalogMutation mut = new CatalogMutation(read, createCondition);
+      CatalogMutation mut = new CatalogMutation(read, createCondition, propertyMerge);
       try {
         stagedDelta = false;
         stageUpdate(mut, base, metadata);
@@ -2654,7 +2669,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         Consumer<CatalogMutation> create = stageCreate(metadata, written::add);
         Replica<CatalogState> read = lastRead;
         for (int attempt = 1; ; attempt++) {
-          mut = new CatalogMutation(read, createCondition);
+          mut = new CatalogMutation(read, createCondition, propertyMerge);
           create.accept(mut);
           try {
             landed = mut.commit(log);
