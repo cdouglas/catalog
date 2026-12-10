@@ -232,7 +232,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * watch} ({@link #holds}).
    */
   private Replayed foldAfter(
-      LogView view, Replica<S> prior, UUID watch, UUID logId, int clean) {
+      LogView view, Replica<S> prior, UUID watch, UUID logId, long clean) {
     if (view.checkpoint().isPresent()) {
       return replay(view, watch, logId, prior, clean);
     }
@@ -256,7 +256,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   private Replayed folded(LogView view, Replica<S> prior, Replay.Result<B> result, UUID logId) {
     IntentionIds held = prior.intentionIds();
     return new Replayed(null, view.tail(), prior.checkpointBytes(), result, logId,
-        held != null ? held.plus(result.ids()) : null, held != null ? held.size() : 0);
+        held != null ? held.plus(result.ids()) : null, held != null ? held.size() : 0L);
   }
 
   /** Whether neither {@code prior}'s ids nor its view say which intention records it holds. */
@@ -1244,7 +1244,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     // How many of ids are those of the replica a fold followed (0 for a whole replay): the rest
     // are of the records this replay read, which is all that a watched record's search here
     // covers (Replay.Result#seen)
-    private final int held;
+    private final long held;
     private Replica<S> replica;
 
     /** The replay of the whole view {@code view}. */
@@ -1256,14 +1256,14 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
      * The replay of view {@code view}, whose intention records have ids {@code ids}, the first
      * {@code held} of them those of the replica it was folded onto.
      */
-    Replayed(LogView view, Replay.Result<B> result, UUID logId, IntentionIds ids, int held) {
+    Replayed(LogView view, Replay.Result<B> result, UUID logId, IntentionIds ids, long held) {
       this(view, view.tail(), view.checkpoint().map(c -> (long) c.length).orElse(0L), result,
           logId, ids, held);
     }
 
     private Replayed(
         LogView view, LogTail tail, long checkpointBytes, Replay.Result<B> result, UUID logId,
-        IntentionIds ids, int held) {
+        IntentionIds ids, long held) {
       this.view = view;
       this.tail = tail;
       this.checkpointBytes = checkpointBytes;
@@ -1280,7 +1280,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
      * replay saw no record of it, all; where it saw one, a fold's are those of its replica, and a
      * whole replay's none.
      */
-    int clean() {
+    long clean() {
       return !result.seen() && ids != null ? ids.size() : held;
     }
 
@@ -1338,7 +1338,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * leave the fold unable to say what replay did with it, so then the view is replayed whole. The
    * first {@code clean} of prior's intention ids hold no record of {@code watch} ({@link #holds}).
    */
-  private Replayed replay(LogView view, UUID watch, UUID logId, Replica<S> prior, int clean) {
+  private Replayed replay(LogView view, UUID watch, UUID logId, Replica<S> prior, long clean) {
     checkJoint(view);
     int from = prior == null ? -1 : continued(prior, view, watch, clean);
     if (from < 0) {
@@ -1351,7 +1351,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
             records.subList(from, records.size()), watch, null);
     IntentionIds held = prior.intentionIds();
     Replayed result = new Replayed(view, folded, logId,
-        held != null ? held.plus(folded.ids()) : null, held != null ? held.size() : 0);
+        held != null ? held.plus(folded.ids()) : null, held != null ? held.size() : 0L);
     CommitTrace.event(CommitTrace.Kind.REPLAYED, 1, records.size() - from);
     if (CHECK) {
       check(result, replayWhole(view, watch, logId));
@@ -1365,7 +1365,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * is, from the ids replay decoded where prior has them (errata D25), past the first {@code
    * clean}, which hold none ({@link #holds}); else by decoding each.
    */
-  private static int continued(Replica<?> prior, LogView view, UUID watch, int clean) {
+  private static int continued(Replica<?> prior, LogView view, UUID watch, long clean) {
     LogView before = prior.view();
     if (before == null) {
       return -1;
@@ -1406,19 +1406,21 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * of it lands only through the commit's own sends, which all follow that read (docs/LOG.md
    * "Unconditional appends"), so none of that read's ids can be one; and each read the commit
    * adopts since replayed its records watching for the id (Replayed#clean). A commit's search
-   * then covers the records it read since it staged, not every record after the checkpoint. A
-   * replica without ids is decoded whole.
+   * then covers the records it read since it staged, not every record after the checkpoint.
+   * Replicas hold the ids of their last read alone ({@link IntentionIds}), which cover those past
+   * a commit's clean prefix; a replica whose ids do not (none of a commit's), or without ids, is
+   * decoded whole if it keeps its view, else taken to hold one (the view is replayed whole).
    */
-  static boolean holds(Replica<?> prior, UUID watch, int clean) {
+  static boolean holds(Replica<?> prior, UUID watch, long clean) {
     IntentionIds ids = prior.intentionIds();
-    if (ids == null) {
-      return holds(prior.view(), watch);
+    if (ids == null || !ids.covers(clean)) {
+      return prior.view() == null || holds(prior.view(), watch);
     }
     boolean holds = ids.containsFrom(watch, clean);
     if (CHECK) {
-      if (clean > 0 && holds != ids.contains(watch)) {
-        throw new ReplayCheckError("A record of " + watch + " is among a replica's first " + clean
-            + " intention ids, which a commit of that id holds to be none of its own");
+      if (clean > ids.start() && holds != ids.containsFrom(watch, ids.start())) {
+        throw new ReplayCheckError("A record of " + watch + " is among the first " + clean
+            + " intention ids of a replica, which a commit of that id holds to be none of its own");
       }
       if (prior.view() != null && holds != holds(prior.view(), watch)) {
         throw new ReplayCheckError(
@@ -1443,7 +1445,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     if (a.intentionRecords() != b.intentionRecords()) {
       differ.add("records");
     }
-    if (a.intentionIds() != null && !a.intentionIds().equals(b.intentionIds())) {
+    if (a.intentionIds() != null && !a.intentionIds().agrees(b.intentionIds())) {
       differ.add("intention ids");
     }
     if (folded.result.outcome() != whole.result.outcome()
@@ -1590,7 +1592,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     // base's, since the id is drawn after base was read and a record of it lands only through this
     // commit's sends; after a read the commit adopts, as its replay found (Replayed#clean). A fold
     // looks for the record only among the ids after them (LogRuntime#holds).
-    private int clean;
+    private long clean;
 
     Commit(Replica<S> base, I intention) {
       this.base = base;
@@ -1603,7 +1605,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       this.current = base;
       this.tail = base.tail();
       this.floor = !caps.fusedReplace() && tail.exists() ? tail : null;
-      this.clean = base.intentionIds() != null ? base.intentionIds().size() : 0;
+      this.clean = base.intentionIds() != null ? base.intentionIds().size() : 0L;
     }
 
     Replica<S> run() {

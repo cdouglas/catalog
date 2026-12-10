@@ -24,49 +24,64 @@ import java.util.UUID;
 /**
  * The ids of a view's intention records, in log order, as replay decoded them: what a fold looks
  * a commit's record up in among those a replica already holds, without decoding them again
- * (errata D25). Immutable. A fold's ids extend its replica's in place, as {@link GrowingList}
- * extends a list: the ids of one lineage share an array, each a prefix of it, so a fold costs the
- * ids it adds, not a copy of those the replica holds.
+ * (errata D25). Immutable. It holds the ids of the records its replica's last read replayed alone
+ * (a whole view's, after its checkpoint; a fold's, after the replica it followed), and says where
+ * they start among the intention records after the checkpoint ({@link #start}, {@link #size}): a
+ * commit looks for its record only among the ids it read since it staged, which its own reads
+ * replayed (LogRuntime#holds), so the ids of earlier reads are never looked at. A replica that
+ * only ever folds what follows it (a client keeping up with a log that keeps its checkpoints
+ * apart, which never replays a newer checkpoint) holds one read's ids, however long it runs.
  */
 final class IntentionIds {
-  static final IntentionIds EMPTY = new IntentionIds(new long[0], 0, new Lineage(0));
+  static final IntentionIds EMPTY = new IntentionIds(new long[0], 0, 0L);
 
-  // Each id as two longs, most significant first
+  // Each held id as two longs, most significant first
   private final long[] bits;
-  private final int size;
-  private final Lineage lineage;
+  // How many ids it holds
+  private final int held;
+  // How many intention records after the checkpoint precede the first it holds
+  private final long start;
 
-  /** How many ids of the lineage's newest array its instances hold. Guarded by itself. */
-  private static final class Lineage {
-    private int used;
-
-    Lineage(int used) {
-      this.used = used;
-    }
-  }
-
-  private IntentionIds(long[] bits, int size, Lineage lineage) {
+  private IntentionIds(long[] bits, int held, long start) {
     this.bits = bits;
-    this.size = size;
-    this.lineage = lineage;
+    this.held = held;
+    this.start = start;
   }
 
-  int size() {
-    return size;
+  /** The intention records after the checkpoint, through the last whose id this holds. */
+  long size() {
+    return start + held;
   }
 
-  boolean contains(UUID id) {
-    return containsFrom(id, 0);
+  /** How many intention records after the checkpoint precede the first whose id this holds. */
+  long start() {
+    return start;
+  }
+
+  /** How many ids this holds. */
+  int held() {
+    return held;
+  }
+
+  /** Whether this holds the ids of the intention records from the {@code from}th on. */
+  boolean covers(long from) {
+    return from >= start;
   }
 
   /**
-   * Whether {@code id} is among these ids from the {@code from}th on (the newest first): a commit
-   * looks for its own record only among the ids read since it staged (LogRuntime#holds).
+   * Whether {@code id} is among the ids of the intention records from the {@code from}th on (the
+   * newest first), which this must hold ({@link #covers}): a commit looks for its own record only
+   * among the ids read since it staged (LogRuntime#holds).
    */
-  boolean containsFrom(UUID id, int from) {
+  boolean containsFrom(UUID id, long from) {
+    if (!covers(from)) {
+      throw new IllegalArgumentException(
+          "Ids from " + from + " are not held: these start at " + start);
+    }
     long most = id.getMostSignificantBits();
     long least = id.getLeastSignificantBits();
-    for (int i = 2 * (size - 1); i >= 2 * Math.max(from, 0); i -= 2) {
+    long first = Math.min(from - start, held);
+    for (int i = 2 * (held - 1); i >= 2 * first; i -= 2) {
       if (bits[i] == most && bits[i + 1] == least) {
         return true;
       }
@@ -75,60 +90,30 @@ final class IntentionIds {
   }
 
   /**
-   * These ids, then {@code after}'s: in place if these are their lineage's newest, else copied
-   * into a lineage of their own.
+   * The ids of a fold: {@code after}'s (a replay's, from the first record after the checkpoint
+   * it followed), placed after these. These are not kept: no commit looks at them.
    */
   IntentionIds plus(IntentionIds after) {
-    if (after.size == 0) {
-      return this;
+    if (after.start != 0) {
+      throw new IllegalArgumentException("Not a replay's ids: they start at " + after.start);
     }
-    if (size == 0) {
-      return after;
-    }
-    int grown = size + after.size;
-    synchronized (lineage) {
-      if (lineage.used == size) {
-        // The lineage's newest ids: no instance holds the bits past them, so write there
-        long[] target = 2 * grown <= bits.length ? bits : Arrays.copyOf(bits, capacity(grown));
-        System.arraycopy(after.bits, 0, target, 2 * size, 2 * after.size);
-        lineage.used = grown;
-        return new IntentionIds(target, grown, lineage);
-      }
-    }
-    // Others extended these ids: the bits past them are not these ids' to extend
-    long[] joined = new long[capacity(grown)];
-    System.arraycopy(bits, 0, joined, 0, 2 * size);
-    System.arraycopy(after.bits, 0, joined, 2 * size, 2 * after.size);
-    return new IntentionIds(joined, grown, new Lineage(grown));
+    return after.held == 0 ? this : new IntentionIds(after.bits, after.held, size());
   }
 
-  /** The longs an array for {@code ids} ids holds, with room for as many again. */
-  private int capacity(int ids) {
-    return 2 * Math.max(ids, Math.max(8, 2 * size));
-  }
-
-  /** Whether {@code other} is of these ids' lineage: one extends the other in place (tests). */
-  boolean sameLineage(IntentionIds other) {
-    return lineage == other.lineage;
-  }
-
-  @Override
-  public boolean equals(Object other) {
-    if (!(other instanceof IntentionIds)) {
+  /**
+   * Whether these and {@code other} are ids of the same intention records after a checkpoint: as
+   * many, and the same where both hold them (a fold's and a whole replay's of its view).
+   */
+  boolean agrees(IntentionIds other) {
+    if (size() != other.size()) {
       return false;
     }
-    IntentionIds that = (IntentionIds) other;
-    return size == that.size
-        && Arrays.equals(bits, 0, 2 * size, that.bits, 0, 2 * that.size);
-  }
-
-  @Override
-  public int hashCode() {
-    int hash = size;
-    for (int i = 0; i < 2 * size; i++) {
-      hash = 31 * hash + Long.hashCode(bits[i]);
-    }
-    return hash;
+    long from = Math.max(start, other.start);
+    int at = (int) (from - start);
+    int otherAt = (int) (from - other.start);
+    int count = (int) (size() - from);
+    return Arrays.equals(bits, 2 * at, 2 * (at + count),
+        other.bits, 2 * otherAt, 2 * (otherAt + count));
   }
 
   /** Ids added in log order. */
@@ -153,7 +138,7 @@ final class IntentionIds {
         return EMPTY;
       }
       built = true;
-      return new IntentionIds(bits, size, new Lineage(size));
+      return new IntentionIds(bits, size, 0L);
     }
   }
 }
