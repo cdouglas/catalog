@@ -46,7 +46,13 @@ writer does, `compact.after.commit`) did not even have that, since its state goe
 checkpoint.
 
 A table's handles hold what their loads made whatever the catalog keeps (a `Table` holds its
-`TableMetadata`), as with any catalog. The budget is the catalog's own.
+`TableMetadata`), as with any catalog. The budget is the catalog's own. A table's FileIO also
+reads the few versions before its current one as files of their own lengths
+(`InlineMetadataFileIO.EARLIER_VERSIONS`), each length made when first asked for of what the
+version's encoding is made of (`InlineTable.encodedLength`: its bytes, its fields or a head-only
+update to merge), and the version itself only while its state holds it: never the load a client
+made of the version, which holds its own copy of the snapshot log and a supplier of every
+snapshot over its own state's lists and pool.
 
 ## Rule 1: a checkpoint leaves each table it encodes as bytes
 

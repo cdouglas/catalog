@@ -175,6 +175,34 @@ final class InlineTable {
   }
 
   /**
+   * The length of the table's encoding, made when first asked for: this version's bytes while
+   * anything else holds the version (its state), which a checkpoint then encodes no more; after,
+   * an encoding of the forms it is made of (its bytes, fields or a head-only update to merge, or
+   * its metadata where it has none of those), which the supplier holds in place of the version.
+   * Not the metadata a client's load made of it ({@link #loadedAs}): what a table's FileIO keeps
+   * of the versions before its current one, to read them as files of their own lengths, keeps no
+   * load of them (each holds its own copy of the snapshot log, and through its supplier of every
+   * snapshot the lists and pool of its own state).
+   */
+  java.util.function.LongSupplier encodedLength() {
+    byte[] encoded = bytes;
+    if (encoded != null) {
+      long length = encoded.length;
+      return () -> length;
+    }
+    java.lang.ref.WeakReference<InlineTable> version = new java.lang.ref.WeakReference<>(this);
+    TableFields made = fields;
+    HeadOnly merge = made == null ? pending : null;
+    InlineTable source = new InlineTable(
+        codec, null, made, made == null && merge == null ? metadata : null);
+    source.pending = merge;
+    return () -> {
+      InlineTable held = version.get();
+      return (held != null ? held : source).bytes().length;
+    };
+  }
+
+  /**
    * Leaves the table as its bytes alone, if it has them: its fields and the metadata replay made
    * go. The catalog does this to every table once it encoded a checkpoint to store, which gave each
    * its bytes, so that a catalog that compacts holds after it what a reader of the checkpoint holds

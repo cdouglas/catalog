@@ -1862,9 +1862,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (!inline.lazyLoads) {
         return new InlineMetadataFileIO.Metadata(location, state.inlineMetadata(tableId).length);
       }
-      // A table that replay holds as fields is encoded only if something asks for the length
+      // A table that replay holds as fields is encoded only if something asks for the length; the
+      // table's FileIO keeps it for the versions after, as earlier versions' (EARLIER_VERSIONS),
+      // so it holds what the encoding is made of, not the version's load
       InlineTable table = state.inlineTable(state.tableId(tableId));
-      return new InlineMetadataFileIO.Metadata(location, () -> table.bytes().length);
+      return new InlineMetadataFileIO.Metadata(location, table.encodedLength());
     }
 
     /**

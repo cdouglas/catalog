@@ -262,6 +262,48 @@ class TestClientMemory {
     }
   }
 
+  /**
+   * A table's operations hold no load of the versions before their current one: the table's FileIO
+   * reads the last few (InlineMetadataFileIO.EARLIER_VERSIONS) as files of their own lengths,
+   * which it made on demand from each version's InlineTable, and so held that version's load, its
+   * snapshot log copied and its supplier of every snapshot, nine versions a table (u4's generator
+   * at 100,000 entries: 145 TableMetadata for 16 tables). Now it holds what an encoding is made
+   * of, and the version itself only while its state does. With no budget, so that the catalog
+   * evicts nothing itself.
+   */
+  @ParameterizedTest
+  @EnumSource(value = LocalCatalogMode.class, names = {"APPEND_TM", "APPEND_ML", "CAS_ML",
+      "MEMLOG_ML"})
+  void aTableHoldsNoLoadOfItsEarlierVersions(LocalCatalogMode mode) throws InterruptedException {
+    LogCatalog catalog = catalog(mode, -1);
+    catalog.createNamespace(NS);
+    Table table = catalog.buildTable(TableIdentifier.of(NS, "t"), SCHEMA)
+        .withPartitionSpec(SPEC).create();
+    org.apache.iceberg.TableOperations ops =
+        ((org.apache.iceberg.HasTableOperations) table).operations();
+    List<java.lang.ref.WeakReference<org.apache.iceberg.TableMetadata>> versions =
+        new ArrayList<>();
+    List<String> locations = new ArrayList<>();
+    for (int i = 0; i < 2 * InlineMetadataFileIO.EARLIER_VERSIONS; i++) {
+      append(table);
+      versions.add(new java.lang.ref.WeakReference<>(ops.current()));
+      locations.add(ops.current().metadataFileLocation());
+    }
+    for (int i = 0; i < 50 && versions.stream().filter(v -> v.get() != null).count() > 1; i++) {
+      System.gc();
+      Thread.sleep(20);
+    }
+    assertThat(versions.subList(0, versions.size() - 1))
+        .as("the versions before the current one").allMatch(version -> version.get() == null);
+    assertThat(versions.get(versions.size() - 1).get()).isSameAs(ops.current());
+    // and the versions the FileIO keeps still read as files of their lengths, encoded now
+    List<String> earlier = locations.subList(
+        locations.size() - 1 - InlineMetadataFileIO.EARLIER_VERSIONS, locations.size() - 1);
+    for (String location : earlier) {
+      assertThat(table.io().newInputFile(location).getLength()).as(location).isPositive();
+    }
+  }
+
   @Test
   void aDroppedTableIsForgotten() {
     LogCatalog catalog = catalog(LocalCatalogMode.APPEND_ML, -1);
