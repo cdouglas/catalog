@@ -1030,8 +1030,11 @@ Each step stands alone and is measured before the next:
      for an old snapshot is seldom. A lazy load wraps only its refs' targets,
      so nothing dropped the rest: in a CAS mode, where a read decodes anew,
      each held a whole decode's pool. A load of new lists now drops what was
-     made from lists its state does not hold and moves the unused rest onto
-     its state's pool. Second, and most of it, the memo's `WeakHashMap` kept
+     made from lists its state does not hold, looking only at the lists that
+     differ from the last load's (`PersistentMap.diff`), and the rest make
+     their lists of the newest pool; one dropped before its list was made
+     takes the pool that resolves it along. Second, and most of it, the
+     memo's `WeakHashMap` kept
      each entry's table, pool and lists for an old-generation cycle after
      its row died. In a CAS mode every state has rows of its own, so every
      state's tables were kept between cycles: 1,885 entries for 80 live rows.

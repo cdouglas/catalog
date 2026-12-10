@@ -121,4 +121,77 @@ class TestPersistentMap {
     assertThat(map).isEmpty();
     assertThat(map).isSameAs(PersistentMap.empty());
   }
+
+  /**
+   * {@link PersistentMap#diff} tells exactly the keys two maps map otherwise (to another object, or
+   * only one of them at all), once each: between versions one change apart, which share all but a
+   * path, between versions far apart, and between maps built apart, which share nothing.
+   */
+  @ParameterizedTest
+  @ValueSource(longs = {1, 2, 3, 4, 5, 6, 7, 8})
+  void aDiffTellsEveryKeyMappedOtherwise(long seed) {
+    Random random = new Random(seed);
+    List<Key> keys = new ArrayList<>();
+    for (int i = 0; i < 300; i++) {
+      int hash;
+      switch (random.nextInt(4)) {
+        case 0:
+          hash = random.nextInt();
+          break;
+        case 1:
+          hash = (random.nextInt() << 20) | 0x5A5A5;
+          break;
+        case 2:
+          hash = 0x12345678;
+          break;
+        default:
+          hash = random.nextInt(64);
+      }
+      keys.add(new Key(hash, i));
+    }
+    List<PersistentMap<Key, Object>> versions = new ArrayList<>();
+    PersistentMap<Key, Object> map = PersistentMap.empty();
+    versions.add(map);
+    for (int step = 0; step < 1500; step++) {
+      Key key = keys.get(random.nextInt(keys.size()));
+      int change = random.nextInt(4);
+      if (change == 0) {
+        map = map.minus(key);
+      } else if (change == 1 && map.get(key) != null) {
+        map = map.plus(key, map.get(key)); // the same object: no change
+      } else {
+        map = map.plus(key, new Object());
+      }
+      versions.add(map);
+    }
+    // the same entries, built apart: no node shared
+    PersistentMap<Key, Object> apart = PersistentMap.empty();
+    for (Map.Entry<Key, Object> entry : new HashMap<>(map).entrySet()) {
+      apart = apart.plus(entry.getKey(), entry.getValue());
+    }
+    versions.add(apart);
+    for (int i = 0; i < 400; i++) {
+      int at = random.nextInt(versions.size());
+      PersistentMap<Key, Object> before = versions.get(at);
+      PersistentMap<Key, Object> after = random.nextBoolean()
+          ? versions.get(Math.min(versions.size() - 1, at + 1))
+          : versions.get(random.nextInt(versions.size()));
+      Map<Key, Object[]> want = new HashMap<>();
+      for (Key key : keys) {
+        Object was = before.get(key);
+        Object now = after.get(key);
+        if (was != now) {
+          want.put(key, new Object[] {was, now});
+        }
+      }
+      Map<Key, Object[]> told = new HashMap<>();
+      PersistentMap.diff(before, after, (key, was, now) ->
+          assertThat(told.put(key, new Object[] {was, now})).as("told once: %s", key).isNull());
+      assertThat(told.keySet()).isEqualTo(want.keySet());
+      told.forEach((key, pair) -> {
+        assertThat(pair[0]).isSameAs(want.get(key)[0]);
+        assertThat(pair[1]).isSameAs(want.get(key)[1]);
+      });
+    }
+  }
 }

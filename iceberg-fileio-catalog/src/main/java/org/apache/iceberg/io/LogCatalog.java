@@ -3467,16 +3467,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       targets.addAll(own);
       Chain<Snapshot> snapshots = fields.snapshots;
       List<Snapshot> held = new ArrayList<>(targets.size());
-      List<Snapshot> unlisted = new ArrayList<>();
-      for (int i = 0; i < snapshots.size(); i++) {
-        long id = snapshots.keyAt(i);
-        if (targets.contains(id)) {
-          held.add(snapshots.get(i));
-        }
-        if (!lists.containsKey(id)) {
-          unlisted.add(snapshots.get(i));
+      for (long id : targets) {
+        Snapshot snapshot = snapshots.byKey(id);
+        if (snapshot != null) {
+          held.add(snapshot);
         }
       }
+      held.sort(Comparator.comparingInt(snapshot -> snapshots.indexOfKey(snapshot.snapshotId())));
+      List<Snapshot> unlisted = unlisted(snapshots, lists);
       // A table with no list has nothing to wrap: its snapshots' checks wait for the supplier
       if (!lists.isEmpty()) {
         checkInlineSnapshots(lists, unlisted, true);
@@ -3485,6 +3483,33 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
       return lazyOf(state, tblId, fields, held,
           (wrapped, all) -> fields.toMetadata(location, wrapped, all));
+    }
+
+    /**
+     * The inline snapshots of {@code snapshots} that {@code lists} hold no list for: none where they
+     * hold as many lists as there are snapshots, since a list is only ever a snapshot's that the
+     * table holds inline (a record adds a snapshot's list with it; sealing, an expiry and a drop
+     * take it away with it), so the load of a table whose every snapshot has its list walks none
+     * of them; else each found by a walk. The replay check walks them anyway, and holds the count
+     * to it.
+     */
+    private static List<Snapshot> unlisted(
+        Chain<Snapshot> snapshots, Map<Long, List<String>> lists) {
+      if (lists.size() == snapshots.size() && !NativeDelta.CHECK) {
+        return List.of();
+      }
+      List<Snapshot> unlisted = new ArrayList<>();
+      for (int i = 0; i < snapshots.size(); i++) {
+        if (!lists.containsKey(snapshots.keyAt(i))) {
+          unlisted.add(snapshots.get(i));
+        }
+      }
+      if (lists.size() == snapshots.size() && !unlisted.isEmpty()) {
+        throw new org.intentlog.ReplayCheckError(
+            "A table holds as many lists as snapshots, yet " + unlisted.size()
+                + " of its snapshots have none: a list of a snapshot it does not hold");
+      }
+      return unlisted;
     }
 
     /**
@@ -4325,11 +4350,16 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * itself.
      */
     private static final class TableSnapshots {
+      // Each snapshot made of the lists below, by id: its list there is the one it was made of
       private final Map<Long, Made> made = new java.util.HashMap<>();
+      // The entries of made's lists, all told
+      private long madeEntries = 0;
       // pool entry (by identity) -> its copy
       private final Map<ManifestFile, ManifestFile> copies = new java.util.IdentityHashMap<>();
-      // the lists of the state the last load was of (by identity), which made's entries hold
+      // the lists of the state the last load was of (by identity), which made's entries hold, and
+      // that state's pool, which a list made's entries have not made yet is made of
       private Map<Long, List<String>> lists;
+      private Map<String, ManifestFile> pool;
       // Pages read, by name: a page never changes
       private final Map<String, SnapshotPages.Page> pages = new java.util.HashMap<>();
       // The snapshots the last history read of the version below made, sealed ones included
@@ -4340,10 +4370,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       /** The bytes it holds decoded, estimated (docs/CLIENT_MEMORY.md, "Weights"). */
       long weight() {
         long snapshots = made.size();
-        long entries = 0;
-        for (Made each : made.values()) {
-          entries += each.paths.size();
-        }
+        long entries = madeEntries;
         long content = 0;
         for (SnapshotPages.Page page : pages.values()) {
           snapshots += page.snapshots.size();
@@ -4354,11 +4381,89 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             + LIST_ENTRY_BYTES * entries + content;
       }
 
-      /** The list {@code made} was made lazily with, of its pool's entries; then it holds none. */
+      /**
+       * The list {@code made} was made lazily with, of its pool's entries: the pool of the lists it
+       * is among, or the one it held as it left them ({@link #drop}); then it holds none.
+       */
       synchronized List<ManifestFile> manifests(Made made) {
-        List<ManifestFile> manifests = manifests(made.paths, made.pool);
+        List<ManifestFile> manifests = manifests(made.paths, made.pool != null ? made.pool : pool);
         made.pool = null;
+        made.pending = false;
         return manifests;
+      }
+
+      /** Keeps {@code making}, made of the lists below, for snapshot {@code id}. */
+      void keep(long id, Made making) {
+        Made replaced = made.put(id, making);
+        if (replaced != null) {
+          left(replaced);
+        }
+        madeEntries += making.paths.size();
+      }
+
+      /** Drops what it made for snapshot {@code id}, if anything. */
+      void drop(long id) {
+        Made dropped = made.remove(id);
+        if (dropped != null) {
+          left(dropped);
+        }
+      }
+
+      /**
+       * {@code dropped} leaves the snapshots made of the lists below: one whose list is not made
+       * yet takes their pool along, which resolves its list (the pool a later load moves to may
+       * lack it), and holds it only while something holds the snapshot (Bug 84).
+       */
+      private void left(Made dropped) {
+        madeEntries -= dropped.paths.size();
+        if (dropped.pending) {
+          dropped.pool = pool;
+        }
+      }
+
+      /** Drops everything it made. */
+      void dropAll() {
+        for (Made each : made.values()) {
+          if (each.pending) {
+            each.pool = pool;
+          }
+        }
+        made.clear();
+        madeEntries = 0;
+      }
+
+      /**
+       * Moves onto {@code next}, the lists of another state, and its {@code nextPool}: drops each
+       * snapshot made whose list there is not the one it was made of (expired, sealed, or another
+       * state's decode), as no load of those lists can reuse it, and keeps the rest, whose lists
+       * {@code nextPool} resolves to the same entries (a pooled path's entry never changes). Where
+       * both are persistent maps, as the lists of a state and of one that a fold made of it are,
+       * only the lists that differ between them are looked at ({@link PersistentMap#diff}), so a
+       * load after a commit costs what the commit changed, not the table's history.
+       */
+      void follow(Map<Long, List<String>> next, Map<String, ManifestFile> nextPool) {
+        Map<Long, List<String>> last = lists;
+        if (last instanceof PersistentMap && next instanceof PersistentMap) {
+          PersistentMap.diff(
+              (PersistentMap<Long, List<String>>) last,
+              (PersistentMap<Long, List<String>>) next,
+              (id, before, after) -> {
+                Made each = made.get(id);
+                if (each != null && each.paths != after) {
+                  drop(id);
+                }
+              });
+        } else if (!made.isEmpty()) {
+          List<Long> gone = new ArrayList<>();
+          made.forEach((id, each) -> {
+            if (next.get(id) != each.paths) {
+              gone.add(id);
+            }
+          });
+          gone.forEach(this::drop);
+        }
+        lists = next;
+        pool = nextPool;
       }
 
       /** The list of {@code paths}, as copies of {@code pool}'s entries, one copy per entry. */
@@ -4377,18 +4482,20 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     }
 
     /**
-     * An InlineSnapshot, the list of manifest paths it was made from, and, until its list is made
-     * (made lazily), the pool to make it of: that of a state holding the list (Bug 84). Guarded by
-     * its TableSnapshots.
+     * An InlineSnapshot, the list of manifest paths it was made from, and whether that list is
+     * still to make (made lazily): of its TableSnapshots' pool while it is among the snapshots
+     * made of its lists, else of the pool it took along as it left them (Bug 84). Guarded by its
+     * TableSnapshots.
      */
     private static final class Made {
       private final List<String> paths;
       private InlineSnapshot snapshot;
+      private boolean pending;
       private Map<String, ManifestFile> pool;
 
-      Made(List<String> paths, Map<String, ManifestFile> pool) {
+      Made(List<String> paths, boolean pending) {
         this.paths = paths;
-        this.pool = pool;
+        this.pending = pending;
       }
     }
 
@@ -4417,22 +4524,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       TableSnapshots table = tables.computeIfAbsent(tblId, id -> new TableSnapshots());
       synchronized (table) {
         if (table.copies.size() > 2 * pool.size() + 64) {
-          table.made.clear();
+          table.dropAll();
           table.copies.clear();
         }
         if (table.lists != lists) {
-          // What loads made from lists this state does not hold is never reused, and one not yet
-          // asked for its list holds the pool it would make it of (Bug 84: in a CAS mode, where a
-          // read decodes anew, a whole pool per decode; a lazy load wraps only its refs' targets,
-          // so nothing else drops them). Drop those; move the rest onto this state's pool, which
-          // resolves a list it holds to the same entries
-          table.made.entrySet().removeIf(e -> lists.get(e.getKey()) != e.getValue().paths);
-          for (Made made : table.made.values()) {
-            if (made.pool != null) {
-              made.pool = pool;
-            }
-          }
-          table.lists = lists;
+          // What loads made from lists this state does not hold is never reused: drop those (a
+          // lazy load wraps only its refs' targets, so nothing else drops them); the rest are this
+          // state's too, and their lists are made of its pool, which resolves them alike
+          table.follow(lists, pool);
         }
         List<Snapshot> snapshots = new java.util.ArrayList<>(parsed.size());
         java.util.Set<Long> loaded = new java.util.HashSet<>();
@@ -4445,7 +4544,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           loaded.add(s.snapshotId());
           Made made = table.made.get(s.snapshotId());
           if (made == null || made.paths != paths || !sameSnapshot(made.snapshot, s)) {
-            Made making = new Made(paths, lazy ? pool : null);
+            Made making = new Made(paths, lazy);
             making.snapshot = lazy
                 ? new InlineSnapshot(
                     s.sequenceNumber(), s.snapshotId(), s.parentId(),
@@ -4458,12 +4557,18 @@ public class LogCatalog extends BaseMetastoreViewCatalog
                     s.schemaId(), s.firstRowId(), s.addedRows(), s.keyId(),
                     table.manifests(paths, pool));
             made = making;
-            table.made.put(s.snapshotId(), made);
+            table.keep(s.snapshotId(), made);
           }
           snapshots.add(made.snapshot);
         }
         if (all) {
-          table.made.keySet().retainAll(loaded);
+          List<Long> unloaded = new ArrayList<>();
+          for (Long id : table.made.keySet()) {
+            if (!loaded.contains(id)) {
+              unloaded.add(id);
+            }
+          }
+          unloaded.forEach(table::drop);
         }
         return snapshots;
       }

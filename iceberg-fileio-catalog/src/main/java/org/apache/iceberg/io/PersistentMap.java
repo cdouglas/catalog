@@ -102,6 +102,104 @@ final class PersistentMap<K, V> extends AbstractMap<K, V> {
     return size;
   }
 
+  /** What {@link #diff} tells of each key whose mapping differs between two maps. */
+  interface Difference<K, V> {
+    /** {@code key} maps to {@code before} (null: none) in one map, {@code after} in the other. */
+    void differs(K key, V before, V after);
+  }
+
+  /**
+   * Tells {@code difference} of each key that {@code before} and {@code after} map differently:
+   * to another object (by identity), or only one of them at all. It walks only the parts of the
+   * two tries that differ, skipping the nodes they share, so the maps of two states one apart (a
+   * change copies the path to the key it changes) are compared in time proportional to their
+   * changes, however large they are.
+   */
+  static <K, V> void diff(
+      PersistentMap<K, V> before, PersistentMap<K, V> after, Difference<K, V> difference) {
+    diff(before.root, after.root, 0, difference);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <K, V> void diff(Node before, Node after, int shift, Difference<K, V> difference) {
+    if (before == after) {
+      return;
+    }
+    if (before instanceof Bitmap && after instanceof Bitmap) {
+      Bitmap was = (Bitmap) before;
+      Bitmap now = (Bitmap) after;
+      int bits = was.bitmap | now.bitmap;
+      while (bits != 0) {
+        int bit = Integer.lowestOneBit(bits);
+        bits &= ~bit;
+        int wasAt = (was.bitmap & bit) != 0 ? 2 * Integer.bitCount(was.bitmap & (bit - 1)) : -1;
+        int nowAt = (now.bitmap & bit) != 0 ? 2 * Integer.bitCount(now.bitmap & (bit - 1)) : -1;
+        if (wasAt >= 0 && nowAt >= 0) {
+          Object wasKey = was.array[wasAt];
+          Object nowKey = now.array[nowAt];
+          Object wasValue = was.array[wasAt + 1];
+          Object nowValue = now.array[nowAt + 1];
+          if (wasKey == null && nowKey == null) {
+            diff((Node) wasValue, (Node) nowValue, shift + BITS, difference);
+            continue;
+          }
+          if (wasKey != null && wasKey.equals(nowKey)) {
+            if (wasValue != nowValue) {
+              difference.differs((K) wasKey, (V) wasValue, (V) nowValue);
+            }
+            continue;
+          }
+        }
+        // the slot is an entry on one side and a node (or another entry) on the other: its few
+        // entries, compared by key
+        diffEntries(entries(was, wasAt), entries(now, nowAt), difference);
+      }
+      return;
+    }
+    // a collision node on either side: every bit of its keys' hashes is the same
+    diffEntries(entries(before), entries(after), difference);
+  }
+
+  /** The entries of slot {@code at} of {@code node} (-1: none), by key. */
+  private static Map<Object, Object> entries(Bitmap node, int at) {
+    Map<Object, Object> entries = new java.util.HashMap<>();
+    if (at >= 0) {
+      Object key = node.array[at];
+      if (key != null) {
+        entries.put(key, node.array[at + 1]);
+      } else {
+        entries.putAll(entries((Node) node.array[at + 1]));
+      }
+    }
+    return entries;
+  }
+
+  /** The entries of {@code node} and the nodes below it, by key. */
+  private static Map<Object, Object> entries(Node node) {
+    Map<Object, Object> entries = new java.util.HashMap<>();
+    for (Iterator<Map.Entry<Object, Object>> it = new Entries<>(node); it.hasNext(); ) {
+      Map.Entry<Object, Object> entry = it.next();
+      entries.put(entry.getKey(), entry.getValue());
+    }
+    return entries;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <K, V> void diffEntries(
+      Map<Object, Object> before, Map<Object, Object> after, Difference<K, V> difference) {
+    before.forEach((key, value) -> {
+      Object now = after.get(key);
+      if (now != value) {
+        difference.differs((K) key, (V) value, (V) now);
+      }
+    });
+    after.forEach((key, value) -> {
+      if (!before.containsKey(key)) {
+        difference.differs((K) key, null, (V) value);
+      }
+    });
+  }
+
   @Override
   public Set<Map.Entry<K, V>> entrySet() {
     return new AbstractSet<>() {

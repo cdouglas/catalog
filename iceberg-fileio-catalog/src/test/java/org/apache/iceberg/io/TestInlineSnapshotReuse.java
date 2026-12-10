@@ -275,6 +275,51 @@ class TestInlineSnapshotReuse {
         .isEqualTo(org.apache.iceberg.TableMetadataParser.toJson(whole));
   }
 
+  /**
+   * A snapshot a lazy load made, whose list it has not made yet, still makes it of the pool of the
+   * state it was loaded from once a later load leaves it behind: here a delete of every row
+   * rewrites its manifests and it is expired, so the newest pool lacks them. The catalog's later loads look only at the
+   * lists that changed (PersistentMap.diff) and make a kept snapshot's list of the newest pool,
+   * which resolves every list that state holds alike; one they drop takes its pool along.
+   */
+  @ParameterizedTest
+  @EnumSource(names = {"APPEND_ML", "CAS_ML", "MEMLOG_ML"})
+  void aSnapshotLeftBeforeItsListWasMadeMakesItOfItsOwnPool(LocalCatalogMode mode) {
+    LogCatalog writer = catalog(mode);
+    writer.createNamespace(Namespace.of("ns"));
+    Table table = writer.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
+    for (int i = 0; i < 3; i++) {
+      append(table);
+    }
+    LogCatalog catalog = catalog(mode);
+    Table old = catalog.loadTable(TABLE);
+    Snapshot held = old.currentSnapshot();
+    assertThat(held.toString()).contains("not yet made");
+    List<String> manifests = new java.util.ArrayList<>();
+    table.currentSnapshot().allManifests(table.io())
+        .forEach(manifest -> manifests.add(manifest.path()));
+    assertThat(manifests).hasSize(3);
+
+    table.newDelete().deleteFromRowFilter(org.apache.iceberg.expressions.Expressions.alwaysTrue())
+        .commit();
+    append(table);
+    long newest = table.currentSnapshot().snapshotId();
+    org.apache.iceberg.ExpireSnapshots expiry = table.expireSnapshots().cleanExpiredFiles(false);
+    for (Snapshot snapshot : table.snapshots()) {
+      if (snapshot.snapshotId() != newest) {
+        expiry.expireSnapshotId(snapshot.snapshotId());
+      }
+    }
+    expiry.commit();
+    assertThat(catalog.loadTable(TABLE).snapshots()).extracting(Snapshot::snapshotId)
+        .containsExactly(newest);
+
+    assertThat(held.toString()).as("its list not made yet").contains("not yet made");
+    assertThat(held.allManifests(old.io())).extracting(org.apache.iceberg.ManifestFile::path)
+        .containsExactlyElementsOf(manifests);
+    readsAsAFreshCatalog(catalog, mode);
+  }
+
   @Test
   void aPathAddedAgainKeepsItsEntryAndTheListsMadeFromIt() {
     LogCatalog catalog = catalog(LocalCatalogMode.APPEND_ML);
