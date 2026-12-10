@@ -213,6 +213,20 @@ compares = [{ campaign = "u1mw", note = "the same workload and code under manife
 title = "u1 under partition-vector, the catalog's default: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage*, AWS c7a.4xlarge), fileio e453070c"
 select = ["u1pv-t*"]
 
+# Paper u1 (Figure 6a, Table 3) on the paper reruns' code (2026-12-10): captures regenerated in
+# capture format 6 (summary blocks), replay's CPU fixes, property deltas; fileio 270c3d3d (f46c260a's
+# code), bench package bench-20261210T065218Z-270c3d3de, AWS c7a.4xlarge, one run per table count
+# (cloud-runs/2026-12-10-reruns/aws-u1.sh)
+[campaigns.u1pv6]
+reruns = [{ campaign = "u1pv", note = "the paper's one package: summary blocks (capture format 6), replay CPU fixes, property deltas" }]
+title = "u1 under partition-vector: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage*, AWS c7a.4xlarge), fileio 270c3d3d"
+select = ["u1pv6-t*"]
+
+[[annotate]]
+select = "u1pv-t*"
+mark = "superseded"
+note = "rerun on the paper reruns' code (u1pv6, 2026-12-10): captures in format 6"
+
 # Paper u4's Figure 6b, its first draft (catalog-bench lab/paperfigs FIG6B until 2026-12-09): the
 # checkpoint's bytes against the records committed, paging off and on (bench/configs/u4-paging.json;
 # the lab's view ingest_checkpoints). Two traces alike but for their snapshot paging, each ingested
