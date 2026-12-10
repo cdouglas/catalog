@@ -371,17 +371,17 @@ benchmark will measure storage latency and other catalogs). Its traces come from
   the committed set, kept 30 minutes, never aged (11 MB of ids unpaged at 1M; paged, its
   admission window's 300 s of ids stayed inline, 3.4 MB). Its unpaged arm compacted every 1,000
   records (3.4 of its 3.7 h).
-- `u4x` (2026-12-09, the dev box) is Figure 6b: four arms of one workload, u4x's single-writer
-  trace (16 tables, a commit a simulated second each: 16 ids a second, so the set holds about
-  28,800 ids, 0.32 MB, under its 1 MiB page threshold: it never pages, in any arm) with its
-  expiries (`u4xe-1m`) and without (`u4xn-1m`, the same trace less them), paging off (compacting
-  at the grid alone) and on. Its expiries keep each table near 1,050 snapshots (16,785 live at
-  1M), just past the snapshot window of 1,024: paging seals little there and the expiries drop
-  nearly all it seals (the paged arm's pages at rest at most 112 KB; 3 pages, 50 KB, at 1M), so
-  paging changes the checkpoint little. Without expiry paging bounds the lists and the pool but
-  not the checkpoint: it still grows about 27 bytes a record (27 MB at 996k: the tables' metadata,
-  its snapshot log above all, 17 MB, and the sealed blocks' references, 8 MB), against about 160
-  unpaged. The runs of fileio 248ea1fc are the draft, on the format
-  before the snapshot-summary wire format; cloud-runs/2026-12-10-fig6b/reingest.sh reruns them
-  after it.
+- `u4x` (2026-12-10, the dev box, fileio af2db2ab: the snapshot-summary wire format) is Figure
+  6b: four arms of one workload, u4x's single-writer trace (16 tables, a commit a simulated second
+  each: 16 ids a second, so the set holds about 28,800 ids, 0.32 MB, under its 1 MiB page
+  threshold: it never pages, in any arm) with its expiries (`u4xe-1m`, 1,004,000 entries) and
+  without (`u4xn-1m`, the same trace less its 3,298 expiries: 1,000,702), paging off (compacting
+  at the grid alone) and on. Its expiries keep each table near 1,050 snapshots, just past the
+  snapshot window of 1,024: paging seals little there and the expiries drop nearly all it seals
+  (the paged arm's pages at rest at most 99 KB, 45 KB at 1M), so the two arms with expiry end
+  alike (2.84 and 2.80 MB at 1M). Without expiry paging bounds the lists and the pool but not the
+  checkpoint: 26.8 MB at 1M, about 27 bytes a record (the tables' metadata, its snapshot log above
+  all, 16.5 MB, and the sealed blocks' references, 8.0 MB), with 134 MB of snapshot pages at
+  rest, against 140 MB unpaged. The draft runs of 2026-12-09 (fileio 248ea1fc, the format before)
+  are superseded.
 - `u4x-checks` (2026-12-09) holds the method: see its finding (`lab campaigns u4x-checks`).

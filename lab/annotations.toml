@@ -231,12 +231,11 @@ finding = "The single writer is no faster than four writers taking turns (100k e
 
 # Paper u4's Figure 6b (catalog-bench lab/paperfigs FIG6B): the checkpoint and its pages at rest
 # against the records committed, paging off and on by expiry on and off, all four arms the u4x
-# workload's (bench/configs/u4xe-1m.json, u4xn-1m.json; view ingest_checkpoints). The runs of
-# 2026-12-09 (fileio 248ea1fc) are the draft, on the format before the snapshot-summary wire
-# format; their arms without expiry end at 996,717 records (the million-entry trace less its
-# 3,283 expiries), short of the figure's last point. cloud-runs/2026-12-10-fig6b/reingest.sh
-# reruns them after the format change, on a trace generated anew with 1,004,000 entries, and
-# supersedes them.
+# workload's (bench/configs/u4xe-1m.json, u4xn-1m.json; view ingest_checkpoints): the runs of
+# 2026-12-10 (fileio af2db2ab, the snapshot-summary wire format, capture format 6; the dev box,
+# cloud-runs/2026-12-10-fig6b/reingest.sh) on a trace of 1,004,000 entries and its rewrite,
+# 1,000,702. The runs of 2026-12-09 (fileio 248ea1fc, the format before) were the draft,
+# superseded: its arms without expiry ended at 996,717 records, short of the figure's last point.
 [campaigns.u4x]
 parent = "ingest"
 title = "u4x: Figure 6b: the checkpoint and its pages at rest against history, 1k to 1M records committed, paging off (snapshot block 0, the committed set kept) and on (block 256, window 1,024; the committed set paged at A 5 min, T 1 MiB) by expiry on (u4x's trace: one writer, 16 inline-ML tables of u1's mix, a commit a simulated second each, every 300 s each table expiring what is older than 900 s but its last 50) and off (the same trace less its expiries: rewrite strip-expiries); paging off compacting at the grid only, on every 1,000 records"
@@ -333,3 +332,7 @@ note = "i12-count at a committed set of 6 hours (retention_s 21,600: i4's and i6
 [[annotate]]
 select = "c9l-*"
 note = "fileio 1ce30cf on the dev box (16 CPUs, one run at a time, 19:35-20:35 UTC; builds on the box, a fuzz image, lab pages and test runs, overlapped the runs from 19:43 to 20:05). Against c9-txn (157e3bf, havoc): manifest-window snapshot transactions commit 100% at every width (32-44% at width 8 then), 5x the commits a second at width 8; lamport and serializable cells commit as often or more"
+[[annotate]]
+select = "where:label IN ('u4xe-1m', 'u4xn-1m') AND git_sha LIKE '248ea1fc5bfe%'"
+mark = "superseded"
+note = "Figure 6b's draft, before the snapshot-summary wire format: rerun by cloud-runs/2026-12-10-fig6b/reingest.sh"
