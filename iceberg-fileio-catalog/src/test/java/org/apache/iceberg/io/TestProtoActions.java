@@ -87,7 +87,12 @@ public class TestProtoActions {
 
     /** Adds a namespace. Tracks max IDs automatically. */
     CatalogBuilder ns(int id, int parentId, String name, int version) {
-      inner.addNamespace(id, parentId, name, version, 0);
+      return ns(id, parentId, name, version, 0);
+    }
+
+    /** Adds a namespace whose properties are at {@code propertiesVersion}. */
+    CatalogBuilder ns(int id, int parentId, String name, int version, int propertiesVersion) {
+      inner.addNamespace(id, parentId, name, version, 0, propertiesVersion);
       maxNsId = Math.max(maxNsId, id);
       return this;
     }
@@ -215,12 +220,16 @@ public class TestProtoActions {
             c.metadataCodec, c.deltaBytes));
       } else if (a instanceof ProtoCodec.SetNamespacePropertyAction) {
         ProtoCodec.SetNamespacePropertyAction c = (ProtoCodec.SetNamespacePropertyAction) a;
-        bound.add(new ProtoCodec.SetNamespacePropertyAction(
-            ns.getOrDefault(c.namespaceId, c.namespaceId), c.key, c.value));
+        int nsId = ns.getOrDefault(c.namespaceId, c.namespaceId);
+        bound.add(c.merge
+            ? new ProtoCodec.SetNamespacePropertyAction(nsId, c.key, c.value)
+            : new ProtoCodec.SetNamespacePropertyAction(nsId, c.propertiesVersion, c.key, c.value));
       } else if (a instanceof ProtoCodec.RemoveNamespacePropertyAction) {
         ProtoCodec.RemoveNamespacePropertyAction c = (ProtoCodec.RemoveNamespacePropertyAction) a;
-        bound.add(new ProtoCodec.RemoveNamespacePropertyAction(
-            ns.getOrDefault(c.namespaceId, c.namespaceId), c.key));
+        int nsId = ns.getOrDefault(c.namespaceId, c.namespaceId);
+        bound.add(c.merge
+            ? new ProtoCodec.RemoveNamespacePropertyAction(nsId, c.key)
+            : new ProtoCodec.RemoveNamespacePropertyAction(nsId, c.propertiesVersion, c.key));
       } else if (a instanceof ProtoCodec.RenameTableAction) {
         ProtoCodec.RenameTableAction c = (ProtoCodec.RenameTableAction) a;
         bound.add(new ProtoCodec.RenameTableAction(
@@ -243,14 +252,26 @@ public class TestProtoActions {
     return new ProtoCodec.DropNamespaceAction(id, version);
   }
 
-  /** A property set, wherever the namespace exists. */
+  /** A property set by key, wherever the namespace exists. */
   static ProtoCodec.SetNamespacePropertyAction setNsProp(int nsId, String key, String value) {
     return new ProtoCodec.SetNamespacePropertyAction(nsId, key, value);
   }
 
-  /** A property removed, wherever the namespace exists. */
+  /** A property removed by key, wherever the namespace exists. */
   static ProtoCodec.RemoveNamespacePropertyAction removeNsProp(int nsId, String key) {
     return new ProtoCodec.RemoveNamespacePropertyAction(nsId, key);
+  }
+
+  /** A versioned property set, on the version of the namespace's properties its writer read. */
+  static ProtoCodec.SetNamespacePropertyAction setNsProp(
+      int nsId, int propertiesVersion, String key, String value) {
+    return new ProtoCodec.SetNamespacePropertyAction(nsId, propertiesVersion, key, value);
+  }
+
+  /** A versioned property removal, on the version of the namespace's properties read. */
+  static ProtoCodec.RemoveNamespacePropertyAction removeNsProp(
+      int nsId, int propertiesVersion, String key) {
+    return new ProtoCodec.RemoveNamespacePropertyAction(nsId, propertiesVersion, key);
   }
 
   static ProtoCodec.CreateTableAction createTbl(
@@ -375,6 +396,33 @@ public class TestProtoActions {
       assertThat(setNsProp(-1, "k", "v").verify(state.toBuilder())).isTrue();
       assertThat(explain(setNsProp(9, "k", "v"))).isEqualTo("namespace: gone");
       assertThat(explain(removeNsProp(9, "k"))).isEqualTo("namespace: gone");
+    }
+
+    /**
+     * A versioned property change reads the version of the namespace's properties, and nothing
+     * else of it: not the version of its children, which its creates, drops and renames move.
+     */
+    @Test
+    void versionedPropertyChangesSayWhetherTheNamespacesPropertiesMoved() {
+      CatalogState withProperties = apply(catalog().ns(1, 0, "db", 2, 4).build()).state();
+      assertThat(setNsProp(1, 1, "k", "v").explain(withProperties.toBuilder()))
+          .isEqualTo("namespace: properties");
+      assertThat(removeNsProp(1, 2, "k").explain(withProperties.toBuilder()))
+          .as("the children's version").isEqualTo("namespace: properties");
+      assertThat(setNsProp(9, 1, "k", "v").explain(withProperties.toBuilder()))
+          .isEqualTo("namespace: gone");
+      assertThat(setNsProp(1, 4, "k", "v").verify(withProperties.toBuilder())).isTrue();
+      assertThat(removeNsProp(1, 4, "k").verify(withProperties.toBuilder())).isTrue();
+      assertThat(setNsProp(-1, -1, "k", "v").verify(withProperties.toBuilder())).isTrue();
+      assertThatThrownBy(() -> setNsProp(1, 5, "k", "v").verify(withProperties.toBuilder()))
+          .as("a version past the namespace's properties'")
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+      assertThatThrownBy(() -> setNsProp(1, -1, "k", "v").verify(withProperties.toBuilder()))
+          .as("-1 with a namespace that exists")
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+      assertThatThrownBy(() -> setNsProp(-1, 0, "k", "v").verify(withProperties.toBuilder()))
+          .as("a late-bound namespace with a version")
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
     }
 
     @Test
@@ -683,6 +731,135 @@ public class TestProtoActions {
   // ============================================================
   // CreateTable
   // ============================================================
+
+  /**
+   * A versioned property change applies only on the version of the namespace's properties its
+   * writer read (docs/SPEC.md "Property Changes"), which every property change moves, in either
+   * form.
+   */
+  @Nested
+  class VersionedNamespacePropertyTests {
+
+    @Test
+    void appliesWithMatchingVersion() {
+      byte[] file = catalog().ns(1, 0, "db", 1).build();
+      Replica<CatalogState> result = apply(file, txn(setNsProp(1, 0, "owner", "bob")));
+
+      assertThat(result.state().namespaceProperties(Namespace.of("db")))
+          .containsEntry("owner", "bob");
+      assertThat(result.state().namespacePropertiesVersion(1)).isEqualTo(1);
+    }
+
+    @Test
+    void rejectsOnVersionMismatch() {
+      byte[] file = catalog()
+          .ns(1, 0, "db", 3, 2)
+          .prop(1, "owner", "alice")
+          .build();
+      ProtoCodec.Transaction t = txn(setNsProp(1, 1, "owner", "bob"));
+      Replica<CatalogState> result = apply(file, t);
+
+      assertThat(result.state().namespaceProperties(Namespace.of("db")))
+          .containsEntry("owner", "alice");
+      assertThat(result.committed().contains(t.id())).isFalse();
+    }
+
+    /**
+     * Its namespace's children moved since its read (a table created, say), its properties not:
+     * the set applies, and moves the properties' version alone.
+     */
+    @Test
+    void appliesWhateverTheVersionOfTheNamespacesChildren() {
+      byte[] file = catalog().ns(1, 0, "db", 5, 2).build();
+      Replica<CatalogState> result = apply(file, txn(setNsProp(1, 2, "owner", "bob")));
+
+      assertThat(result.state().namespaceProperties(Namespace.of("db")))
+          .containsEntry("owner", "bob");
+      assertThat(result.state().namespaceVersion(1)).isEqualTo(5);
+      assertThat(result.state().namespacePropertiesVersion(1)).isEqualTo(3);
+    }
+
+    /** A change by key since moves the properties' version: a versioned one read before fails. */
+    @Test
+    void isRejectedAfterAChangeByKeySince() {
+      byte[] file = catalog().ns(1, 0, "db", 1).build();
+      ProtoCodec.Transaction byKey = txn(setNsProp(1, "other", "x"));
+      ProtoCodec.Transaction versioned = txn(removeNsProp(1, 0, "owner"));
+      Replica<CatalogState> result = apply(file, byKey, versioned);
+
+      assertThat(result.committed().contains(byKey.id())).isTrue();
+      assertThat(result.committed().contains(versioned.id())).isFalse();
+      assertThat(result.state().namespacePropertiesVersion(1)).isEqualTo(1);
+    }
+
+    /** ... and a change by key lands after a versioned one, whatever it read. */
+    @Test
+    void aChangeByKeyLandsAfterAVersionedOne() {
+      byte[] file = catalog().ns(1, 0, "db", 1).build();
+      ProtoCodec.Transaction versioned = txn(setNsProp(1, 0, "owner", "alice"));
+      ProtoCodec.Transaction byKey = txn(setNsProp(1, "owner", "bob"));
+      Replica<CatalogState> result = apply(file, versioned, byKey);
+
+      assertThat(result.committed().contains(byKey.id())).isTrue();
+      assertThat(result.state().namespaceProperties(Namespace.of("db")))
+          .containsEntry("owner", "bob");
+      assertThat(result.state().namespacePropertiesVersion(1)).isEqualTo(2);
+    }
+
+    @Test
+    void appliesWithLateBoundVersionForANamespaceItsRecordCreates() {
+      byte[] file = catalog().ns(1, 0, "db", 5).build();
+      // x is created by the same record: the set names its late-bound id, with version -1
+      Replica<CatalogState> result =
+          apply(file, txn(createNs(2, 0, "x", 0), setNsProp(2, -1, "k", "v"),
+              removeNsProp(2, -1, "k"), setNsProp(2, -1, "j", "w")));
+
+      assertThat(result.state().namespaceProperties(Namespace.of("x")))
+          .containsOnly(Map.entry("j", "w"));
+    }
+
+    @Test
+    void failsTheReadOnVersionMinusOneForANamespaceThatExists() {
+      byte[] file = catalog().ns(1, 0, "db", 5).build();
+      assertThatThrownBy(() -> apply(file, txn(setNsProp(1, -1, "k", "v"))))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
+      assertThatThrownBy(() -> apply(file, txn(removeNsProp(1, -1, "k"))))
+          .isInstanceOf(org.intentlog.UnreadableRecordException.class);
+    }
+
+    @Test
+    void removesWithMatchingVersion() {
+      byte[] file = catalog()
+          .ns(1, 0, "db", 1, 1)
+          .prop(1, "owner", "alice")
+          .build();
+      ProtoCodec.Transaction stale = txn(removeNsProp(1, 0, "owner"));
+      ProtoCodec.Transaction current = txn(removeNsProp(1, 1, "owner"));
+      Replica<CatalogState> result = apply(file, stale, current);
+
+      assertThat(result.committed().contains(stale.id())).isFalse();
+      assertThat(result.committed().contains(current.id())).isTrue();
+      assertThat(result.state().namespaceProperties(Namespace.of("db"))).doesNotContainKey("owner");
+    }
+
+    /**
+     * A versioned record, applied once, is refused by its own check where it lands again (design.md
+     * I2's second line): the properties' version it read has moved.
+     */
+    @Test
+    void aCopyIsRejectedByItsOwnCheck() {
+      byte[] file = catalog().ns(1, 0, "db", 1).build();
+      ProtoCodec.Transaction first = txn(setNsProp(1, 0, "owner", "alice"));
+      ProtoCodec.Transaction second = txn(setNsProp(1, 1, "owner", "bob"));
+      Replica<CatalogState> applied = apply(file, first, second);
+      ProtoCodec.Action copy = first.intention().actions().get(0);
+
+      assertThat(copy.verify(applied.state().toBuilder())).isFalse();
+      assertThat(copy.explain(applied.state().toBuilder())).isEqualTo("namespace: properties");
+      assertThat(applied.state().namespaceProperties(Namespace.of("db")))
+          .containsEntry("owner", "bob");
+    }
+  }
 
   @Nested
   class CreateTableTests {

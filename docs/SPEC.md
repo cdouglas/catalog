@@ -746,11 +746,11 @@ on main's head, after such a reset. The condition changes over later
 versions only by the branch's own reset, which the commit reads, so a
 rejection stays one (S2). A branch whose head is still the chain's parent
 reads nothing of main; a new branch's first commit past main's advances
-merges onto main's head. A change of properties alone reads the table itself,
-and the schema if it sets a column's metrics mode ([Property
-Changes](#property-changes)); a property change with other changes reads
-properties, a location change the table, a sort-order change the sort orders
-and schema. Of snapshot
+merges onto main's head. A change of properties alone by key reads the table
+itself, and the schema if it sets a column's metrics mode ([Property
+Changes](#property-changes)); a versioned one, and a property change with
+other changes, reads properties, a location change the table, a sort-order
+change the sort orders and schema. Of snapshot
 removal, a blind data commit (every new snapshot's producer `BLIND`: its
 retry validates nothing), under every encoding that merges or stamps
 concerns, reads only what it builds on: where the removal stamp moved
@@ -1435,17 +1435,17 @@ could otherwise apply once the entry caught up.
 |--------------------------|-----------------------------------------------------------|
 | CreateNamespace          | the name binds in the parent (below)                      |
 | DropNamespace            | namespace version (its children's) matches; a drop of the root (id 0) fails the read |
-| SetNamespaceProperty     | the namespace exists; skipped for a late-bound namespace ([Property Changes](#property-changes)) |
-| RemoveNamespaceProperty  | the namespace exists; skipped for a late-bound namespace |
+| SetNamespaceProperty     | versioned: the namespace's properties version matches (not its version); by key: the namespace exists; either skipped for a late-bound namespace ([Property Changes](#property-changes)) |
+| RemoveNamespaceProperty  | as SetNamespaceProperty                                    |
 | CreateTable              | the name binds in the namespace (below)                   |
 | DropTable                | table version matches                                     |
 | UpdateTableLocation      | the conflict encoding admits it: the table version matches |
 | ReadTable                | the conflict encoding admits it: a read pin's table version matches; a read witness's refs and the table's schema are unchanged since its version |
 | CreateTableInline        | the name binds in the namespace (below)                   |
-| UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches; a delta on the version it read that names what the table lacks there (a parent, a parent's list, its manifests' prefix) fails the read, as does an update that numbers a new schema or spec at or below the table's last assigned id or lowers it ([SPEC_TM.md](SPEC_TM.md#schema-and-spec-id-counters)) |
+| UpdateTableInline        | the conflict encoding admits it ([Conflict Encodings](#conflict-encodings)): under `lamport`, the table version matches; a delta on the version it read that names what the table lacks there (a parent, a parent's list, its manifests' prefix) fails the read, as does an update that numbers a new schema or spec at or below the table's last assigned id or lowers it ([SPEC_TM.md](SPEC_TM.md#schema-and-spec-id-counters)), and a property change by key in a delta that changes more than properties, beside a versioned one, or pinned ([Property Changes](#property-changes)) |
 | RenameTable              | table version matches; the new name binds in the destination namespace (below) |
 | CreateView               | the name binds in the namespace (below)                   |
-| UpdateView               | view version matches (every encoding); a change of an inline view's properties alone: the view is inline at that version or later, its `identity_version` at most it ([Property Changes](#property-changes)) |
+| UpdateView               | view version matches (every encoding), and a versioned change of an inline view's properties alone the view is inline there; one by key: the view is inline at that version or later, its `identity_version` at most it ([Property Changes](#property-changes)) |
 | DropView                 | view version matches                                      |
 | RenameView               | view version matches; the new name binds in the destination namespace (below) |
 | SetConflictEncoding      | the catalog has no encoding and has never had a table; a configuration of its encoding ([Conflict Encodings](#conflict-encodings)) |

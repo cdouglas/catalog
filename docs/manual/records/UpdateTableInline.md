@@ -107,7 +107,8 @@ apply(u, S)
 
 ### Example
 
-A property set (`retention` = `7d`), staged as a delta on `ns.t` (id 1) at version 4:
+A property set (`retention` = `7d`), staged as a delta on `ns.t` (id 1) at version 4, versioned
+(`set_properties`):
 
 <!-- generated: dump property-delta -->
 
@@ -166,10 +167,52 @@ parents: [SPEC_TM.md][SPEC_TM] "Late-bound fields"). A writer pins an update Ice
 its update of a table that is not an inline delta. A transaction's inline delta is judged as a
 commit's is ([in a catalog transaction](../conflict/encodings.md#in-a-catalog-transaction)).
 
-What replay decides for the property set above when another writer's change lands first (each
-cell is a real replay):
+A change of properties alone goes in its writer's form (`fileio.catalog.property.merge`;
+[SPEC.md][SPEC] "Property Changes"). Versioned, the default, it reads the table's properties
+(`set_properties`), as any delta that changes them with more does: under the encodings that keep
+them apart, another property change since rejects it, and under `lamport-minus-properties`,
+which keeps no stamp of properties, any change does. What replay decides for the property set
+above when another writer's change lands first (each cell is a real replay):
 
 <!-- generated: judge property-delta -->
+
+| Lands first                        | `lamport`        | `lamport-minus-properties`  | `concern-vector`      | `blind-append`        | `partition-vector`    | `manifest-window`     |
+| ---------------------------------- | ---------------- | --------------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
+| nothing                            | ✓                | ✓                           | ✓                     | ✓                     | ✓                     | ✓                     |
+| a property set                     | `whole: lamport` | `whole: touches properties` | `concern: properties` | `concern: properties` | `concern: properties` | `concern: properties` |
+| an append to main in `books`       | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an append to main in `music`       | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an append to branch `b` in `books` | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| an expiry of main's first snapshot | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| main rolled back                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+| a column renamed                   | `whole: lamport` | `whole: touches properties` | ✓                     | ✓                     | ✓                     | ✓                     |
+
+<!-- end generated -->
+
+By key (`merged_properties`, only in a delta of properties alone), it reads the table itself (a
+rename, a move between pointer and inline storage, a location or format change), and the schema
+if it sets a column's metrics mode, so another property change since, of any key, leaves it
+alone: its keys apply after it, in log order. The same set by key:
+
+<!-- generated: dump property-delta-by-key -->
+
+```
+offset  bytes                      field                              value
+     0  4a 23                      Action.update_table_inline = 9     UpdateTableInline, 35 bytes
+     2  08 01                        id = 1                           1
+     4  10 04                        version = 2                      4
+     6  1a 1d                        delta = 3                        TableMetadataDelta, 29 bytes
+     8  10 80 d0 ea b6 b7 33           last_updated_ms = 2            1767225600000
+    15  0a 14                          updates = 1                    TableMetadataUpdate, 20 bytes
+    17  aa 01 11                         merged_properties = 21       SetTableProperties, 17 bytes
+    20  0a 0f 0a 09 72 65 74 65 …          updated = 1                "retention": "7d"
+```
+
+37 bytes. [Open in the explorer](../../format-explorer/index.html#build=Action:4a23080110041a1d1080d0eab6b7330a14aa01110a0f0a09726574656e74696f6e12023764)
+
+<!-- end generated -->
+
+<!-- generated: judge property-delta-by-key -->
 
 | Lands first                        | `lamport`        | `lamport-minus-properties`       | `concern-vector` | `blind-append` | `partition-vector` | `manifest-window` |
 | ---------------------------------- | ---------------- | -------------------------------- | ---------------- | -------------- | ------------------ | ----------------- |
@@ -192,6 +235,7 @@ proof, and a pointer table
 returning inline puts its history in import pages first ([SNAPSHOT_PAGING.md][SNAPSHOT_PAGING]).
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
+[SPEC]: ../../SPEC.md
 [SPEC_TM]: ../../SPEC_TM.md
 [SNAPSHOT_PAGING]: ../../SNAPSHOT_PAGING.md
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

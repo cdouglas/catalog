@@ -24,8 +24,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.types.Types;
+import org.intentlog.Replica;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * A writer's setting for its property changes, versioned or by key ({@code
@@ -195,6 +203,106 @@ class TestPropertyMerge {
       ProtoCodec.decodeCheckpointState(ProtoCodec.encodeCheckpointState(changed), decoded);
       assertThat(decoded.build().namespacePropertiesVersion(1)).isEqualTo(3);
       assertThat(decoded.build().namespacePropertiesVersion(0)).isZero();
+    }
+  }
+
+  /**
+   * Replay judges a table delta of properties alone by its form: versioned, by the properties (or
+   * the version, where the encoding keeps no concern of them); by key, by the table itself.
+   */
+  @Nested
+  class TheTableForms {
+    private final TableIdentifier table = TableIdentifier.of("ns", "t");
+    private final Schema schema =
+        new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()));
+
+    /**
+     * How a change of properties alone, in the form {@code merge} says, read before {@code since}
+     * landed ("property" another change of properties alone, "rename" a rename away and back),
+     * goes under {@code encoding}: "landed", or the reason replay rejected it for.
+     */
+    private String after(String since, String encoding, boolean merge) {
+      LogCatalog w = LocalCatalogMode.APPEND_TM.catalog(new InMemoryAtomicFileIO(),
+          "mem:///warehouse", "c", Map.of(LogCatalogProperties.CONFLICT_ENCODING, encoding));
+      w.createNamespace(Namespace.of("ns"));
+      w.createTable(table, schema);
+      Replica<CatalogState> stale = w.log().read();
+      if (since.equals("property")) {
+        w.loadTable(table).updateProperties().set("k1", "a").commit();
+      } else {
+        TableIdentifier away = TableIdentifier.of("ns", "u");
+        w.renameTable(table, away);
+        w.renameTable(away, table);
+      }
+      byte[] delta = InlineDeltaCodec.encodeDelta(List.of(new InlineDeltaCodec.SetPropertiesUpdate(
+          Map.of("k2", "b"), Set.of(), merge)), System.currentTimeMillis());
+      try {
+        new CatalogMutation(stale).updateTableInlineDelta(table, delta).commit(w.log());
+        assertThat(w.loadTable(table).properties()).containsEntry("k2", "b");
+        return "landed";
+      } catch (CommitFailedException e) {
+        return String.join(", ", w.log().counts().conflictReasons().keySet());
+      }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({
+      "concern-vector, concern: properties, landed",
+      "partition-vector, concern: properties, landed",
+      "manifest-window, concern: properties, landed",
+      "blind-append, concern: properties, landed",
+      "lamport-minus-properties, whole: touches properties, landed",
+      "lamport, whole: lamport, whole: lamport"
+    })
+    void aChangeOfPropertiesAloneIsJudgedByItsForm(
+        String encoding, String versioned, String byKey) {
+      assertThat(after("property", encoding, false)).isEqualTo(versioned);
+      assertThat(after("property", encoding, true)).isEqualTo(byKey);
+    }
+
+    /** A rename since stamps the whole table, which both forms read. */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({"concern-vector", "lamport-minus-properties"})
+    void aRenameSinceRejectsBothForms(String encoding) {
+      assertThat(after("rename", encoding, false)).isNotEqualTo("landed");
+      assertThat(after("rename", encoding, true)).isNotEqualTo("landed");
+    }
+
+    /**
+     * A property change by key in a delta that changes more than properties, or beside a versioned
+     * one, or in a pinned delta, is none a writer sends: it fails the read before the state is
+     * judged.
+     */
+    @Test
+    void aChangeByKeyNoWriterSendsFailsTheRead() {
+      LogCatalog w = LocalCatalogMode.APPEND_TM.catalog(
+          new InMemoryAtomicFileIO(), "mem:///warehouse", "c", Map.of());
+      w.createNamespace(Namespace.of("ns"));
+      w.createTable(table, schema);
+      CatalogState state = w.log().read().state();
+      int id = state.tableId(table);
+      int version = state.tableVersion(id);
+      InlineDeltaCodec.SetPropertiesUpdate byKey =
+          new InlineDeltaCodec.SetPropertiesUpdate(Map.of("k", "v"), Set.of(), true);
+      InlineDeltaCodec.SetPropertiesUpdate versioned =
+          new InlineDeltaCodec.SetPropertiesUpdate(Map.of("j", "w"), Set.of(), false);
+      List<List<InlineDeltaCodec.DeltaUpdate>> undefined = List.of(
+          List.of(byKey, new InlineDeltaCodec.SetLocationUpdate("mem:///elsewhere")),
+          List.of(byKey, versioned));
+      for (List<InlineDeltaCodec.DeltaUpdate> updates : undefined) {
+        ProtoCodec.Action action = ProtoCodec.UpdateTableInlineAction.delta(
+            id, version, InlineDeltaCodec.encodeDelta(updates, System.currentTimeMillis()));
+        assertThatThrownBy(() -> action.verify(state.toBuilder()))
+            .as("%s", updates)
+            .isInstanceOf(ProtoCodec.UndefinedValueException.class);
+      }
+      byte[] alone = InlineDeltaCodec.encodeDelta(List.of(byKey), System.currentTimeMillis());
+      ProtoCodec.Action admitted = ProtoCodec.UpdateTableInlineAction.delta(id, version, alone);
+      assertThat(admitted.verify(state.toBuilder())).isTrue();
+      ProtoCodec.Action pinned = ProtoCodec.UpdateTableInlineAction.delta(id, version, alone)
+          .pin();
+      assertThatThrownBy(() -> pinned.verify(state.toBuilder()))
+          .isInstanceOf(ProtoCodec.UndefinedValueException.class);
     }
   }
 

@@ -281,10 +281,20 @@ public final class CatalogTestSupport {
    * {@code key} to {@code value}, or removes it if {@code value} is null.
    */
   public static byte[] propertyDelta(String key, String value, long lastUpdatedMillis) {
+    return propertyDelta(key, value, lastUpdatedMillis, false);
+  }
+
+  /**
+   * As {@link #propertyDelta(String, String, long)}, by key if {@code merge} (docs/SPEC.md
+   * "Property Changes"), else versioned.
+   */
+  public static byte[] propertyDelta(
+      String key, String value, long lastUpdatedMillis, boolean merge) {
     InlineDeltaCodec.SetPropertiesUpdate update =
         value != null
-            ? new InlineDeltaCodec.SetPropertiesUpdate(Map.of(key, value), java.util.Set.of())
-            : new InlineDeltaCodec.SetPropertiesUpdate(Map.of(), java.util.Set.of(key));
+            ? new InlineDeltaCodec.SetPropertiesUpdate(
+                Map.of(key, value), java.util.Set.of(), merge)
+            : new InlineDeltaCodec.SetPropertiesUpdate(Map.of(), java.util.Set.of(key), merge);
     return InlineDeltaCodec.encodeDelta(java.util.List.of(update), lastUpdatedMillis);
   }
 

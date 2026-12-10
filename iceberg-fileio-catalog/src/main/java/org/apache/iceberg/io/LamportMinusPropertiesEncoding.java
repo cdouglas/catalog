@@ -22,15 +22,15 @@ import java.util.EnumSet;
 
 /**
  * The smallest separation of a table's concerns: its properties, and everything else. A record
- * that does not touch properties, or touches nothing else (a change of properties alone, whose
- * keys apply where it lands: docs/SPEC.md "Property Changes"), applies on a table whose properties
- * alone changed since its writer read it; any other change is a conflict, as under the Lamport
- * clock.
+ * that does not touch properties, or touches nothing else by key (a change of properties alone
+ * whose keys apply where it lands: docs/SPEC.md "Property Changes"), applies on a table whose
+ * properties alone changed since its writer read it; any other change is a conflict, as under the
+ * Lamport clock.
  *
  * <p>The state is one stamp: the version at which anything other than properties last changed,
- * which every change but one of properties alone moves. A record that touches properties and more
- * has the Lamport witness, so no witness reads when properties changed, and the state does not
- * keep it.
+ * which every change but one of properties alone moves. A record that touches properties
+ * otherwise (versioned, or with more) has the Lamport witness, so no witness reads when properties
+ * changed, and the state does not keep it.
  */
 final class LamportMinusPropertiesEncoding extends ConcernEncoding {
 
@@ -53,15 +53,15 @@ final class LamportMinusPropertiesEncoding extends ConcernEncoding {
   }
 
   /**
-   * A change of properties alone reads its one stamp, every change but of properties: its keys
-   * apply where it lands, after property changes since, in log order (docs/SPEC.md "Property
-   * Changes"). Another record that touches properties conflicts with any change; one that does not
-   * reads the stamp too.
+   * A change of properties alone by key reads its one stamp, every change but of properties: its
+   * keys apply where it lands, after property changes since, in log order (docs/SPEC.md "Property
+   * Changes"). Another record that touches properties (versioned, or with more) conflicts with any
+   * change; one that does not reads the stamp too.
    */
   @Override
   Witness reads(int base, TableChange change, ReplayView landing) {
-    if (change.concerns.contains(TableChange.Concern.PROPERTIES) && !change.onlyProperties()) {
-      return null; // a record that touches properties and more conflicts with any change
+    if (change.concerns.contains(TableChange.Concern.PROPERTIES) && !change.byKey()) {
+      return null; // a versioned property change, or one with more, conflicts with any change
     }
     return Witness.of(base).concern(REST);
   }

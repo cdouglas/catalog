@@ -453,6 +453,10 @@ class ManualFixtures {
         m -> m.updateTableInlineDelta(T,
             CatalogTestSupport.propertyDelta("retention", "7d", DELTA_MILLIS)),
         ProtoCodec.UpdateTableInlineAction.class));
+    EXAMPLES.put("property-delta-by-key", encoding -> stage(encoding,
+        m -> m.updateTableInlineDelta(T,
+            CatalogTestSupport.propertyDelta("retention", "7d", DELTA_MILLIS, true)),
+        ProtoCodec.UpdateTableInlineAction.class));
     // Records that bind a name, each under either create condition ({@link #byCondition})
     byCondition("namespace", m -> m.createNamespace(Namespace.of("ns", "new")),
         ProtoCodec.CreateNamespaceAction.class);

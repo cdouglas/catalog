@@ -3586,12 +3586,39 @@ public class ProtoCodec {
   }
 
   /**
-   * Why a property change of namespace {@code nsId} does not apply on {@code builder}, or null if
-   * it does: one the same record creates (its late-bound, negative id, which the create before it
-   * binds) always does; any other only where the namespace exists ({@code namespace: gone}). It
-   * reads nothing else of the namespace: not its other properties, not a change of its own key
-   * since (it applies after that, in log order, and its value stands), not its children. Stable
-   * (S2): a namespace's id is never reused.
+   * Why a versioned property change's check that namespace {@code nsId}'s properties are at {@code
+   * read}, the version of them its writer read, does not hold on {@code builder}, or null if it
+   * holds: a namespace the same record creates has none to check ({@link #lateBound}); any other
+   * is at {@code read} ({@code namespace: properties}), or gone ({@code namespace: gone}). Its
+   * children's version is not read: a create, drop or rename in the namespace leaves a property
+   * change alone. Stable (S2): the properties' version only grows, and ids are never reused.
+   *
+   * @throws UndefinedValueException for a pairing of id and version no writer sends, or a version
+   *     past the namespace's properties' where it lands
+   */
+  static String propertiesReadProblem(CatalogState.Builder builder, int nsId, int read) {
+    if (lateBound("namespace", nsId, read)) {
+      return null;
+    }
+    checkRead("namespace properties", read);
+    int current = builder.namespacePropertiesVersion(nsId);
+    if (current == read) {
+      return null;
+    }
+    if (current < 0) {
+      return "namespace: gone";
+    }
+    checkNotAhead("namespace", "properties version", current, read);
+    return "namespace: properties";
+  }
+
+  /**
+   * Why a property change by key of namespace {@code nsId} does not apply on {@code builder}, or
+   * null if it does: one the same record creates (its late-bound, negative id, which the create
+   * before it binds) always does; any other only where the namespace exists ({@code namespace:
+   * gone}). It reads nothing else of the namespace: not its other properties, not a change of its
+   * own key since (it applies after that, in log order, and its value stands), not its children.
+   * Stable (S2): a namespace's id is never reused.
    */
   static String propertiesProblem(CatalogState.Builder builder, int nsId) {
     if (nsId < 0) {
@@ -3738,9 +3765,10 @@ public class ProtoCodec {
   /**
    * Sets a property of a namespace, in the form its writer sent (catalog.proto's oneof of the two,
    * {@code fileio.catalog.property.merge}; docs/SPEC.md "Property Changes"): versioned, on the
-   * version of the namespace's properties its writer read; or by key, wherever the namespace
-   * exists ({@link #propertiesProblem}), two sets of one key applying in log order, the later
-   * one's value standing. Either moves the namespace's properties version, not its children's.
+   * version of the namespace's properties its writer read ({@link #propertiesReadProblem}); or by
+   * key, wherever the namespace exists ({@link #propertiesProblem}), two sets of one key applying
+   * in log order, the later one's value standing. Either moves the namespace's properties version,
+   * not its children's.
    */
   public static class SetNamespacePropertyAction implements Action {
     final int namespaceId;
@@ -3778,7 +3806,9 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return propertiesProblem(builder, namespaceId);
+      return merge
+          ? propertiesProblem(builder, namespaceId)
+          : propertiesReadProblem(builder, namespaceId, propertiesVersion);
     }
 
     @Override
@@ -3828,7 +3858,9 @@ public class ProtoCodec {
 
     @Override
     public String explain(CatalogState.Builder builder) {
-      return propertiesProblem(builder, namespaceId);
+      return merge
+          ? propertiesProblem(builder, namespaceId)
+          : propertiesReadProblem(builder, namespaceId, propertiesVersion);
     }
 
     @Override
@@ -4289,6 +4321,34 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks that a delta's property changes by key ({@code merged_properties}) are ones a writer
+     * sends: in a delta of properties alone, none of them versioned, and not pinned ({@link
+     * TableChange#mergedPropertiesProblem}). A writer that merges sends its change of properties
+     * alone so, and no other change; replay judges the delta by the form, so a value no writer
+     * sends would be judged by a meaning a later writer may not give it.
+     *
+     * @throws UndefinedValueException for a property change by key no writer sends
+     */
+    private void checkMergedProperties() {
+      if (deltaBytes == null) {
+        return;
+      }
+      List<InlineDeltaCodec.DeltaUpdate> updates = table().delta().updates;
+      String problem = TableChange.mergedPropertiesProblem(updates);
+      if (problem == null && pinned && TableChange.propertiesAlone(updates)) {
+        for (InlineDeltaCodec.DeltaUpdate update : updates) {
+          if (update instanceof InlineDeltaCodec.SetPropertiesUpdate
+              && ((InlineDeltaCodec.SetPropertiesUpdate) update).merge) {
+            problem = "a property change by key in a pinned delta";
+          }
+        }
+      }
+      if (problem != null) {
+        throw new UndefinedValueException("delta: of table " + id + ", " + problem);
+      }
+    }
+
+    /**
      * Whether this is a head-only full update ({@link #headOnly}) of a table that is not inline,
      * which holds no snapshots to keep: it does not apply. Writers send one only for an inline
      * table, at the version they read, where it lands (a full update is pinned).
@@ -4370,6 +4430,7 @@ public class ProtoCodec {
     @Override
     public String explain(CatalogState.Builder builder) {
       checkPayload();
+      checkMergedProperties();
       // A version no writer reads fails the read before any check of the state rejects it
       checkRead("table", version);
       int current = builder.tableVersion(id);
@@ -4877,10 +4938,11 @@ public class ProtoCodec {
    * Sets a view's whole next metadata (a replace, a location change), a file's location or
    * inline, so the view may change form on any commit (docs/VIEWS.md V2), which applies only on
    * the version its writer read, under every conflict encoding (V6); or changes an inline view's
-   * properties alone ({@link ViewPropertyChange}; docs/SPEC.md "Property Changes"), which applies
-   * on the version its writer read or a later one, where the view has had its name and its form
-   * since that version ({@link CatalogState.ViewEntry#identityVersion}), its keys after any change
-   * of them since, in log order.
+   * properties alone ({@link ViewPropertyChange}; docs/SPEC.md "Property Changes"), in its
+   * writer's form: versioned, only on the version its writer read, as a whole update; or by key,
+   * on that version or a later one, where the view has had its name and its form since that
+   * version ({@link CatalogState.ViewEntry#identityVersion}), its keys after any change of them
+   * since, in log order.
    */
   public static class UpdateViewAction implements Action {
     final int id;
@@ -4936,6 +4998,10 @@ public class ProtoCodec {
         return "view: gone";
       }
       checkNotAhead("view", "version", entry.version, version);
+      if (!mergeProperties && entry.version != version) {
+        // versioned: only at the version read, as a whole update
+        return "view: version";
+      }
       if (!entry.isInline()) {
         return "view: in a metadata file";
       }

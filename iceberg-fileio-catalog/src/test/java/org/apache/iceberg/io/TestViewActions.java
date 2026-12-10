@@ -459,6 +459,106 @@ public class TestViewActions {
     }
   }
 
+  /**
+   * A versioned change of a view's properties alone applies only at the version its writer read,
+   * as a whole update does (docs/SPEC.md "Property Changes").
+   */
+  @Nested
+  class VersionedPropertyChanges {
+    private ProtoCodec.Transaction set(int version, String key, String value) {
+      return txn(ProtoCodec.UpdateViewAction.ofProperties(
+          1, version, new ViewPropertyChange(Map.of(key, value), List.of()), false));
+    }
+
+    private ProtoCodec.Transaction setByKey(int version, String key, String value) {
+      return txn(ProtoCodec.UpdateViewAction.ofProperties(
+          1, version, new ViewPropertyChange(Map.of(key, value), List.of()), true));
+    }
+
+    private Map<String, String> properties(Replica<CatalogState> result) {
+      CatalogState.ViewEntry entry = result.state().viewEntry(V);
+      return InlineViewMetadata.decode(entry.inlineMetadata(), entry.codec, null).properties();
+    }
+
+    private byte[] view() {
+      return catalog().ns(1, 0, "db", 1).view(1, 1, "v", 1, inline("SELECT 1")).build();
+    }
+
+    @Test
+    void itAppliesOnlyOnTheVersionItRead() {
+      ProtoCodec.Transaction a = set(1, "a", "1");
+      ProtoCodec.Transaction b = set(1, "b", "2");
+      ProtoCodec.Transaction c = set(2, "c", "3");
+      Replica<CatalogState> result = apply(view(), a, b, c);
+
+      assertThat(landed(result, a)).isTrue();
+      assertThat(landed(result, b)).isFalse();
+      assertThat(b.intention().explain(result.state().toBuilder())).isEqualTo("view: version");
+      assertThat(landed(result, c)).isTrue();
+      assertThat(properties(result)).containsOnly(Map.entry("a", "1"), Map.entry("c", "3"));
+      assertThat(result.state().viewVersion(1)).isEqualTo(3);
+    }
+
+    /** Any change of the view since fails it: a change by key, a replace, a rename. */
+    @Test
+    void itIsRejectedAfterAnyChangeOfTheViewSince() {
+      ProtoCodec.Transaction byKey = setByKey(1, "other", "x");
+      ProtoCodec.Transaction replace =
+          txn(new ProtoCodec.UpdateViewAction(1, 1, inline("SELECT 2")));
+      ProtoCodec.Transaction rename = txn(new ProtoCodec.RenameViewAction(1, 1, 1, true, 0, "w"));
+      ProtoCodec.Transaction drop = txn(new ProtoCodec.DropViewAction(1, 1));
+      ProtoCodec.Transaction change = set(1, "k", "v");
+
+      for (ProtoCodec.Transaction since : List.of(byKey, replace, rename)) {
+        Replica<CatalogState> result = apply(view(), since, change);
+        assertThat(landed(result, since)).isTrue();
+        assertThat(landed(result, change)).as("after %s", since.intention().actions()).isFalse();
+        assertThat(change.intention().explain(result.state().toBuilder()))
+            .isEqualTo("view: version");
+      }
+      assertThat(change.intention().explain(apply(view(), drop).state().toBuilder()))
+          .isEqualTo("view: gone");
+    }
+
+    /** ... and a change by key lands after a versioned one, read before it. */
+    @Test
+    void aChangeByKeyLandsAfterAVersionedOne() {
+      ProtoCodec.Transaction versioned = set(1, "k", "versioned");
+      ProtoCodec.Transaction byKey = setByKey(1, "k", "by key");
+      Replica<CatalogState> result = apply(view(), versioned, byKey);
+
+      assertThat(landed(result, versioned) && landed(result, byKey)).isTrue();
+      assertThat(properties(result)).containsEntry("k", "by key");
+    }
+
+    @Test
+    void itIsRejectedOnAViewInAFileAtTheVersionItRead() {
+      byte[] file = catalog().ns(1, 0, "db", 1).view(1, 1, "v", 1, pointer("s3://m")).build();
+      assertThat(set(1, "k", "v").intention().explain(apply(file).state().toBuilder()))
+          .isEqualTo("view: in a metadata file");
+    }
+
+    /** A versioned record applied once is refused by its own check where it lands again (I2). */
+    @Test
+    void aCopyIsRejectedByItsOwnCheck() {
+      ProtoCodec.Transaction first = set(1, "k", "v");
+      Replica<CatalogState> applied = apply(view(), first);
+
+      assertThat(first.intention().explain(applied.state().toBuilder())).isEqualTo("view: version");
+    }
+
+    @Test
+    void aChangeNoWriterSendsFailsTheRead() {
+      for (ProtoCodec.Transaction t : List.of(set(0, "k", "v"), set(2, "k", "v"),
+          txn(ProtoCodec.UpdateViewAction.ofProperties(
+              1, 1, new ViewPropertyChange(Map.of(), List.of()), false)))) {
+        assertThatThrownBy(() -> apply(view(), t))
+            .as("%s", t.intention().actions())
+            .isInstanceOf(UnreadableRecordException.class);
+      }
+    }
+  }
+
   @Nested
   class DropsAndRenames {
     @Test

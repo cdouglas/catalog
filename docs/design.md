@@ -266,19 +266,22 @@ The catalog adds a second line of defence: each action's `verify` checks
 preconditions (table version, namespace versions, read-set versions), and
 each action's `apply` mutates state so a replay of the same record against
 the post-apply state fails `verify` (S2, S3). Both must hold, but for a
-change of properties alone (SPEC.md §"Property Changes"): it reads nothing
-of its namespace, view or table but that it is there, so a copy of it would
-apply again, and the committed set alone keeps it once. (A blind append's
+change of properties alone by key (SPEC.md §"Property Changes"): it reads
+nothing of its namespace, view or table but that it is there, so a copy of
+it would apply again, and the committed set alone keeps it once. A versioned
+one's copy fails on the version it read, which it moved. (A blind append's
 copy still fails on its snapshot ids.)
 
 `apply()` bumps the version of any entity whose state it mutates: the
-table on a table update or rename, and the *parent namespace's version*
-(its children's) on actions that change its children set
-(`CreateNamespace`, `DropNamespace`, `CreateTable`, `CreateTableInline`,
-`DropTable`, and the views'). `RenameTable` bumps both the source and the
-destination namespace. A namespace's properties have no version: a
-property change reads only that the namespace exists, a namespace's drop
-and a binding by version the children's version.
+table on a table update or rename, the namespace's *properties version*
+on `SetNamespaceProperty` and `RemoveNamespaceProperty` (in either form),
+and the *parent namespace's version* (its children's) on actions that
+change its children set (`CreateNamespace`, `DropNamespace`, `CreateTable`,
+`CreateTableInline`, `DropTable`, and the views'). `RenameTable` bumps both
+the source and the destination namespace. A namespace's two versions are
+apart, as a table's concerns are stamped apart: a versioned property change
+reads the properties version alone, one by key only that the namespace
+exists, a namespace's drop and a binding by version the children's.
 
 ### I3. Inline metadata rotation preserves the manifest pool
 
@@ -675,8 +678,8 @@ the same parent.
 |----------|------|------|------|------|------|------|-------|-------|-------|-------|
 | **CN↓**  | ns v | ns v | ✓    | ✓    | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
 | **DN**   | —    | ns v | gone | gone | ns v | ns v | —     | —     | —     | —     |
-| **SP**   | ✓    | ✓    | ✓    | ✓    | ✓    | ✓    | ✓     | ✓     | ✓     | ✓     |
-| **RP**   | ✓    | ✓    | ✓    | ✓    | ✓    | ✓    | ✓     | ✓     | ✓     | ✓     |
+| **SP**   | ✓    | ✓    | ns p | ns p | ✓    | ✓    | ✓     | ✓     | ✓     | ✓     |
+| **RP**   | ✓    | ✓    | ns p | ns p | ✓    | ✓    | ✓     | ✓     | ✓     | ✓     |
 | **CT**   | ns v | ns v | ✓    | ✓    | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
 | **CTI**  | ns v | ns v | ✓    | ✓    | ns v | ns v | ✓     | ✓     | ns v  | ✓     |
 | **DT**   | ns v | —    | ✓    | ✓    | ns v | ns v | —     | tbl v | tbl v | tbl v |
@@ -686,12 +689,12 @@ the same parent.
 
 Views (VIEWS.md) add four actions that fall in the same pattern:
 `CreateView` binds a name as `CT` does (its row and column are `CT`'s), `RenameView` as
-`RT'` does, `DropView` as `DT` does, and `UpdateView` with whole metadata
-conflicts on the view's version alone, under every encoding (its row and
-column are `UT`'s under `lamport`). An `UpdateView` that changes an inline
-view's properties alone composes with every change of the view but its
-drop, a rename (`RT'`) and a move to a metadata file (SPEC.md §"Property
-Changes"). A view and a table of different names compose as two tables do;
+`RT'` does, `DropView` as `DT` does, and `UpdateView` with whole metadata,
+or a versioned change of properties, conflicts on the view's version alone,
+under every encoding (its row and column are `UT`'s under `lamport`). An
+`UpdateView` that changes an inline view's properties alone by key composes
+with every change of the view but its drop, a rename (`RT'`) and a move to
+a metadata file (SPEC.md §"Property Changes"). A view and a table of different names compose as two tables do;
 a create of either kind fails on the other kind's name.
 
 Legend: **CN↓** `CreateNamespace` (child), **DN** `DropNamespace`,
@@ -700,7 +703,8 @@ Legend: **CN↓** `CreateNamespace` (child), **DN** `DropNamespace`,
 **UT** `UpdateTableLocation` / `UpdateTableInline`,
 **RT'** `RenameTable` (in-place; bumps both source and destination ns),
 **RT** `ReadTable`. "ns v" = parent namespace's version (its children's)
-conflicts; "gone" =
+conflicts; "ns p" = the namespace's properties version conflicts, for a
+versioned B (by key, B reads only that the namespace exists: ✓); "gone" =
 the namespace was dropped; "tbl v" = table version conflicts. A `UT` or `RT` cell of the same table
 is the `lamport` encoding's; the others relax `UT` × `UT` (below).
 
@@ -737,10 +741,14 @@ What the matrix says:
 1. All changes of a namespace's children serialize on `ns v`, but for
    creates by name: those of different names in one namespace compose,
    and conflict only with a name freed there since their read. Its
-   property changes compose with every change but its drop, one another
-   included: two of one key apply in log order (SPEC.md §"Property
-   Changes"), so a catalog transaction's property change, staged on a
-   read that may be long past, is rejected only by the namespace's drop.
+   property changes serialize on `ns p` alone, versioned, and compose with
+   every change of its children, so a catalog transaction's property
+   change, staged on a read that may be long past, is rejected only by
+   another property change since (and then staged again where it was
+   rejected: [CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) "One
+   read"). By key they compose with every change but its drop, one
+   another included: two of one key apply in log order (SPEC.md
+   §"Property Changes").
 2. `DT` and `UT` on the *same* table serialize on `tbl v`. Neither
    conflicts with unrelated ns-level ops except through the parent's
    children-set rule.
@@ -795,7 +803,8 @@ no data or deletes were added in it.
 |---|---|---|---|---|---|---|
 | property change, append | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | append, property change | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
-| property change, property change (another key or the same) | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| property change, property change (another key or the same), versioned | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
+| property change, property change (another key or the same), by key | ↻ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | added column renamed, its metrics mode set | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | added column renamed, another column's metrics mode set | ↻ | ↻ | ↻ | ↻ | ↻ | ↻ |
 | sort-order change, append | ↻ | ↻ | ✓ | ✓ | ✓ | ✓ |
