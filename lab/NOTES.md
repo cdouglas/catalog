@@ -200,6 +200,11 @@ to tables of one `FileIOCatalog` over an in-memory store whose requests take a p
 - A checkpoint's bytes depend on the log alone, but for the snapshots' timestamps, which are the
   generator's (or capture's) clock: two generations of one trace configuration differ in
   `inline_metadata` by under 1%, and so do the paging arms below the window (8 bytes: the setting).
+- Captures and traces before `capture_format` 6 (2026-12-10) are unreadable on the
+  snapshot-summary wire format's build and later: their checkpoints hold inline tables in
+  structural format 2, which replay refuses (`Unsupported structural inline-TM format_version`).
+  The format is in every capture's and trace's hash, so a run on a later build makes its own
+  rather than fail on a cached one; their runs stay in the lab as they ran.
 - Captures before `capture_format` 5 (2026-12-02) hold some records twice: a compaction after a
   commit that lost its race to appends is sent again with the records that beat it copied in
   front of its own, and the driver kept them both as the appends they were and as the replace's
