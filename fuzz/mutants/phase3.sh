@@ -41,9 +41,9 @@ mutant() { # name main-dir test-dir
     # a merged manifest keeps its writer's sequence numbers and row ids
     noshift) mutate $M/Landing.java "    if (sequenceShift == 0 && rowShift == 0) {" "    if (true) {" ;;
     # lamport-minus-properties reads nothing but properties
-    norest) mutate $M/LamportMinusPropertiesEncoding.java "      return null; // a record that touches properties and more conflicts with any change
+    norest) mutate $M/LamportMinusPropertiesEncoding.java "      return null; // a versioned property change, or one with more, conflicts with any change
     }
-    return Witness.of(base).concern(REST);" "      return null; // a record that touches properties and more conflicts with any change
+    return Witness.of(base).concern(REST);" "      return null; // a versioned property change, or one with more, conflicts with any change
     }
     return Witness.of(base);" ;;
     # every producer is blind

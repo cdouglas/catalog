@@ -34,8 +34,9 @@
 # aViewChangeFailsWhereTheViewChangedSince in every mode; not the race fuzzer in 3,000 tries of its
 # transaction property, whose racers run after the commit's own read, where the record's version
 # binding rejects the change anyway. Since an inline view's property change goes as one (VIEWS.md
-# V13), the transactions' property changes no longer reach it in inline modes, and havoc's pd-cal-views
-# (2026-12-09) missed it at 300 tries of the fault fuzzer: TestCatalogRegressions'
+# V13), the transactions' property changes of writers that change properties by key no longer reach
+# it in inline modes, and havoc's pd-cal-views (2026-12-09, every writer by key) missed it at 300
+# tries of the fault fuzzer: TestCatalogRegressions'
 # aTransactionsWholeChangeFailsWhereTheViewChangedSince (a replace, a replace with a property
 # change, a drop) catches it in every mode it runs. txnkeptview fails catalogMatchesModel at try 52,
 # faultyStorageNeverMisreportsACommit at 753, and TestCatalogRegressions'
@@ -80,8 +81,8 @@ mutant() { # name main-dir test-dir
       }
 " ;;
     # a catalog transaction changes a view on the version the commit reads, not the one it loaded
-    txnviewstale) mutate $M/LogCatalog.java "      if (!java.util.Objects.equals(
-          LogViewOperations.location(current.state(), viewId)," "      if (false && !java.util.Objects.equals(
+    txnviewstale) mutate $M/LogCatalog.java "      boolean unchanged = java.util.Objects.equals(
+          LogViewOperations.location(current.state(), viewId)," "      boolean unchanged = true || java.util.Objects.equals(
           LogViewOperations.location(current.state(), viewId)," ;;
     # a catalog transaction's drop of a kept inline view writes it to no file
     txnkeptview) mutate $M/LogCatalog.java "          keptView(viewId, entry, newCatalog::wroteAhead);
