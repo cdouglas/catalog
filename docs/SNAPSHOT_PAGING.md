@@ -168,7 +168,13 @@ An inline table in the root keeps:
 A sealed snapshot costs the root its id (8 B) and its snapshot log entry
 (about 10 B, if main ever pointed to it). The live ids serve replay's
 uniqueness check exactly, and tell a load which of a page's snapshots still
-exist.
+exist. Which block holds a snapshot is a search of an index of the table's
+live ids (`SnapshotPages.SealedBlockMap`: every live id, sorted, with its
+block; 12 B each, in memory only), however many blocks the table has sealed:
+snapshot ids are random, so no block's ids fall in a range of their own. A
+seal makes the index again when it is next asked; an expiry or a snapshot
+brought back keeps it, an entry whose block no longer holds its id being
+found stale where it is looked at, until as many are stale as are live.
 
 The snapshot log stays whole because Iceberg cannot load it lazily. The
 `TableMetadata` constructor checks the log's order, and

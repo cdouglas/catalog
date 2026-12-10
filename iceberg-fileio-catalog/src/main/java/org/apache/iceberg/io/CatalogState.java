@@ -536,14 +536,20 @@ public class CatalogState {
     return droppedPages;
   }
 
-  /** The sealed block whose live ids hold {@code snapshotId}, or null. */
+  /**
+   * The sealed block whose live ids hold {@code snapshotId}, or null: a search of the table's
+   * index of them ({@link SnapshotPages.SealedBlockMap#blockOf}).
+   */
   SnapshotPages.SealedBlock sealedBlockOf(int tblId, long snapshotId) {
-    for (SnapshotPages.SealedBlock block : sealedBlocks(tblId).values()) {
-      if (block.isLive(snapshotId)) {
-        return block;
-      }
-    }
-    return null;
+    return blockOf(sealedBlocks(tblId), snapshotId);
+  }
+
+  /** The block of {@code blocks}, a table's, whose live ids hold {@code snapshotId}, or null. */
+  static SnapshotPages.SealedBlock blockOf(
+      java.util.SortedMap<Long, SnapshotPages.SealedBlock> blocks, long snapshotId) {
+    return blocks instanceof SnapshotPages.SealedBlockMap
+        ? ((SnapshotPages.SealedBlockMap) blocks).blockOf(snapshotId)
+        : SnapshotPages.SealedBlockMap.scan(blocks, snapshotId);
   }
 
   /** Returns the full manifest pool map for checkpoint encoding. */
@@ -1321,33 +1327,29 @@ public class CatalogState {
 
     /** Sets (or replaces) a sealed block of the table; one with no live id is dropped. */
     Builder setSealedBlock(int tblId, SnapshotPages.SealedBlock block) {
-      java.util.TreeMap<Long, SnapshotPages.SealedBlock> blocks =
-          new java.util.TreeMap<>(sealedBlocks(tblId));
+      java.util.SortedMap<Long, SnapshotPages.SealedBlock> before = sealedBlocks(tblId);
       if (block.liveIds.length == 0) {
         // Its last snapshot expired or came back: its page is garbage once a root drops it
-        SnapshotPages.SealedBlock gone = blocks.remove(block.block);
+        SnapshotPages.SealedBlock gone = before.get(block.block);
         if (gone != null) {
           droppedPages.add(new DroppedPage(gone.pageName(tblId)));
         }
-      } else {
-        blocks.put(block.block, block);
       }
-      if (blocks.isEmpty()) {
+      SnapshotPages.SealedBlockMap blocks = SnapshotPages.SealedBlockMap.with(before, block);
+      if (blocks == null) {
         sealedBlocks.remove(tblId);
       } else {
-        sealedBlocks.put(tblId, java.util.Collections.unmodifiableSortedMap(blocks));
+        sealedBlocks.put(tblId, blocks);
       }
       return this;
     }
 
-    /** The sealed block whose live ids hold {@code snapshotId}, or null. */
+    /**
+     * The sealed block whose live ids hold {@code snapshotId}, or null: a search of the table's
+     * index of them ({@link SnapshotPages.SealedBlockMap#blockOf}).
+     */
     SnapshotPages.SealedBlock sealedBlockOf(int tblId, long snapshotId) {
-      for (SnapshotPages.SealedBlock block : sealedBlocks(tblId).values()) {
-        if (block.isLive(snapshotId)) {
-          return block;
-        }
-      }
-      return null;
+      return blockOf(sealedBlocks(tblId), snapshotId);
     }
 
     // The replay check (fileio.catalog.replay.check, which surefire sets): a pool entry restated,

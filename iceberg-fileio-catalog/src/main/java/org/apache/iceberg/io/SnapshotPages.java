@@ -32,6 +32,7 @@ import java.util.Map;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.intentlog.ReplayCheckError;
 import org.intentlog.wire.ProtoWire;
 
 /**
@@ -124,6 +125,262 @@ final class SnapshotPages {
           && Arrays.equals(digest, other.digest)
           && Arrays.equals(merkleRoot, other.merkleRoot) && leaves == other.leaves
           && Arrays.equals(liveIds, other.liveIds);
+    }
+  }
+
+  /**
+   * A table's sealed blocks, by block (an unmodifiable sorted map), and which block holds a
+   * snapshot among its live ids ({@link #blockOf}), by an index of every live id: a search,
+   * however many blocks the table has sealed. Snapshot ids are random, so no block's ids fall in a
+   * range of their own; the index is every live id sorted, each with its block, made when first
+   * asked. A map made from another by taking live ids out of a block, or a block out (an expiry,
+   * a snapshot brought back), keeps the other's index: an entry for an id no block holds live any
+   * more is found stale where it is looked at (the block it names, as this map holds it, must
+   * hold the id live), and the index is made again once it holds as many stale entries as live
+   * ones. A map that adds a block or live ids (a seal, a decode) makes its own when first asked.
+   */
+  static final class SealedBlockMap extends java.util.AbstractMap<Long, SealedBlock>
+      implements java.util.SortedMap<Long, SealedBlock> {
+    private final java.util.SortedMap<Long, SealedBlock> blocks;
+    // The live ids of all its blocks
+    private final long live;
+    // Null until first asked; then made (or kept from the map this one was made from)
+    private volatile Index index;
+
+    private SealedBlockMap(java.util.SortedMap<Long, SealedBlock> blocks, long live, Index index) {
+      this.blocks = java.util.Collections.unmodifiableSortedMap(blocks);
+      this.live = live;
+      this.index = index;
+    }
+
+    /**
+     * {@code before}, a table's blocks, with {@code block} set (replacing the block of its number;
+     * one with no live id is dropped): null if no block is left.
+     */
+    static SealedBlockMap with(java.util.SortedMap<Long, SealedBlock> before, SealedBlock block) {
+      java.util.TreeMap<Long, SealedBlock> blocks = new java.util.TreeMap<>(before);
+      SealedBlock replaced = block.liveIds.length == 0
+          ? blocks.remove(block.block) : blocks.put(block.block, block);
+      if (blocks.isEmpty()) {
+        return null;
+      }
+      long live;
+      Index index = null;
+      if (before instanceof SealedBlockMap) {
+        SealedBlockMap prior = (SealedBlockMap) before;
+        live = prior.live - (replaced != null ? replaced.liveIds.length : 0)
+            + block.liveIds.length;
+        Index held = prior.index;
+        if (held != null && replaced != null && isSubset(block.liveIds, replaced.liveIds)
+            && held.size() < 2 * live + 64) {
+          index = held;
+        }
+      } else {
+        live = 0;
+        for (SealedBlock each : blocks.values()) {
+          live += each.liveIds.length;
+        }
+      }
+      return new SealedBlockMap(blocks, live, index);
+    }
+
+    /** Whether every id of {@code ids} is in {@code of}, both ascending. */
+    private static boolean isSubset(long[] ids, long[] of) {
+      int at = 0;
+      for (long id : ids) {
+        while (at < of.length && of[at] < id) {
+          at++;
+        }
+        if (at == of.length || of[at] != id) {
+          return false;
+        }
+        at++;
+      }
+      return true;
+    }
+
+    /** The block whose live ids hold {@code snapshotId}, the lowest if several do; or null. */
+    SealedBlock blockOf(long snapshotId) {
+      Index held = index;
+      if (held == null) {
+        held = Index.of(blocks);
+        index = held;
+      }
+      SealedBlock found = held.blockOf(snapshotId, blocks);
+      if (CHECK && found != scan(blocks, snapshotId)) {
+        throw new ReplayCheckError("The sealed block index finds " + (found != null ? found.block
+            : null) + " for snapshot " + snapshotId + ", a scan of the blocks another");
+      }
+      return found;
+    }
+
+    /** Whether this map looks ids up in the index {@code other} made or kept (tests). */
+    boolean sharesIndex(SealedBlockMap other) {
+      return index != null && index == other.index;
+    }
+
+    /** The first block of {@code blocks} whose live ids hold {@code snapshotId}, or null. */
+    static SealedBlock scan(java.util.SortedMap<Long, SealedBlock> blocks, long snapshotId) {
+      for (SealedBlock block : blocks.values()) {
+        if (block.isLive(snapshotId)) {
+          return block;
+        }
+      }
+      return null;
+    }
+
+    @Override
+    public java.util.Comparator<? super Long> comparator() {
+      return blocks.comparator();
+    }
+
+    @Override
+    public java.util.SortedMap<Long, SealedBlock> subMap(Long fromKey, Long toKey) {
+      return blocks.subMap(fromKey, toKey);
+    }
+
+    @Override
+    public java.util.SortedMap<Long, SealedBlock> headMap(Long toKey) {
+      return blocks.headMap(toKey);
+    }
+
+    @Override
+    public java.util.SortedMap<Long, SealedBlock> tailMap(Long fromKey) {
+      return blocks.tailMap(fromKey);
+    }
+
+    @Override
+    public Long firstKey() {
+      return blocks.firstKey();
+    }
+
+    @Override
+    public Long lastKey() {
+      return blocks.lastKey();
+    }
+
+    @Override
+    public java.util.Set<Long> keySet() {
+      return blocks.keySet();
+    }
+
+    @Override
+    public java.util.Collection<SealedBlock> values() {
+      return blocks.values();
+    }
+
+    @Override
+    public java.util.Set<Map.Entry<Long, SealedBlock>> entrySet() {
+      return blocks.entrySet();
+    }
+
+    @Override
+    public int size() {
+      return blocks.size();
+    }
+
+    @Override
+    public boolean isEmpty() {
+      return blocks.isEmpty();
+    }
+
+    @Override
+    public boolean containsKey(Object key) {
+      return blocks.containsKey(key);
+    }
+
+    @Override
+    public SealedBlock get(Object key) {
+      return blocks.get(key);
+    }
+  }
+
+  /**
+   * Every live id of a table's blocks, ascending, each with its block (by its place among the
+   * blocks the index was made of): ids twice where two blocks hold one, the lower block first.
+   */
+  private static final class Index {
+    private final long[] ids;
+    private final int[] slots;
+    private final long[] blockNumbers;
+
+    private Index(long[] ids, int[] slots, long[] blockNumbers) {
+      this.ids = ids;
+      this.slots = slots;
+      this.blockNumbers = blockNumbers;
+    }
+
+    int size() {
+      return ids.length;
+    }
+
+    /** The index of {@code blocks}: their live ids merged, a block's after a lower block's. */
+    static Index of(java.util.SortedMap<Long, SealedBlock> blocks) {
+      long[] numbers = new long[blocks.size()];
+      long[][] runs = new long[blocks.size()][];
+      int[][] runSlots = new int[blocks.size()][];
+      int slot = 0;
+      for (SealedBlock block : blocks.values()) {
+        numbers[slot] = block.block;
+        runs[slot] = block.liveIds;
+        int[] slots = new int[block.liveIds.length];
+        Arrays.fill(slots, slot);
+        runSlots[slot] = slots;
+        slot++;
+      }
+      // merge the runs pairwise, a lower block's before a higher's at equal ids
+      int count = runs.length;
+      while (count > 1) {
+        int merged = 0;
+        for (int i = 0; i < count; i += 2) {
+          if (i + 1 == count) {
+            runs[merged] = runs[i];
+            runSlots[merged] = runSlots[i];
+          } else {
+            long[] a = runs[i];
+            long[] b = runs[i + 1];
+            int[] as = runSlots[i];
+            int[] bs = runSlots[i + 1];
+            long[] ids = new long[a.length + b.length];
+            int[] slots = new int[ids.length];
+            int x = 0;
+            int y = 0;
+            for (int k = 0; k < ids.length; k++) {
+              if (y == b.length || (x < a.length && a[x] <= b[y])) {
+                ids[k] = a[x];
+                slots[k] = as[x++];
+              } else {
+                ids[k] = b[y];
+                slots[k] = bs[y++];
+              }
+            }
+            runs[merged] = ids;
+            runSlots[merged] = slots;
+          }
+          merged++;
+        }
+        count = merged;
+      }
+      return count == 0 ? new Index(new long[0], new int[0], numbers)
+          : new Index(runs[0], runSlots[0], numbers);
+    }
+
+    /** The block of {@code blocks} the index names for {@code id} that holds it live, or null. */
+    SealedBlock blockOf(long id, java.util.SortedMap<Long, SealedBlock> blocks) {
+      int at = Arrays.binarySearch(ids, id);
+      if (at < 0) {
+        return null;
+      }
+      while (at > 0 && ids[at - 1] == id) {
+        at--;
+      }
+      for (; at < ids.length && ids[at] == id; at++) {
+        SealedBlock block = blocks.get(blockNumbers[slots[at]]);
+        if (block != null && block.isLive(id)) {
+          return block;
+        }
+      }
+      return null;
     }
   }
 

@@ -186,10 +186,11 @@ final class NativeDelta {
     Set<Long> added = new HashSet<>();
     List<Long> removed = new ArrayList<>();
     // The table's snapshots in sealed blocks: theirs too are ids a new snapshot may not take, and
-    // that the snapshot log names (SNAPSHOT_PAGING.md, "Expiry")
+    // that the snapshot log names (SNAPSHOT_PAGING.md, "Expiry"); a search of the table's index of
+    // them, which a replay does not change before its passes end
     java.util.function.LongPredicate sealed = builder.sealedBlocks(tableId).isEmpty()
         ? id -> false
-        : new SealedIds(builder, tableId);
+        : id -> builder.sealedBlockOf(tableId, id) != null;
     TableFields current = base;
     // A delta writes manifest lists' paths whole; its manifests' names resolve under the prefix.
     // Only a pass that changes the table logs the base's location: the table it builds has none.
@@ -234,51 +235,6 @@ final class NativeDelta {
     }
     InlineDeltaCodec.exportManifests(builder, tableId, delta.updates, prefix);
     return current;
-  }
-
-  /**
-   * Whether an id is a live snapshot of one of a table's sealed blocks, as the blocks are when it
-   * is made ({@code CatalogState.Builder#sealedBlockOf}, which a replay does not change before its
-   * passes end). A few questions are asked of the blocks; past that (a pass that rebuilds the
-   * snapshot log asks of every entry), of every live id sorted once.
-   */
-  private static final class SealedIds implements java.util.function.LongPredicate {
-    private static final int SCANS = 8;
-    private final CatalogState.Builder builder;
-    private final int tableId;
-    private int asked = 0;
-    private long[] ids;
-
-    SealedIds(CatalogState.Builder builder, int tableId) {
-      this.builder = builder;
-      this.tableId = tableId;
-    }
-
-    @Override
-    public boolean test(long id) {
-      if (ids == null) {
-        if (asked++ < SCANS) {
-          return builder.sealedBlockOf(tableId, id) != null;
-        }
-        int count = 0;
-        for (SnapshotPages.SealedBlock block : builder.sealedBlocks(tableId).values()) {
-          count += block.liveIds.length;
-        }
-        long[] all = new long[count];
-        int at = 0;
-        for (SnapshotPages.SealedBlock block : builder.sealedBlocks(tableId).values()) {
-          System.arraycopy(block.liveIds, 0, all, at, block.liveIds.length);
-          at += block.liveIds.length;
-        }
-        java.util.Arrays.sort(all);
-        ids = all;
-      }
-      boolean live = java.util.Arrays.binarySearch(ids, id) >= 0;
-      if (CHECK && live != (builder.sealedBlockOf(tableId, id) != null)) {
-        throw new ReplayCheckError("Sealed ids of table " + tableId + " disagree on " + id);
-      }
-      return live;
-    }
   }
 
   /**
