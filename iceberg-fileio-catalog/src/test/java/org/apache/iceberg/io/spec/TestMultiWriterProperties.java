@@ -529,6 +529,12 @@ class TestMultiWriterProperties {
     final byte[] payload;
     // The table's version in the writer's snapshot, for a delta
     int read = -1;
+    // A property change by key, else versioned (its writer's fileio.catalog.property.merge)
+    boolean byKey = false;
+    // For a namespace's property change, the namespace's id and its properties' version in the
+    // writer's snapshot (-1: not there)
+    int namespaceRead = -1;
+    int propertiesRead = -1;
 
     private Op(
         OpKind kind,
@@ -1473,12 +1479,20 @@ class TestMultiWriterProperties {
         case DROP_NAMESPACE:
           return Op.namespace(cmd.op, pick(namespaces, universe.namespaces, cmd.a), null, null);
         case SET_PROPERTY:
-        case REMOVE_PROPERTY:
-          return Op.namespace(
+        case REMOVE_PROPERTY: {
+          Op change = Op.namespace(
               cmd.op,
               pick(namespaces, universe.namespaces, cmd.a),
               KEYS.get(cmd.b % 2),
               cmd.op == OpKind.SET_PROPERTY ? value : null);
+          change.byKey = propertyMerge;
+          Integer id = snap.namespaceId(change.namespace);
+          if (id != null) {
+            change.namespaceRead = id;
+            change.propertiesRead = snap.namespacePropertiesVersion(id);
+          }
+          return change;
+        }
         case CREATE_TABLE:
           TableIdentifier fresh = TableIdentifier.of(
               pick(namespaces, universe.namespaces, cmd.a), pick(universe.tableNames, cmd.b));
@@ -1495,6 +1509,7 @@ class TestMultiWriterProperties {
               ? Op.delta(cmd.op, inline, KEYS.get(cmd.b % 2), value, propertyMerge)
               : Op.delta(cmd.op, inline, null, "mem:///" + inline + "/" + value, false);
           delta.read = snap.tableVersion(snap.tableId(inline));
+          delta.byKey = propertyMerge && cmd.op == OpKind.SET_TABLE_PROPERTY;
           return delta;
         case DROP_TABLE:
           return Op.table(cmd.op, pick(tables, universe.tables, cmd.a), null, null);
@@ -1528,6 +1543,7 @@ class TestMultiWriterProperties {
           Op change = new Op(cmd.op, null, view, null, KEYS.get(cmd.b % 2),
               cmd.b / 2 % 3 == 0 ? null : value, null, null);
           change.read = snap.viewVersion(snap.viewId(view));
+          change.byKey = propertyMerge;
           return change;
         }
         case DROP_VIEW:
@@ -1723,7 +1739,8 @@ class TestMultiWriterProperties {
 
     /**
      * {@code write} took {@code ops} from the state it replaced to the state it wrote: the
-     * transaction is valid on the former, re-executes serially to the latter, and changed exactly
+     * transaction is valid on the former (a versioned property change only on the properties its
+     * writer read), re-executes serially to the latter, in its writer's form, and changed exactly
      * its own effects.
      */
     private void checkTransition(MultiWriterStorage.Write write, List<Op> ops) {
@@ -1732,10 +1749,29 @@ class TestMultiWriterProperties {
       String invalid = reexecutionViolation(pre, ops);
       check(invalid == null, "acknowledged transaction is invalid on the state it replaced: %s",
           invalid);
+      for (Op op : ops) {
+        if (op.byKey) {
+          continue;
+        }
+        if (op.kind == OpKind.SET_VIEW_PROPERTY) {
+          Integer id = pre.viewId(op.table);
+          check(id != null && pre.viewVersion(id) == op.read,
+              "a versioned change of a view's properties landed on a view changed since its read:"
+                  + " %s", op);
+        } else if ((op.kind == OpKind.SET_PROPERTY || op.kind == OpKind.REMOVE_PROPERTY)
+            && op.namespaceRead >= 0) {
+          Integer id = pre.namespaceId(op.namespace);
+          check(id != null && id == op.namespaceRead
+                  && pre.namespacePropertiesVersion(id) == op.propertiesRead,
+              "a versioned change of a namespace's properties landed on properties changed since"
+                  + " its read: %s", op);
+        }
+      }
+      boolean byKey = ops.stream().anyMatch(op -> op.byKey);
       InMemoryAtomicFileIO alone = scratch(write.before);
       CatalogLog aloneLog = CatalogTestSupport.log(alone, CATALOG, config);
-      View serial = View.of(
-          mut(aloneLog.read(), ops, CatalogMutation.CreateCondition.NAME).commit(aloneLog).state());
+      View serial = View.of(mut(aloneLog.read(), ops, CatalogMutation.CreateCondition.NAME, byKey)
+          .commit(aloneLog).state());
       check(serial.equals(post), "serial re-execution differs:%n  serial: %s%n  actual: %s",
           serial, post);
       View expected = View.of(pre).copy();
@@ -1847,5 +1883,73 @@ class TestMultiWriterProperties {
     List<T> copy = new ArrayList<>(items);
     copy.add(item);
     return copy;
+  }
+
+  /**
+   * Havoc's ps-cal-views (fileio propswitch 614b6b23, seed -5500812621433688512, try 49): w0, a
+   * writer by key, and w1, a versioned one, each stage a change of view b.u's properties read at
+   * version 1, and w0's commit, preempting a compaction at its third request, lands. The oracle
+   * re-executed w0's record serially on the state it replaced staged versioned, the oracle's
+   * default, where it failed ("view: version"), and the failure escaped into the commit around
+   * it ("one commit changed the state twice"). A record re-executes in its writer's form.
+   */
+  @Example
+  void aRecordByKeyReExecutesByKey() {
+    new Run(new MultiWriterStorage.Memory(false, true), 3, 0, 200,
+        false, true, "lamport-minus-properties", true, 27).execute(List.of(
+        new Cmd(Step.COMMIT, 3, OpKind.CREATE_NAMESPACE, 10, 11, 3, 8),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.UPDATE_TABLE, 6, 5, 0, 0),
+        new Cmd(Step.BEGIN, 1, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.SET_VIEW_PROPERTY, 3, 10, 0, 0),
+        new Cmd(Step.BEGIN, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.SET_VIEW_PROPERTY, 5, 10, 0, 0),
+        new Cmd(Step.COMMIT, 2, OpKind.CREATE_NAMESPACE, 5, 9, 6, 3),
+        new Cmd(Step.BEGIN, 1, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMMIT, 1, OpKind.CREATE_NAMESPACE, 8, 11, 9, 9),
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMMIT, 3, OpKind.CREATE_NAMESPACE, 1, 2, 9, 0),
+        new Cmd(Step.COMMIT, 1, OpKind.CREATE_NAMESPACE, 4, 7, 5, 6),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMMIT, 2, OpKind.CREATE_NAMESPACE, 8, 5, 0, 5),
+        new Cmd(Step.DUPLICATE, 0, OpKind.CREATE_NAMESPACE, 11, 0, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.READ_TABLE, 3, 2, 0, 0),
+        new Cmd(Step.BEGIN, 1, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.DUPLICATE, 0, OpKind.CREATE_NAMESPACE, 9, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.DROP_NAMESPACE, 2, 3, 0, 0),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.SET_VIEW_PROPERTY, 5, 2, 0, 0),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 2, OpKind.SET_TABLE_PROPERTY, 0, 1, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.UPDATE_VIEW, 9, 9, 0, 0),
+        new Cmd(Step.OP, 2, OpKind.UPDATE_TABLE, 0, 8, 0, 0),
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.SET_TABLE_PROPERTY, 10, 4, 0, 0),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.SET_TABLE_PROPERTY, 5, 4, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.SET_VIEW_PROPERTY, 10, 1, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.UPDATE_VIEW, 11, 5, 0, 0),
+        new Cmd(Step.COMMIT, 2, OpKind.CREATE_NAMESPACE, 1, 1, 6, 5),
+        new Cmd(Step.OP, 1, OpKind.SET_TABLE_PROPERTY, 5, 0, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.DROP_VIEW, 11, 11, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.SET_TABLE_LOCATION, 5, 8, 0, 0),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.DUPLICATE, 0, OpKind.CREATE_NAMESPACE, 2, 0, 0, 0),
+        new Cmd(Step.BEGIN, 1, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.CREATE_NAMESPACE, 5, 4, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.DUPLICATE, 0, OpKind.CREATE_NAMESPACE, 10, 0, 0, 0),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0)));
   }
 }
