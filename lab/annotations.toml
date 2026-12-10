@@ -295,6 +295,23 @@ select = ["u4sp-prof-*", "u4sp-prof10-*"]
 tags = ["profiled"]
 note = "a 30 s (prof) or 12 s (prof10) JFR profile ran during generation, near 80k and 10k entries: the trace's timeline is perturbed there; its ingest is not"
 
+[campaigns.histscan]
+parent = "u4-genprof"
+title = "Commit costs that grew with history, fixed: a commit's search for its own record (LogRuntime.holds), a replica's intention ids, a snapshot's sealed block (sealedBlockOf); fileio main f46c260a against branch histscan's three commits as measured (tags histscan-measured-a, -g, -c: 8d92f65d, 402dc749, bb701541, the code of the commits that landed), all on fork publish 2026-12-08-992b999415"
+select = ["histscan-fold-*/*", "histscan-u4sp-*/*", "histscan-sealedlookup-*/*", "histscan-idsearch-*/*"]
+compares = [{ campaign = "u4-genprof", note = "the frames u4-genprof found growing with history, gone or flat" }]
+finding = "Runs after 11:13 UTC under the laptop lock, others' CPU under 1 on average but where noted. A commit's search for its own record: 32 us at 150,000 ids and 0.42 ms at 1,000,000 by the old scan of every id, about 10 ns after the bounded search (idsearch). FoldProfile (100 pointer tables, 150,000 records after the checkpoint, two writers resending on each other's records): commit CPU p50 6.83 and 7.13 ms on main, 6.95 and 6.80 with the bounded search (a, others' CPU 1.6 and 2.1), 6.90 and 6.69 with windowed ids (g): the search is under 1% of a commit there, within the noise; its JFR samples (173 of 290) are a safepoint bias of FoldProfile's recording, which lacks DebugNonSafepoints. The u4 generator (u4sp, 100k entries, JFR with DebugNonSafepoints): LogRuntime.holds 158 of 13,003 samples on main (23 to 43 by fifths), none after; sealedBlockOf 390 (5, 28, 100, 127, 130 by fifths) on main and 330 with windowed ids, 90 with the index (2, 12, 21, 29, 26): 28 of them the index's build on the first lookup after a block is sealed (0 to 12 by fifths), 55 the table's map lookup that each call makes, as a rebuilt snapshot log asks of each entry. A sealed-block lookup in a table of 4 to 4,096 blocks of 256 live ids: 108 ns to 214 us by scan, 78 to 566 ns by the index (sealedlookup). The generator's wall time (208 s on main twice, 189 with windowed ids, 185 with the index) moved with samples across code no fix touched, about 10% fewer, so it does not measure the fixes."
+
+[[annotate]]
+select = ["histscan-fold-base/20261210T071731Z-bcae", "histscan-fold-a/20261210T072058Z-a8c0", "histscan-fold-g/20261210T072549Z-a0b8", "histscan-u4sp-base/20261210T073049Z-1e0f", "histscan-u4sp-g/20261210T073843Z-d02c", "histscan-u4sp-c/20261210T074458Z-257c", "histscan-sealedlookup-g/20261210T075654Z-6308", "histscan-sealedlookup-c/20261210T075815Z-39ea", "histscan-fold-a/20261210T075848Z-f17b", "histscan-fold-g/20261210T080228Z-bacf", "histscan-fold-a/20261210T080559Z-7f14", "histscan-fold-g/20261210T080948Z-c1a1"]
+mark = "excluded"
+note = "the lock held, but others' work ran on the box (another session's Gradle builds and tests from 07:27 to 08:03 UTC; others' CPU 5 to 11 on average in the FoldProfiles and generators): rerun after 11:13 UTC"
+
+[[annotate]]
+select = ["histscan-fold-base/20261210T111306Z-58bc", "histscan-u4sp-c/20261210T112911Z-b06b"]
+mark = "excluded"
+note = "another session's work ran during the run, outside the lock (an ADLS contract suite, 11:13:10 to 11:14:45 UTC; Maven builds of generator arms from 11:30 UTC, others' CPU 3.1 on average): rerun as histscan-fold-base/20261210T114641Z-3f8e and histscan-u4sp-c/20261210T115234Z-341c"
+
 # d17-expiry rerun after Bug 117 (merged expiry cleans stale base): an expiry no longer merges
 # past another snapshot removal (fileio 6a4c762, havoc, 2026-11-18)
 [campaigns.d17-expiry-b117]
