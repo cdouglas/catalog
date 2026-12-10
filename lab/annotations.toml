@@ -250,6 +250,22 @@ title = "u4x's checks: the rewrite strip-expiries at 30k entries of the u4x work
 select = ["where:label IN ('u4xv-30k', 'u4xvs-30k', 'u4xvp-30k', 'u4xnv-1m', 'u4xv-shapes') OR (label = 'u4x-1m' AND git_sha LIKE '248ea1f%')"]
 finding = "A u4x trace less its expiries (TraceRewrite strip-expiries) is the trace its writer generates expiring nothing: at 30k entries (51 expiries, 13,032 snapshots stripped) all 29,949 records of the rewrite have the shape of a generation of the same seed expiring nothing (u4xv-shapes: table, version, each update's kind, and every field no clock or random id sets), and the two traces the same bytes (5,910,225); ingested every 1,000 records their checkpoints agree within 0.1% at every compaction (manifest lists, pool and conflict state byte for byte; metadata within 0.24% and the commit ids within 0.17%: Iceberg's random snapshot ids, the system clock, the simulated clock's draws). The million-entry rewrite (3,283 expiries, 979,932 snapshots) verified against its source (each table the source's snapshots as they are there plus exactly those removed). Compacting only at Figure 6b's grid writes, at each point, the checkpoint a compaction every 1,000 records writes, byte for byte (SHA-256): 1k to 30k on u4x's 30k trace and 1k to 10k on its rewrite; 1k to 1M on u4x's million-entry trace, its GC records dropping ids from about 28,800 records on; 1k to 100k on its rewrite (u4xnv-1m reached 251k in its 300 s). The rerun of u4x-1m at 248ea1fc matched the first run byte for byte in all 1,000 compactions of each arm."
 
+# Why the single writer's entries slow as its trace grows (2026-12-10, the dev box under the laptop
+# measure lock, fileio af2db2ab): the generator under JFR (profile settings), with a GC log and a
+# full GC and class histogram every 100,000 entries (lab run of cloud-runs/2026-12-10-fig6b's
+# prof.sh; files gen.jfr, gc.log, histo-*.txt, live.jsonl in each run)
+[campaigns.u4-genprof]
+parent = "ingest"
+title = "u4's generator profiled: the single writer under JFR with live-set histograms every 100k entries, u4x's settings (expiry) to 300k and u4sp's (no expiry, the writer paging) to 100k, fileio af2db2ab"
+select = ["u4xprof-300k/*", "u4sprof-100k/*"]
+compares = [{ campaign = "u4-generator", note = "the same generator's per-entry cost on earlier code (u4sp-100k at d43d5a0, u4x-1m at bfa6b35)" }]
+finding = "Not GC: pauses take 1.7% (expiry) and 2.0% (no expiry) of the run. With expiry an entry costs 1.8-2.0 ms from 20k to 300k (2.5-2.8 ms on bfa6b35), and the one frame whose cost per entry grows is LogRuntime.holds' linear scan of the replica's intention ids for the commit's own record (IntentionIds.contains: 0.8 to 11.2 samples per 1,000 entries from 30k to 280k, about 10% of an entry there): linear in the records since the last checkpoint, which the generator's log never takes, so it grows without bound there; a client that compacts every 1,000 records scans at most about that many. The live set grows about 10 MB per 1,000 entries (1.22, 2.30, 3.29 GB at 100k, 200k, 300k), 95% byte arrays: the generator's in-memory store keeps every manifest it wrote (its expiries pass cleanExpiredFiles(false)), and it holds the trace's records twice (the shared log's writes and the entries it writes to log.bin) and its replicas' copies of the intention ids (long arrays, 0.55 MB per 1,000 entries): none of it state a client keeps. Iceberg's metadata stays flat under expiry. Without expiry an entry costs 2.0 to 2.4 ms over 100k (2.9 to 5.8 on d43d5a0), growing with history in what a client without expiry also does on each commit: building TableMetadata (indexAndValidateSnapshots, in SnapshotProducer's commit and in the lazy load that adopts the landed state), wrapping the loaded snapshots (LogCatalog$InlineSnapshots.wrap), and walking a table's sealed blocks for each applied delta (CatalogState$Builder.sealedBlockOf), besides the scan; its live set is 1.76 GB at 100k, 1.25 GB of it the store's manifests and sealed pages, and Iceberg's history held about 9 times over (145 TableMetadata for 16 tables, 1.66M snapshot-log entries, 307k BaseSnapshot for 100k snapshots)."
+
+[[annotate]]
+select = "u4sprof-100k/20261210T023451Z-eb5a"
+mark = "excluded"
+note = "JFR shut the JVM down at 75 s: its repository in /tmp, which had filled; rerun as u4sprof-100k/20261210T023649Z-2e9e with the repository in the run directory"
+
 [[annotate]]
 select = "u4xv-shapes/20261209T232325Z-a34e"
 mark = "excluded"
