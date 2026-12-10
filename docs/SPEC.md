@@ -967,7 +967,9 @@ updates failed outright.
 The same in both forms:
 
 - **A namespace's:** every key the caller passed to `setProperties` or
-  `removeProperties`. A key set to the value it has is set again.
+  `removeProperties`. A key set to the value it has is set again. A
+  catalog transaction that also drops the namespace names none: its drop,
+  on the namespace's version, is all its record says of the namespace.
 - **A view's:** the keys Iceberg's view `PropertiesUpdate` sets and
   removes: `ViewMetadata.changes()`, the whole update, as a REST client
   sends it, where the new metadata is exactly the version read with those

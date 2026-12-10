@@ -33,6 +33,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
@@ -1740,8 +1741,9 @@ class TestMultiWriterProperties {
     /**
      * {@code write} took {@code ops} from the state it replaced to the state it wrote: the
      * transaction is valid on the former (a versioned property change only on the properties its
-     * writer read), re-executes serially to the latter, in its writer's form, and changed exactly
-     * its own effects.
+     * writer read, unless the transaction drops the namespace: it then sends none of the
+     * namespace's property changes), re-executes serially to the latter, in its writer's form, and
+     * changed exactly its own effects.
      */
     private void checkTransition(MultiWriterStorage.Write write, List<Op> ops) {
       CatalogState pre = parse(write.before);
@@ -1749,6 +1751,10 @@ class TestMultiWriterProperties {
       String invalid = reexecutionViolation(pre, ops);
       check(invalid == null, "acknowledged transaction is invalid on the state it replaced: %s",
           invalid);
+      Set<Namespace> dropped = ops.stream()
+          .filter(op -> op.kind == OpKind.DROP_NAMESPACE)
+          .map(op -> op.namespace)
+          .collect(Collectors.toSet());
       for (Op op : ops) {
         if (op.byKey) {
           continue;
@@ -1759,7 +1765,7 @@ class TestMultiWriterProperties {
               "a versioned change of a view's properties landed on a view changed since its read:"
                   + " %s", op);
         } else if ((op.kind == OpKind.SET_PROPERTY || op.kind == OpKind.REMOVE_PROPERTY)
-            && op.namespaceRead >= 0) {
+            && op.namespaceRead >= 0 && !dropped.contains(op.namespace)) {
           Integer id = pre.namespaceId(op.namespace);
           check(id != null && id == op.namespaceRead
                   && pre.namespacePropertiesVersion(id) == op.propertiesRead,
@@ -1951,5 +1957,62 @@ class TestMultiWriterProperties {
         new Cmd(Step.DUPLICATE, 0, OpKind.CREATE_NAMESPACE, 10, 0, 0, 0),
         new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
         new Cmd(Step.COMPACT, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0)));
+  }
+
+  /**
+   * Havoc's ps2-r0 (fileio propswitch 0f9bda83, seed -5233620841496657369, try 53,469): w3, a
+   * versioned writer, sets a property of namespace b and drops b in one transaction, and w1's
+   * removal of a key of b, also versioned, lands first. A transaction that drops a namespace sends
+   * none of the namespace's property changes ({@code CatalogMutation.dropNamespace} forgets them):
+   * its record drops b on b's version, which w1's change leaves alone, and lands. The oracle held
+   * the property change to the properties version it read. It judges only those a record carries.
+   */
+  @Example
+  void aPropertyChangeOfANamespaceItsTransactionDropsIsNotSent() {
+    new Run(new MultiWriterStorage.Memory(false, true), 4, 2, 100,
+        false, false, "partition-vector", true, 25).execute(List.of(
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.SET_TABLE_LOCATION, 5, 10, 0, 0),
+        new Cmd(Step.COMMIT, 0, OpKind.CREATE_NAMESPACE, 10, 1, 3, 7),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 1, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.RENAME_TABLE, 7, 1, 0, 0),
+        new Cmd(Step.BEGIN, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.REMOVE_PROPERTY, 11, 7, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.RENAME_VIEW, 1, 8, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.COMMIT, 0, OpKind.CREATE_NAMESPACE, 4, 1, 8, 7),
+        new Cmd(Step.OP, 0, OpKind.REMOVE_PROPERTY, 7, 10, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.SET_VIEW_PROPERTY, 3, 4, 0, 0),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.REMOVE_PROPERTY, 5, 4, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.SET_VIEW_PROPERTY, 2, 3, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.SET_PROPERTY, 10, 5, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.UPDATE_TABLE, 3, 3, 0, 0),
+        new Cmd(Step.COMMIT, 1, OpKind.CREATE_NAMESPACE, 11, 11, 7, 0),
+        new Cmd(Step.BEGIN, 1, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.READ_TABLE, 0, 3, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.SET_VIEW_PROPERTY, 11, 7, 0, 0),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.REMOVE_PROPERTY, 8, 8, 0, 0),
+        new Cmd(Step.COMMIT, 3, OpKind.CREATE_NAMESPACE, 6, 2, 8, 9),
+        new Cmd(Step.DELIVER, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.BEGIN, 3, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.DUPLICATE, 0, OpKind.CREATE_NAMESPACE, 2, 0, 0, 0),
+        new Cmd(Step.OP, 0, OpKind.SET_TABLE_PROPERTY, 2, 8, 0, 0),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.DROP_VIEW, 3, 4, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.SET_PROPERTY, 8, 7, 0, 0),
+        new Cmd(Step.OP, 1, OpKind.UPDATE_TABLE, 4, 8, 0, 0),
+        new Cmd(Step.DUPLICATE, 0, OpKind.CREATE_NAMESPACE, 9, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.RENAME_VIEW, 4, 9, 0, 0),
+        new Cmd(Step.BEGIN, 0, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.DROP_NAMESPACE, 8, 2, 0, 0),
+        new Cmd(Step.OP, 3, OpKind.CREATE_VIEW, 3, 3, 0, 0),
+        new Cmd(Step.BEGIN, 2, OpKind.CREATE_NAMESPACE, 0, 0, 0, 0)));
   }
 }
