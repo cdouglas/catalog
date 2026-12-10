@@ -446,14 +446,19 @@ installing early costs only an empty segment that exists sooner.
 **Trigger to revisit:** the next Azure campaigns (w1-w4 on the segmented log), before the paper's
 runs.
 
-### D58. On an account without a hierarchical namespace, the catalog object is a Block Blob
+### D58. On Azure the segmented log's catalog object is a Block Blob: each Install uploads it whole
 
-The fork's `ADLSOutputFile` made every conditional replace (a CAS) a temp Append Blob renamed onto
-its target, with the write's condition on the rename, so that the catalog object stays an Append
-Blob that commits append to. A rename is atomic only on an account with a hierarchical namespace,
-and is billed as an iterative write, about a hundred writes. On fork branch `adls-flat` (with
-fileio branch `adls-flat`), a catalog object may instead be a Block Blob that every change replaces
-whole with one conditional Put Blob, on any account; the segmented log needs nothing else.
+A catalog on the segmented log (`fileio.catalog.log` `azure-append`) that loads its FileIO gives
+the fork's `ADLSFileIO` `adls.atomic.blob-type` `block-blob` unless its properties name a type
+(`FileIOCatalog.ioProperties`): its catalog object is a Block Blob that every change replaces whole
+with one Put Blob conditioned on the version its writer read (`If-Match`, or `If-None-Match: *` to
+create), checkpoints and Installs alike, on any account, with a hierarchical namespace or without.
+The one-object log keeps the FileIO's default, `auto`: on a hierarchical account an Append Blob
+that its commits append to and a staged rename replaces, as appends may pay at higher throughput;
+on a flat-namespace account a Block Blob, CAS-only. A catalog given its FileIO keeps the FileIO's
+setting. Before the fork's `block-blob`, every conditional replace on Azure was a temp Append Blob
+renamed onto its target, which is atomic only with a hierarchical namespace and billed as an
+iterative write, about a hundred writes, so the catalog ran only on hierarchical accounts.
 
 **What a flat-namespace account does** (the fork's `AzureBlockBlobProbe`, 2026-12-10, on a flat
 Standard account and, alike, on the hierarchical Standard and Premium accounts):
@@ -462,10 +467,9 @@ Standard account and, alike, on the hierarchical Standard and Premium accounts):
   (create, append, flush), existence, length, reads and ranged reads, `listPrefix`, `deleteFile`,
   `deleteFiles`, `deletePrefix`, a CREATE (Put Blob), an APPEND to an Append Blob (probe
   `adlsFileIO`). The Data Lake endpoint answers on a flat account.
-- Its CAS does not: the rename fails, with 404 `RenameDestinationParentPathNotFound` where the
+- The staged rename does not: it fails with 404 `RenameDestinationParentPathNotFound` where the
   target's parent is no directory (a warehouse prefix never is on a flat namespace), and with 409
   `InvalidSourceOrDestinationResourceType` onto a parent that Create Directory made (`renameOnto`).
-  So no catalog can be created there today.
 - Put Blob is an atomic CAS: a stale `If-Match` fails 412, `If-None-Match: *` on a blob 409
   `BlobAlreadyExists`; six rounds of eight racing 8 MiB replaces landed one each, and four readers
   polling meanwhile (about 2,800 reads an account) read only whole versions (`putBlobCas`). A GET
@@ -474,7 +478,8 @@ Standard account and, alike, on the hierarchical Standard and Premium accounts):
   version and fail as stale, and the log reads again, as across a rename.
 - Neither blob type replaces the other: Put Blob onto an Append Blob fails 409 `InvalidBlobType`,
   with `If-Match` or without, as do Append Block and an Append Blob's creation onto a Block Blob
-  (`typeChange`). A catalog object written one way is not written atomically the other way.
+  (`typeChange`). An object keeps the blob type it was created with: writers of one catalog object
+  must agree on it, as the segmented log's do by the catalog's default.
 
 **The design.** The fork's `adls.atomic.blob-type`:
 
@@ -483,7 +488,7 @@ Standard account and, alike, on the hierarchical Standard and Premium accounts):
   `supportsAppend(location)` is false, `maxAppendBytes` 0, and an APPEND fails in `prepare`,
   unsent. A Put Blob refused with 409 `InvalidBlobType` on its only attempt (onto an Append Blob)
   is a `StorageRefusedException`.
-- `append-blob`: Append Block appends and the staged rename, as before.
+- `append-blob`: Append Block appends and the staged rename (hierarchical accounts only).
 - `auto` (the default): `block-blob` where the account has no hierarchical namespace, else
   `append-blob`, asked once an account (Get Account Information's `x-ms-is-hns-enabled` header;
   the SDK's container-level `StorageAccountInfo` reports false whatever the header says).
@@ -503,12 +508,12 @@ log's Installs do. So:
 | segment | Append Blob | create, append, read, sweep | as before (AZURE_LOG.md "The store's requests") |
 | page | Block Blob | put | Put Blob, `If-None-Match: *`, as before |
 
-The log's bytes are as before, and its format unchanged: only the catalog object's blob type
-changes.
+The log's bytes and format are as on an Append Blob: only the catalog object's blob type differs.
 
 **Cost.** Per operation on the catalog object, at westus list prices read 2026-12-10 (per 10,000:
-write $0.055 flat, $0.072 hierarchical; Premium $0.0228 and $0.0296; a rename $0.0715 per 100,
-Premium $0.0296; the Data Lake pricing page bills a read or write per 4 MiB it moves):
+write $0.055 flat, $0.072 hierarchical; Premium $0.0228 and $0.0296; read $0.0044 and $0.006,
+Premium $0.00182 and $0.00237; a rename $0.0715 per 100, Premium $0.0296; the Data Lake pricing
+page bills a read or write per 4 MiB it moves):
 
 | Operation | Append Blob and rename (hierarchical) | Block Blob |
 |---|---|---|
@@ -517,54 +522,55 @@ Premium $0.0296; the Data Lake pricing page bills a read or write per 4 MiB it m
 | lost race | the same requests, billed | the same request, billed |
 
 A checkpoint costs about 130 times less; an Install the same request count, carrying the whole
-object. The objects w1az5's and w3az5's compactions wrote (catalog-bench's lab, `compaction_io`):
-w1's ten tables median 1.1 MB at 100 commits/s, 2.3 MB at 300, 3.3 MB at 701 (largest 7.7 MB;
-w1azx5 on Premium 4.2 MB at 981, largest 12.7 MB); w3's 40 tables 0.19-0.53 MB (largest 0.87
-MB). At K = 5,000 and 701 commits/s an Install is due about every 7 s: about 0.5 MB/s more upload
-for one writer. Over w1az5's request mix at 701/s on Standard, per million commits: the catalog
-object's checkpoints (547: renames and their temps) $0.40 hierarchical, $0.003 as Block Blobs
-flat; Batavia's whole bill (segment appends, GETs, checkpoints, pages as CREATEs) about $10.2
-hierarchical and $7.4 flat, the same requests at the flat account's prices.
+object, which is this entry's cost. The objects w1az5's and w3az5's compactions wrote
+(catalog-bench's lab, `compaction_io`): w1's ten tables median 1.1 MB at 100 commits/s, 2.3 MB at
+300, 3.3 MB at 701 (largest 7.7 MB; w1azx5 on Premium 4.2 MB at 981, largest 12.7 MB); w3's 40
+tables 0.19-0.53 MB (largest 0.87 MB). At K = 5,000 and 701 commits/s an Install is due about
+every 7 s: about 0.5 MB/s more upload for one writer. Over w1az5's request mix at 701/s on
+Standard, per million commits: the catalog object's checkpoints (547: renames and their temps)
+$0.40 hierarchical, $0.003 as Block Blobs flat; Batavia's whole bill (segment appends, GETs,
+checkpoints, pages as CREATEs) about $10.2 hierarchical and $7.4 flat, the same requests at the
+flat account's prices.
 
 Latency (lab run `azure-flat-catalog-object-latency/20261210T174433Z-a6a8` in catalog-bench's
 `results/spike`, from the laptop: a 20 ms round trip and a 4.8 MB/s uplink, which bounds sizes
 from 256 KiB): an Install by Append Block p50 22-26 ms at any size, by Put Blob 28-46 ms at 16
 KiB, 231-261 ms at 1 MiB, 864-940 ms at 4 MiB; a checkpoint at 16 KiB 199 ms by staged rename
 and 43 ms by Put Blob on Standard (131 and 36 ms on Premium), at 1 MiB 378 and 254 ms (312 and
-227). In the region an upload runs at the storage's ingress rate.
+227). In the region an upload runs at the storage's ingress rate. An Install is installed ahead
+of the segment's end (LOG_SEGMENTS.md "Writing"), so its latency delays an append only where the
+segment fills first.
 
 **Which logs run on a flat account.** The segmented log, as above. The stream log (`kafka`),
-whose catalog object only a checkpoint replaces. The one-object log too, in CAS-only mode, as on
-GCS and S3 general-purpose buckets: sound, not refused, but each commit replaces the whole object
+whose catalog object only a checkpoint replaces. The one-object log in CAS-only mode, as on GCS
+and S3 general-purpose buckets: sound, not refused, but each commit replaces the whole object
 (checkpoint and record, a fresh incarnation, so readers read it whole) and the writers'
-conditional writes take turns, so it is not for contended catalogs. On a hierarchical account
-`auto` keeps the one-object log's Append Blob and appends; the segmented log there takes Block
-Blobs by `adls.atomic.blob-type` `block-blob` (which a catalog on `azure-append` could set for its
-FileIO: not built).
+conditional writes take turns, so it is not for contended catalogs.
 
 **Soundness.** A Put Blob that the SDK sent again after an attempt that landed fails its
 `If-Match` and reads as a lost race; a conflict proves nothing (LOG.md "Failures"), and an
 Install's or a checkpoint's writer reads again and finds its own write (its segment's name; I11's
-same checkpoint). An existing catalog's object, an Append Blob, cannot become a Block Blob in
-place: a Block Blob CAS onto it is refused, unsent again, and such a catalog stays `append-blob`
-(or, on a hierarchical account, a rename of a Block Blob temp onto it would convert it: not
-built). Appending to a Block Blob (Put Block, then Put Block List of the blocks and the new one,
-`If-Match`) was probed and not taken: block ids must differ per writer (two writers staging one id,
-the commit took the later staging's bytes), and Put Blob's content has no block id to name, so
-each append would cost a Get Block List and two writes.
+same checkpoint). Appending to a Block Blob (Put Block, then Put Block List of the blocks and the
+new one, `If-Match`) was probed and not taken: block ids must differ per writer (two writers
+staging one id, the commit took the later staging's bytes), and Put Blob's content has no block
+id to name, so each append would cost a Get Block List and two writes.
 
 **Tests.** The fork's `AdlsFileIOAtomicTest` (block-blob cases besides the contract) on the flat
-account (`auto`), and on Standard and Premium in `block-blob` and `auto`; `TestADLSOutputFileCreate`
-(a stub of the service) for the Put Blob CAS's requests and errors. fileio's `TestAtomicFileLog`
-and `TestSegmentedLog` for appends by replace, and the `AZLOG` suites of `TestLocalCatalog`,
-`TestLocalCatalogTransaction` and `TestLocalViewCatalog` on a catalog object store without appends
-(`-Dfileio.catalog.test.azure.block-blobs=true`: 927 tests, none failed; with main's
-`AtomicFileLog`, 9 of `TestLocalCatalog$AzureLog`'s 113 fail on their Installs).
+account (`auto`), and on Standard and Premium in `block-blob` and `auto` (`append-blob` there);
+`TestADLSOutputFileCreate` (a stub of the service) for the Put Blob CAS's requests and errors.
+fileio's `TestAtomicFileLog` and `TestSegmentedLog` for appends by replace; the `AZLOG` modes of
+`TestLocalCatalog`, `TestLocalCatalogTransaction` and `TestLocalViewCatalog` on a store without
+appends (`-Dfileio.catalog.test.azure.block-blobs=false` appends); the fuzzers
+(`TestSegmentedCommitProtocol`, `TestCatalogFaultProperties`, `TestCatalogRaceProperties`) draw
+a catalog object with appends or without, one per catalog; calibration set `segments`' append-by-
+replace mutants (`replacedrops`, `replacereorders`, `replaceincarnation`, `reincarnate`,
+`replacelive`); `TestLoadableByName` for the default. On real accounts, `ADLS*Segmented*`
+(`CatalogTests` and `CatalogTransactionTests` on the segmented log, catalogs loaded by name, the
+catalog object through `ADLSFileIO` and checked a Block Blob, its segments Append Blobs).
 
-**Trigger to revisit:** before merging `adls-flat`: the fuzzers drawing a catalog object without
-appends (`TestSegmentedCommitProtocol`, the fault and race fuzzers), a real-account run of the
-segmented log through `ADLSFileIO` (`AzureLogCatalogIT` keeps catalog objects in memory), and
-catalog-bench's w1 points on the flat account.
+**Trigger to revisit:** Installs' uploads in the segmented log's latency or ingress at a knee
+(catalog objects of several MB at K = 5,000): then a larger K on Azure, or a catalog object kept
+small (checkpoints in pages, CHECKPOINT_PLAN.md).
 
 ### D44. A load reads the log even where the client holds a recent replica
 
