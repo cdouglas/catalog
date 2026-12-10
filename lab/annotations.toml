@@ -336,3 +336,12 @@ note = "fileio 1ce30cf on the dev box (16 CPUs, one run at a time, 19:35-20:35 U
 select = "where:label IN ('u4xe-1m', 'u4xn-1m') AND git_sha LIKE '248ea1fc5bfe%'"
 mark = "superseded"
 note = "Figure 6b's draft, before the snapshot-summary wire format: rerun by cloud-runs/2026-12-10-fig6b/reingest.sh"
+
+# Cold runs (labbook PLAN 5.7): kept in the archive and the bucket, not loaded. What the runs
+# before December taught is documented (docs, errata, the pages kept in cold/), or cheap to rerun
+# on code that has changed since; no paper figure draws them. endive's runs carry no start: by
+# source. Delete an entry and ingest to load its runs again.
+[[cold]]
+before = 2026-12-01
+select = ["source:endive"]
+note = "before December: documented, or cheap to rerun on today's code"

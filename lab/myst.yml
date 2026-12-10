@@ -5,10 +5,6 @@ project:
   toc:
     - file: index.md
     - file: pages/u1.md
-    - file: pages/d17-expiry.md
-    - title: October 2026
-      children:
-        - pattern: pages/2026-10/*.md
     - file: pages/explore.md
     - file: pages/runs.md
   exclude:
