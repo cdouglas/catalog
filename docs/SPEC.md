@@ -749,8 +749,9 @@ reads nothing of main; a new branch's first commit past main's advances
 merges onto main's head. A change of properties alone by key reads the table
 itself, and the schema if it sets a column's metrics mode ([Property
 Changes](#property-changes)); a versioned one, and a property change with
-other changes, reads properties, a location change the table, a sort-order
-change the sort orders and schema. Of snapshot
+other changes, reads properties (and the schema, for a column's metrics
+mode), a location change the table, a sort-order change the sort orders and
+schema. Of snapshot
 removal, a blind data commit (every new snapshot's producer `BLIND`: its
 retry validates nothing), under every encoding that merges or stamps
 concerns, reads only what it builds on: where the removal stamp moved
