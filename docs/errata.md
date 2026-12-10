@@ -446,6 +446,46 @@ installing early costs only an empty segment that exists sooner.
 **Trigger to revisit:** the next Azure campaigns (w1-w4 on the segmented log), before the paper's
 runs.
 
+### D58. The catalog on Azure needs a hierarchical namespace, whose operations cost more
+
+The fork's `ADLSOutputFile` makes every conditional write a temp Append Blob renamed onto its
+target, with the write's condition on the rename. A rename is atomic only on an account with a
+hierarchical namespace (Data Lake Storage), and it keeps the catalog object an Append Blob, so
+that commits can `AppendBlock` to it (the one-object log's appends; the segmented log's Installs).
+So the catalog runs only on hierarchical-namespace accounts, Standard or Premium. It does not run
+on a flat-namespace account.
+
+Those accounts cost more per operation. Westus list prices read 2026-12-10, per 10,000 operations:
+
+| | write (flat) | write (hierarchical) | read (flat) | read (hierarchical) |
+|---|---|---|---|---|
+| Standard, Hot LRS | $0.055 | $0.072 | $0.0044 | $0.006 |
+| Premium | $0.0228 | $0.0296 | $0.00182 | $0.00237 |
+
+A rename is an iterative write: $0.0715 per 100 on Standard and $0.0296 per 100 on Premium, about
+100 times a write. Every conditional replace pays one rename: a compaction, a checkpoint, and each
+page put. At w1's 300 commits a second on Standard, page puts were $6.83 of Batavia's $15.59 per
+million commits (catalog-bench's `run_prices`). The baselines' metadata files are on the same
+accounts, so their requests would get the same discount.
+
+Atomicity does not need the rename everywhere. On either kind of account, a Blob API Put Blob
+conditioned on `If-None-Match: *` or `If-Match` lands whole or not at all, as one write. But it
+makes a Block Blob, which takes no `AppendBlock`. That fits what is written once and never
+appended: pages, and a catalog object that nothing appends to. A flat-namespace catalog would need:
+
+- the catalog object never appended. On the segmented log, its Installs would become conditional
+  replaces of the object, one per K records, rather than conditional appends. That changes
+  LOG_SEGMENTS.md's protocol, its TLA+ model and format 4. The one-object log appends on every
+  commit, so on Azure it would stay on a hierarchical namespace, or give way to the segmented log.
+- Iceberg's `ADLSFileIO`, which speaks the Data Lake endpoint, to work on a flat-namespace account
+  for the catalog object, pages, and the tables' metadata and data files. This is untested.
+  The segments already use the Blob API (`AzureAppendBlobStore`).
+- the fork's atomic-operations contract (`AdlsFileIOAtomicTest`) and fileio's Azure suites run on
+  a flat-namespace account.
+
+**Trigger to revisit:** after the paper's current experiments. Then cost the segmented log on a
+flat-namespace account against the hierarchical one at w1's points, before Azure's larger runs.
+
 ### D44. A load reads the log even where the client holds a recent replica
 
 Every load through the catalog's API (`loadTable`, `loadView`, the listings) reads the log: a tail
