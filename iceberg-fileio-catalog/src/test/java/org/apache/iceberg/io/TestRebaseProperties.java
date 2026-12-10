@@ -1586,17 +1586,35 @@ class TestRebaseProperties {
 
   /**
    * Windows of a table upgraded to v3: appends, rollbacks (perhaps to a snapshot from before the
-   * upgrade, whose manifests have no row ids), and any single command.
+   * upgrade, whose manifests have no row ids), and any single command; and, a fifth of them, an
+   * append to a branch then a change that adds no snapshot. That is Bug 79's shape: a branch's
+   * first v3 commit gives row ids to a manifest the inline lists hold, so its writer writes the
+   * table's lists to files, and the next commit returns the table to inline storage without them;
+   * an append R built on its parent's inline list then lands where the parent has none and its
+   * branch has not moved, which only the merge's check of the parent's list refuses (phase4.sh's
+   * noparentlist, which drawn windows alone reached once in about 4,000 tries).
    */
   @Provide
   Arbitrary<List<TableScript.Cmd>> upgradeWindows() {
-    return Arbitraries.frequencyOf(
+    Arbitrary<List<TableScript.Cmd>> drawn = Arbitraries.frequencyOf(
             Tuple.of(2, TableScript.commands(APPEND_LIKE::contains)),
             Tuple.of(1, TableScript.commands(kind -> kind == TableScript.Kind.ROLLBACK)),
             Tuple.of(1, TableScript.windowCommands(TestRebaseProperties::single)))
         .withoutEdgeCases()
         .list().ofMinSize(1).ofMaxSize(3);
+    Arbitrary<List<TableScript.Cmd>> evictedAndBack = Combinators.combine(
+            TableScript.commands(kind -> kind == TableScript.Kind.BRANCH_APPEND),
+            TableScript.commands(NO_SNAPSHOT::contains))
+        .as(List::of);
+    return Arbitraries.frequencyOf(Tuple.of(4, drawn), Tuple.of(1, evictedAndBack))
+        .withoutEdgeCases();
   }
+
+  /** Changes that commit no snapshot and move no ref. */
+  private static final java.util.Set<TableScript.Kind> NO_SNAPSHOT =
+      java.util.EnumSet.of(TableScript.Kind.SET_LOCATION, TableScript.Kind.ADD_COLUMN,
+          TableScript.Kind.RENAME_COLUMN, TableScript.Kind.SET_PROPERTY,
+          TableScript.Kind.SORT_ORDER);
 
   /**
    * Samples of {@link #aValidatedCommitRacingRemovalsIsWhatItsRetryWouldCommit}, as prefix, window
