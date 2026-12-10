@@ -54,6 +54,14 @@ update to merge), and the version itself only while its state holds it: never th
 made of the version, which holds its own copy of the snapshot log and a supplier of every
 snapshot over its own state's lists and pool.
 
+A client's handles share one lineage of replicas. A commit stages on the catalog's newest read
+(`CatalogLog.newest`) where that holds the version of the table its handle read, as a refresh would
+find it, so its read through its write folds onto that replica, and every other table in the
+replica it lands in is the newest read's. Staged on its own handle's last read, a commit would
+fold the other handles' records onto a replica of its own, decoding each anew: a writer of 16
+tables (u4's generator) would hold 16 copies of every snapshot and snapshot-log entry, one a
+handle, and replay every record 16 times.
+
 ## Rule 1: a checkpoint leaves each table it encodes as bytes
 
 A checkpoint's encode of a table replay changed made a `TableMetadata` with every inline snapshot

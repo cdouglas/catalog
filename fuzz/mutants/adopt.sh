@@ -20,13 +20,14 @@
 # newest pool rather than of the one it was made of; diffshallow has PersistentMap.diff skip a
 # node both maps hold in one slot, so the snapshots made of lists changed below it are kept;
 # heldkeepsdropped has a load keep serving the content of a manifest its pool dropped or holds
-# without content now (the operations' diff of pools, LogCatalog.heldOf).
-# TestAdoptedMetadata, TestInlineSnapshotReuse, TestPersistentMap and TestInlineManifestContent
-# hold a case each, and the
+# without content now (the operations' diff of pools, LogCatalog.heldOf); stagenewestany has a
+# commit stage on the catalog's newest read whatever version of the table it holds.
+# TestAdoptedMetadata, TestInlineSnapshotReuse, TestPersistentMap, TestInlineManifestContent and
+# TestCatalogRegressions (StaleInlineHandle, ACommitAfterAFailedRefresh) hold a case each, and the
 # replay check (on in every oracle) holds each adoption to the load it replaces.
-MUTANTS="adoptany adoptunlisted adoptlater leftunpinned diffshallow heldkeepsdropped"
+MUTANTS="adoptany adoptunlisted adoptlater leftunpinned diffshallow heldkeepsdropped stagenewestany"
 EQUIVALENT=""
-ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestRebaseProperties,TestCommitReads,TestAdoptedMetadata,TestInlineSnapshotReuse,TestPersistentMap,TestInlineManifestContent
+ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestInlineDifferentialProperties,TestRebaseProperties,TestCommitReads,TestAdoptedMetadata,TestInlineSnapshotReuse,TestPersistentMap,TestInlineManifestContent,TestCatalogRegressions
 
 prepare() {
   tries $1/$T/TestCatalogFaultProperties.java each 1500
@@ -58,6 +59,9 @@ mutant() { # name main-dir test-dir
               }" "              if (content != null) {
                 after.put(path, content);
               }" ;;
+    # a commit stages on the catalog's newest read whatever version of the table it holds
+    stagenewestany) mutate $M/LogCatalog.java "      if (newest != null && newest != read && holds(newest, base)) {" \
+      "      if (newest != null) {" ;;
     # a diff of two maps skips a slot both hold as a node
     diffshallow) mutate $M/PersistentMap.java "          if (wasKey == null && nowKey == null) {
             diff((Node) wasValue, (Node) nowValue, shift + BITS, difference);

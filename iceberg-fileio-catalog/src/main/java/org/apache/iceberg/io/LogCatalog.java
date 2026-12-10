@@ -2494,6 +2494,15 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         throw new CommitFailedException(
             "Cannot commit %s: stale table metadata (not the version last read)", tableId);
       }
+      // The catalog's newest read, where it holds the same version of the table: the record names
+      // the same version either way, and the commit's read through its write then folds only what
+      // landed after that read, onto it. Staged on these operations' own read, the commits of a
+      // client's handles would each fold the others' records onto a replica of their own,
+      // decoding them anew (docs/CLIENT_MEMORY.md "What a client holds")
+      Replica<CatalogState> newest = log.newest();
+      if (newest != null && newest != read && holds(newest, base)) {
+        read = newest;
+      }
       CatalogMutation mut = new CatalogMutation(read, createCondition);
       try {
         stagedDelta = false;

@@ -304,6 +304,45 @@ class TestClientMemory {
     }
   }
 
+  /**
+   * A client's table handles fold each other's commits onto one lineage of replicas: a commit
+   * stages on the catalog's newest read where that holds the version of the table its handle
+   * read, so the replica it lands in shares every other table with the newest one. Each handle
+   * staged on its own last read, folding the others' records onto it, decoding them anew: a
+   * client of 16 tables held 16 copies of every snapshot and snapshot-log entry (u4's generator).
+   */
+  @ParameterizedTest
+  @EnumSource(value = LocalCatalogMode.class, names = {"APPEND_TM", "APPEND_ML", "MEMLOG_ML"})
+  void aClientsHandlesFoldTheirCommitsOntoOneReplica(LocalCatalogMode mode) {
+    // on logs that append, with no compaction: a checkpoint stored leaves each table as its bytes
+    // alone, in a replica of its own
+    Map<String, String> properties = new HashMap<>();
+    properties.put(LogCatalogProperties.DECODED_BUDGET, "-1");
+    properties.put(LogCatalogProperties.MAX_APPEND_COUNT, "1000");
+    LogCatalog catalog = mode.catalog(io, "mem:///wh", "memory", properties);
+    catalog.createNamespace(NS);
+    TableIdentifier first = TableIdentifier.of(NS, "a");
+    TableIdentifier second = TableIdentifier.of(NS, "b");
+    Table a = catalog.buildTable(first, SCHEMA).withPartitionSpec(SPEC).create();
+    Table b = catalog.buildTable(second, SCHEMA).withPartitionSpec(SPEC).create();
+    LogCatalog.FileIOTableOperations ops = (LogCatalog.FileIOTableOperations)
+        ((org.apache.iceberg.HasTableOperations) b).operations();
+    for (int i = 0; i < 3; i++) {
+      append(a);
+      CatalogState newest = catalog.log().newest().state();
+      append(b);
+      CatalogState landed = ops.lastRead().state();
+      assertThat(landed.inlineTable(landed.tableId(first)))
+          .as("the first table, as the second's commit %d folded it", i)
+          .isSameAs(newest.inlineTable(newest.tableId(first)));
+    }
+    LogCatalog reader = mode.catalog(io, "mem:///wh", "memory", properties);
+    assertThat(TableViews.physical(a, false))
+        .isEqualTo(TableViews.physical(reader.loadTable(first), false));
+    assertThat(TableViews.physical(b, false))
+        .isEqualTo(TableViews.physical(reader.loadTable(second), false));
+  }
+
   @Test
   void aDroppedTableIsForgotten() {
     LogCatalog catalog = catalog(LocalCatalogMode.APPEND_ML, -1);
