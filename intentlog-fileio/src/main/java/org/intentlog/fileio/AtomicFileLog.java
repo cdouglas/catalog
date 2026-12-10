@@ -81,10 +81,12 @@ import org.intentlog.wire.ProtoWire;
  * Azure Append Blob's position); a replace writes a new object conditioned on the version it
  * replaces (an ETag or generation), or on its absence. Every replace writes a checkpoint and the
  * records after it in one write, so each record follows exactly one checkpoint. A store without
- * append at the object's location (GCS; an S3 general-purpose bucket: {@code
- * supportsAppend(location)} false) commits by replace only, and a
+ * append at the object's location (GCS; an S3 general-purpose bucket; an Azure catalog object kept
+ * as a Block Blob: {@code supportsAppend(location)} false) commits by replace only, and a
  * record too large for one append to the store ({@code maxAppendBytes}, less the record's length
- * prefix and trailer: {@link Capabilities#maxRecordBytes}) goes in a replace.
+ * prefix and trailer: {@link Capabilities#maxRecordBytes}) goes in a replace. An append that a
+ * caller sends there anyway (a segmented log's Install) is a replace that writes the bytes the
+ * append would have left: the version's and the frame, of the version's incarnation.
  *
  * <p>A read through a write reads nothing when the write says what the object holds: a replace
  * holds what it wrote, and an append conditioned on a tail whose bytes this log read or wrote holds
@@ -584,6 +586,13 @@ public final class AtomicFileLog implements SharedLog {
    * incarnation of the view this log read or wrote at that tail, or else (a tail a probe found) of
    * that version's last trailer, read pinned to it. A version that a write has superseded since
    * cannot take the append: its trailer's read fails as a lost race, the append unsent.
+   *
+   * <p>Where the store takes no append at the object's location ({@code supportsAppend(location)}
+   * false: an Azure catalog object kept as a Block Blob, which a segmented log's Install extends),
+   * the append is a replace of the version the tail names, conditioned on it, writing that version's
+   * bytes and the frame: the object the append would have left, byte for byte, of the same
+   * incarnation, so a reader's tail read continues across it. Its tail must be one whose bytes this
+   * log read or wrote; a probed tail's are unknown, and the append is not sent.
    */
   @Override
   public Receipt append(byte[] record, LogTail expected) {
@@ -593,14 +602,39 @@ public final class AtomicFileLog implements SharedLog {
     FileTail at = (FileTail) expected;
     FileView before = at.view;
     long offset = at.bytes();
+    if (!appends && before == null) {
+      throw new LogNotSentException(location + " takes no append, and the bytes a replace in its"
+          + " place would extend were not read", null);
+    }
     long incarnation = before != null ? before.incarnation : incarnationAt(at);
     byte[] frame = frame(record, incarnation, offset);
-    InputFile written = write(at.file, frame, AtomicOutputFile.Strategy.APPEND);
+    InputFile written = appends
+        ? write(at.file, frame, AtomicOutputFile.Strategy.APPEND)
+        : write(at.file, extended(before, offset, frame), AtomicOutputFile.Strategy.CAS);
     if (before == null) {
       return new FileReceipt(written, null); // the bytes at the tail are unknown: read them back
     }
     return new FileReceipt(written, view(written, offset + frame.length, before.checkpoint,
         GrowingList.extend(before.records, List.of(record)), incarnation, trailerOf(frame)));
+  }
+
+  /**
+   * The bytes of the version {@code view} holds, {@code length} long, and {@code frame} after
+   * them: the object an append of the frame leaves, for a store that takes no append. The version's
+   * bytes are its view's, framed again: one incarnation, frames at contiguous offsets, as every read
+   * checks and every write leaves them.
+   */
+  private byte[] extended(FileView view, long length, byte[] frame) {
+    byte[] old = encode(format, view.incarnation, view.checkpoint, view.records);
+    if (old.length != length
+        || !Arrays.equals(old, old.length - TRAILER_SIZE, old.length, view.trailer, 0,
+            TRAILER_SIZE)) {
+      throw new IllegalStateException("The view of " + location + " at " + length
+          + " bytes does not encode to them: " + old.length + " bytes");
+    }
+    byte[] bytes = Arrays.copyOf(old, old.length + frame.length);
+    System.arraycopy(frame, 0, bytes, old.length, frame.length);
+    return bytes;
   }
 
   /**
