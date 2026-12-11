@@ -227,6 +227,22 @@ select = "u1pv-t*"
 mark = "superseded"
 note = "rerun on the paper reruns' code (u1pv6, 2026-12-10): captures in format 6"
 
+# Paper u1 (Figure 6a, Table 3) on v3 tables (2026-12-11), as every experiment in the paper: the
+# capture (u1-capture-w4-pv.json with format_version 3, fileio 94ae0fe6, f5bf138e's code) regenerated
+# and ReplayBench's stages on it at 100, 1k and 10k tables; bench package
+# bench-20261211T061808Z-94ae0fe63, AWS c7a.4xlarge, one run per table count
+# (cloud-runs/2026-12-11-u1v3/aws-u1v3.sh). On v2, b82c9adc's count of unnumbered pooled manifests
+# never reaches 0 and costs replay ~0.9 us a record (cloud-runs/2026-12-10-u1ab)
+[campaigns.u1pv7]
+reruns = [{ campaign = "u1pv6", note = "v3 tables (u1pv6's capture was v2)" }]
+title = "u1 under partition-vector on v3 tables: replay's cost by stage at 100, 1k and 10k tables (ReplayBench.stage*, AWS c7a.4xlarge), fileio 94ae0fe6"
+select = ["u1pv7-t*"]
+
+[[annotate]]
+select = "u1pv6-t*"
+mark = "superseded"
+note = "v2 tables; the paper runs v3: rerun as u1pv7 (2026-12-11)"
+
 # Paper u4's Figure 6b, its first draft (catalog-bench lab/paperfigs FIG6B until 2026-12-09): the
 # checkpoint's bytes against the records committed, paging off and on (bench/configs/u4-paging.json;
 # the lab's view ingest_checkpoints). Two traces alike but for their snapshot paging, each ingested
