@@ -8,6 +8,7 @@
   "max_append_count": 1000,
   "writers": 4,
   "partitions": 4,
+  "format_version": 3,
   "preload_commits": 0,
   "mix": {
     "merge_append": 0.85,

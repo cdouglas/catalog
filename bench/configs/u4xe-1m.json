@@ -10,6 +10,7 @@
     "max_steps": 100000000,
     "tables": 16,
     "partitions": 32,
+    "format_version": 3,
     "preload_commits": 0,
     "oracle": true,
     "encoding": "partition-vector",
