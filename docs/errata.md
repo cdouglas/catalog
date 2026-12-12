@@ -385,6 +385,54 @@ either witness holds: both are stable, so their disjunction is.
 to other branches (write-audit-publish) where `partition-vector` is the
 chosen encoding.
 
+### D59. Statistics files are whole files a record carries, never folded where it lands
+
+A snapshot's summary counts that depend on where its record lands are deltas: replay derives the
+six `total-*` counts and an inline list's `manifests-created` and `manifests-kept` from the parent
+where the record lands and the snapshot's own counts ([SPEC_TM.md](SPEC_TM.md) §"Derived
+counts"), as Iceberg's retry counts them again. Per-file metrics and manifests' partition
+summaries describe one file or manifest and hold anywhere. So pruning and the summary totals
+(engines' row-count and size estimates) are exact wherever an encoding admits a record.
+
+Table statistics (Puffin files: NDV sketches, other blobs) and partition statistics files are
+not. A record carries each as Iceberg's JSON of the whole file, naming one snapshot
+(`SetStatistics`, `SetPartitionStatistics`; SPEC_TM.md §"Other Updates"); the catalog neither
+computes nor folds them. Every encoding judges a record carrying one by the version its writer
+read (`whole: statistics`: `ConcernVectorEncoding.reads` separates no witness for the
+`statistics` concern), so:
+- A commit of statistics alone (`Table.updateStatistics`, Spark's `compute_table_stats`) is a
+  false positive after any commit since its read: Iceberg's retry sets the file on any version.
+- An engine that writes statistics with its data commit, in one transaction, merging sketches of
+  its new rows into its parent's file (Trino's collect-on-write, for one), is rejected on a
+  changed table, and Iceberg's `BaseTransaction` retry then applies the same file, computed on the
+  old parent, on the new one: that snapshot's statistics miss the rows committed in between. Any
+  Iceberg catalog commits the same, one round trip sooner.
+- A planner on a later snapshot than any file names uses an ancestor's file or none, as its
+  engine chooses.
+
+Statistics that commute would be deltas folded where a record lands, as the derived counts are:
+- Partition statistics (record, file and delete counts per partition) are a function of a
+  snapshot's manifests: a load could compute them for its snapshot, exact by construction with no
+  wire change, reading no file for the manifests whose content the catalog holds
+  (`fileio.catalog.inline.manifest.content`). Or a record could carry per-partition count deltas,
+  which add and subtract exactly, at the cost of keeping per-partition counts in the table's state.
+- NDV needs sketches no manifest holds. A record would carry a sketch of the rows it adds, which
+  replay unions into its parent's where it lands. Theta sketches do not subtract, so after an
+  overwrite or a delete the folded NDV is an upper bound until something computes it again. Where
+  folded sketches live (the table's state, which checkpoints carry, or pages) and who writes them
+  out as a Puffin file for engines are open.
+- A file written with the snapshot cannot be corrected where its record lands: the delta has to
+  be in the record, or in a delta file that maintenance folds.
+
+Folding goes past what Iceberg's retry commits, which design.md I12 bounds an encoding to, so it
+would be a documented divergence, and the rebase oracle's reference (`TestRebaseProperties`)
+would have to compare statistics as folded, not as retried. `TestConflictMatrix` holds statistics
+only as the commit that landed (W), not as the stale one (R).
+
+**Trigger to revisit:** a planner whose plans depend on fresh NDV or partition statistics under
+concurrent writers; an engine that writes statistics with its commits in a measured workload (its
+false positives); or resuming the inline-manifest work (partition statistics from the pool).
+
 ### D14. `max.append.count` and compaction's draws are fixed numbers, not per store
 
 `fileio.catalog.max.append.count` defaults to 1,000, provisional, chosen on one
