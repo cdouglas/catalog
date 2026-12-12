@@ -2795,7 +2795,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         SnapshotChange change = SnapshotChange.of(base, metadata);
         // The sealed snapshots the commit brings back inline, in a delta or a full update alike
         List<SnapshotPages.BroughtBack> back =
-            isInline ? broughtBack(proto, tblId, metadata, change) : List.of();
+            isInline ? broughtBack(proto, tblId, base, metadata, change) : List.of();
         List<InlineDeltaCodec.DeltaUpdate> manifests =
             manifestUpdates(isInline ? proto : null, base, metadata, prefix, false, change);
         if (manifests != null
@@ -3063,12 +3063,14 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     /**
      * The sealed snapshots of the table, as {@code proto} holds it, that a commit of {@code
-     * metadata} brings back ({@link #bringsBack}), each with the proof replay checks it by
-     * (SNAPSHOT_PAGING.md, "Bringing a sealed snapshot back"). Read from its block's page.
+     * metadata} on {@code base} brings back ({@link #bringsBack}), each with the proof replay
+     * checks it by (SNAPSHOT_PAGING.md, "Bringing a sealed snapshot back"). Read from its block's
+     * page.
      */
     private List<SnapshotPages.BroughtBack> broughtBack(
-        CatalogState proto, Integer tblId, TableMetadata metadata, SnapshotChange change) {
-      Set<Long> ids = bringsBack(proto, tblId, metadata, change);
+        CatalogState proto, Integer tblId, TableMetadata base, TableMetadata metadata,
+        SnapshotChange change) {
+      Set<Long> ids = bringsBack(proto, tblId, base, metadata, change);
       if (ids.isEmpty()) {
         return List.of();
       }
@@ -3097,22 +3099,31 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     /**
      * The ids of the sealed snapshots of the table, as {@code proto} holds it, that a commit of
-     * {@code metadata} brings back inline, in order: those its refs target, as a ref moved onto one
-     * (a rollback, a tag or branch on an old snapshot, a fast-forward) needs; and the parents of
-     * the snapshots it adds ({@code change}), on whose lists and summaries replay builds them: a
-     * transaction that moves a ref onto a sealed snapshot and commits on it moves the ref on past
-     * it (Bug 172 (sealed parent not brought back): replay refused the record, {@code sealed:
-     * parent}, on its base). Empty for a table with no sealed block.
+     * {@code metadata} on {@code base} brings back inline, in order: the targets of the refs it
+     * moves, as a ref moved onto one (a rollback, a tag or branch on an old snapshot, a
+     * fast-forward) needs; and the parents of the snapshots it adds ({@code change}), on whose
+     * lists and summaries replay builds them: a transaction that moves a ref onto a sealed
+     * snapshot and commits on it moves the ref on past it (Bug 172 (sealed parent not brought
+     * back): replay refused the record, {@code sealed: parent}, on its base). Not the target of a
+     * ref it leaves as {@code base} has it, which its record does not move: a catalog
+     * transaction's delta from the version it loaded, staged on a newer read whose commits since
+     * sealed that target, would otherwise bring it back, and apply only on that version (Bug 190
+     * (unmoved ref's target brought back)). On {@code proto}'s version itself, a ref's target is
+     * never sealed. Empty for a table with no sealed block.
      */
     private static Set<Long> bringsBack(
-        CatalogState proto, Integer tblId, TableMetadata metadata, SnapshotChange change) {
+        CatalogState proto, Integer tblId, TableMetadata base, TableMetadata metadata,
+        SnapshotChange change) {
       if (proto == null || tblId == null || proto.sealedBlocks(tblId).isEmpty()) {
         return Set.of();
       }
       Set<Long> ids = new java.util.LinkedHashSet<>();
-      for (SnapshotRef ref : metadata.refs().values()) {
-        if (proto.sealedBlockOf(tblId, ref.snapshotId()) != null) {
-          ids.add(ref.snapshotId());
+      for (Map.Entry<String, SnapshotRef> ref : metadata.refs().entrySet()) {
+        long target = ref.getValue().snapshotId();
+        SnapshotRef was = base != null ? base.ref(ref.getKey()) : null;
+        boolean moves = was == null || was.snapshotId() != target;
+        if (moves && proto.sealedBlockOf(tblId, target) != null) {
+          ids.add(target);
         }
       }
       for (Snapshot added : change.added) {
@@ -3469,7 +3480,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       if (tblId != null && proto.hasInlineManifests(tblId, parentId)) {
         return proto.inlineManifests(tblId, parentId);
       }
-      if (bringsBack(proto, tblId, metadata, change).contains(parentId)) {
+      if (bringsBack(proto, tblId, base, metadata, change).contains(parentId)) {
         String prefix = proto.allManifestPrefixes().getOrDefault(tblId, "");
         return SnapshotPages.decodeLeaf(bringBack(proto, tblId, parentId, prefix).leaf, prefix)
             .manifests;

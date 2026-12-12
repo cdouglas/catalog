@@ -15220,4 +15220,127 @@ public class TestCatalogRegressions {
       assertThat(w0.log().counts().conflictReasons()).containsOnlyKeys("view: version");
     }
   }
+
+
+  /**
+   * A paged table, ns.t (B = 2, W = 1), whose main has moved past the snapshot a catalog
+   * transaction read it at: the transaction, of w0, and what it read.
+   */
+  private record SealedHead(
+      LogCatalog w0, LogCatalog other, CatalogTransaction txn, long s0, int tblId, String page) {
+
+    /**
+     * w0, of {@code mode}, creates ns.t with one snapshot, S0, and its serializable transaction
+     * stages {@code stage} on t as it loads it; another writer appends four times, which seals S0's
+     * block, and compacts, storing its page; w0 loads t, so its newest read holds S0 in that page.
+     */
+    static SealedHead of(InMemoryAtomicFileIO io, LocalCatalogMode mode,
+        java.util.function.Consumer<Table> stage) {
+      TableIdentifier t = TableIdentifier.of("ns", "t");
+      LogCatalog w0 = mode.catalog(io, WAREHOUSE, "c", PAGED);
+      w0.createNamespace(t.namespace());
+      w0.createTable(t, SCHEMA).newFastAppend().appendFile(dataFile("f0")).commit();
+      long s0 = w0.loadTable(t).currentSnapshot().snapshotId();
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SERIALIZABLE);
+      stage.accept(txn.asCatalog().loadTable(t));
+
+      LogCatalog other = mode.catalog(io, WAREHOUSE, "c", PAGED);
+      for (int i = 1; i <= 4; i++) {
+        other.loadTable(t).newFastAppend().appendFile(dataFile("f" + i)).commit();
+      }
+      compact(other);
+      w0.loadTable(t);
+      CatalogState newest = w0.log().newest().state();
+      int tblId = newest.tableId(t);
+      SnapshotPages.SealedBlock block = newest.sealedBlockOf(tblId, s0);
+      assertThat(block).as("S0 sealed on w0's newest read").isNotNull();
+      String page = block.pageName(tblId);
+      assertThat(snapshotPages(w0, tblId)).as("its page, stored").contains(page);
+      return new SealedHead(w0, other, txn, s0, tblId, page);
+    }
+
+    /**
+     * The other writer rolls main back onto S0, which brings it back and drops its block, and
+     * compacts and sweeps, which deletes the page that w0's newest read still names.
+     */
+    SealedHead rolledBackAndCollected() {
+      other.loadTable(TableIdentifier.of("ns", "t")).manageSnapshots().setCurrentSnapshot(s0)
+          .commit();
+      compact(other);
+      other.deleteOrphanPages(); // where the compaction does not delete what the commit dropped
+      assertThat(snapshotPages(w0, tblId)).as("its page, collected").doesNotContain(page);
+      assertThat(w0.log().newest().state().sealedBlockOf(tblId, s0))
+          .as("S0 sealed on w0's newest read still").isNotNull();
+      return this;
+    }
+
+    /**
+     * Stores the pages of the blocks sealed since the last compaction, and deletes those its root
+     * drops, on a log with checkpoints apart; one that replaces itself does at each commit.
+     */
+    private static void compact(LogCatalog writer) {
+      try {
+        writer.log().compact();
+      } catch (UnsupportedOperationException e) {
+        // a log that replaces itself compacted at each commit
+      }
+    }
+  }
+
+  /**
+   * Bug 190 (unmoved ref's target brought back), from havoc soak main1im-s-1's faultB2.4: a
+   * catalog transaction's update of an inline table is a delta from the version it loaded, which
+   * the conflict encoding judges where it lands ({@code LogCatalog.stageJudged}), staged on the
+   * newest read its catalog has. The staging brought back inline every snapshot that a ref of the
+   * updated metadata targets and that read holds sealed (SNAPSHOT_PAGING.md, "Bringing a sealed
+   * snapshot back"), those of the refs the delta leaves alone too: main's target as the
+   * transaction read it, which the commits since sealed. A record that brings a snapshot back
+   * applies only on the version it read (Bug 185 (late copy passed pool check)), so a property
+   * change was rejected wherever the table had moved ({@code merge: it brings back sealed
+   * snapshots}); where the snapshot had come back since (a rollback onto it), for its proof
+   * ({@code sealed: no proof of snapshot ...}); and where the page had been collected since, the
+   * staging failed reading it ("The snapshots of ... are gone"), sending no record, which the
+   * fault fuzzer caught. The delta moves only the refs whose targets it changes, and its staging
+   * brings back only theirs, as replay needs, and the parents of the snapshots it adds.
+   */
+  @Nested
+  class ATransactionDeltaOnAReadWhereItsHeadIsSealed {
+    private final TableIdentifier t = TableIdentifier.of("ns", "t");
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+
+    private void assertLanded(LocalCatalogMode mode, long main) {
+      LogCatalog reader = mode.catalog(io, WAREHOUSE, "c", PAGED);
+      Table now = reader.loadTable(t);
+      assertThat(now.properties()).containsEntry("k", "v");
+      assertThat(now.currentSnapshot().snapshotId()).isEqualTo(main);
+    }
+
+    /** Past the commits that sealed S0, which it leaves sealed. */
+    @ParameterizedTest
+    @EnumSource(names = {"MEMLOG_TM", "MEMLOG_ML", "CAS_TM", "CAS_ML", "AZLOG_TM"})
+    void aPropertyChangeLands(LocalCatalogMode mode) {
+      SealedHead raced = SealedHead.of(io, mode,
+          table -> table.updateProperties().set("k", "v").commit());
+      long main = raced.other().loadTable(t).currentSnapshot().snapshotId();
+
+      raced.txn().commitTransaction();
+
+      assertLanded(mode, main);
+      assertThat(raced.w0().log().read().state().sealedBlockOf(raced.tblId(), raced.s0()))
+          .as("S0, still sealed").isNotNull();
+    }
+
+    /** The trace: past a rollback onto S0, whose page, which w0's newest read names, is gone. */
+    @ParameterizedTest
+    @EnumSource(names = {"MEMLOG_TM", "MEMLOG_ML", "CAS_TM", "CAS_ML", "AZLOG_TM"})
+    void aPropertyChangeLandsPastARollbackOntoIt(LocalCatalogMode mode) {
+      SealedHead raced = SealedHead.of(io, mode,
+          table -> table.updateProperties().set("k", "v").commit()).rolledBackAndCollected();
+
+      raced.txn().commitTransaction();
+
+      assertLanded(mode, raced.s0());
+      assertThat(raced.w0().log().counts().restaged()).isZero();
+    }
+  }
 }

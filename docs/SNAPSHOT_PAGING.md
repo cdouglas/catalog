@@ -239,7 +239,12 @@ and summary: a transaction that moves a ref onto a sealed snapshot and commits
 there moves the ref on past it, so that no ref of the record targets the
 snapshot it built on, and the record brings back the parent of each snapshot
 it adds that its writer's read holds sealed (Bug 172 (sealed parent not
-brought back)).
+brought back)). A ref the record does not move needs nothing: a catalog
+transaction's delta from the version it loaded, staged on a newer read in
+which commits since have sealed main's target as the transaction loaded it,
+brings that snapshot back no more than it moves main (Bug 190 (unmoved
+ref's target brought back): it did, and so applied only on the version it
+read, below).
 
 The record carries the snapshot, and replay checks it against the root
 without reading the page:
