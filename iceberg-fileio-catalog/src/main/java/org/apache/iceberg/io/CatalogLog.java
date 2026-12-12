@@ -378,8 +378,8 @@ public final class CatalogLog {
   /**
    * Counts a catalog transaction's commit staged again on a newer read than the one it staged on
    * first ({@link LogCatalog#commitTransaction}): after a refusal there, or a table there whose
-   * metadata file is gone ({@code refused}), or after its record was rejected on its writes that
-   * read nothing.
+   * metadata file or snapshot page is gone ({@code refused}), or after its record was rejected on
+   * its writes that read nothing.
    */
   void restaged(boolean refused) {
     (refused ? counts.restagedOnRefusal : counts.restagedOnRejection).increment();
@@ -471,7 +471,7 @@ public final class CatalogLog {
 
     /**
      * The commits of {@link #restaged} staged again on a fresh read after a refusal there, or a
-     * table there whose metadata file is gone.
+     * table there whose metadata file or snapshot page is gone.
      */
     public long restagedOnRefusal() {
       return restagedOnRefusal.sum();

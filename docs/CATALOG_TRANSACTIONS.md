@@ -211,7 +211,10 @@ a table there whose metadata file is gone, which the commit loads to stage what 
 it only drops too: a pointer table another writer committed to since, past its
 `write.metadata.previous-versions-max` with `write.metadata.delete-after-commit.enabled`, which
 deleted the file the newest read names (`LogCatalog.ChangedSinceReadException`; Bug 180 (txn staged
-on deleted metadata)). A staging is the commit's whole record: the transaction's writes that read
+on deleted metadata)); and a table there a page of whose sealed snapshots the staging reads is gone
+(a snapshot it brings back inline, the parent of one it adds: a page another writer's commit since
+dropped, and a compaction or sweep deleted; Bug 191 (collected page refused txn unsent)).
+A staging is the commit's whole record: the transaction's writes that read
 nothing (drops, renames, namespace drops and property changes, the names it binds) take effect at
 the commit and bind to the versions of the read it stages on; its table updates, view changes and
 reads stay bound to the transaction's read, which that read must still hold as it does
@@ -228,7 +231,8 @@ later record (S2, checked as N1), copies of it landing late included. Each happe
 staged on a fresh read already (after a refusal), or rejected again, fails as a conflict, as does
 one that fails a table update's or a read's condition, which no newer read changes
 (`CommitCounts.restaged` counts each staging again: `restagedOnRefusal` after a refusal or a table
-whose metadata file is gone, `restagedOnRejection` after a rejection). A non-purge drop of an inline
+whose metadata file or snapshot page is gone, `restagedOnRejection` after a rejection). A non-purge
+drop of an inline
 table staged again writes the version it was staged on to its metadata directory, and the version
 the rejected record wrote is deleted once the record staged again landed or definitely failed (not
 while it may have landed); a purge staged again purges the version it was staged on, with its

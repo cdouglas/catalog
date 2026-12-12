@@ -15343,4 +15343,48 @@ public class TestCatalogRegressions {
       assertThat(raced.w0().log().counts().restaged()).isZero();
     }
   }
+
+  /**
+   * Bug 191 (collected page refused txn unsent), found with Bug 190: a catalog transaction's commit
+   * stages on the newest read its catalog has, which may be older than the catalog, and reads from
+   * their blocks' pages the sealed snapshots its staging brings back inline there (the parent of a
+   * snapshot it adds, the target of a ref it moves). Another writer's commit since may have
+   * collected such a page (a rollback onto the snapshot brings it back, and the sweep deletes the
+   * page its block no longer needs): the staging failed there ("The snapshots of ... are gone", a
+   * CommitFailedException), and the commit with it, sending no record, though the conflict
+   * encoding judges a table update where its record lands. It now stages again on a fresh read, as
+   * on one whose metadata file of a pointer table is gone (Bug 180 (txn staged on deleted
+   * metadata)).
+   */
+  @Nested
+  class ATransactionStagedOnAReadWhosePageWasCollected {
+    private final TableIdentifier t = TableIdentifier.of("ns", "t");
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+
+    /**
+     * An append on S0, which a staging on w0's newest read brings back as its parent, is sent
+     * from a fresh read, where S0 is inline, and judged where it lands: main was reset since the
+     * transaction read it.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"MEMLOG_TM", "MEMLOG_ML", "CAS_TM", "CAS_ML"})
+    void anAppendIsSent(LocalCatalogMode mode) {
+      SealedHead raced = SealedHead.of(io, mode,
+          table -> table.newFastAppend().appendFile(dataFile("g0")).commit())
+          .rolledBackAndCollected();
+      CatalogLog.CommitCounts counts = raced.w0().log().counts();
+      long sentBefore = counts.committed() + counts.conflicts();
+
+      assertThatThrownBy(() -> raced.txn().commitTransaction())
+          .isInstanceOf(CommitFailedException.class)
+          .hasMessageContaining("a concurrent commit invalidated this one");
+
+      assertThat(counts.committed() + counts.conflicts() - sentBefore).as("records sent")
+          .isEqualTo(1);
+      assertThat(counts.restaged()).isEqualTo(1);
+      Table now = mode.catalog(io, WAREHOUSE, "c", PAGED).loadTable(t);
+      assertThat(now.currentSnapshot().snapshotId()).isEqualTo(raced.s0());
+      assertThat(dataFiles(now)).containsExactly("mem:///data/f0.parquet");
+    }
+  }
 }

@@ -574,7 +574,9 @@ failed deletes); nothing in the catalog calls it.
   that the table does not exist (`NoSuchTableException`), as a REST
   catalog's supplier does and as the handle's commits and refreshes do. A
   commit staged on such a read fails as stale (`CommitFailedException`), which
-  Iceberg's retry cures with a refresh. A missing page the table still
+  Iceberg's retry cures with a refresh, and a catalog transaction's commit by
+  staging again on a fresh read (Bug 191 (collected page refused txn
+  unsent)). A missing page the table still
   names is a loss, never taken for collected (`SnapshotPages.MissingPage`).
   Found by fault rounds at B = 2, W = 1: a stale handle's schema update
   staged on such metadata (step 5, which first failed the load as not
