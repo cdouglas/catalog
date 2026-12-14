@@ -1367,8 +1367,11 @@ class TestRebaseProperties {
    * are under another prefix than the table's, which a table takes only as it returns to inline
    * storage after leaving it (a twin paging kept inline keeps its prefix: soak p37-im-s, where the
    * subject's branch append moved the table to a metadata file and its location change brought it
-   * back). A merging encoding says so as a merge's refusal; concern-vector, which judges such a
-   * record whole, as its witness's reason.
+   * back), or whose parent's inline list such a move since its read dropped, which a return to
+   * inline storage does not bring back (soak main2im-s-3, with manifest content: the subject's
+   * branch append moved the table to a metadata file and a column rename brought it back, where the
+   * twin's smaller update stayed inline). A merging encoding says so as a merge's refusal;
+   * concern-vector, which judges such a record whole, as its witness's reason.
    */
   private static boolean byKind(String reason) {
     return BY_KIND.contains(reason);
@@ -1377,6 +1380,7 @@ class TestRebaseProperties {
   private static final Set<String> BY_KIND = Set.of(
       "merge: pinned", "merge: a pointer table",
       "merge: its manifests' names are under another prefix than the table's",
+      "merge: its parent has no inline manifest list where it lands",
       "whole: full metadata", "whole: a metadata location", "whole: a pointer table");
 
   @Provide
