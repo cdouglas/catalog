@@ -14,7 +14,7 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C44 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C45 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
@@ -23,7 +23,7 @@ asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
 `DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's, C42's,
-C43's and C44's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
+C43's, C44's and C45's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -131,7 +131,12 @@ upstream has no report of it, but a 2023 maintainer position that view
 version ids may be assigned any way "as long as there aren't duplicates",
 and an open materialized view spec that judges freshness by them. The fork
 fixed it the same day by recording the highest version id assigned, a spec
-change. The Fork column is
+change. C45 (a commit racing a drop with purge reporting a missing manifest
+list), which fileio-catalog's fault fuzzer found in soak main2-s-3 on
+2026-12-14, is C29's race one read later, in core's commit path:
+it reproduces on 1.12.0 through `JdbcCatalog`, the code is the same on main
+at `e70a2efcd0`, upstream has no report of it, and the fork fixed it the
+same day. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -180,6 +185,7 @@ change. The Fork column is
 | C42. A commit retried after a conflict counts the manifests an earlier attempt replaced | fixed, `core-fixes` 72c5271 | yes (since 1.11.0) | yes | not reported as an issue (2026-12-07); open PR [#19187](https://github.com/apache/iceberg/pull/19187) (for [#19186](https://github.com/apache/iceberg/issues/19186), C36's case) fixes it as a part, by the same rule, which its review endorses |
 | C43. A new schema or partition spec takes the id of one an expiry removed | fixed, `core-fixes` 69ecc4a (counters `last-schema-id`, `last-spec-id`; spec change) | yes (specs since 1.8.0, schemas since 1.9.0) | yes | not reported (2026-12-08); [#18677](https://github.com/apache/iceberg/issues/18677) (open) reports reuse within one REST commit, and its fixes (PR #18678, stale-closed; PR [#19389](https://github.com/apache/iceberg/pull/19389), open) keep the reuse; #2096 (2021) declined a `last-assigned-schema-id`, ids being "local to a metadata file", before removal existed |
 | C44. A new view version takes the id of one the view's expiry dropped | fixed, `core-fixes` 22183ce (counter `last-version-id`; spec change) | yes (since 1.7.2 and 1.8.0) | yes | not reported (2026-12-08); [#12067](https://github.com/apache/iceberg/pull/12067) (1.7.2, 1.8.0) kept the current version by keeping one fewer of the highest; [#8147](https://github.com/apache/iceberg/pull/8147) (2023) left views without REST requirements on the premise that a new version takes a new id; the open materialized view spec ([#11041](https://github.com/apache/iceberg/pull/11041)) and implementation ([#9830](https://github.com/apache/iceberg/pull/9830)) judge freshness by version id |
+| C45. A commit racing a drop with purge reports a missing manifest list | fixed, `core-fixes` e2996b2 | yes | yes | not reported (2026-12-14); reports of a manifest list missing for other causes ([#14195](https://github.com/apache/iceberg/issues/14195), [#1398](https://github.com/apache/iceberg/issues/1398), both closed by the stale bot); C29's sibling |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1414,6 +1420,40 @@ takes its id. The id then names two definitions in the view's life:
   deduplicates by content on a fresh read. `ViewCatalogTests`' two new
   cases run in `TestLocalViewCatalog`'s modes.
 - **Canary:** `aViewVersionIdNeverNamesAnotherDefinition`.
+
+### C45. A commit racing a drop with purge reports a missing manifest list
+
+Details: [iceberg-issues/C45.md](iceberg-issues/C45.md).
+
+A commit's attempt refreshes the table, then reads the manifest list and
+manifests of the snapshot it builds on. A drop with purge, or another
+writer's commit and expiry of that snapshot, can land between the two and
+delete the list; the attempt then throws NotFoundException, which the
+commit's retry (only on `CommitFailedException`) doesn't catch. The caller
+gets a lost file for a table that was dropped, or that moved on and is
+there. A table transaction's retry alike (`BaseTransaction.applyUpdates`).
+
+- **Cause:** `SnapshotProducer.commit` and `BaseTransaction.applyUpdates`
+  take a missing file for a lost one, though the table may no longer name
+  it: C29's race, one read later.
+- **Found by:** `TestCatalogFaultProperties` (soak main2-s-3, job
+  faultA2.5, 2026-12-14): a pointer writer's row delta on a stale handle
+  conflicted on its first attempt (the fork's A1 stages it on the table
+  the handle held), and another writer's drop with purge, run as a late
+  preemption, landed between its retry's refresh (a pinned read of the
+  catalog before the drop) and its read of the parent's manifest list. The
+  same race on `JdbcCatalog` showed it is in core.
+- **Fork:** fixed on `core-fixes` by e2996b2, "Core: Apply a commit again
+  when a file of the table it read is gone": an attempt whose file is
+  missing applies once more on a refresh, which finds the table dropped or
+  applies on the table as it is now; a transaction's retry the same; a
+  file the table still names stays NotFoundException. On `core-perf` it
+  shares A1's re-apply. Its tests are four in `TestJdbcCatalog`,
+  interleaved through the catalog's FileIO. Published 2026-12-14
+  (`atomicio` 30af479f56).
+- **No workaround** to remove.
+- **Canary:** `aCommitRacingADropWithPurgeFindsTheTableDropped`, on the
+  table operations of C27's canary.
 
 ## Backports
 

@@ -1550,6 +1550,56 @@ class TestIcebergCoreIssues {
         .isIn("select 'b'", "select 'e'");
   }
 
+  /**
+   * C45. A commit whose table a drop with purge deleted after the commit's refresh read it must
+   * report the table dropped: a commit's attempt refreshes the table, then reads the manifest list
+   * of the snapshot it builds on, and reported the list the catalog no longer names as missing
+   * (NotFoundException), which its retry does not catch.
+   */
+  @Test
+  void aCommitRacingADropWithPurgeFindsTheTableDropped() {
+    Map<String, String> metastore = new java.util.HashMap<>();
+    java.util.concurrent.atomic.AtomicReference<Runnable> beforeListRead =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    org.apache.iceberg.io.FileIO io =
+        new org.apache.iceberg.inmemory.InMemoryFileIO() {
+          @Override
+          public org.apache.iceberg.io.InputFile newInputFile(String path) {
+            if (path.contains("/snap-")) {
+              Runnable before = beforeListRead.getAndSet(null);
+              if (before != null) {
+                before.run();
+              }
+            }
+            return super.newInputFile(path);
+          }
+        };
+    String location = "mem:///" + UUID.randomUUID() + "/t";
+    new MetastoreOperations(metastore, io)
+        .commit(
+            null,
+            TableMetadata.newTableMetadata(
+                SCHEMA, PartitionSpec.unpartitioned(), location, Map.of()));
+    new BaseTable(new MetastoreOperations(metastore, io), "t")
+        .newFastAppend()
+        .appendFile(file("c45-a"))
+        .commit();
+    Table handle = new BaseTable(new MetastoreOperations(metastore, io), "t");
+    String list = handle.currentSnapshot().manifestListLocation();
+    // another process drops the table with purge between the commit's refresh and its read of the
+    // manifest list of the snapshot it builds on
+    beforeListRead.set(
+        () -> {
+          io.deleteFile(metastore.remove("t"));
+          io.deleteFile(list);
+        });
+
+    assertThatThrownBy(() -> handle.newAppend().appendFile(file("c45-b")).commit())
+        .as(BACK, "C45")
+        .isInstanceOf(NoSuchTableException.class);
+    assertThat(beforeListRead.get()).isNull();
+  }
+
   private static org.apache.iceberg.view.View createView(
       InMemoryCatalog catalog, TableIdentifier id, String sql) {
     return catalog
