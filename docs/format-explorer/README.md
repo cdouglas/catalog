@@ -143,9 +143,10 @@ buckets, `main` is in bucket 0, `b` and `wap` in 3, `audit` in 13; the spec's ex
 `iceberg`, hashes to 1210000089, bucket 9. It shows the three stamps of that bucket, which every
 ref in it shares.
 
-No bundled scenario holds a `conflict_state`. This link builds a `Table` at version 5 whose
-`concern-vector` stamps say its schema changed at version 3 and the table itself at 2, and that
-a branch of bucket 0 (`main`'s) advanced at 5 and was reset at 4:
+The `serializable-read-witness` scenario's checkpoint holds two tables' `partition-vector`
+stamps (and `snapshot-paging-bring-back`'s one table's). This link builds a `Table` at version 5
+whose `concern-vector` stamps say its schema changed at version 3 and the table itself at 2, and
+that a branch of bucket 0 (`main`'s) advanced at 5 and was reset at 4:
 
 ```
 index.html#build=Table:0801100518012201742a016d32380a36000300000200050000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000
@@ -168,24 +169,28 @@ Nodes marked ⚠ (red) are explained in the detail pane:
 
 | # | Name | Teaches |
 |---|------|---------|
-| 1 | `empty-bootstrap` | header, framing, the root namespace row, the Action oneof, a late-bound create |
+| 1 | `empty-bootstrap` | header, framing, the root namespace row, the Action oneof; the catalog's first record (`SetConflictEncoding`, `SetSnapshotPaging` at the defaults), as `FileIOCatalog.initialize` writes it; a late-bound create |
 | 2 | `txn-multi-action-with-late-bind` | a create naming a namespace created in the same transaction; 5-byte negative varints |
 | 3 | `create-table-inline-gzip` | inline metadata in `CODEC_JSON_GZIP`; a CAS write (checkpoint + the commit's record) |
 | 4 | `create-table-inline-structural` | inline metadata in `CODEC_STRUCTURAL`, segment by segment |
 | 5 | `update-table-inline-delta` | an append as a `TableMetadataDelta`: fixed64, zigzag sint64, the deepest nesting |
 | 6 | `evolve-table-inline-delta` | schema, partition spec, sort order and property updates in one delta |
-| 7 | `pointer-multi-table-conflict-retry` | atomic multi-table commits, version-based conflicts, a rejected record left in the log |
-| 8 | `inline-multi-table-conflict-retry` | the same with inline tables and deltas |
-| 9 | `concurrent-creates-bound-at-replay` | four writers of one snapshot: replay binds their ids in log order; creates by name (`namespace_removals`, the default) of different names commit together, one by namespace (`namespace_version`) serializes on the parent's version |
-| 10 | `create-by-name-aba` | a namespace's `removals` in the checkpoint; a create by name whose name was taken and freed again before its record landed, rejected (S2) |
-| 11 | `rename-table-across-namespaces` | `RenameTable` (Action 11), and a stale update it rejects |
-| 12 | `views-inline-and-pointer` | views (docs/VIEWS.md): a `View` row in the checkpoint (`min_reader_version` 2), `CreateView` inline, a table create rejected on the view's name, an `UpdateView` that moves the view to a metadata file, `RenameView` |
-| 13 | `inline-manifest-list` | an inline-ML table: the manifest pool, per-snapshot indices, `AddManifestDelta.position`; what a delta names by reference: manifests by UUID and number under the table's prefix, removals by index in the parent's list, the parent's summary entries, the delta's one new snapshot's id |
-| 14 | `compaction-with-committed-set-gc` | the committed-transaction set, its GC horizon and the unknown answer below it |
-| 15 | `compaction-pages-committed-set` | a CAS write that pages the committed set: the floor, a page reference (`CommittedPageRef`), the inline blocks above the floor, and a `PageOut` record that seals the next block |
-| 16 | `concurrent-appends-merged` | `SetConflictEncoding` (manifest-window); two appends to one version, both committed: replay merges the second where it lands (re-parented, renumbered, its list on the first's) |
-| 17 | `concurrent-append-refused` | the same race with an expiry between: the second record names its expired parent by reference and is refused; its writer's retry commits |
-| 18 | `a-day-of-commits` | a structural-codec inline-ML table after 100 appends (merges every few), an expiry and a CAS write, measured against the metadata.json files and manifest lists Iceberg writes for the same history |
+| 7 | `statistics-expiry-and-location` | `SetStatistics` and `RemoveStatistics`, `SetPartitionStatistics` and `RemovePartitionStatistics` (statistics files as gzipped JSON); an expiry that removes a schema and a spec with its snapshot (`RemoveSchemas`, `RemovePartitionSpecs`); `SetTableLocation` |
+| 8 | `pointer-multi-table-conflict-retry` | atomic multi-table commits, version-based conflicts, a rejected record left in the log |
+| 9 | `inline-multi-table-conflict-retry` | the same with inline tables and deltas |
+| 10 | `concurrent-creates-bound-at-replay` | four writers of one snapshot: replay binds their ids in log order; creates by name (`namespace_removals`, the default) of different names commit together, one by namespace (`namespace_version`) serializes on the parent's version |
+| 11 | `create-by-name-aba` | a namespace's `removals` in the checkpoint; a create by name whose name was taken and freed again before its record landed, rejected (S2) |
+| 12 | `rename-table-across-namespaces` | `RenameTable` (Action 11), and a stale update it rejects |
+| 13 | `views-inline-and-pointer` | views (docs/VIEWS.md): a `View` row in the checkpoint (`min_reader_version` 2), `CreateView` inline, a table create rejected on the view's name, an `UpdateView` that moves the view to a metadata file, `RenameView` |
+| 14 | `property-changes-versioned-and-by-key` | `fileio.catalog.property.merge`: a namespace's properties set and removed versioned (`properties_version`) and by key (`MergeByKey`), the versioned change rejected where the same change by key lands; a view's properties changed versioned and by key (`UpdateView`'s `versioned_properties` and `merged_properties`, each a `SetViewProperties`); `DropView` and `DropNamespace` in one transaction |
+| 15 | `inline-manifest-list` | an inline-ML table: the manifest pool, per-snapshot indices, `AddManifestDelta.position`; what a delta names by reference: manifests by UUID and number under the table's prefix, removals by index in the parent's list, the parent's summary entries, the delta's one new snapshot's id |
+| 16 | `compaction-with-committed-set-gc` | the committed-transaction set, its GC horizon and the unknown answer below it |
+| 17 | `compaction-pages-committed-set` | a CAS write that pages the committed set: the floor, a page reference (`CommittedPageRef`), the inline blocks above the floor, and a `PageOut` record that seals the next block |
+| 18 | `concurrent-appends-merged` | `SetConflictEncoding` (manifest-window); two appends to one version, both committed: replay merges the second where it lands (re-parented, renumbered, its list on the first's) |
+| 19 | `concurrent-append-refused` | the same race with an expiry between: the second record names its expired parent by reference and is refused; its writer's retry commits |
+| 20 | `serializable-read-witness` | partition-vector's `conflict_state` in the checkpoint (`ConflictEncoding`, each `InlineTable`'s stamps); a serializable catalog transaction's `ReadTable` naming the refs it read (a read witness), admitted where only a property of the table it read changed since, and rejected (`ref: advanced`) where that table's main moved |
+| 21 | `snapshot-paging-bring-back` | snapshot paging at blocks of 2 and a window of 1 (`SnapshotPaging` in the checkpoint): an inline-ML table's `SealedBlock`s, a rollback onto a sealed snapshot that brings it back with a Merkle proof (`BroughtBack`), and an append on it |
+| 22 | `a-day-of-commits` | a structural-codec inline-ML table after 100 appends (merges every few), an expiry and a CAS write, measured against the metadata.json files and manifest lists Iceberg writes for the same history |
 
 Each record's note says what it does and how replay treats it. Notes on the whole file appear
 under the scenario's description.
@@ -194,11 +199,12 @@ under the scenario's description.
 
 `FormatExplorerFixtures` builds each scenario the way a writer builds a catalog file. Each record
 holds the intention `CatalogMutation.intention` makes for a change to the snapshot its
-writer read, a CAS write is a checkpoint of the base followed by the commit's record, and an
-inline delta is the one `InlineDeltaCodec.computeDelta` sends (inline-ML manifest updates are
-written by hand). Transaction ids, table UUIDs and times are pinned, so the bytes are stable.
-Generation fails unless each file conforms to catalog.proto and replays to the outcome its notes
-describe.
+writer read (a catalog's first record, the actions `CatalogLog.bootstrap` sends), a CAS write is
+a checkpoint of the base followed by the commit's record, and an inline delta is the one
+`InlineDeltaCodec.computeDelta` sends (inline-ML manifest updates, and a rollback onto a sealed
+snapshot with its proof from `SnapshotPages.bringBack`, are written by hand). Transaction ids,
+table UUIDs and times are pinned, so the bytes are stable. Generation fails unless each file
+conforms to catalog.proto and replays to the outcome its notes describe.
 
 ```bash
 # From fileio-catalog/: regenerate, writing index.html in place

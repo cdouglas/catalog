@@ -130,17 +130,21 @@ public class FormatExplorerFixtures {
                 "create-table-inline-structural", InlineMetadataCodecs.TAG_STRUCTURAL),
             updateTableInlineDelta(),
             evolveTableInlineDelta(),
+            statisticsExpiryAndLocation(),
             pointerMultiTableConflictRetry(),
             inlineMultiTableConflictRetry(),
             concurrentCreatesBoundAtReplay(),
             createByNameAfterADrop(),
             renameTableAcrossNamespaces(),
             viewsInlineAndPointer(),
+            propertyChangesVersionedAndByKey(),
             inlineManifestList(),
             compactionWithCommittedSetGc(),
             compactionPagesCommittedSet(),
             concurrentAppendsMerged(),
             concurrentAppendRefused(),
+            serializableReadWitness(),
+            snapshotPagingBringBack(),
             new Day().scenario());
     for (Scenario scenario : scenarios) {
       String violation = CatalogProto.violation(scenario.bytes);
@@ -186,13 +190,24 @@ public class FormatExplorerFixtures {
   // ============================================================
 
   /**
-   * The file {@code FileIOCatalog.initialize} creates, a CAS write of an empty catalog with an
-   * empty transaction, and the first create appended to it.
+   * The file {@code FileIOCatalog.initialize} creates, a CAS write of an empty catalog with the
+   * catalog's first record ({@link CatalogLog#bootstrap} at the defaults), and the first create
+   * appended to it.
    */
   private static Scenario emptyBootstrap() {
-    Log log = Log.cas(emptyCatalog(), txn(1), mut -> {},
-        "Record 0: the empty transaction FileIOCatalog.initialize commits to create the file. "
-            + "Its id joins the committed set, like any other.");
+    Log log = Log.checkpoint(emptyCatalog()).appendRecord(
+        firstRecord(txn(1), LogCatalogProperties.DEFAULT_CONFLICT_ENCODING,
+            LogCatalogProperties.DEFAULT_SNAPSHOT_BLOCK,
+            LogCatalogProperties.DEFAULT_SNAPSHOT_WINDOW),
+        "Record 0: the catalog's first record, which FileIOCatalog.initialize commits to create "
+            + "the file (CatalogLog.bootstrap). SetConflictEncoding fixes how replay judges a "
+            + "table update on a version other than the one its writer read (partition-vector, "
+            + "the default) and how it buckets refs and partitions (Iceberg's bucket hash, "
+            + "MURMUR3_X86_32; 16 ref buckets, 64 partition buckets); SetSnapshotPaging fixes "
+            + "how replay pages inline tables' old snapshots (blocks of 256 sequence numbers, "
+            + "sealed 1,024 behind a table's last). Each applies only to a catalog that has none "
+            + "and has never had a table, so every replica judges and seals alike. Its id joins "
+            + "the committed set, like any other.");
     log.append(txn(2), mut -> mut.createNamespace(Namespace.of("analytics")),
         "Record 1: CreateNamespace(id = -1, parent_id = 0, parent_removals = 0). "
             + "The id is late-bound: replay binds -1 to the checkpoint's next_namespace_id, 1, "
@@ -216,12 +231,20 @@ public class FormatExplorerFixtures {
           CatalogState state = read.state();
           expect(state.namespaceId(Namespace.of("analytics")), 1, "analytics id");
           expect(state.namespaceVersion(CatalogState.ROOT_ID), 1, "root version");
+          expect(state.conflictEncodingName(), PartitionVectorEncoding.NAME, "encoding");
+          expect(state.snapshotBlock(), LogCatalogProperties.DEFAULT_SNAPSHOT_BLOCK, "block");
+          expect(state.snapshotWindow(), LogCatalogProperties.DEFAULT_SNAPSHOT_WINDOW, "window");
         });
   }
 
   /** A namespace and a table in it, created in one transaction. */
   private static Scenario lateBoundCreates() {
-    Log log = Log.cas(emptyCatalog(), txn(10), mut -> {}, "Record 0: initialize.");
+    Log log = Log.checkpoint(emptyCatalog()).appendRecord(
+        firstRecord(txn(10), LogCatalogProperties.DEFAULT_CONFLICT_ENCODING,
+            LogCatalogProperties.DEFAULT_SNAPSHOT_BLOCK,
+            LogCatalogProperties.DEFAULT_SNAPSHOT_WINDOW),
+        "Record 0: the catalog's first record, as FileIOCatalog.initialize writes it "
+            + "(SetConflictEncoding, SetSnapshotPaging; see empty-bootstrap).");
     TableIdentifier rawEvents = TableIdentifier.of(Namespace.of("staging"), "raw_events");
     log.append(txn(11),
         mut -> mut.createNamespace(Namespace.of("staging"))
@@ -712,12 +735,23 @@ public class FormatExplorerFixtures {
 
   /** A view's metadata, pinned: one version of {@code sql} over two columns. */
   private static org.apache.iceberg.view.ViewMetadata viewMetadata(String sql) {
+    return viewMetadata(sql, Map.of());
+  }
+
+  /** {@link #viewMetadata(String)}, with {@code properties}. */
+  private static org.apache.iceberg.view.ViewMetadata viewMetadata(
+      String sql, Map<String, String> properties) {
     Schema schema = new Schema(
         Types.NestedField.optional(1, "day", Types.DateType.get()),
         Types.NestedField.optional(2, "revenue", Types.DecimalType.of(18, 2)));
-    return org.apache.iceberg.view.ViewMetadata.builder()
-        .assignUUID("019000ee-0000-7000-8000-000000000001")
-        .setLocation("s3://lake/sales/daily_revenue")
+    org.apache.iceberg.view.ViewMetadata.Builder builder =
+        org.apache.iceberg.view.ViewMetadata.builder()
+            .assignUUID("019000ee-0000-7000-8000-000000000001")
+            .setLocation("s3://lake/sales/daily_revenue");
+    if (!properties.isEmpty()) {
+      builder.setProperties(properties);
+    }
+    return builder
         .setCurrentVersion(
             org.apache.iceberg.view.ImmutableViewVersion.builder()
                 .versionId(1)
@@ -984,31 +1018,41 @@ public class FormatExplorerFixtures {
     /** A fast append of {@code manifest} on {@code parent}, {@code total} data files after it. */
     byte[] append(long snapshotId, Replica<CatalogState> read, ManifestFile manifest, Long parent,
         int total) {
-      TableMetadata base = inlineMetadata(read.state(), clicks);
-      // The summary FastAppend makes: its totals its parent's with what it adds, its list its
-      // parent's with the manifest it wrote. Its record leaves both to replay.
-      Map<String, String> summary = new LinkedHashMap<>();
-      summary.put("operation", "append");
-      summary.put("added-data-files", "1");
-      summary.put("added-records", "1024");
-      summary.put("total-data-files", String.valueOf(total));
-      summary.put("total-records", String.valueOf(1024 * total));
-      summary.put("total-files-size", "0");
-      summary.put("total-delete-files", "0");
-      summary.put("total-position-deletes", "0");
-      summary.put("total-equality-deletes", "0");
-      summary.put("manifests-created", "1");
-      summary.put("manifests-kept", String.valueOf(total - 1));
-      summary.put("manifests-replaced", "0");
-      InlineDeltaCodec.AddSnapshotUpdate add =
-          new InlineDeltaCodec.AddSnapshotUpdate(
-              snapshotId, "", summary, 0L, null, null, parent, null, null, Footprint.BLIND);
-      ManifestFile written = manifestFile(manifest, snapshotId, base.lastSequenceNumber() + 1);
-      return InlineDeltaCodec.encodeDelta(
-          List.of(withEngine(add), main(snapshotId),
-              new InlineDeltaCodec.AddManifestUpdate(snapshotId, written, prefix, 0)),
-          base.lastUpdatedMillis() + 60_000L, base, listSizes(read, clicks));
+      return fastAppend(clicks, prefix, snapshotId, read, manifest, parent, total);
     }
+  }
+
+  /**
+   * The delta of a fast append of {@code manifest} to inline-ML table {@code table}'s main, as a
+   * writer that read {@code read} sends it: snapshot {@code snapshotId} on {@code parent}, {@code
+   * total} data files after it, a minute after the table's last update.
+   */
+  private static byte[] fastAppend(TableIdentifier table, String prefix, long snapshotId,
+      Replica<CatalogState> read, ManifestFile manifest, Long parent, int total) {
+    TableMetadata base = inlineMetadata(read.state(), table);
+    // The summary FastAppend makes: its totals its parent's with what it adds, its list its
+    // parent's with the manifest it wrote. Its record leaves both to replay.
+    Map<String, String> summary = new LinkedHashMap<>();
+    summary.put("operation", "append");
+    summary.put("added-data-files", "1");
+    summary.put("added-records", "1024");
+    summary.put("total-data-files", String.valueOf(total));
+    summary.put("total-records", String.valueOf(1024 * total));
+    summary.put("total-files-size", "0");
+    summary.put("total-delete-files", "0");
+    summary.put("total-position-deletes", "0");
+    summary.put("total-equality-deletes", "0");
+    summary.put("manifests-created", "1");
+    summary.put("manifests-kept", String.valueOf(total - 1));
+    summary.put("manifests-replaced", "0");
+    InlineDeltaCodec.AddSnapshotUpdate add =
+        new InlineDeltaCodec.AddSnapshotUpdate(
+            snapshotId, "", summary, 0L, null, null, parent, null, null, Footprint.BLIND);
+    ManifestFile written = manifestFile(manifest, snapshotId, base.lastSequenceNumber() + 1);
+    return InlineDeltaCodec.encodeDelta(
+        List.of(withEngine(add), main(snapshotId),
+            new InlineDeltaCodec.AddManifestUpdate(snapshotId, written, prefix, 0)),
+        base.lastUpdatedMillis() + 60_000L, base, listSizes(read, table));
   }
 
   /** {@code manifest} as {@code snapshotId} writes it, numbered {@code sequenceNumber}. */
@@ -1445,6 +1489,531 @@ public class FormatExplorerFixtures {
     return seal.record();
   }
 
+  /**
+   * Table updates of an inline table that no other scenario shows, each the delta its Iceberg
+   * operation commits: statistics and partition statistics set and removed, an expiry that removes
+   * a schema and a partition spec with the snapshot that used them, and a move of the table's
+   * location.
+   */
+  private static Scenario statisticsExpiryAndLocation() {
+    TableIdentifier orders = TableIdentifier.of(WAREHOUSE, "orders");
+    TableMetadata meta =
+        tableMetadata("019000f4-0000-7000-8000-000000000001", "s3://lake/warehouse/orders",
+            Map.of("table-name", "orders"));
+    byte[] metadata = InlineMetadataCodecs.JSON_GZIP.encode(meta);
+    long s1 = 0x0a1a2a3a4a5a6a7aL;
+    long s2 = 0x0b1b2b3b4b5b6b7bL;
+    String dir = "s3://lake/warehouse/orders/metadata/";
+    Log history = Log.of(warehouse(600)).append(txn(601),
+        mut -> mut.createTableInline(orders, metadata, InlineMetadataCodecs.TAG_JSON_GZIP), null);
+    // S1 on schema 0 and spec 0, with its statistics; then a column and a partition field added
+    // (schema 1, spec 1), and S2
+    commit(history, txn(602), orders, read -> writerDelta(read, orders,
+        appendToMain(s1, null, dir + "snap-0a1a2a3a4a5a6a7a-1-m.avro", 0L),
+        PINNED_TS + 60_000L), null);
+    commit(history, txn(603), orders, read -> writerDelta(read, orders,
+        changed(read, orders, PINNED_TS + 120_000L, builder -> builder
+            .setStatistics(statistics(s1, 1, dir + "stats-0a1a2a3a4a5a6a7a.puffin"))
+            .setPartitionStatistics(
+                partitionStatistics(s1, dir + "partition-stats-0a1a2a3a4a5a6a7a.parquet")))),
+        null);
+    Schema evolved = new Schema(
+        org.apache.iceberg.relocated.com.google.common.collect.Lists.newArrayList(
+            Iterables.concat(
+                meta.schema().columns(),
+                List.of(Types.NestedField.optional(8, "region", Types.StringType.get())))));
+    commit(history, txn(604), orders, read -> writerDelta(read, orders,
+        changed(read, orders, PINNED_TS + 180_000L, builder -> builder
+            .setCurrentSchema(evolved, 8)
+            .setDefaultPartitionSpec(
+                PartitionSpec.builderFor(evolved).day("ts").identity("region").build()))),
+        null);
+    commit(history, txn(605), orders, read -> writerDelta(read, orders,
+        appendToMain(s2, s1, dir + "snap-0b1b2b3b4b5b6b7b-1-m.avro", 0L),
+        PINNED_TS + 240_000L), null);
+    Replica<CatalogState> base = history.state();
+    Log log = Log.checkpoint(base);
+    commit(log, txn(606), orders, read -> writerDelta(read, orders,
+        changed(read, orders, PINNED_TS + 300_000L, builder -> builder
+            .setStatistics(statistics(s2, 2, dir + "stats-0b1b2b3b4b5b6b7b.puffin"))
+            .removeStatistics(s1))),
+        "Iceberg's UpdateStatistics, setting S2's statistics file and removing S1's: "
+            + "SetStatistics with the file as Iceberg's statistics JSON, gzipped "
+            + "(statistics_json: its snapshot, path, sizes and blob metadata, here one theta "
+            + "sketch of column 1), and RemoveStatistics naming S1. Replay applies both as "
+            + "Iceberg's builder does. Concern-vector and the encodings built on it "
+            + "(partition-vector among them) keep no stamp of statistics, so there a statistics "
+            + "change applies only on the version its writer read; this catalog has no "
+            + "SetConflictEncoding record, so it judges every update by lamport, on the version "
+            + "read (5).");
+    commit(log, txn(607), orders, read -> writerDelta(read, orders,
+        changed(read, orders, PINNED_TS + 360_000L, builder -> builder
+            .setPartitionStatistics(
+                partitionStatistics(s2, dir + "partition-stats-0b1b2b3b4b5b6b7b.parquet"))
+            .removePartitionStatistics(s1))),
+        "Iceberg's UpdatePartitionStatistics, the same for partition statistics: "
+            + "SetPartitionStatistics (partition_statistics_json, gzipped: snapshot, path, size) "
+            + "and RemovePartitionStatistics naming S1.");
+    commit(log, txn(608), orders, read -> writerDelta(read, orders,
+        changed(read, orders, PINNED_TS + 420_000L, builder -> {
+          builder.removeSnapshots(List.of(s1));
+          new org.apache.iceberg.MetadataUpdate.RemoveSchemas(java.util.Set.of(0)).applyTo(builder);
+          new org.apache.iceberg.MetadataUpdate.RemovePartitionSpecs(java.util.Set.of(0))
+              .applyTo(builder);
+        })),
+        "An expiry of S1 with cleanExpiredMetadata: RemoveSnapshots names S1, and RemoveSchemas "
+            + "and RemovePartitionSpecs the schema and spec (0, 0) that no snapshot left uses "
+            + "and that are not current. Replay removes all three, as Iceberg's builder does; a "
+            + "snapshot's statistics go with the snapshot, with no RemoveStatistics. Under "
+            + "concern-vector and the encodings built on it, an expiry that removes schemas or "
+            + "specs applies only on the version read, where one that removes snapshots alone "
+            + "may land on a table changed since.");
+    commit(log, txn(609), orders, read -> writerDelta(read, orders,
+        changed(read, orders, PINNED_TS + 480_000L,
+            builder -> builder.setLocation("s3://archive/warehouse/orders"))),
+        "Iceberg's UpdateLocation: SetTableLocation with the new location. The table's files "
+            + "stay where they are; what its writers write next goes under the new location.");
+    return log.scenario(
+        "statistics-expiry-and-location",
+        "Four commits to an inline table, each the delta its Iceberg operation sends: "
+            + "statistics set and removed, partition statistics set and removed, an expiry that "
+            + "also removes the schema and partition spec of the snapshot it removes, and a new "
+            + "location. The checkpoint's table (version 5) holds two schemas (column region "
+            + "added), two specs (partitioned by region too), S1 on the first and S2 on the "
+            + "second, and S1's statistics files. Click a statistics_json for its JSON.",
+        List.of(),
+        List.of(gzipView(base.state().inlineMetadata(base.state().tableId(orders)),
+            inlineMetadata(base.state(), orders))),
+        read -> {
+          TableMetadata table = inlineMetadata(read.state(), orders);
+          expect(table.snapshot(s1) == null, true, "S1 expired");
+          expect(table.schemas().size(), 1, "schemas");
+          expect(table.currentSchemaId(), 1, "the current schema");
+          expect(table.specs().size(), 1, "partition specs");
+          expect(table.defaultSpecId(), 1, "the default spec");
+          expect(table.statisticsFiles().size(), 1, "statistics files");
+          expect(table.statisticsFiles().get(0).snapshotId(), s2, "S2's statistics");
+          expect(table.partitionStatisticsFiles().size(), 1, "partition statistics files");
+          expect(table.partitionStatisticsFiles().get(0).snapshotId(), s2,
+              "S2's partition statistics");
+          expect(table.location(), "s3://archive/warehouse/orders", "location");
+          expect(read.state().tableVersion(read.state().tableId(orders)), 9, "orders' version");
+        });
+  }
+
+  /** A statistics file of snapshot {@code snapshotId}: one theta sketch of column 1. */
+  private static org.apache.iceberg.StatisticsFile statistics(
+      long snapshotId, long sequenceNumber, String path) {
+    return new org.apache.iceberg.GenericStatisticsFile(snapshotId, path, 1_284L, 412L,
+        List.of(new org.apache.iceberg.GenericBlobMetadata("apache-datasketches-theta-v1",
+            snapshotId, sequenceNumber, List.of(1), Map.of("ndv", "1024"))));
+  }
+
+  /** A partition statistics file of snapshot {@code snapshotId}. */
+  private static org.apache.iceberg.PartitionStatisticsFile partitionStatistics(
+      long snapshotId, String path) {
+    return org.apache.iceberg.ImmutableGenericPartitionStatisticsFile.builder()
+        .snapshotId(snapshotId)
+        .path(path)
+        .fileSizeInBytes(2_816L)
+        .build();
+  }
+
+  /**
+   * {@code table} as {@code read} holds it, changed by {@code change} and committed at {@code
+   * millis}: the metadata an Iceberg operation commits.
+   */
+  private static TableMetadata changed(Replica<CatalogState> read, TableIdentifier table,
+      long millis, Consumer<TableMetadata.Builder> change) {
+    TableMetadata.Builder builder = TableMetadata.buildFrom(replayBase(read.state(), table));
+    change.accept(builder);
+    return builder.setLastUpdatedMillis(millis).discardChanges().build();
+  }
+
+  /**
+   * Appends to {@code log} the update of inline table {@code table} by the delta {@code delta}
+   * makes for a writer that read the catalog as {@code log} holds it.
+   */
+  private static Log commit(Log log, UUID id, TableIdentifier table,
+      java.util.function.Function<Replica<CatalogState>, byte[]> delta, String note) {
+    Replica<CatalogState> read = log.state();
+    byte[] bytes = delta.apply(read);
+    return log.append(read, id, mut -> mut.updateTableInlineDelta(table, bytes), note);
+  }
+
+  /**
+   * A namespace's and a view's properties changed versioned and by key ({@code
+   * fileio.catalog.property.merge}), then the view and the namespace dropped.
+   */
+  private static Scenario propertyChangesVersionedAndByKey() {
+    Namespace sales = Namespace.of("sales");
+    TableIdentifier view = TableIdentifier.of(sales, "daily_revenue");
+    Map<String, String> properties = new LinkedHashMap<>();
+    properties.put("owner", "analytics");
+    properties.put("comment", "Sales marts");
+    properties.put("steward", "alice");
+    Map<String, String> viewProperties = new LinkedHashMap<>();
+    viewProperties.put("comment", "Revenue by day");
+    viewProperties.put("draft", "true");
+    CatalogState.ViewMetadataRef inline = InlineViewMetadata.encode(viewMetadata(
+        "SELECT day, sum(amount) AS revenue FROM sales.orders GROUP BY day", viewProperties));
+    Replica<CatalogState> base =
+        Log.of(emptyCatalog())
+            .append(txn(400),
+                mut -> mut.createNamespace(sales, properties).createView(view, inline), null)
+            .state();
+    expect(base.state().namespacePropertiesVersion(1), 3, "sales' properties version");
+    Log log = Log.checkpoint(base);
+    log.append(base, txn(401),
+        mut -> mut.updateProperties(sales, changes("owner", "finance", "steward", null)),
+        "W1, versioned (fileio.catalog.property.merge false, the default): "
+            + "SetNamespaceProperty(owner = finance) and RemoveNamespaceProperty(steward), each "
+            + "with the properties_version it read, 3. Applies: sales' properties are as W1 read "
+            + "them. Each set or removal adds one to properties_version, to 5. The namespace's "
+            + "version, which the creates, drops and renames of what it holds bump, does not "
+            + "move.");
+    log.append(base, txn(402),
+        mut -> mut.updateProperties(sales, changes("retention", "30d", "comment", null)),
+        "W2, versioned, from the same read: sets retention and removes comment, on "
+            + "properties_version 3. Rejected (namespace: properties): W1 changed sales' "
+            + "properties since, though not these keys.");
+    log.appendByKey(base, txn(403),
+        mut -> mut.updateProperties(sales, changes("retention", "30d", "comment", null)),
+        "W2's change by a writer that changes properties by key (fileio.catalog.property.merge "
+            + "true), from the same read: the condition is MergeByKey, an empty message, in the "
+            + "oneof's other member. Applies: by key, it needs only that the namespace exists, "
+            + "and it changes only its own keys, as Iceberg's retry of a property update, JDBC's "
+            + "and Polaris' do. sales' properties are now owner = finance and retention = 30d.");
+    log.append(base, txn(404),
+        mut -> mut.changeViewProperties(view, 1,
+            new ViewPropertyChange(Map.of("comment", "Revenue by day, in USD"), List.of())),
+        "A versioned change of the inline view's properties alone: UpdateView(version = 1) "
+            + "carrying SetViewProperties as versioned_properties, not the view's whole "
+            + "metadata. Applies on the version read and moves the view to version 2; replay "
+            + "makes the view's metadata with the change through Iceberg's view builder.");
+    log.appendByKey(base, txn(405),
+        mut -> mut.changeViewProperties(view, 1,
+            new ViewPropertyChange(Map.of("owner", "finance"), List.of("draft"))),
+        "The same kind of change by key: UpdateView(version = 1) with merged_properties, "
+            + "setting owner and removing draft. It lands on version 2, which it did not read, "
+            + "and applies: by key, it needs the view to have kept its name and the form of its "
+            + "metadata (inline) since the version read, and applies after the change since. The "
+            + "view moves to version 3.");
+    CatalogState changed = log.state().state();
+    Map<String, String> namespaceAfter = new LinkedHashMap<>();
+    namespaceAfter.put("owner", "finance");
+    namespaceAfter.put("retention", "30d");
+    expect(changed.namespaceProperties(sales), namespaceAfter, "sales' properties");
+    expect(changed.namespacePropertiesVersion(1), 7, "sales' properties version");
+    expect(changed.namespaceVersion(1), 2, "sales' version");
+    CatalogState.ViewEntry entry = changed.viewEntry(view);
+    Map<String, String> viewAfter = new LinkedHashMap<>();
+    viewAfter.put("comment", "Revenue by day, in USD");
+    viewAfter.put("owner", "finance");
+    expect(InlineViewMetadata.decode(entry.inlineMetadata(), entry.codec, null).properties(),
+        viewAfter, "the view's properties");
+    expect(entry.version, 3, "the view's version");
+    Map<UUID, String> rejected = rejections(log.file);
+    expect(rejected, Map.of(txn(402), "namespace: properties"), "the rejections");
+    log.append(txn(406), mut -> mut.dropView(view).dropNamespace(sales),
+        "A transaction that drops the view and then the namespace it empties: DropView(id = "
+            + "1, version = 3) and DropNamespace(id = 1, version = 2). Each applies only on the "
+            + "version read; the namespace's version counts the view's create, not the property "
+            + "changes, which have their own properties_version.");
+    return log.scenario(
+        "property-changes-versioned-and-by-key",
+        "Property changes in both forms (fileio.catalog.property.merge): a namespace's set and "
+            + "removed versioned (properties_version) and by key (MergeByKey), a view's changed "
+            + "versioned and by key (UpdateView's versioned_properties and merged_properties, "
+            + "each a SetViewProperties), then DropView and DropNamespace. Two writers read the "
+            + "checkpoint: the second's versioned change is rejected where its change by key "
+            + "lands. Each record says its form, so writers of both kinds may share a catalog.",
+        List.of(
+            "The checkpoint's Namespace row holds properties_version (field 6), 3: one for each "
+                + "property sales was created with. The view is inline (Checkpoint.views)."),
+        read -> {
+          expect(read.committed().contains(txn(401)), true, "W1 committed");
+          expect(read.committed().contains(txn(402)), false, "W2's versioned change committed");
+          expect(read.committed().contains(txn(403)), true, "W2's change by key committed");
+          expect(read.committed().contains(txn(404)), true, "the versioned view change");
+          expect(read.committed().contains(txn(405)), true, "the view change by key");
+          expect(read.state().containsView(view), false, "the view exists");
+          expect(read.state().containsNamespace(sales), false, "sales exists");
+        });
+  }
+
+  /** A change of properties: each key set to its value, or removed where the value is null. */
+  private static Map<String, String> changes(String... keysAndValues) {
+    Map<String, String> changes = new LinkedHashMap<>();
+    for (int i = 0; i < keysAndValues.length; i += 2) {
+      changes.put(keysAndValues[i], keysAndValues[i + 1]);
+    }
+    return changes;
+  }
+
+  /**
+   * A serializable catalog transaction's read witness under partition-vector: a transaction that
+   * read one table's main and appended to another commits past a property change of the table it
+   * read, and one that read it before an append to its main does not.
+   */
+  private static Scenario serializableReadWitness() {
+    TableIdentifier orders = TableIdentifier.of(WAREHOUSE, "orders");
+    TableIdentifier totals = TableIdentifier.of(WAREHOUSE, "daily_totals");
+    String ordersPrefix = "s3://lake/warehouse/orders/metadata/";
+    String totalsPrefix = "s3://lake/warehouse/daily_totals/metadata/";
+    long o1 = 0x7171717171717171L;
+    long o2 = 0x7272727272727272L;
+    long o3 = 0x7373737373737373L;
+    long d1 = 0x7474747474747474L;
+    long d2 = 0x7575757575757575L;
+    long d3 = 0x7676767676767676L;
+    long d4 = 0x7777777777777777L;
+    ManifestFile om1 = manifest(ordersPrefix + "3a4b5c6d-7e8f-4a0b-9c1d-2e3f4a5b6c7d-m0.avro",
+        o1, 1, 20_200);
+    ManifestFile om2 = manifest(ordersPrefix + "4b5c6d7e-8f9a-4b1c-8d2e-3f4a5b6c7d8e-m0.avro",
+        o2, 2, 20_201);
+    ManifestFile om3 = manifest(ordersPrefix + "5c6d7e8f-9a0b-4c2d-9e3f-4a5b6c7d8e9f-m0.avro",
+        o3, 3, 20_202);
+    ManifestFile dm1 = manifest(totalsPrefix + "6d7e8f9a-0b1c-4d3e-8f4a-5b6c7d8e9fa0-m0.avro",
+        d1, 1, 20_200);
+    ManifestFile dm2 = manifest(totalsPrefix + "7e8f9a0b-1c2d-4e4f-9a5b-6c7d8e9fa0b1-m0.avro",
+        d2, 2, 20_201);
+    ManifestFile dm3 = manifest(totalsPrefix + "8f9a0b1c-2d3e-4f5a-8b6c-7d8e9fa0b1c2-m0.avro",
+        d3, 3, 20_202);
+    ManifestFile dm4 = manifest(totalsPrefix + "9a0b1c2d-3e4f-4a6b-9c7d-8e9fa0b1c2d3-m0.avro",
+        d4, 3, 20_202);
+    byte[] ordersMeta = InlineMetadataCodecs.JSON_GZIP.encode(
+        tableMetadata("019000f1-0000-7000-8000-000000000001", "s3://lake/warehouse/orders",
+            Map.of("table-name", "orders")));
+    byte[] totalsMeta = InlineMetadataCodecs.JSON_GZIP.encode(
+        tableMetadata("019000f2-0000-7000-8000-000000000001", "s3://lake/warehouse/daily_totals",
+            Map.of("table-name", "daily_totals")));
+    Log history = Log.of(emptyCatalog());
+    history.appendRecord(firstRecord(txn(300), PartitionVectorEncoding.NAME,
+        LogCatalogProperties.DEFAULT_SNAPSHOT_BLOCK,
+        LogCatalogProperties.DEFAULT_SNAPSHOT_WINDOW), null);
+    history.append(txn(301), mut -> mut.createNamespace(WAREHOUSE), null);
+    history.append(txn(302),
+        mut -> mut.createTableInline(orders, ordersMeta, InlineMetadataCodecs.TAG_JSON_GZIP), null);
+    history.append(txn(303),
+        mut -> mut.createTableInline(totals, totalsMeta, InlineMetadataCodecs.TAG_JSON_GZIP), null);
+    commit(history, txn(304), orders,
+        read -> fastAppend(orders, ordersPrefix, o1, read, om1, null, 1), null);
+    commit(history, txn(305), orders,
+        read -> fastAppend(orders, ordersPrefix, o2, read, om2, o1, 2), null);
+    commit(history, txn(306), totals,
+        read -> fastAppend(totals, totalsPrefix, d1, read, dm1, null, 1), null);
+    Replica<CatalogState> base = history.state();
+    // The stamps the notes name: main is in ref bucket 0; days 20200, 20201 and 20202 are in
+    // partition buckets 44, 8 and 39
+    ConcernStamps ordersStamps = stamps(base.state(), orders);
+    expect(ordersStamps.bucket("main"), 0, "main's bucket");
+    expect(ordersStamps.ref(ConcernStamps.Ref.ADVANCE, 0), 3, "orders' main advanced");
+    expect(ordersStamps.partition(ConcernStamps.Partition.DATA_ADDED, 44), 2, "day 20200");
+    expect(ordersStamps.partition(ConcernStamps.Partition.DATA_ADDED, 8), 3, "day 20201");
+    ConcernStamps totalsStamps = stamps(base.state(), totals);
+    expect(totalsStamps.ref(ConcernStamps.Ref.ADVANCE, 0), 2, "daily_totals' main advanced");
+    expect(totalsStamps.partition(ConcernStamps.Partition.DATA_ADDED, 44), 2, "its day 20200");
+    Log log = Log.checkpoint(base);
+    commit(log, txn(310), orders, read -> writerDelta(read, orders,
+        changed(read, orders, inlineMetadata(read.state(), orders).lastUpdatedMillis() + 60_000L,
+            builder -> builder.setProperties(Map.of("comment", "One row per order line")))),
+        "P: a property change of orders (version 3), as a delta: SetTableProperties. Applies, "
+            + "and moves orders to version 4. Of orders' stamps it moves only the properties "
+            + "concern's, to 4.");
+    byte[] t1 = fastAppend(totals, totalsPrefix, d2, base, dm2, d1, 2);
+    log.append(base, txn(311),
+        mut -> mut.readRef(orders, "main").updateTableInlineDelta(totals, t1),
+        "T1, a serializable catalog transaction that read the checkpoint: it scanned orders' "
+            + "main and appended a day's totals to daily_totals. Its record holds a ReadTable "
+            + "(Action field 8) naming orders, the version it read (3) and the refs it read "
+            + "(refs = [main], in name order): a read witness. It lands on orders at version 4. "
+            + "Under partition-vector a read witness reads the stamps of what would change what "
+            + "the transaction read: its refs' buckets' advance and reset stamps (main's, bucket "
+            + "0: 3 and 0) and the schema concern's (0), each at or below 3. P moved only the "
+            + "properties concern's, so the read holds and the record applies; daily_totals' "
+            + "update lands on the version it read (2). A read pin (a ReadTable with no refs, of "
+            + "a transaction that read the whole table) holds orders to version 3, and would be "
+            + "rejected here (whole: a read pin).");
+    Replica<CatalogState> afterT1 = log.state();
+    // The same transaction with a read pin (a ReadTable with no refs) does not apply there
+    Log pinned = Log.checkpoint(base);
+    commit(pinned, txn(9997), orders, read -> writerDelta(read, orders,
+        changed(read, orders, inlineMetadata(read.state(), orders).lastUpdatedMillis() + 60_000L,
+            builder -> builder.setProperties(Map.of("comment", "One row per order line")))),
+        null);
+    pinned.append(base, txn(9996),
+        mut -> mut.readTable(orders).updateTableInlineDelta(totals, t1), null);
+    expect(rejections(pinned.file), Map.of(txn(9996), "whole: a read pin"), "a read pin");
+    commit(log, txn(312), orders,
+        read -> fastAppend(orders, ordersPrefix, o3, read, om3, o2, 3),
+        "A: an append to orders' main, O3 in day 20202. Applies; orders moves to version 5, and "
+            + "its main's bucket's advance stamp and day 20202's bucket's data-added stamp "
+            + "(39) to 5.");
+    byte[] t2 = fastAppend(totals, totalsPrefix, d3, afterT1, dm3, d2, 3);
+    log.append(afterT1, txn(313),
+        mut -> mut.readRef(orders, "main").updateTableInlineDelta(totals, t2),
+        "T2, the same transaction a day later, which read the catalog after T1 (orders at "
+            + "version 4) and before A: ReadTable(orders, version = 4, refs = [main]). Rejected "
+            + "(ref: advanced): main's bucket advanced at version 5, after the version it read. "
+            + "Its whole record is refused, daily_totals' append too, though daily_totals did not "
+            + "change.");
+    Replica<CatalogState> afterT2 = log.state();
+    byte[] rerun = fastAppend(totals, totalsPrefix, d4, afterT2, dm4, d2, 3);
+    log.append(afterT2, txn(314),
+        mut -> mut.readRef(orders, "main").updateTableInlineDelta(totals, rerun),
+        "T2 run again on a fresh read (orders at version 5), with a new snapshot of its totals. "
+            + "Applies.");
+    expect(rejections(log.file), Map.of(txn(313), "ref: advanced"), "the rejections");
+    return log.scenario(
+        "serializable-read-witness",
+        "A serializable catalog transaction's read witness under partition-vector, the default "
+            + "encoding. The checkpoint's tables hold conflict_state: select one to see its "
+            + "stamps. A transaction that scanned orders' main and appended to daily_totals "
+            + "commits past a property change of orders; one that read orders before an append "
+            + "to its main does not.",
+        List.of(
+            "The checkpoint holds the catalog's conflict_encoding (partition-vector, its bucket "
+                + "hash and 16 ref and 64 partition buckets) and snapshot_paging, which the "
+                + "catalog's first record set (see empty-bootstrap).",
+            "Each InlineTable's conflict_state holds partition-vector's 246 stamps: the version "
+                + "at which each thing last changed. orders (version 3): main's bucket (0) "
+                + "advanced at 3, data files added in day 20200's partition bucket (44) at 2 and "
+                + "in day 20201's (8) at 3. daily_totals (version 2): main advanced at 2, day "
+                + "20200's bucket at 2. A table's create stamps nothing."),
+        List.of(),
+        read -> {
+          expect(read.committed().contains(txn(311)), true, "T1 committed");
+          expect(read.committed().contains(txn(313)), false, "T2 committed");
+          expect(read.committed().contains(txn(314)), true, "T2's rerun committed");
+          TableMetadata ordersAfter = inlineMetadata(read.state(), orders);
+          expect(ordersAfter.properties().get("comment"), "One row per order line", "comment");
+          expect(ordersAfter.currentSnapshot().snapshotId(), o3, "orders' head");
+          TableMetadata totalsAfter = inlineMetadata(read.state(), totals);
+          expect(totalsAfter.currentSnapshot().snapshotId(), d4, "daily_totals' head");
+          expect(totalsAfter.currentSnapshot().parentId(), d2, "its parent");
+          expect(totalsAfter.snapshot(d3) == null, true, "T2's snapshot absent");
+          ConcernStamps after = stamps(read.state(), orders);
+          expect(after.concern(TableChange.Concern.PROPERTIES.ordinal()), 4, "properties");
+          expect(after.ref(ConcernStamps.Ref.ADVANCE, 0), 5, "main advanced");
+          expect(after.partition(ConcernStamps.Partition.DATA_ADDED, 39), 5, "day 20202");
+        });
+  }
+
+  /** The conflict stamps of {@code table} in {@code state}. */
+  private static ConcernStamps stamps(CatalogState state, TableIdentifier table) {
+    return (ConcernStamps) state.conflictStates().get(state.tableId(table));
+  }
+
+  /**
+   * An inline-ML table in a catalog that pages old snapshots in blocks of 2 sequence numbers,
+   * sealed 1 behind the table's last: a CAS write whose checkpoint holds two sealed blocks, a
+   * rollback that brings a sealed snapshot back, and an append on it.
+   */
+  private static Scenario snapshotPagingBringBack() {
+    TableIdentifier events = TableIdentifier.of(WAREHOUSE, "events");
+    String prefix = "s3://lake/warehouse/events/metadata/";
+    long[] ids = new long[6];
+    ManifestFile[] manifests = new ManifestFile[6];
+    for (int i = 0; i < 6; i++) {
+      ids[i] = 0x0e1e2e3e4e5e6e00L + i + 1;
+      manifests[i] = manifest(prefix + String.format(
+          "%08x-1e2f-4a3b-8c4d-5e6f7a8b9c%02x-m0.avro", 0x0e1e2e30 + i, i), ids[i], i + 1,
+          20_200 + i);
+    }
+    byte[] metadata = InlineMetadataCodecs.JSON_GZIP.encode(
+        tableMetadata("019000f3-0000-7000-8000-000000000001", "s3://lake/warehouse/events",
+            Map.of("table-name", "events")));
+    Log history = Log.of(emptyCatalog());
+    history.appendRecord(firstRecord(txn(500), PartitionVectorEncoding.NAME, 2, 1), null);
+    history.append(txn(501), mut -> mut.createNamespace(WAREHOUSE), null);
+    history.append(txn(502),
+        mut -> mut.createTableInline(events, metadata, InlineMetadataCodecs.TAG_JSON_GZIP), null);
+    for (int i = 0; i < 5; i++) {
+      int n = i;
+      commit(history, txn(503 + i), events, read -> fastAppend(events, prefix, ids[n], read,
+          manifests[n], n == 0 ? null : ids[n - 1], n + 1), null);
+    }
+    Replica<CatalogState> base = history.state();
+    CatalogState sealed = base.state();
+    int id = sealed.tableId(events);
+    long e2 = ids[1];
+    long e3 = ids[2];
+    expect(sealed.sealedBlocks(id).keySet(), java.util.Set.of(0L, 1L), "the sealed blocks");
+    expect(sealed.sealedBlocks(id).get(0L).version, 4, "block 0's version");
+    expect(sealed.sealedBlocks(id).get(1L).version, 6, "block 1's version");
+    // The writer reads E2's block's page (here, the page replay made as it sealed the block) and
+    // sends E2 with its proof
+    SnapshotPages.SealedBlock block = sealed.sealedBlockOf(id, e2);
+    String name = block.pageName(id);
+    String listPrefix = sealed.manifestListPrefix(id);
+    SnapshotPages.Page page = SnapshotPages.decode(name, id, block.block,
+        CatalogStateMachine.INSTANCE.pages(sealed).get(name), listPrefix);
+    SnapshotPages.BroughtBack back = SnapshotPages.bringBack(page, e2, listPrefix);
+    TableMetadata head = inlineMetadata(sealed, events);
+    byte[] rollback = InlineDeltaCodec.encodeDelta(
+        List.of(new InlineDeltaCodec.SetSnapshotRefUpdate("main", e2, "branch", 0, 0L, 0L)),
+        head.lastUpdatedMillis() + 60_000L, head, listSizes(base, events));
+    // Without its proof, the same rollback does not apply
+    Log unproved = Log.checkpoint(base).append(base, txn(9998),
+        mut -> mut.updateTableInlineDelta(events, rollback), null);
+    expect(rejections(unproved.file), Map.of(txn(9998), "sealed: ref main to " + e2),
+        "the rollback without its proof");
+    Log log = Log.checkpoint(base);
+    log.append(base, txn(510),
+        mut -> mut.updateTableInlineDelta(events, rollback).bringingBack(events, List.of(back)),
+        "A rollback of main onto E2, a sealed snapshot (Iceberg's rollbackTo): the delta's "
+            + "SetSnapshotRef moves main to E2, and UpdateTableInline.brought_back carries E2 "
+            + "back: a BroughtBack with its leaf (E2 and its manifest list, as the page holds "
+            + "them), its place among block 1's leaves (index 0) and the proof, the sibling "
+            + "hashes up to block 1's merkle_root (here one, E3's leaf's hash). Replay checks "
+            + "the leaf against the root the checkpoint holds, without reading the page, puts "
+            + "E2 and its list back inline, takes it out of block 1's live_ids, and then moves "
+            + "main. The same rollback without its proof is rejected (sealed: ref main to E2). "
+            + "Under partition-vector a ref reset applies only on the version read (6): Iceberg "
+            + "commits it once.");
+    commit(log, txn(511), events,
+        read -> fastAppend(events, prefix, ids[5], read, manifests[5], e2, 3),
+        "E6, an append on the rolled-back main. Its delta names E2 as its parent like any "
+            + "inline snapshot, with no proof, and replay builds its list on E2's: [m6, m2, m1]. "
+            + "Its sequence number is 6; block 2 (E4, E5) seals when the table's last reaches 7 "
+            + "((k + 1) x 2 + 1).");
+    return log.scenario(
+        "snapshot-paging-bring-back",
+        "Snapshot paging (docs/SNAPSHOT_PAGING.md) in a catalog whose first record set blocks "
+            + "of 2 sequence numbers, sealed 1 behind a table's last (SetSnapshotPaging; "
+            + "empty-bootstrap shows the record at the defaults, 256 and 1,024). Five appends to "
+            + "an inline-ML table, E1 to E5, sealed its old snapshots into two blocks; a CAS "
+            + "write's checkpoint names them; a rollback brings a sealed snapshot back with a "
+            + "Merkle proof, and an append builds on it.",
+        List.of(
+            "The checkpoint holds the catalog's snapshot_paging (block 2, window 1). events' "
+                + "InlineTable holds sealed_blocks: block 0 (sequence numbers 0 and 1: E1), "
+                + "sealed at table version 4 when E3 made its last sequence number 3, and block "
+                + "1 (2 and 3: E2, E3), sealed at version 6 by E5. Block k seals once (k + 1) x "
+                + "block + window <= the table's last. Each SealedBlock names its page by digest "
+                + "(snap.<table>.<version>.<block>.<digest>, in the log's page store, which the "
+                + "compacting writer puts before its checkpoint), and holds the Merkle root of "
+                + "its snapshots' leaves, the ids still live and the number of leaves. Replay "
+                + "never reads a page.",
+            "The inline metadata holds E4 and E5, the head, and their lists ([m4, m3, m2, m1] "
+                + "and, as a change of E4's, [m5, m4, m3, m2, m1]); the pool keeps every "
+                + "manifest an inline list names."),
+        List.of(),
+        read -> {
+          CatalogState state = read.state();
+          TableMetadata table = inlineMetadata(state, events);
+          expect(table.currentSnapshot().snapshotId(), ids[5], "the head");
+          expect(table.currentSnapshot().parentId(), e2, "its parent");
+          expect(table.snapshot(e2) != null, true, "E2 inline");
+          expect(paths(state.inlineManifests(id, ids[5])),
+              List.of(manifests[5].path(), manifests[1].path(), manifests[0].path()),
+              "E6's list");
+          expect(state.sealedBlocks(id).get(1L).isLive(e2), false, "E2 live in block 1");
+          expect(state.sealedBlocks(id).get(1L).isLive(e3), true, "E3 live in block 1");
+        });
+  }
+
   // ============================================================
   // Building catalog files
   // ============================================================
@@ -1507,7 +2076,25 @@ public class FormatExplorerFixtures {
     /** Appends the record of a writer that read {@code snapshot}, binding names by {@code by}. */
     Log append(Replica<CatalogState> snapshot, UUID id, CatalogMutation.CreateCondition by,
         Consumer<CatalogMutation> change, String note) {
-      CatalogMutation mut = new CatalogMutation(snapshot, by);
+      return append(snapshot, id, by, LogCatalogProperties.DEFAULT_PROPERTY_MERGE, change, note);
+    }
+
+    /**
+     * Appends the record of a writer that read {@code snapshot} and changes properties by key
+     * ({@code fileio.catalog.property.merge}).
+     */
+    Log appendByKey(Replica<CatalogState> snapshot, UUID id, Consumer<CatalogMutation> change,
+        String note) {
+      return append(snapshot, id, CatalogMutation.CreateCondition.NAME, true, change, note);
+    }
+
+    /**
+     * Appends the record of a writer that read {@code snapshot}, binding names by {@code by}, its
+     * property changes by key if {@code propertyMerge}, else versioned.
+     */
+    Log append(Replica<CatalogState> snapshot, UUID id, CatalogMutation.CreateCondition by,
+        boolean propertyMerge, Consumer<CatalogMutation> change, String note) {
+      CatalogMutation mut = new CatalogMutation(snapshot, by, propertyMerge);
       change.accept(mut);
       return appendRecord(
           ProtoCodec.encodeTransaction(new ProtoCodec.Transaction(id, mut.intention())), note);
@@ -1544,6 +2131,27 @@ public class FormatExplorerFixtures {
 
   private static Replica<CatalogState> replay(byte[] file) {
     return CatalogTestSupport.replay(file);
+  }
+
+  /** Why replay rejects each record of {@code file} it rejects, by the record's id. */
+  private static Map<UUID, String> rejections(byte[] file) {
+    org.intentlog.LogView view = AtomicFileLog.decode(file);
+    Map<UUID, String> rejected = new LinkedHashMap<>();
+    org.intentlog.Replay.replay(CatalogStateMachine.INSTANCE, view.checkpoint().orElse(null),
+        view.records(), null, rejected::put);
+    return rejected;
+  }
+
+  /**
+   * The catalog's first record, as a writer that creates the catalog writes it ({@link
+   * CatalogLog#bootstrap}): the conflict encoding {@code encoding} at the default buckets, then
+   * snapshot paging in blocks of {@code block} sequence numbers, sealed {@code window} behind a
+   * table's last.
+   */
+  private static byte[] firstRecord(UUID id, String encoding, int block, int window) {
+    return ProtoCodec.encodeTransaction(new ProtoCodec.Transaction(id, List.of(
+        new ProtoCodec.SetConflictEncodingAction(encoding),
+        new ProtoCodec.SetSnapshotPagingAction(block, window))));
   }
 
   private static byte[] checkpointBytes(Replica<CatalogState> state) {
