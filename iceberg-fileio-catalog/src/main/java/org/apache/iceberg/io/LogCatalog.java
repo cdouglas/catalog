@@ -3977,7 +3977,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * GenericManifestFile is by path. Expiry's ReachableFileCleanup finds the manifests that retained
    * snapshots still use that way; the catalog's own entries, equal only to themselves, were never
    * found in use, and their files were deleted. One copy per pool entry, which every list naming
-   * it shares.
+   * it shares, until copies of earlier pools' entries pass a bound and are dropped (the snapshots
+   * made keep theirs).
    *
    * <p>A committed snapshot's list never changes, and a state shares the lists that did not change
    * with the state before it (the same objects), so a load reuses the InlineSnapshot it made for a
@@ -4402,6 +4403,17 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
     }
 
+    /** How many copies of table {@code tblId}'s pool entries it keeps (tests). */
+    int copiesHeld(int tblId) {
+      TableSnapshots held = tables.get(tblId);
+      if (held == null) {
+        return 0;
+      }
+      synchronized (held) {
+        return held.copies.size();
+      }
+    }
+
     /** Whether it keeps anything of table {@code tblId}'s pages (tests). */
     boolean holdsPagesOf(int tblId) {
       PagedManifests index = paged.get(tblId);
@@ -4521,17 +4533,6 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         }
       }
 
-      /** Drops everything it made. */
-      void dropAll() {
-        for (Made each : made.values()) {
-          if (each.pending) {
-            each.pool = pool;
-          }
-        }
-        made.clear();
-        madeEntries = 0;
-      }
-
       /**
        * Moves onto {@code next}, the lists of another state, and its {@code nextPool}: drops each
        * snapshot made whose list there is not the one it was made of (expired, sealed, or another
@@ -4624,7 +4625,11 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       TableSnapshots table = tables.computeIfAbsent(tblId, id -> new TableSnapshots());
       synchronized (table) {
         if (table.copies.size() > 2 * pool.size() + 64) {
-          table.dropAll();
+          // Copies of entries of pools before this one (a decode makes every entry anew) pile up:
+          // drop them, not the snapshots made, which hold their own copies and are still their
+          // lists' (follow drops those that are not). A wrap of the lists the last one wrapped
+          // holds what that one made: a commit's adoption and the load of the same version
+          // (Bug 192 (cache bound dropped adoption))
           table.copies.clear();
         }
         if (table.lists != lists) {

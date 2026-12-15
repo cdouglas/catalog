@@ -366,6 +366,46 @@ class TestInlineSnapshotReuse {
         .hasMessageContaining("restates pooled manifest " + entry.path());
   }
 
+  /**
+   * Two wraps of one state's lists hold the same snapshots, however many copies of pool entries
+   * earlier states left: a writer that decodes each checkpoint anew (no memo) reads every pooled
+   * path with a new entry, and the copies of the entries before pile up to a bound. Past it, a
+   * wrap dropped every snapshot the table had made, so the second of two wraps of one state, right
+   * after the first made its snapshots, made them again: a commit's adoption and the load the
+   * replay check holds it to, which found them other snapshots (Bug 192 (cache bound dropped
+   * adoption)). The copies stay bounded.
+   */
+  @Test
+  void twoWrapsOfOneStateHoldTheSameSnapshotsWhateverEarlierPoolsLeft() {
+    LogCatalog catalog = catalog(LocalCatalogMode.APPEND_ML);
+    catalog.createNamespace(Namespace.of("ns"));
+    Table table = catalog.buildTable(TABLE, SCHEMA).withPartitionSpec(SPEC).create();
+    for (int i = 0; i < 4; i++) {
+      append(table);
+    }
+    CatalogState state = catalog.log().read().state();
+    int tblId = state.tableId(TABLE);
+    List<Snapshot> parsed = current(catalog.loadTable(TABLE)).snapshots();
+    Map<Long, List<String>> lists = state.snapshotManifests(tblId);
+    Map<String, ManifestFile> pool = state.manifestPool(tblId);
+    int bound = 2 * pool.size() + 64;
+    LogCatalog.InlineSnapshots made = new LogCatalog.InlineSnapshots();
+    // Enough reads to pass the bound twice over, each making every list of new entries
+    for (int read = 0; read < 2 * bound; read++) {
+      Map<Long, List<String>> decodedLists = new java.util.HashMap<>();
+      lists.forEach((id, paths) -> decodedLists.put(id, new java.util.ArrayList<>(paths)));
+      Map<String, ManifestFile> decodedPool = new java.util.HashMap<>();
+      pool.forEach((path, entry) ->
+          decodedPool.put(path, org.apache.iceberg.GenericManifestFile.copyOf(entry).build()));
+      List<Snapshot> first = made.wrap(tblId, decodedLists, decodedPool, parsed, false, false);
+      List<Snapshot> again = made.wrap(tblId, decodedLists, decodedPool, parsed, false, false);
+      for (int i = 0; i < first.size(); i++) {
+        assertThat(again.get(i)).as("read %s, snapshot %s", read, i).isSameAs(first.get(i));
+      }
+      assertThat(made.copiesHeld(tblId)).isLessThanOrEqualTo(bound + pool.size());
+    }
+  }
+
   @ParameterizedTest
   @EnumSource(value = LocalCatalogMode.class, names = {"APPEND_ML", "CAS_ML", "COMPACT_ML"})
   void everyLoadReadsAsAFreshCatalogsLoad(LocalCatalogMode mode) {
