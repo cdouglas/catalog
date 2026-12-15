@@ -13,9 +13,9 @@ with it, their manifest lists in `delta`.
 | | |
 |---|---|
 | Written by | a table's create in a catalog that inlines (`fileio.catalog.inline`), when the metadata and its lists fit `fileio.catalog.inline.max.update.size`: `createTable`, a create transaction, `registerTable` and a catalog transaction's create ([`CatalogMutation#createTableInline`][CatalogMutation], [`CatalogMutation#createTableInlineWithManifests`][CatalogMutation]); the condition by `fileio.catalog.create.condition` |
-| Applies where | as a [CreateTable](CreateTable.md#verify): by name, the namespace exists, has freed no name since the read, and no table or view there has the name; by version, the namespace is at the version read |
+| Applies where | as a [CreateTable](CreateTable.md#verify): by name, the namespace exists, has freed no name since the read, and no table or view there has the name; by version, the namespace is at the version read; and `delta`'s lists give each manifest one entry |
 | Changes | adds an inline table at version 1 holding `metadata`, with the lists of the snapshots `delta` carries; bumps the namespace's version (not its removals) |
-| Rejections | as a CreateTable: by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone` (a version or removals past the namespace's, or a -1 that does not go with a late-bound id, fails the read) |
+| Rejections | as a CreateTable: by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone` (a version or removals past the namespace's, or a -1 that does not go with a late-bound id, fails the read); then `pool: restates a pooled manifest` |
 
 ### Fields
 
@@ -44,8 +44,12 @@ gzipped ([SPEC_TM.md](../../SPEC_TM.md#inline-tm-codecs)).
 ### Verify
 
 As a [CreateTable](CreateTable.md#verify)'s: the same function judges both, by the condition the
-record sent. A `metadata_codec` this build does not know fails the read, naming the record
-([LOG.md](../../LOG.md#replay)), as does a `delta` that does not decode, as the create applies.
+record sent. Where the name binds, `delta`'s lists must give each manifest they name one entry, as
+an [UpdateTableInline](UpdateTableInline.md#verify)'s must where its table is inline: one that
+adds a manifest twice with different entries (two snapshots naming it at different sequence
+numbers) is rejected as `pool: restates a pooled manifest`. A `metadata_codec` this build does not
+know fails the read, naming the record ([LOG.md](../../LOG.md#replay)), as does a `delta` that does
+not decode, where the create's name binds.
 Nothing else in `metadata` is checked: replay keeps the metadata as it is, so metadata that does
 not decode in a codec it knows lands, and the table it makes cannot be loaded.
 

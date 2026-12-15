@@ -854,22 +854,25 @@ public class InlineDeltaCodec {
      * location since its writer read it).
      */
     String unresolvedNames(String prefix) {
-      boolean names = false;
-      for (DeltaUpdate update : updates) {
-        if ((update instanceof AddManifestUpdate && relative(((AddManifestUpdate) update).manifest))
-            || (update instanceof ExportManifestsUpdate
-                && ((ExportManifestsUpdate) update).namesUnderPrefix())) {
-          names = true;
-          break;
-        }
-      }
-      if (!names) {
+      if (!namesUnderPrefix()) {
         return null;
       }
       return manifestPrefixDigest != null
               && manifestPrefixDigest == IcebergPaths.digest(prefix != null ? prefix : "")
           ? null
           : "its manifests' names are under another prefix than the table's";
+    }
+
+    /** Whether it names a manifest by name alone, which its table's manifest prefix resolves. */
+    boolean namesUnderPrefix() {
+      for (DeltaUpdate update : updates) {
+        if ((update instanceof AddManifestUpdate && relative(((AddManifestUpdate) update).manifest))
+            || (update instanceof ExportManifestsUpdate
+                && ((ExportManifestsUpdate) update).namesUnderPrefix())) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

@@ -15415,4 +15415,128 @@ public class TestCatalogRegressions {
       assertThat(dataFiles(now)).containsExactly("mem:///data/f0.parquet");
     }
   }
+
+  /**
+   * Bug 197 (pool unchecked on create, re-inline): a record whose manifest updates add one path
+   * twice with different entries (a retried transaction's two snapshots naming one manifest at
+   * different sequence numbers) is rejected where its table is inline ({@link
+   * ProtoCodec#POOL_RESTATED}), but replay judged neither a create's (CreateTableInline with
+   * manifest updates) nor those of a full update that brings a pointer table back inline: it
+   * applied the record, pooling the later entry over the earlier, where the replay check
+   * (fileio.catalog.replay.check) threw ReplayCheckError, so replay with the check and without it
+   * parted. Writers send no such record (LogCatalog's restatesAManifest writes a metadata file),
+   * so the records are made by hand. Replay now judges both as it judges an inline table's update.
+   */
+  @Nested
+  class ACreateOrReinliningThatRestatesAManifest {
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+    private final TableIdentifier other = TableIdentifier.of("ns", "u");
+    private CatalogLog log;
+    private int tblId;
+    private long first;
+    private long second;
+    private ManifestFile firstManifest;
+    private ManifestFile secondManifest;
+    private byte[] metadata;
+    private byte codec;
+
+    @Test
+    void aCreateIsRejected() {
+      tableWithTwoAppends();
+
+      assertThatThrownBy(() -> new CatalogMutation(log.read())
+              .createTableInlineWithManifests(other, metadata, codec, manifests(true))
+              .commit(log))
+          .isInstanceOf(CommitFailedException.class);
+
+      assertOnlyRejection(ProtoCodec.POOL_RESTATED);
+      assertThat(log.read().state().tableId(other)).isNull();
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    @Test
+    void aReinliningIsRejected() {
+      tableWithTwoAppends();
+      // a writer that keeps metadata in files evicts the table
+      catalog(io, LocalCatalogMode.APPEND).loadTable(id)
+          .updateProperties().set("k", "v").commit();
+      assertThat(log.read().state().isInlineTable(tblId)).isFalse();
+
+      assertThatThrownBy(() -> new CatalogMutation(log.read())
+              .updateTableInlineWithManifests(id, metadata, codec, manifests(true))
+              .commit(log))
+          .isInstanceOf(CommitFailedException.class);
+
+      assertOnlyRejection(ProtoCodec.POOL_RESTATED);
+      assertThat(log.read().state().isInlineTable(tblId)).isFalse();
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    /** Lists that name each manifest with one entry land, a create's and a re-inlining's. */
+    @Test
+    void listsThatNameEachManifestOnceLand() {
+      tableWithTwoAppends();
+      new CatalogMutation(log.read())
+          .createTableInlineWithManifests(other, metadata, codec, manifests(false))
+          .commit(log);
+      catalog(io, LocalCatalogMode.APPEND).loadTable(id)
+          .updateProperties().set("k", "v").commit();
+      new CatalogMutation(log.read())
+          .updateTableInlineWithManifests(id, metadata, codec, manifests(false))
+          .commit(log);
+
+      assertThat(judged(io)).isEmpty();
+      CatalogState state = log.read().state();
+      assertThat(state.isInlineTable(tblId)).isTrue();
+      assertThat(state.manifestPool(state.tableId(other)).get(firstManifest.path()).sequenceNumber())
+          .isEqualTo(firstManifest.sequenceNumber());
+      CheckpointRoundTrip.assertEveryWrite(io);
+    }
+
+    /** Table t, inline with its lists, after two fast appends, each writing a manifest. */
+    private void tableWithTwoAppends() {
+      LogCatalog lists = catalog(io, LocalCatalogMode.APPEND_ML);
+      lists.createNamespace(Namespace.of("ns"));
+      Table table = lists.buildTable(id, SCHEMA).create();
+      table.newFastAppend().appendFile(dataFile("r0")).commit();
+      first = table.currentSnapshot().snapshotId();
+      table.newFastAppend().appendFile(dataFile("r1")).commit();
+      second = table.currentSnapshot().snapshotId();
+      log = CatalogTestSupport.log(io, CATALOG);
+      CatalogState state = log.read().state();
+      tblId = state.tableId(id);
+      metadata = state.inlineMetadata(tblId);
+      codec = state.inlineMetadataCodec(tblId);
+      List<String> firstList = state.snapshotManifests(tblId).get(first);
+      assertThat(firstList).hasSize(1);
+      firstManifest = state.manifestPool(tblId).get(firstList.get(0));
+      secondManifest = state.manifestPool(tblId).get(
+          state.snapshotManifests(tblId).get(second).stream()
+              .filter(path -> !path.equals(firstManifest.path()))
+              .findFirst()
+              .orElseThrow());
+    }
+
+    /**
+     * The two snapshots' lists, each adding its manifest; with {@code restating}, the second adds
+     * the first's manifest instead, at the second's sequence number.
+     */
+    private byte[] manifests(boolean restating) {
+      ManifestFile again = InlineDeltaCodec.manifestFile(firstManifest, firstManifest.path(),
+          secondManifest.sequenceNumber(), secondManifest.minSequenceNumber(),
+          firstManifest.firstRowId());
+      assertThat(again.sequenceNumber()).isNotEqualTo(firstManifest.sequenceNumber());
+      return InlineDeltaCodec.encodeDelta(List.of(
+          new InlineDeltaCodec.AddManifestUpdate(first, firstManifest, "", 0),
+          new InlineDeltaCodec.AddManifestUpdate(
+              second, restating ? again : secondManifest, "", 0)), 0L);
+    }
+
+    private void assertOnlyRejection(String reason) {
+      Map<java.util.UUID, Judged> rejected = judged(io);
+      assertThat(rejected).hasSize(1);
+      assertThat(rejected.values().iterator().next().reasons()).containsExactly(reason);
+    }
+  }
 }

@@ -175,9 +175,13 @@ inline list (empty for none). On apply:
   the record brings back names (SNAPSHOT_PAGING.md, "Bringing a sealed
   snapshot back"), which joins the pool before the record's updates, and
   a path an update adds more than once with one entry each time; an
-  update (a delta, or the manifest updates a full update carries) that
-  adds one with another entry does not apply (`pool: restates a pooled
-  manifest`). Writers never send one: a
+  update (a delta, or the manifest updates a full update or a create
+  carries) that adds one with another entry does not apply (`pool:
+  restates a pooled manifest`). A create's, and a full update's that
+  brings a pointer table back inline, meet no pool and bring nothing
+  back, so their lists must agree among themselves
+  (`TestCatalogRegressions$ACreateOrReinliningThatRestatesAManifest`).
+  Writers never send one: a
   commit whose lists give a path another entry than the pool's, or than
   a sealed snapshot's list it brings back (SNAPSHOT_PAGING.md), or two
   entries, in any field (a first row id the first v3 commit gives a

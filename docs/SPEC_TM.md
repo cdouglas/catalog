@@ -210,7 +210,9 @@ message UpdateTableInline {
 
 `CreateTableInline` verifies the same way as `CreateTable`: its name binds
 in its namespace by the condition it names, and its namespace may be
-late-bound (SPEC.md §"Action Verification Rules"). `UpdateTableInline`
+late-bound (SPEC.md §"Action Verification Rules"); and its `delta`'s lists
+must give each manifest one entry (`pool: restates a pooled manifest`,
+SPEC_ML.md). `UpdateTableInline`
 verifies through
 the catalog's conflict encoding, like `UpdateTableLocation` (SPEC.md
 §"Conflict Encodings"): under `lamport`, on the table version. A delta the
@@ -1195,7 +1197,7 @@ fields it does not know.
 
 | Action                | Precondition                                              |
 |-----------------------|-----------------------------------------------------------|
-| `CreateTableInline`   | As `CreateTable`: the name binds in the namespace by the condition the record names, skipped for a late-bound namespace (SPEC.md "Action Verification Rules") |
+| `CreateTableInline`   | As `CreateTable`: the name binds in the namespace by the condition the record names, skipped for a late-bound namespace (SPEC.md "Action Verification Rules"); its `delta`'s lists give each manifest one entry (SPEC_ML.md) |
 | `UpdateTableInline`   | The catalog's conflict encoding admits it (SPEC.md "Conflict Encodings"); under `lamport`, the table version matches; one that numbers a new schema or spec at or below the table's counter, or lowers a counter, fails the read ("Schema and spec id counters") |
 
 `UpdateTableInline` subsumes `UpdateTableLocation` for inline tables: a

@@ -3194,6 +3194,10 @@ public class ProtoCodec {
      * changes.
      */
     private static boolean blindCondition(Action action, CatalogState.Builder builder) {
+      if (action instanceof CreateTableInlineAction) {
+        // its name's binding; lists that restate a manifest fail on every read
+        return ((CreateTableInlineAction) action).binding(builder) != null;
+      }
       if (action instanceof RenameViewAction) {
         RenameViewAction rename = (RenameViewAction) action;
         return versionProblem("view", builder.viewVersion(rename.id), rename.version) == null;
@@ -4063,6 +4067,46 @@ public class ProtoCodec {
   static final String POOL_RESTATED = "pool: restates a pooled manifest";
 
   /**
+   * Whether {@code manifests}, a table's manifest updates as their writer sent them, add a path,
+   * resolved under {@code prefix} (the table's manifest prefix where they apply), with an entry
+   * that differs from the one {@code pool} (the table's pool, by path) holds for it, from the one
+   * {@code back} (the entries of the lists the record brings back, by path) names for it, or from
+   * the one an earlier update adds for it (SPEC_ML.md, AddManifestDelta). Every list that names a
+   * path shares its entry ({@link CatalogState.Builder#addManifestToPool}), so such updates do not
+   * apply ({@link #POOL_RESTATED}). An entry is resolved only if its path comes again.
+   */
+  static boolean restatesAnEntry(InlineDeltaCodec.DecodedDelta manifests, String prefix,
+      Map<String, ManifestFile> pool, Map<String, ManifestFile> back) {
+    Map<String, ManifestFile> added = new HashMap<>();
+    for (InlineDeltaCodec.DeltaUpdate update : manifests.updates) {
+      if (update instanceof InlineDeltaCodec.AddManifestUpdate) {
+        ManifestFile manifest = ((InlineDeltaCodec.AddManifestUpdate) update).manifest;
+        if (manifest == null) {
+          continue;
+        }
+        String path = InlineDeltaCodec.resolvedPath(manifest, prefix);
+        ManifestFile pooled = pool.get(path);
+        if (pooled != null && !CatalogState.Builder.samePoolEntry(
+            pooled, InlineDeltaCodec.resolve(manifest, prefix))) {
+          return true;
+        }
+        ManifestFile brought = back.get(path);
+        if (brought != null && !CatalogState.Builder.samePoolEntry(
+            brought, InlineDeltaCodec.resolve(manifest, prefix))) {
+          return true;
+        }
+        ManifestFile earlier = added.putIfAbsent(path, manifest);
+        if (earlier != null && earlier != manifest
+            && !CatalogState.Builder.samePoolEntry(InlineDeltaCodec.resolve(earlier, prefix),
+                InlineDeltaCodec.resolve(manifest, prefix))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
    * Updates an inline table's metadata, by a delta (structured changes, {@code deltaBytes}) or
    * full metadata ({@code fullMetadata}): exactly one is non-null, and an update with neither fails
    * the read. An update that moves the table to a metadata file (an eviction) is an {@link
@@ -4485,11 +4529,18 @@ public class ProtoCodec {
      * word (Iceberg names each by a fresh UUID), and Landing refuses one the pool holds. The
      * check compares entries as their writer sent them: finalizing moves only sequence numbers and
      * row ids past its base's, which no pooled entry has.
+     *
+     * <p>A full update that brings a pointer table back inline is judged alike: the table has no
+     * pool there and the update brings nothing back ({@link #sealedSnapshotNeeded}), so its lists
+     * must agree among themselves, their names resolved under the prefix the table takes as it
+     * comes back. Replay judged none of them, and pooled the later of two entries, where the
+     * replay check threw (Bug 197 (pool unchecked on create, re-inline)). A delta's lists apply
+     * only where its table is inline.
      */
     private boolean restatesPooledManifest(CatalogState.Builder builder) {
       InlineDeltaCodec.DecodedDelta manifests;
       if (deltaBytes != null) {
-        manifests = table().delta();
+        manifests = builder.isInlineTable(id) ? table().delta() : null;
       } else if (mlDeltaBytes != null && fullMetadata != null) {
         if (mlDelta == null) {
           mlDelta = InlineDeltaCodec.decodeDelta(mlDeltaBytes);
@@ -4498,41 +4549,21 @@ public class ProtoCodec {
       } else {
         return false;
       }
-      if (manifests == null || !builder.isInlineTable(id)) {
+      if (manifests == null) {
         return false;
       }
+      // a table coming back inline takes its metadata directory as its prefix, as apply gives it
       String prefix = builder.manifestListPrefix(id);
+      if (prefix == null) {
+        prefix = manifests.namesUnderPrefix()
+            ? CatalogState.manifestPrefix(InlineTable.ofBytes(fullMetadata, fullMetadataCodec))
+            : "";
+      }
       // the entries of the lists the record brings back, resolved, which join the pool first
       Map<String, ManifestFile> back = broughtBack.isEmpty()
           ? Map.of()
           : SnapshotPages.broughtBackEntries(broughtBack, prefix);
-      // the entries the record adds, by resolved path, each resolved only if its path comes again
-      Map<String, ManifestFile> added = new HashMap<>();
-      for (InlineDeltaCodec.DeltaUpdate update : manifests.updates) {
-        if (update instanceof InlineDeltaCodec.AddManifestUpdate) {
-          ManifestFile manifest = ((InlineDeltaCodec.AddManifestUpdate) update).manifest;
-          if (manifest == null) {
-            continue;
-          }
-          String path = InlineDeltaCodec.resolvedPath(manifest, prefix);
-          if (builder.restatesPooledManifest(id, path,
-              () -> InlineDeltaCodec.resolve(manifest, prefix))) {
-            return true;
-          }
-          ManifestFile brought = back.get(path);
-          if (brought != null && !CatalogState.Builder.samePoolEntry(
-              brought, InlineDeltaCodec.resolve(manifest, prefix))) {
-            return true;
-          }
-          ManifestFile earlier = added.putIfAbsent(path, manifest);
-          if (earlier != null && earlier != manifest
-              && !CatalogState.Builder.samePoolEntry(InlineDeltaCodec.resolve(earlier, prefix),
-                  InlineDeltaCodec.resolve(manifest, prefix))) {
-            return true;
-          }
-        }
-      }
-      return false;
+      return restatesAnEntry(manifests, prefix, builder.manifestPool(id), back);
     }
 
     /**
@@ -4743,14 +4774,48 @@ public class ProtoCodec {
       return byName ? namespaceRemovals : namespaceVersion;
     }
 
-    @Override
-    public boolean verify(CatalogState.Builder builder) {
-      return bindingProblem(builder, namespaceId, byName, namespaceRead(), Binds.TABLE, name) == null;
-    }
+    // The manifest updates it carries (deltaBytes), decoded once for verify
+    private InlineDeltaCodec.DecodedDelta manifests;
 
     @Override
+    public boolean verify(CatalogState.Builder builder) {
+      return explain(builder) == null;
+    }
+
+    /** Why its name does not bind ({@link #binding}), then why its lists do not apply. */
+    @Override
     public String explain(CatalogState.Builder builder) {
+      String problem = binding(builder);
+      if (problem != null) {
+        return problem;
+      }
+      return restatesAManifest() ? POOL_RESTATED : null;
+    }
+
+    /** Why its name does not bind on {@code builder} ({@link #bindingProblem}), or null. */
+    String binding(CatalogState.Builder builder) {
       return bindingProblem(builder, namespaceId, byName, namespaceRead(), Binds.TABLE, name);
+    }
+
+    /**
+     * Whether its manifest updates add one path with two entries ({@link #restatesAnEntry}): the
+     * table is new, with no pool, and the record brings nothing back, so its lists must agree
+     * among themselves, as an update's must where its table is inline; their names resolve under
+     * the prefix apply gives the table. Writers send none (a create that would writes a metadata
+     * file: LogCatalog's restatesAManifest). Replay judged none, and pooled the later of two
+     * entries, where the replay check threw (Bug 197 (pool unchecked on create, re-inline)).
+     */
+    private boolean restatesAManifest() {
+      if (deltaBytes == null) {
+        return false;
+      }
+      if (manifests == null) {
+        manifests = InlineDeltaCodec.decodeDelta(deltaBytes);
+      }
+      String prefix = manifests.namesUnderPrefix()
+          ? CatalogState.manifestPrefix(InlineTable.ofBytes(metadata, metadataCodec))
+          : "";
+      return restatesAnEntry(manifests, prefix, Map.of(), Map.of());
     }
 
     @Override
