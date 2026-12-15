@@ -7339,6 +7339,40 @@ public class TestCatalogRegressions {
       manifestLists(io, read);
     }
 
+    /**
+     * Bug 196 (evicted files kept on rename): a record that fit once evicted, refused because a
+     * view it renames was dropped since (NoSuchViewException), deletes what its eviction wrote, as
+     * a record refused for any reason does. Before, the commit deleted them for the exceptions it
+     * listed, which NoSuchViewException was not among, and the files stayed.
+     */
+    @ParameterizedTest
+    @EnumSource(names = {"AZLOG_TM", "AZLOG_ML"})
+    void aRecordRefusedForAViewDroppedSinceDeletesWhatItsEvictionWrote(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = onBlocks(io, mode, BLOCK);
+      catalog.createNamespace(mixedNs);
+      Table table = catalog.createTable(mixed, intSchema);
+      TableIdentifier view = TableIdentifier.of(mixedNs, "v");
+      catalog.buildView(view).withSchema(intSchema).withDefaultNamespace(mixedNs)
+          .withQuery("spark", "select 1").create();
+      Set<String> before = new HashSet<>(metadataDirectory(io, table.location()));
+
+      // an update over the block, which fits once evicted, and the view's rename
+      CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().loadTable(mixed).updateProperties().set("k", bigValue(2 * BLOCK)).commit();
+      txn.asViewCatalog().renameView(view, TableIdentifier.of(mixedNs, "w"));
+      catalog(io, mode).dropView(view);
+
+      assertThatThrownBy(txn::commitTransaction)
+          .isInstanceOf(org.apache.iceberg.exceptions.NoSuchViewException.class);
+
+      assertThat(catalog.log().counts().evicted()).as("the table's update evicted").isEqualTo(1);
+      assertThat(metadataDirectory(io, table.location()))
+          .as("the file its eviction wrote, deleted")
+          .isEqualTo(before);
+      assertThat(catalog(io, mode).loadTable(mixed).properties()).doesNotContainKey("k");
+    }
+
     @ParameterizedTest
     @EnumSource(names = {"AZLOG_TM", "AZLOG_ML"})
     void aRecordThatDoesNotFitEvictedFailsAndDeletesWhatItsEvictionsWrote(LocalCatalogMode mode) {

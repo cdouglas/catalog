@@ -205,8 +205,8 @@ public final class CatalogLog {
    * larger than the bound first writes the manifests whose content its inline updates and creates
    * hold to their files, largest first ({@link CatalogMutation#shedLargest}), then sends those
    * updates and creates to metadata files, largest first ({@link CatalogMutation#evictLargest}),
-   * until it fits; if the commit then does not take effect, the files the evictions wrote are
-   * deleted (the manifests are their producers', which clean them up).
+   * until it fits; if the commit is then rejected, whatever explains it, the files the evictions
+   * wrote are deleted (the manifests are their producers', which clean them up).
    *
    * @throws CommitFailedException if it did not take effect, and never will; or a subclass, or
    *     {@link org.apache.iceberg.exceptions.AlreadyExistsException} or {@link
@@ -228,16 +228,7 @@ public final class CatalogLog {
       mutation.deleteEvicted(); // nothing was sent
       throw e;
     }
-    try {
-      return send(mutation);
-    } catch (CommitFailedException
-        | org.apache.iceberg.exceptions.AlreadyExistsException
-        | org.apache.iceberg.exceptions.NoSuchTableException
-        | RecordTooLargeException
-        | CommitRefusedException e) {
-      mutation.deleteEvicted(); // the record did not land
-      throw e;
-    }
+    return send(mutation);
   }
 
   /**
@@ -315,6 +306,9 @@ public final class CatalogLog {
           on = seen(e.state());
           continue;
         }
+        // the record did not land, and never will, whatever the exception that explains it says
+        // (before, Bug 196: the files stayed where it was a NoSuchViewException)
+        mutation.deleteEvicted();
         throw rejected(mutation, e);
       } catch (CommitOutcomeUnknownException e) {
         counts.unknown.increment();
