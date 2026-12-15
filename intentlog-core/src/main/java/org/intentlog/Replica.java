@@ -36,6 +36,9 @@ public final class Replica<S> {
   private final UUID logId;
   // The size of the checkpoint the records follow (0 for a log not yet created)
   private final long checkpointBytes;
+  // The watermark of the last GC record after that checkpoint, where another compaction began
+  // whose checkpoint this replica never read (0: none)
+  private final long gcMs;
   // The whole view (a checkpoint and every record after it) this replica is the replay of, if a
   // runtime replayed it from one: a later read whose view continues it byte for byte replays only
   // the records after it (LogRuntime#replay).
@@ -61,12 +64,12 @@ public final class Replica<S> {
       S state, CommittedSet committed, LogTail tail, long intentionRecords, long recordsSinceGc,
       long bytesSinceGc, UUID logId, long checkpointBytes, LogView view) {
     this(state, committed, tail, intentionRecords, recordsSinceGc, bytesSinceGc, logId,
-        checkpointBytes, view, null);
+        checkpointBytes, 0L, view, null);
   }
 
   Replica(
       S state, CommittedSet committed, LogTail tail, long intentionRecords, long recordsSinceGc,
-      long bytesSinceGc, UUID logId, long checkpointBytes, LogView view,
+      long bytesSinceGc, UUID logId, long checkpointBytes, long gcMs, LogView view,
       IntentionIds intentionIds) {
     this.state = state;
     this.committed = committed;
@@ -76,6 +79,7 @@ public final class Replica<S> {
     this.bytesSinceGc = bytesSinceGc;
     this.logId = logId;
     this.checkpointBytes = checkpointBytes;
+    this.gcMs = gcMs;
     this.view = view;
     this.intentionIds = intentionIds;
   }
@@ -124,6 +128,15 @@ public final class Replica<S> {
    */
   public long checkpointBytes() {
     return checkpointBytes;
+  }
+
+  /**
+   * The watermark of the last GC record replayed after the checkpoint {@link #checkpointBytes}
+   * measures, or 0 if none: a compaction began there, whose checkpoint, which a reader of the
+   * log's tail never reads, may be larger or smaller ({@link SharedLog#newestCheckpointBytes}).
+   */
+  public long gcAfterCheckpointMs() {
+    return gcMs;
   }
 
   /**

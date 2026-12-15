@@ -71,6 +71,7 @@ public final class Replay {
     private final long intentionRecords;
     private final long recordsSinceGc;
     private final long bytesSinceGc;
+    private final long lastGcMs;
     private final Outcome outcome;
     private final String rejection;
     private final boolean seen;
@@ -78,14 +79,15 @@ public final class Replay {
 
     private Result(
         B builder, CommittedSet.Builder committed, UUID logId, long intentionRecords,
-        long recordsSinceGc, long bytesSinceGc, Outcome outcome, String rejection, boolean seen,
-        IntentionIds ids) {
+        long recordsSinceGc, long bytesSinceGc, long lastGcMs, Outcome outcome, String rejection,
+        boolean seen, IntentionIds ids) {
       this.builder = builder;
       this.committed = committed;
       this.logId = logId;
       this.intentionRecords = intentionRecords;
       this.recordsSinceGc = recordsSinceGc;
       this.bytesSinceGc = bytesSinceGc;
+      this.lastGcMs = lastGcMs;
       this.outcome = outcome;
       this.rejection = rejection;
       this.seen = seen;
@@ -133,6 +135,14 @@ public final class Replay {
     /** The bytes of the records {@link #recordsSinceGc} counts. */
     public long bytesSinceGc() {
       return bytesSinceGc;
+    }
+
+    /**
+     * The watermark of the last GC record among the records replayed, where a compaction began
+     * whose checkpoint this replay did not read; 0 if none is.
+     */
+    public long lastGcMs() {
+      return lastGcMs;
     }
 
     /** What replay did with the first record of the watched id. */
@@ -226,12 +236,14 @@ public final class Replay {
     String rejection = null;
     boolean seen = false;
     IntentionIds.Builder ids = new IntentionIds.Builder();
+    long lastGcMs = 0L;
     for (byte[] bytes : records) {
       LogEnvelope.Record record = LogEnvelope.decodeRecord(bytes);
       if (record.isAdvanceHorizon()) {
         committed.advanceHorizon(record.watermarkMs());
         recordsSinceGc = 0;
         bytesSinceGc = 0;
+        lastGcMs = record.watermarkMs();
         continue;
       }
       if (record.isPageOut()) {
@@ -306,7 +318,7 @@ public final class Replay {
       }
     }
     return new Result<>(builder, committed, logId, intentionRecords, recordsSinceGc, bytesSinceGc,
-        outcome, rejection, seen, ids.build());
+        lastGcMs, outcome, rejection, seen, ids.build());
   }
 
   /** Why {@code intention} does not verify on {@code builder}; null if it cannot say. */

@@ -20,6 +20,7 @@ package org.intentlog;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * A totally ordered log of records, opened by a checkpoint: the storage a {@link LogRuntime}
@@ -143,6 +144,17 @@ public interface SharedLog {
    */
   default LogView readThrough(Receipt receipt, LogTail since, long catchUp, Duration wait) {
     return readThrough(receipt, since, wait);
+  }
+
+  /**
+   * The size of the newest checkpoint the log stores, by a request that reads none of it nor any
+   * record (a HEAD of the object that holds it), if the log can say: what a writer that replayed a
+   * GC record since the checkpoint it read compacts by, on a policy that compacts by a share of
+   * the checkpoint ({@link CompactionPolicy#share}). Empty by default: such a writer counts from
+   * the checkpoint it read.
+   */
+  default OptionalLong newestCheckpointBytes() {
+    return OptionalLong.empty();
   }
 
   /**

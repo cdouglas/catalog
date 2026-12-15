@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.TreeMap;
 import org.intentlog.Capabilities;
 import org.intentlog.LogConflictException;
@@ -474,6 +475,14 @@ public final class InMemorySharedLog implements SharedLog {
     return checkpoints.isEmpty()
         ? new Tail(0, false, 0)
         : new Tail(records.size(), true, bytes(checkpoints.lastKey(), records.size()));
+  }
+
+  /** The newest checkpoint's size, by a probe. */
+  @Override
+  public synchronized OptionalLong newestCheckpointBytes() {
+    beforeRead(Request.PROBE);
+    return checkpoints.isEmpty()
+        ? OptionalLong.empty() : OptionalLong.of(checkpoints.lastEntry().getValue().length);
   }
 
   private ReadShape beforeRead(Request request) {

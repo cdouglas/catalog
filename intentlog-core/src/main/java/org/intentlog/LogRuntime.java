@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -114,6 +115,11 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   private double compactAt = Double.NaN;
   private double progressSeen = 0.0;
   private int compactionsLost = 0;
+  // The size of the checkpoint a compaction put after the GC record of watermark newestGcMs, as
+  // the log said or this runtime put it (0: none known): what its writer compacts by once it has
+  // replayed that GC record (checkpointBytes). Guarded by `this`.
+  private long newestGcMs = 0L;
+  private long newestCheckpointBytes = 0L;
   // Told of each compaction after a commit, on the committing thread (observeCompactions)
   private final List<CompactionObserver> compactionObservers = new CopyOnWriteArrayList<>();
 
@@ -204,9 +210,62 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * reader further behind can expect a checkpoint past its replica (LOG.md "Catching up").
    */
   private long catchUp(Replica<S> prior) {
-    return config.compaction().recordsPerCheckpoint(new CompactionPolicy.Input(
-        prior.recordsSinceGc(), prior.checkpointBytes(),
-        prior.checkpointBytes() + prior.bytesSinceGc(), 0));
+    return config.compaction().recordsPerCheckpoint(sinceGc(prior, knownCheckpointBytes(prior)));
+  }
+
+  /** What a log that keeps its checkpoints apart compacts by: the records since the last GC. */
+  private static CompactionPolicy.Input sinceGc(Replica<?> replica, long checkpointBytes) {
+    return new CompactionPolicy.Input(replica.recordsSinceGc(), checkpointBytes,
+        checkpointBytes + replica.bytesSinceGc(), 0);
+  }
+
+  /**
+   * The size of the checkpoint the records {@code replica} counts since its last GC record
+   * follow, as this runtime knows it: the checkpoint replica read, unless it has since replayed a
+   * GC record (another compaction began there, whose checkpoint a reader of the tail never reads),
+   * whose checkpoint's size this runtime learned ({@link #checkpointBytes}); else, still the one
+   * replica read.
+   */
+  private synchronized long knownCheckpointBytes(Replica<S> replica) {
+    long gcMs = replica.gcAfterCheckpointMs();
+    return gcMs != 0L && gcMs == newestGcMs ? newestCheckpointBytes : replica.checkpointBytes();
+  }
+
+  /**
+   * As {@link #knownCheckpointBytes}; but where replica replayed a GC record whose checkpoint's
+   * size this runtime does not know, and the policy finds the log due by the size it does, asks
+   * the log the newest checkpoint's ({@link SharedLog#newestCheckpointBytes}: a HEAD), once per
+   * GC record. Before (Bug 193), a writer that followed the log by its tail compacted by the size
+   * of the checkpoint it read when it started, a small one in a catalog that grew since: on the
+   * Azure log, which compacts by a share of the checkpoint, up to max.append.size /
+   * log.checkpoint.min.bytes (16) times as often as the policy says.
+   */
+  private long checkpointBytes(Replica<S> replica, CompactionPolicy policy) {
+    long known = knownCheckpointBytes(replica);
+    long gcMs = replica.gcAfterCheckpointMs();
+    synchronized (this) {
+      if (gcMs == 0L || gcMs == newestGcMs || !policy.due(sinceGc(replica, known))) {
+        return known;
+      }
+    }
+    OptionalLong said;
+    try {
+      said = log.newestCheckpointBytes();
+    } catch (RuntimeException e) {
+      LOG.log(System.Logger.Level.WARNING, "Cannot size the newest checkpoint of " + log, e);
+      said = OptionalLong.empty();
+    }
+    long bytes = said.orElse(known);
+    newestCheckpoint(gcMs, bytes);
+    return bytes;
+  }
+
+  /** Records that a compaction put a checkpoint of {@code bytes} after its GC record at gcMs. */
+  private synchronized void newestCheckpoint(long gcMs, long bytes) {
+    if (gcMs != 0L) {
+      newestGcMs = gcMs;
+      newestCheckpointBytes = bytes;
+    }
   }
 
   /** {@code view}, a read after {@code prior}'s tail, replayed onto prior (as {@link #readAfter}). */
@@ -255,8 +314,9 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    */
   private Replayed folded(LogView view, Replica<S> prior, Replay.Result<B> result, UUID logId) {
     IntentionIds held = prior.intentionIds();
-    return new Replayed(null, view.tail(), prior.checkpointBytes(), result, logId,
-        held != null ? held.plus(result.ids()) : null, held != null ? held.size() : 0L);
+    return new Replayed(null, view.tail(), prior.checkpointBytes(), prior.gcAfterCheckpointMs(),
+        result, logId, held != null ? held.plus(result.ids()) : null,
+        held != null ? held.size() : 0L);
   }
 
   /** Whether neither {@code prior}'s ids nor its view say which intention records it holds. */
@@ -383,7 +443,9 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
       dropped.addAll(replayed.result.committed().droppedPages());
       through = replayed.replica();
     }
-    log.putCheckpoint(view.tail(), checkpoint(through, view.tail()));
+    byte[] checkpoint = checkpoint(through, view.tail());
+    log.putCheckpoint(view.tail(), checkpoint);
+    newestCheckpoint(through.gcAfterCheckpointMs(), checkpoint.length);
     log.trim(view.tail());
     tidyPages(new ArrayList<>(dropped), !seals.isEmpty(), through.committed());
     deleteDroppedStatePages(through.state());
@@ -990,8 +1052,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    */
   private void compactApart(Replica<S> landed) {
     CompactionPolicy policy = config.compaction();
-    CompactionPolicy.Input input = new CompactionPolicy.Input(landed.recordsSinceGc(),
-        landed.checkpointBytes(), landed.checkpointBytes() + landed.bytesSinceGc(), 0);
+    CompactionPolicy.Input input = sinceGc(landed, checkpointBytes(landed, policy));
     double progress = policy.progress(input);
     if (!policy.due(input) || !drawn(progress, policy)) {
       return;
@@ -1238,6 +1299,9 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     private final UUID logId;
     // The size of the checkpoint the replayed records follow
     private final long checkpointBytes;
+    // The watermark of the last GC record after that checkpoint: in the records replayed, else
+    // among those of the replica a fold followed (0: none)
+    private final long gcMs;
     // The ids of the intention records this replay read (the view's after its checkpoint, or a
     // fold's, placed after those of the replica it followed), or null if unknown
     private final IntentionIds ids;
@@ -1249,24 +1313,27 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
 
     /** The replay of the whole view {@code view}. */
     Replayed(LogView view, Replay.Result<B> result, UUID logId) {
-      this(view, result, logId, result.ids(), 0);
+      this(view, result, logId, result.ids(), 0, 0L);
     }
 
     /**
      * The replay of view {@code view}, whose intention records have ids {@code ids}, the first
-     * {@code held} of them those of the replica it was folded onto.
+     * {@code held} of them those of the replica it was folded onto, after whose checkpoint a GC
+     * record of watermark {@code gcMs} was the last (0: none).
      */
-    Replayed(LogView view, Replay.Result<B> result, UUID logId, IntentionIds ids, long held) {
-      this(view, view.tail(), view.checkpoint().map(c -> (long) c.length).orElse(0L), result,
-          logId, ids, held);
+    Replayed(LogView view, Replay.Result<B> result, UUID logId, IntentionIds ids, long held,
+        long gcMs) {
+      this(view, view.tail(), view.checkpoint().map(c -> (long) c.length).orElse(0L), gcMs,
+          result, logId, ids, held);
     }
 
     private Replayed(
-        LogView view, LogTail tail, long checkpointBytes, Replay.Result<B> result, UUID logId,
-        IntentionIds ids, long held) {
+        LogView view, LogTail tail, long checkpointBytes, long gcMs, Replay.Result<B> result,
+        UUID logId, IntentionIds ids, long held) {
       this.view = view;
       this.tail = tail;
       this.checkpointBytes = checkpointBytes;
+      this.gcMs = result.lastGcMs() != 0L ? result.lastGcMs() : gcMs;
       this.result = result;
       this.logId = logId;
       this.ids = ids;
@@ -1305,6 +1372,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
                 result.bytesSinceGc(),
                 result.logId() != null ? result.logId() : logId,
                 checkpointBytes,
+                gcMs,
                 keepsViews() ? view : null,
                 ids);
       }
@@ -1351,7 +1419,8 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
             records.subList(from, records.size()), watch, null);
     IntentionIds held = prior.intentionIds();
     Replayed result = new Replayed(view, folded, logId,
-        held != null ? held.plus(folded.ids()) : null, held != null ? held.size() : 0L);
+        held != null ? held.plus(folded.ids()) : null, held != null ? held.size() : 0L,
+        prior.gcAfterCheckpointMs());
     CommitTrace.event(CommitTrace.Kind.REPLAYED, 1, records.size() - from);
     if (CHECK) {
       check(result, replayWhole(view, watch, logId));

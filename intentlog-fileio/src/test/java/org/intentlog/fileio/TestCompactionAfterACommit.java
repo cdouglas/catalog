@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.iceberg.io.InMemoryAtomicFileIO;
 import org.intentlog.CommitTrace;
@@ -73,6 +74,7 @@ class TestCompactionAfterACommit {
     final Map<String, Integer> requests = new TreeMap<>();
     final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
     InMemoryRecordStreams streams = null;
+    InMemorySegmentStore segments = null;
 
     World(Log kind) {
       io.setReadsRecordVersion(true); // S3's and ADLS's reads: a GET reports its version
@@ -113,14 +115,12 @@ class TestCompactionAfterACommit {
               StreamLog.Options.defaults());
           break;
         default:
-          InMemorySegmentStore segments = new InMemorySegmentStore(1_000, 1 << 16, 1 << 24);
+          segments = new InMemorySegmentStore(1_000, 1 << 16, 1 << 24);
           segments.intercept((op, name) -> {
             count("segment " + op);
             return InMemorySegmentStore.Fault.NONE;
           });
-          log = new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false),
-              segments, "segs", SegmentedLog.Options.defaults().withLimit(500)
-                  .withRetireTtlMs(0).withClock(() -> 0L));
+          log = anotherSegmentedLog();
           break;
       }
     }
@@ -129,6 +129,13 @@ class TestCompactionAfterACommit {
     StreamLog anotherStreamLog() {
       return new StreamLog(AtomicFileLog.streamed(io, LOCATION, () -> 7L, false), streams,
           StreamLog.Options.defaults());
+    }
+
+    /** Another client of the segmented log: an instance of its own on the same stores. */
+    SegmentedLog anotherSegmentedLog() {
+      return new SegmentedLog(AtomicFileLog.segmented(io, LOCATION, () -> 7L, false), segments,
+          "segs", SegmentedLog.Options.defaults().withLimit(500).withRetireTtlMs(0)
+              .withClock(() -> 0L));
     }
 
     synchronized void count(String kind) {
@@ -162,6 +169,12 @@ class TestCompactionAfterACommit {
     return new LogRuntime<>(log, MACHINE, new RuntimeConfig(4, 3, 0L, 0L, 60_000L,
         CompactionPolicy.limits(LIMIT, 1L << 30).withDraws(() -> 0.0), Duration.ZERO,
         clock::get));
+  }
+
+  private static LogRuntime<State, EntityVersionsMachine.Builder, Txn> runtime(SharedLog log,
+      AtomicLong clock, CompactionPolicy policy) {
+    return new LogRuntime<>(log, MACHINE,
+        new RuntimeConfig(4, 3, 0L, 0L, 60_000L, policy, Duration.ZERO, clock::get));
   }
 
   private static Replica<State> commit(
@@ -321,5 +334,56 @@ class TestCompactionAfterACommit {
     assertThat(read.state()).isEqualTo(r.state());
     assertThat(read.state().history()).contains("theirs", "t0");
     assertThat(read.committed().bytes()).isEqualTo(writer.read().committed().bytes());
+  }
+
+  /**
+   * On the segmented log, which compacts by a share of its checkpoint ({@link
+   * CompactionPolicy#share}, as on Azure), a writer that follows the log by its tail replays
+   * another writer's GC record but never reads its checkpoint: it compacts at a share of the
+   * newest checkpoint, as the log says, not of the one it last read, from before the catalog grew.
+   */
+  @org.junit.jupiter.api.Test
+  void onTheSegmentedLogAWriterFollowingTheTailCompactsAtAShareOfTheNewestCheckpoint() {
+    World w = new World(Log.SEGMENTED);
+    AtomicLong clock = new AtomicLong(System.currentTimeMillis());
+    LogRuntime<State, EntityVersionsMachine.Builder, Txn> grower =
+        runtime(w.log, clock, log -> false);
+    LogRuntime<State, EntityVersionsMachine.Builder, Txn> follower = runtime(
+        w.anotherSegmentedLog(), clock,
+        CompactionPolicy.share(1.0, 64, 1L << 30, 1 << 20).withDraws(() -> 0.0));
+    AtomicInteger compactions = new AtomicInteger();
+    follower.observeCompactions(new LogRuntime.CompactionObserver() {
+      @Override
+      public void begun() {
+        compactions.incrementAndGet();
+      }
+
+      @Override
+      public void ended(boolean landed, long nanos) {}
+    });
+    grower.bootstrap(new Txn("init", Map.of(), Set.of()));
+    Replica<State> f = follower.read();
+    long first = f.checkpointBytes();
+    Replica<State> g = grower.read();
+    String padding = "-".repeat(40);
+    for (int i = 0; i < 200; i++) { // the catalog grows, and the follower keeps up
+      g = commit(grower, g, "grow" + i + padding);
+      f = follower.refresh(f);
+    }
+    grower.compact();
+    f = follower.refresh(f); // the compaction's GC record, by the follower's tail
+    assertThat(f.recordsSinceGc()).isZero();
+    long newest = w.log.read().checkpoint().orElseThrow().length;
+    assertThat(newest).isGreaterThan(20 * Math.max(64, first));
+    int commits = 0;
+    while (f.bytesSinceGc() < newest / 2) { // many times a share of the checkpoint it read
+      f = commit(follower, f, "f" + commits++);
+    }
+    assertThat(compactions).as("compactions short of a share of the newest checkpoint")
+        .hasValue(0);
+    while (compactions.get() == 0 && f.bytesSinceGc() < 2 * newest) {
+      f = commit(follower, f, "f" + commits++);
+    }
+    assertThat(compactions).as("compactions at a share of the newest checkpoint").hasValue(1);
   }
 }

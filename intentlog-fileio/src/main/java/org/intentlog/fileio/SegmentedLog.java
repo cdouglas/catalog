@@ -27,6 +27,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -1116,6 +1117,16 @@ public final class SegmentedLog implements SharedLog {
       }
     }
     return read().tail();
+  }
+
+  /**
+   * The catalog object's size, by a probe (a HEAD): the newest checkpoint, with the header and the
+   * entries that name segments, a few bytes each.
+   */
+  @Override
+  public OptionalLong newestCheckpointBytes() {
+    LogTail object = catalog.probe();
+    return object.exists() ? OptionalLong.of(object.bytes()) : OptionalLong.empty();
   }
 
   @Override

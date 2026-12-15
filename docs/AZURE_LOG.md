@@ -302,6 +302,14 @@ compacts by a share of its checkpoint (`CompactionPolicy.share`, `TestCompaction
   make every writer compact at every threshold. But every compaction begins with a GC record,
   which every writer replays, so replay also counts the records and bytes since the last GC
   record (`Replica.recordsSinceGc`, `bytesSinceGc`), and the policy counts those.
+- **By the newest checkpoint's size.** Nor does such a writer read the checkpoint that followed
+  the GC record, which in a growing catalog is larger than the one it read. Once the records
+  since the GC record make the log due by the size it knows, it asks the log the newest
+  checkpoint's size (`SharedLog.newestCheckpointBytes`: a HEAD of the catalog object, the
+  checkpoint and a few bytes for each entry naming a segment), once per GC record, and compacts by
+  that; a writer that compacted knows the size of the checkpoint it put. A catalog that shrank
+  leaves a writer compacting by the larger size it knows, later than the share, within
+  `max.append.size`.
 - **At a point each writer draws.** Past the threshold, a writer compacts once the log's
   progress reaches a point it drew in [1, 2) times the threshold (`LogRuntime`'s
   `compactApart`, as the one-object log's compaction after the commit draws), and after a
