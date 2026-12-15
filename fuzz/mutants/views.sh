@@ -28,7 +28,7 @@
 # (catalogMatchesModel at 68); the race fuzzer at 1,000 tablenoview (at 386); ViewCatalogTests
 # tablenoview. Neither fuzzer caught viewdeletefirst, the fault fuzzer not in 1,000 tries of each
 # property: it needs a drop of a pointer view whose gc is on, that a fault leaves unlanded.
-# Locally (2026-11-19, fileio d071ec8, errata T8 (fuzzer transactions lack views) fixed):
+# Locally (2026-11-19, fileio d071ec8):
 # txnviewstale fails the fault fuzzer's catalogMatchesModel at try 1,426 of 2,000 (an acknowledged
 # transaction updated a view changed since it loaded it) and CatalogTransactionTests'
 # aViewChangeFailsWhereTheViewChangedSince in every mode; not the race fuzzer in 3,000 tries of its

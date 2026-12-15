@@ -1,12 +1,12 @@
-# Calibration of a commit's adoption of the catalog it landed in (errata D20) and, for a pointer
-# table, of the metadata file it wrote (errata D26: the table's operations hold that file's
-# metadata rather than reading it back, where the landed catalog names that file; anchors as of
-# the D26 commit): each mutant must fail an oracle. adoptany holds the written metadata whatever
-# file the landed catalog names (a replica that folded another writer's later update of the table
-# would keep this commit's metadata under that writer's file: the next commit on the handle loses
-# that writer's update); adoptunlisted holds the metadata as the commit staged it, before its
-# inline-ML snapshots' lists were written to files (what a table leaving inline storage, or a
-# writer that does not inline committing to an inline-ML table, names differs from its file).
+# Calibration of a commit's adoption of the catalog it landed in and, for a pointer table, of the
+# metadata file it wrote (the table's operations hold that file's metadata rather than reading it
+# back, where the landed catalog names that file; anchors as of fileio 9f86e0df): each mutant must
+# fail an oracle. adoptany holds the written metadata whatever file the landed catalog names (a
+# replica that folded another writer's later update of the table would keep this commit's metadata
+# under that writer's file: the next commit on the handle loses that writer's update); adoptunlisted
+# holds the metadata as the commit staged it, before its inline-ML snapshots' lists were written to
+# files (what a table leaving inline storage, or a writer that does not inline committing to an
+# inline-ML table, names differs from its file).
 # TestCommitReads holds a case each mutant fails (anUpdateLandingJustAfterACommitIsHeldAndKept;
 # aTableLeavingInlineStorageHoldsItsFile, aWriterThatDoesNotInlineHoldsTheFileItWrote), and
 # TestCatalogRaceProperties' racer D, just after A's write lands, then A's second commit through

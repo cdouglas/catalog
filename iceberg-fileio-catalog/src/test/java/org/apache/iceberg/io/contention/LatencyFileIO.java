@@ -40,15 +40,14 @@ import org.apache.iceberg.io.SupportsPrefixOperations;
  * spent in the calling thread, which also counts them ({@link Requests}).
  *
  * <p>A request is: a lookup of an unbound input file (a HEAD: {@code exists} or {@code getLength},
- * at the profile's HEAD latency, {@link StoreProfile#headMs}),
- * each GET (below), each plain write (a PUT, on close), each conditional write, each
- * delete, and each listing of a prefix (a LIST, at a read's latency: endive's profiles have none of
- * their own; fileio-catalog lists only to sweep its committed set's orphaned pages). The store acts
- * on a lookup, a GET and a conditional write halfway through its latency, as endive's simulator
- * splits a write: the request reaches the store, the store answers it (a lookup sees the object as
- * it is then, a GET serves the version it holds then, a write's condition is checked and the write
- * takes effect then), and the reply comes back (errata D24). A conditional append that loses its
- * race takes the store's failure latency in all.
+ * at the profile's HEAD latency, {@link StoreProfile#headMs}), each GET (below), each plain write
+ * (a PUT, on close), each conditional write, each delete, and each listing of a prefix (a LIST, at
+ * a read's latency: endive's profiles have none of their own; fileio-catalog lists only to sweep
+ * its committed set's orphaned pages). The store acts on a lookup, a GET and a conditional write
+ * halfway through its latency, as endive's simulator splits a write: the request reaches the store,
+ * the store answers it (a lookup sees the object as it is then, a GET serves the version it holds
+ * then, a write's condition is checked and the write takes effect then), and the reply comes back.
+ * A conditional append that loses its race takes the store's failure latency in all.
  *
  * <p>A stream opened ({@code newStream}) costs nothing and binds nothing until it reads: a GET is a
  * read that starts where no GET is open, of the bytes from there to the end of the version it

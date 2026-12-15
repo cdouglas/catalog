@@ -27,8 +27,9 @@ import org.junit.jupiter.api.extension.ExtendWith;
  * snap-*.avro files). Companion to {@link TestS3CatalogCAS}, which is non-inlined.
  *
  * <p>The upstream {@code CatalogTests} cases that resolve {@code inline://} URIs as filesystem
- * paths get inline-equivalent overrides delegating to {@link InlineCompatAssertions}; the
- * register-from-disk round-trip stays disabled (errata T4).
+ * paths get inline-equivalent overrides delegating to {@link InlineCompatAssertions}, including
+ * {@code testRegisterTable}, which registers the metadata file a drop that keeps the table's files
+ * writes.
  */
 @ExtendWith(TestS3Catalog.SuccessCleanupExtension.class)
 public class TestS3CatalogCASInlineTM extends TestS3CatalogCAS {

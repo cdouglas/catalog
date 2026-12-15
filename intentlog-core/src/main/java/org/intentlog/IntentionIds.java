@@ -22,15 +22,15 @@ import java.util.Arrays;
 import java.util.UUID;
 
 /**
- * The ids of a view's intention records, in log order, as replay decoded them: what a fold looks
- * a commit's record up in among those a replica already holds, without decoding them again
- * (errata D25). Immutable. It holds the ids of the records its replica's last read replayed alone
- * (a whole view's, after its checkpoint; a fold's, after the replica it followed), and says where
- * they start among the intention records after the checkpoint ({@link #start}, {@link #size}): a
- * commit looks for its record only among the ids it read since it staged, which its own reads
- * replayed (LogRuntime#holds), so the ids of earlier reads are never looked at. A replica that
- * only ever folds what follows it (a client keeping up with a log that keeps its checkpoints
- * apart, which never replays a newer checkpoint) holds one read's ids, however long it runs.
+ * The ids of a view's intention records, in log order, as replay decoded them: what a fold looks a
+ * commit's record up in among those a replica already holds, without decoding them again.
+ * Immutable. It holds the ids of the records its replica's last read replayed alone (a whole
+ * view's, after its checkpoint; a fold's, after the replica it followed), and says where they start
+ * among the intention records after the checkpoint ({@link #start}, {@link #size}): a commit looks
+ * for its record only among the ids it read since it staged, which its own reads replayed
+ * (LogRuntime#holds), so the ids of earlier reads are never looked at. A replica that only ever
+ * folds what follows it (a client keeping up with a log that keeps its checkpoints apart, which
+ * never replays a newer checkpoint) holds one read's ids, however long it runs.
  */
 final class IntentionIds {
   static final IntentionIds EMPTY = new IntentionIds(new long[0], 0, 0L);

@@ -40,8 +40,8 @@ import org.intentlog.Replica;
  * (fold: VIEW to REPLAYED; build: REPLAYED to ADOPTED) and records the loop with JFR.
  *
  * <p>Args: tables records rounds jfr-file. Run on the module's test classpath with a capped heap
- * (errata D25: {@code java -Xmx2g -cp <test classpath> org.apache.iceberg.io.FoldProfile 3000 5000
- * 1000 fold.jfr}, then {@code jfr print --events jdk.ExecutionSample} for the samples).
+ * ({@code java -Xmx2g -cp <test classpath> org.apache.iceberg.io.FoldProfile 3000 5000 1000
+ * fold.jfr}, then {@code jfr print --events jdk.ExecutionSample} for the samples).
  */
 public final class FoldProfile {
   private static final String LOCATION = "mem:///wh/catalog";

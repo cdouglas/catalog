@@ -428,10 +428,10 @@ class TestInlineDifferentialProperties {
    * The runner's own handle, left behind by a stale handle's append and expiry, scans as a handle
    * that scanned does in both catalogs. Its fast append read nothing back, so the pointer catalog's
    * handle had never read its snapshot's list, which the expiry then removed and deleted, where the
-   * inline catalog's handle holds its lists with the version it loaded: a delete by name planned
-   * on in the inline catalog and failed in the pointer catalog as a stale read (round p60-r0's
-   * diff.3, shrunk). The runner reads its handle's list at the end of each step, as {@code
-   * loadStale} reads a stale handle's (errata U7's fix), and both commit the delete.
+   * inline catalog's handle holds its lists with the version it loaded: a delete by name planned on
+   * in the inline catalog and failed in the pointer catalog as a stale read (round p60-r0's diff.3,
+   * shrunk). The runner reads its handle's list at the end of each step, as {@code loadStale} reads
+   * a stale handle's, and both commit the delete.
    */
   @Example
   void theRunnersHandleScansAsAHandleThatScannedDoes() {
@@ -632,10 +632,9 @@ class TestInlineDifferentialProperties {
       logsOnceEitherWritten(
           expected, actual, TableScript.OTHER.name() + ": ", referenceOther, inlineOther);
     }
-    // The data, delete and statistics files each arm's storage still holds: a cleanup that keeps
-    // in one what the other's deletes is a leak (an expiry's cleanup that cannot read the
-    // manifests of the snapshots it removed: INLINE_MANIFESTS.md, errata D35), one that deletes
-    // what the other keeps a loss
+    // The data, delete and statistics files each arm's storage still holds: a cleanup that keeps in
+    // one what the other's deletes is a leak (an expiry's cleanup that cannot read the manifests of
+    // the snapshots it removed: INLINE_MANIFESTS.md), one that deletes what the other keeps a loss
     expected.put("data files held", dataFiles(pointerIo, rejected));
     actual.put("data files held", dataFiles(inlineIo, rejected));
     java.util.Set<String> keys = new java.util.TreeSet<>(expected.keySet());

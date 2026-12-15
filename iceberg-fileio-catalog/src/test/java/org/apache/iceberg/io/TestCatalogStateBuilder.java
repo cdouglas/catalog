@@ -28,7 +28,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * A builder that continues a state (a fold's, a commit's) changes it record by record without
- * rebuilding what the record did not change (errata D25).
+ * rebuilding what the record did not change.
  */
 class TestCatalogStateBuilder {
   private static final Namespace A = Namespace.of("a");

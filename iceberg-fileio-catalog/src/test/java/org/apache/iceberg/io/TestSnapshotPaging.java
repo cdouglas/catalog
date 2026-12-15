@@ -357,8 +357,8 @@ class TestSnapshotPaging {
    * its refs' targets, so where another writer's record follows the commit's own in the replica it
    * landed in (a read through the append reads on to the log's end), the commit's snapshot is no
    * ref's head there, and the lookup read every snapshot, the sealed pages included: one history
-   * read a commit, which a catalog's decoded forms kept (errata D54 (post-commit lookup read
-   * history)). The load of the table a commit landed in holds the snapshots it added.
+   * read a commit, which a catalog's decoded forms kept. The load of the table a commit landed in
+   * holds the snapshots it added.
    */
   @ParameterizedTest
   @EnumSource(names = {"MEMLOG_TM", "MEMLOG_ML"})

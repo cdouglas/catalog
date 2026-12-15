@@ -182,7 +182,7 @@ class TestLogRuntime {
 
   /**
    * A fold's replica holds the ids of its view's intention records, as a whole replay of the view
-   * finds them (errata D25).
+   * finds them.
    */
   @Test
   void aFoldKnowsTheIdsOfTheRecordsItsViewHolds() {

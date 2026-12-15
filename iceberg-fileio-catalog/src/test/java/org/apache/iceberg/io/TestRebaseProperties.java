@@ -63,11 +63,11 @@ import org.apache.iceberg.io.InMemoryAtomicFileIO.Fault;
  * </ul>
  *
  * <p>An expiry is the exception: the subject's merge of one onto a changed table removes the
- * snapshots it chose on the table it read (errata D17), where Iceberg's retry chooses again on the
- * table the window left (a retained count counts the window's snapshots too). Its reference runs
- * the window, then removes exactly the snapshots R removes after the prefix alone (matched by
- * sequence number), as Iceberg's builder does: a merge that removes a snapshot a ref names, which
- * the builder refuses, fails it ({@link #aMergedExpiryRemovesWhatItChoseOnItsBase}).
+ * snapshots it chose on the table it read, where Iceberg's retry chooses again on the table the
+ * window left (a retained count counts the window's snapshots too). Its reference runs the window,
+ * then removes exactly the snapshots R removes after the prefix alone (matched by sequence number),
+ * as Iceberg's builder does: a merge that removes a snapshot a ref names, which the builder
+ * refuses, fails it ({@link #aMergedExpiryRemovesWhatItChoseOnItsBase}).
  *
  * <p>The subject draws its encoding, and whether R's writer pins what Iceberg commits once (a
  * schema or spec update, a ref reset): replay must tell that from the delta too ({@link
@@ -293,9 +293,9 @@ class TestRebaseProperties {
    * An expiry R racing a window of data commits (to main or a branch), resets (rollbacks,
    * fast-forwards, cherry-picks), refs created on snapshots the table has or removed, other
    * expiries, or any single command, on a table with branches and staged snapshots. An encoding
-   * that merges an expiry onto a changed table (errata D17) must do so only where no ref came to
-   * name a snapshot it chose, and leave the table as the window, then the removal of exactly those
-   * snapshots, would ({@link #verify}'s expiry reference); one it rejects, Iceberg's retry commits.
+   * that merges an expiry onto a changed table must do so only where no ref came to name a snapshot
+   * it chose, and leave the table as the window, then the removal of exactly those snapshots, would
+   * ({@link #verify}'s expiry reference); one it rejects, Iceberg's retry commits.
    */
   @Property(tries = 300)
   void aMergedExpiryRemovesWhatItChoseOnItsBase(
@@ -1139,7 +1139,7 @@ class TestRebaseProperties {
         writers, prefix, window, inner, step, new StringBuilder(), Map.of());
     // An expiry merged where it landed: the window, then what R chose on the prefix's table,
     // removed. So too a transaction that comes to an expiry, its other members skipped or none
-    // (round p23-r0): the catalog merges it as one (errata D17)
+    // (round p23-r0): the catalog merges it as one
     boolean expiring = r.kind == TableScript.Kind.EXPIRE_SNAPSHOTS
         || (r.kind == TableScript.Kind.TRANSACTION
             && step.stream().anyMatch(c -> c.kind == TableScript.Kind.EXPIRE_SNAPSHOTS));
@@ -1871,8 +1871,8 @@ class TestRebaseProperties {
   /**
    * Windows of data commits, or of any single command, whose last step (the one an inner racer
    * races) is not an expiry: an expiry merged onto a changed table removes what it chose on its
-   * base, where Iceberg's retry chooses again (errata D17), so a retry is no reference for it
-   * ({@link Run#expiryReference} is R's).
+   * base, where Iceberg's retry chooses again, so a retry is no reference for it ({@link
+   * Run#expiryReference} is R's).
    */
   @Provide
   Arbitrary<List<TableScript.Cmd>> mergedWindows() {

@@ -318,7 +318,7 @@ class TestAtomicFileLog {
    * whose records hold the append's.
    */
   @Test
-  void aReadThroughAWriteALaterWriteSupersededReadsTheObject() { // T6, D20
+  void aReadThroughAWriteALaterWriteSupersededReadsTheObject() { // T6
     io.failSupersededReads(true);
     create();
     Receipt receipt = log.append(bytes("r2"), log.probe());
@@ -582,7 +582,7 @@ class TestAtomicFileLog {
   }
 
   @Test
-  void aReadThroughAWriteThatSaysWhatTheObjectHoldsReadsNothing() { // D20
+  void aReadThroughAWriteThatSaysWhatTheObjectHoldsReadsNothing() {
     LogTail absent = absent(); // a lookup
     AtomicInteger reads = countReads();
     LogView created =
@@ -605,7 +605,7 @@ class TestAtomicFileLog {
   }
 
   @Test
-  void aReadThroughAnAppendAtAProbedTailReadsTheObject() { // D20
+  void aReadThroughAnAppendAtAProbedTailReadsTheObject() {
     LogView created = create();
     log.append(bytes("r2"), created.tail());
     AtomicInteger reads = countReads();
@@ -618,7 +618,7 @@ class TestAtomicFileLog {
   }
 
   @Test
-  void aTailAWriteMadeExistsAfterALaterWrite() { // D20
+  void aTailAWriteMadeExistsAfterALaterWrite() {
     // A store that looks a generation up (GCS) finds none once a later write replaced it; the
     // tail saw the object, and a write from it conflicts rather than creating the log
     io.failSupersededReads(true);
@@ -634,7 +634,7 @@ class TestAtomicFileLog {
   }
 
   @Test
-  void anAppendFromAReadThatLostTheRaceKnowsNothing() { // D20
+  void anAppendFromAReadThatLostTheRaceKnowsNothing() {
     LogView created = create();
     LogView read = log.read();
     log.append(bytes("r2"), created.tail());

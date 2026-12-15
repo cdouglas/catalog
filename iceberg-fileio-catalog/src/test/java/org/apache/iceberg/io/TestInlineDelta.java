@@ -644,8 +644,7 @@ public class TestInlineDelta {
 
     /**
      * Statistics files set, replaced and removed, and partition statistics files too, are a delta
-     * that replays to the writer's files, in the writer's order (errata D9 until 2026-11-16: the
-     * commit went as full metadata).
+     * that replays to the writer's files, in the writer's order.
      */
     @Test
     void setReplacedAndRemovedStatisticsRoundTrip() {

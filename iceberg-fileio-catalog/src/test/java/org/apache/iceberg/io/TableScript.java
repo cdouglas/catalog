@@ -380,8 +380,8 @@ final class TableScript {
      * snapshots ({@code InlineTable.loaded}), so a commit through another handle that read the list
      * leaves it cached for this one, where each of a pointer catalog's loads parses its own: a
      * handle whose snapshot an expiry removes would read on in one catalog and fail in the other
-     * (errata U7, round p26-r0). Read here, it holds the list in both, as a handle that scanned
-     * does; its manifests it reads as the table has them.
+     * (round p26-r0). Read here, it holds the list in both, as a handle that scanned does; its
+     * manifests it reads as the table has them.
      */
     private Table loadStale() {
       Table handle = other.loadTable(ID);

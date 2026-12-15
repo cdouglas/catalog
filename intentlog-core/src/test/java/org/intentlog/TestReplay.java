@@ -89,9 +89,8 @@ class TestReplay {
   }
 
   /**
-   * Replay reports the ids of the intention records it replays, in log order, applied, rejected
-   * or skipped alike, and a fold's continue them: what a later fold looks a commit's record up in
-   * (errata D25).
+   * Replay reports the ids of the intention records it replays, in log order, applied, rejected or
+   * skipped alike, and a fold's continue them: what a later fold looks a commit's record up in.
    */
   @Test
   void reportsTheIdsOfTheIntentionRecordsItReplays() {

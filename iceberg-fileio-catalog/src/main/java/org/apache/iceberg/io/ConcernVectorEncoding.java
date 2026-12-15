@@ -50,15 +50,15 @@ import org.apache.iceberg.SnapshotRef;
  * So it admits a commit racing property, statistics and sort-order changes and commits and tags on
  * other refs (WAP), a change of properties alone by key racing anything but a change of the table
  * itself, and a blind one racing an expiry that keeps its parent and the snapshots added since its
- * base. A serializable catalog transaction's read witness reads the refs it read and the
- * schema ({@link #readWitness}). An expiry (snapshots removed, and nothing else) reads every ref's
- * resets, the table, the schemas, the specs and snapshot removal: it lands after commits that only
- * add snapshots and move branches to them, and removes the snapshots it chose on the table it read,
- * none of which a ref has come to name, where Iceberg's retry would choose again (errata D17 until
- * 2026-11-17; LogCatalogProperties.EXPIRY_MERGE); not after another removal, whose snapshots its
- * writer's cleanup, from the table it read, would take for its own (Bug 117). What Iceberg commits
- * once (a schema or spec update, a ref reset or retention change) and other removals (of schemas or
- * specs, or with other changes) have the Lamport witness.
+ * base. A serializable catalog transaction's read witness reads the refs it read and the schema
+ * ({@link #readWitness}). An expiry (snapshots removed, and nothing else) reads every ref's resets,
+ * the table, the schemas, the specs and snapshot removal: it lands after commits that only add
+ * snapshots and move branches to them, and removes the snapshots it chose on the table it read,
+ * none of which a ref has come to name, where Iceberg's retry would choose again ({@link
+ * LogCatalogProperties#EXPIRY_MERGE}); not after another removal, whose snapshots its writer's
+ * cleanup, from the table it read, would take for its own (Bug 117). What Iceberg commits once (a
+ * schema or spec update, a ref reset or retention change) and other removals (of schemas or specs,
+ * or with other changes) have the Lamport witness.
  */
 class ConcernVectorEncoding extends ConcernEncoding {
 

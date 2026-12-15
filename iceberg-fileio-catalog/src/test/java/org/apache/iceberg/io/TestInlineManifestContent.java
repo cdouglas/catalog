@@ -686,9 +686,9 @@ class TestInlineManifestContent {
   }
 
   /**
-   * A writer keeps a table's pooled content within its budget (MD4; errata D37 (no per-table
-   * content bound)): a fast-append table, whose list names every manifest it has (D18), past it
-   * has its oldest held manifests written to their files, which read as the writer wrote them.
+   * A writer keeps a table's pooled content within its budget (MD4): a fast-append table, whose
+   * list names every manifest it has (D18), past it has its oldest held manifests written to their
+   * files, which read as the writer wrote them.
    */
   @Test
   void aWriterKeepsATablesContentWithinItsBudget() throws IOException {
@@ -758,9 +758,9 @@ class TestInlineManifestContent {
   }
 
   /**
-   * A catalog keeps the content of a sealed page's manifests as long as it keeps the page (errata
-   * D36 (paged content kept forever)): a long-lived catalog that reads deep history holds no more
-   * of it than its budget for decoded forms (docs/CLIENT_MEMORY.md), here none.
+   * A catalog keeps the content of a sealed page's manifests as long as it keeps the page: a
+   * long-lived catalog that reads deep history holds no more of it than its budget for decoded
+   * forms (docs/CLIENT_MEMORY.md), here none.
    */
   @Test
   void aCatalogKeepsTheContentOfOnlyThePagesItsBudgetHolds() throws IOException {
@@ -799,8 +799,7 @@ class TestInlineManifestContent {
   }
 
   /**
-   * A drop of a table releases what the catalog keeps of its pages (errata D36 (paged content kept
-   * forever)).
+   * A drop of a table releases what the catalog keeps of its pages.
    */
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
@@ -818,8 +817,7 @@ class TestInlineManifestContent {
 
   /**
    * A table another writer drops leaves nothing of its pages in a catalog that read them, once that
-   * catalog loads anything from a read in which the table is gone (errata D36 (paged content kept
-   * forever)).
+   * catalog loads anything from a read in which the table is gone.
    */
   @Test
   void aTableAnotherWriterDropsLeavesNothingOfItsPagesOnTheNextLoad() throws IOException {
@@ -905,8 +903,7 @@ class TestInlineManifestContent {
 
   /**
    * A copy of a table shipped to a worker carries no more manifest content once the driver has read
-   * the table's history (errata D36 (paged content kept forever)): the copy reads a sealed
-   * manifest's page where it was shipped.
+   * the table's history: the copy reads a sealed manifest's page where it was shipped.
    */
   @Test
   void aShippedCopyCarriesNoContentOfThePagesTheDriverRead() throws IOException {

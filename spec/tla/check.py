@@ -185,7 +185,7 @@ CONFIGS = {
     "probeinc": ({"Retention": "0", "MaxTime": "2", "Shapes": "<- TwoEach", "MaxCount": "1",
                   "TailReads": "FALSE", "Bugs": '{"probeinc"}'}, {"Readable"}),
     # The 2026-11-17 review's F2: a read through an append after a probe answered from the write
-    # (D20) as if the writer's replica were the version its condition named: its view misses the
+    # as if the writer's replica were the version its condition named: its view misses the
     # records that beat the first send. Probe path (tail reads off), with compaction after the
     # commit, whose checkpoint would erase them.
     "d20stale": ({**AFTER, "Shapes": "<- TwoEach", "Retention": "0", "MaxTime": "2",

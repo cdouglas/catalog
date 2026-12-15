@@ -148,12 +148,12 @@ public interface CompactionPolicy {
   enum SizeBasis {
     /**
      * The records after the checkpoint: a log compacts by what it would replay and rewrite beyond
-     * its checkpoint, whatever the checkpoint's size (errata D19).
+     * its checkpoint, whatever the checkpoint's size.
      */
     TAIL,
     /**
-     * The whole log, checkpoint included, as before D19's stopgap: a checkpoint past the bound
-     * makes every commit compact.
+     * The whole log, checkpoint included: a checkpoint past the bound makes every commit compact
+     * (for ablation).
      */
     OBJECT
   }

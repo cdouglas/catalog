@@ -1454,7 +1454,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     // The replica the last commit through these operations landed in, until commit() adopts it
     private Replica<CatalogState> landed = null;
     // The metadata file this commit wrote, as TableMetadataParser.read returns it: adoptLanded
-    // takes it where the landed catalog names that file instead of reading it back (errata D26)
+    // takes it where the landed catalog names that file instead of reading it back
     private TableMetadata written = null;
     // The read this commit staged a delta of the inline table on, or null if it staged another
     // form: adoptLanded adopts the commit's metadata where the record applied on it (adoptable)
@@ -2401,17 +2401,16 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     /**
      * Takes the replica the commit just landed in as the table's current state, as Iceberg's REST
      * operations take the metadata a commit returns, so a look at the table after the commit reads
-     * nothing (errata D20; {@code SnapshotProducer} finds its snapshot in {@link #current()}). A
-     * pointer table whose landed catalog names the metadata file this commit wrote holds that
-     * file's metadata rather than reading it back, as JDBC's operations on core-perf hold the table
-     * their commit wrote (errata D26); one that names another file reads it. A {@link #refresh}
-     * still reads the log. The commit has landed whatever happens here: if the table cannot be
-     * loaded from the replica (a pointer table's metadata file unreadable, or the table dropped
-     * just after the commit, which a read through it can see), the next {@link #current()}
-     * refreshes instead. Returns the table as the replica holds it, or null if it was not loaded.
-     * An inline table whose record landed on the version it read, with nothing after it in the
-     * replica, holds {@code metadata}, which Iceberg's builder made for the commit ({@link
-     * #adoptable}).
+     * nothing ({@code SnapshotProducer} finds its snapshot in {@link #current()}). A pointer table
+     * whose landed catalog names the metadata file this commit wrote holds that file's metadata
+     * rather than reading it back, as JDBC's operations on core-perf hold the table their commit
+     * wrote; one that names another file reads it. A {@link #refresh} still reads the log. The
+     * commit has landed whatever happens here: if the table cannot be loaded from the replica (a
+     * pointer table's metadata file unreadable, or the table dropped just after the commit, which a
+     * read through it can see), the next {@link #current()} refreshes instead. Returns the table as
+     * the replica holds it, or null if it was not loaded. An inline table whose record landed on
+     * the version it read, with nothing after it in the replica, holds {@code metadata}, which
+     * Iceberg's builder made for the commit ({@link #adoptable}).
      */
     private TableMetadata adoptLanded(TableMetadata metadata) {
       Replica<CatalogState> committed = landed;
@@ -3547,12 +3546,12 @@ public class LogCatalog extends BaseMetastoreViewCatalog
      * A lazy load of inline table {@code tblId} ({@code fileio.catalog.load.lazy}): metadata at
      * {@code location} holding only the snapshots its refs target (TableMetadata must hold them)
      * and {@code own}, those a commit through these operations added (the producer looks its own up
-     * after the commit, where another writer's may have moved the ref on: errata D54 (post-commit
-     * lookup read history)), and a supplier of all of them, which Iceberg calls when something
-     * asks for another snapshot or for every one (history, time travel, expiry, a commit's
-     * builder). The checks a whole load makes read the snapshots without a list here, and the rest
-     * in the supplier; the supplier holds the version's fields, lists and pool, not the catalog's
-     * state nor these operations ({@link #allSnapshots}).
+     * after the commit, where another writer's may have moved the ref on, so the lookup reads no
+     * history), and a supplier of all of them, which Iceberg calls when something asks for another
+     * snapshot or for every one (history, time travel, expiry, a commit's builder). The checks a
+     * whole load makes read the snapshots without a list here, and the rest in the supplier; the
+     * supplier holds the version's fields, lists and pool, not the catalog's state nor these
+     * operations ({@link #allSnapshots}).
      */
     private TableMetadata lazyMetadata(
         CatalogState state, int tblId, TableFields fields, String location, Set<Long> own) {
@@ -5153,8 +5152,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
 
     // Renames, tables' and views', after every drop and update, and each out of a name before any
     // into it, so a rename takes a name the transaction frees, of either kind, in whatever order it
-    // staged them (Bug 124; errata D29 (txn takes no freed name), fixed); one into a name still
-    // held (a swap) fails as the catalog's renameTable or renameView would
+    // staged them (Bug 124 (rename into freed name fails)); one into a name still held (a swap)
+    // fails as the catalog's renameTable or renameView would
     List<Map.Entry<TableIdentifier, TableIdentifier>> pending = new ArrayList<>();
     Set<TableIdentifier> viewsRenamed = new HashSet<>();
     renames.forEach(c -> pending.add(Map.entry(c.identifier(), c.renamedTo())));
@@ -5175,8 +5174,7 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
     }
 
-    // Creates, into names free once its drops and renames apply (errata D29 (txn takes no freed
-    // name), fixed)
+    // Creates, into names free once its drops and renames apply
     for (Map.Entry<TableIdentifier, TableMetadata> created : commit.createdTables().entrySet()) {
       tableOpsAsRead(created.getKey(), current)
           .stageCreate(created.getValue(), newCatalog::wroteAhead)

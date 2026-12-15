@@ -103,8 +103,7 @@ public class CatalogMutation {
   // Tables created, each to its metadata file's location
   private final Map<TableIdentifier, String> tables;
   // Tables of the read dropped, by their names there: a name a drop frees may be taken by a create
-  // of this transaction (errata D29 (txn takes no freed name), fixed), so drops and creates are
-  // kept apart
+  // of this transaction, so drops and creates are kept apart
   private final Set<TableIdentifier> tableDrops;
   private final Map<TableIdentifier, String> tableUpdates;
   private final Map<Namespace, Boolean> namespaces;
@@ -386,8 +385,7 @@ public class CatalogMutation {
     if (checkNamespaceExists(table.namespace())) {
       throw new NoSuchNamespaceException("Namespace does not exist: %s", table.namespace());
     }
-    // a name this transaction frees, of a table or a view, is free (errata D29 (txn takes no freed
-    // name), fixed)
+    // a name this transaction frees, of a table or a view, is free (takesAFreedName)
     if (holds(table)) {
       throw new AlreadyExistsException("Table already exists: %s", table);
     }
@@ -467,9 +465,8 @@ public class CatalogMutation {
     if (checkNamespaceExists(to.namespace())) {
       throw new NoSuchNamespaceException("Namespace does not exist: %s", to.namespace());
     }
-    // Destination must not already exist (in original or pending creates): a name this
-    // transaction frees, by a drop or a rename out of it staged before, of a table (Bug 124) or a
-    // view (errata D29 (txn takes no freed name), fixed), is free
+    // Destination must not already exist (in original or pending creates): a name this transaction
+    // frees, by a drop or a rename out of it staged before, of a table (Bug 124) or a view, is free
     if (holds(to)) {
       throw new AlreadyExistsException("Table already exists: %s", to);
     }
@@ -511,8 +508,8 @@ public class CatalogMutation {
   /**
    * Whether a create or rename into {@code name} takes a name this transaction frees, of a table or
    * a view: the record frees it before it takes it, and binds it by the namespace's version, as
-   * every action verifies on the state before the record, which holds the name (errata D29 (txn
-   * takes no freed name), fixed; Bug 124).
+   * every action verifies on the state before the record, which holds the name (Bug 124 (rename
+   * into freed name fails)).
    */
   private boolean takesAFreedName(TableIdentifier name) {
     return original.containsTable(name) || original.containsView(name);
@@ -1266,9 +1263,9 @@ public class CatalogMutation {
 
     // The names this record frees, first: replay verifies every action on the state before the
     // record, where a name a drop or rename out frees is still held, and applies them in order, so
-    // a create or rename into a freed name (bound by the namespace's version: errata D29 (txn takes
-    // no freed name), fixed; Bug 124) follows what frees it. Then the updates; the renames, each
-    // out of a name before any into it, of either kind; the creates; and the namespace drops.
+    // a create or rename into a freed name (bound by the namespace's version: takesAFreedName)
+    // follows what frees it. Then the updates; the renames, each out of a name before any into it,
+    // of either kind; the creates; and the namespace drops.
     for (TableIdentifier ident : tableDrops.stream()
         .sorted(Comparator.comparing(TableIdentifier::toString)).collect(Collectors.toList())) {
       Integer tblId = original.tableId(ident);

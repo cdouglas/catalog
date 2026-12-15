@@ -77,14 +77,14 @@ import org.intentlog.wire.LogEnvelope;
  * <p>A fourth writer's operation on A's table, D's, if there is one, runs just after A's first
  * write to the catalog lands, at A's next request of its log: a read through a write reads on to
  * the log's end, so D's write may be in the catalog A's commit lands in, which A's table handle
- * then holds (errata D20, D26). D runs after A if A makes no request after a write that landed, or
- * lands none. Then A may commit once more through the handle its operation used (a table it
- * loaded or created): an append, which must keep whatever D did. The race must end as a serial run
- * with D after A, or, if D ran while A's operation did, before it: on a log of blind appends A's
- * record may land, fail its check, and land again after D's. Once D ran, no racer runs before A's
- * writes. The second commit stages on what the handle holds, so with gc a GC of D's may pass its
- * id, as a racer's may pass A's (Bug 64): where it names an id at or below the horizon, it may
- * fail or be unknown, and the race then ends as a serial run with it or without it.
+ * then holds. D runs after A if A makes no request after a write that landed, or lands none. Then A
+ * may commit once more through the handle its operation used (a table it loaded or created): an
+ * append, which must keep whatever D did. The race must end as a serial run with D after A, or, if
+ * D ran while A's operation did, before it: on a log of blind appends A's record may land, fail its
+ * check, and land again after D's. Once D ran, no racer runs before A's writes. The second commit
+ * stages on what the handle holds, so with gc a GC of D's may pass its id, as a racer's may pass
+ * A's (Bug 64): where it names an id at or below the horizon, it may fail or be unknown, and the
+ * race then ends as a serial run with it or without it.
  *
  * <p>The operations are namespace creates (of nested namespaces too, which create their parents),
  * drops and property changes; table creates, drops, renames and property changes; appends and

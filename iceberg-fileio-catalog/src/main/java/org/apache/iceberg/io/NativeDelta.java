@@ -682,8 +682,8 @@ final class NativeDelta {
         landing.ref((SetSnapshotRefUpdate) update).applyTo(pending);
       } else if (update instanceof RemoveSnapshotsUpdate) {
         // Only the snapshots the table has, as native replay removes them: an expiry merged where
-        // another removed some of them (errata D17) names more than it has, and Iceberg's builder
-        // sizes what it keeps as the snapshots less those it removes, which fails below 0 (C30)
+        // another removed some of them names more than it has, and Iceberg's builder sizes what it
+        // keeps as the snapshots less those it removes, which fails below 0 (C30)
         List<Long> present = new ArrayList<>();
         for (long id : ((RemoveSnapshotsUpdate) update).snapshotIds) {
           if (current.snapshot(id) != null || added.contains(id)) {

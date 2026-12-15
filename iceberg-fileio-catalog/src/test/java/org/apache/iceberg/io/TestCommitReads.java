@@ -45,12 +45,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
- * How often a commit through Iceberg's API reads the catalog object (errata D20): once, for the
- * refresh {@code SnapshotProducer.apply} makes before an attempt, and not at all where its first
- * attempt stages on a table its operations read recently (docs/TAIL_READS.md "A commit's first
- * attempt"). The read through its own write takes the object from the write, and the table's
- * operations take the catalog the commit landed in, in which {@code SnapshotProducer} finds its
- * snapshot. A read through the catalog's API reads it once too.
+ * How often a commit through Iceberg's API reads the catalog object: once, for the refresh {@code
+ * SnapshotProducer.apply} makes before an attempt, and not at all where its first attempt stages on
+ * a table its operations read recently (docs/TAIL_READS.md "A commit's first attempt"). The read
+ * through its own write takes the object from the write, and the table's operations take the
+ * catalog the commit landed in, in which {@code SnapshotProducer} finds its snapshot. A read
+ * through the catalog's API reads it once too.
  */
 class TestCommitReads {
 
@@ -376,8 +376,8 @@ class TestCommitReads {
 
   /**
    * A pointer table's operations hold the metadata file their commit wrote, as JDBC's on core-perf
-   * do and REST's hold a commit's response (errata D26): a commit reads no metadata file back, nor
-   * does a look at the table after it, and a create's table is the file it wrote.
+   * do and REST's hold a commit's response: a commit reads no metadata file back, nor does a look
+   * at the table after it, and a create's table is the file it wrote.
    */
   @ParameterizedTest
   @EnumSource(value = LocalCatalogMode.class, names = {"APPEND", "CAS"})
@@ -417,10 +417,10 @@ class TestCommitReads {
   }
 
   /**
-   * A commit that writes an inline-ML table to a metadata file writes its snapshots' lists to
-   * files first, and the table's operations hold what the metadata file holds, which names those
-   * files, not the lists the commit staged (errata D26): here the table leaves inline storage, an
-   * update too large for it.
+   * A commit that writes an inline-ML table to a metadata file writes its snapshots' lists to files
+   * first, and the table's operations hold what the metadata file holds, which names those files,
+   * not the lists the commit staged: here the table leaves inline storage, an update too large for
+   * it.
    */
   @ParameterizedTest
   @EnumSource(value = LocalCatalogMode.class, names = {"APPEND_ML", "CAS_ML", "MEMLOG_ML"})
@@ -480,12 +480,12 @@ class TestCommitReads {
   /**
    * A commit's read through its own write may read on past its record: on a shared log, another
    * writer's update of the table that lands just after it. The table's operations then hold the
-   * table as that writer left it, reading the file it names, not the one this commit wrote
-   * (errata D26: they hold the written file's metadata only where the catalog names that file),
-   * and a commit on the handle after keeps the other writer's update. Holding this commit's
-   * metadata under the other's file would hide that update from refreshes (Iceberg reads a
-   * metadata file again only when the location changes), and the next commit, made on it and
-   * checked against the version the handle read, would drop it.
+   * table as that writer left it, reading the file it names, not the one this commit wrote (they
+   * hold the written file's metadata only where the catalog names that file), and a commit on the
+   * handle after keeps the other writer's update. Holding this commit's metadata under the other's
+   * file would hide that update from refreshes (Iceberg reads a metadata file again only when the
+   * location changes), and the next commit, made on it and checked against the version the handle
+   * read, would drop it.
    */
   @ParameterizedTest
   @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG", "MEMLOG_TM"})

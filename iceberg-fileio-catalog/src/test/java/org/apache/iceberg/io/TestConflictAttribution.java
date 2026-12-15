@@ -239,7 +239,7 @@ class TestConflictAttribution {
 
   /**
    * An expiry lands after a commit that only added a snapshot, removing what it chose on the table
-   * it read (errata D17): the first snapshot, where Iceberg's retry would remove the second too.
+   * it read: the first snapshot, where Iceberg's retry would remove the second too.
    */
   @Test
   void anExpiryAfterAnAppendLandsRemovingWhatItChose() {

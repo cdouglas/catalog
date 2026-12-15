@@ -4468,13 +4468,13 @@ public class ProtoCodec {
      * with an entry that differs from the one the table's pool holds for it, from the one a list
      * the record brings back names for it, or from the one an earlier update of the record adds for
      * it (SPEC_ML.md, AddManifestDelta). Every list that names a path shares its entry, and the
-     * brought-back lists join the pool first ({@link SnapshotSealing#bringBack}), so such an
-     * update would change lists that never change, or pool one of two entries over the other
-     * (errata U9, round p26-r0: a retried transaction's two snapshots naming one manifest at
-     * different sequence numbers; Bug 184 (replay kept restated brought-back entry): a list giving
-     * row ids to a manifest a list from before a v3 upgrade names without them, its snapshot
-     * sealed and the manifest out of the pool): it does not apply. Writers never send one (an
-     * update that would change a pooled entry evicts the table: LogCatalog's restatesAManifest).
+     * brought-back lists join the pool first ({@link SnapshotSealing#bringBack}), so such an update
+     * would change lists that never change, or pool one of two entries over the other (a retried
+     * transaction's two snapshots naming one manifest at different sequence numbers; Bug 184
+     * (replay kept restated brought-back entry): a list giving row ids to a manifest a list from
+     * before a v3 upgrade names without them, its snapshot sealed and the manifest out of the
+     * pool): it does not apply. Writers never send one (an update that would change a pooled entry
+     * evicts the table: LogCatalog's restatesAManifest).
      *
      * <p>The pool holds a path only while an inline list names it, so the check reads what a later
      * version may say otherwise of. A delta admitted on a version past its base brings nothing back

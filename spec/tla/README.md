@@ -148,7 +148,7 @@ Line numbers are of `LogRuntime.java` at 6a4c762 unless stated. `TestLogRuntime`
 | `Write` (APPEND) | `log.append` :1538, `write` :1788 | all |
 | `Write` with `SegOK` false | `catch LogFullException` :1539 (Bug 66 (append cap never compacted)) | MW, fault (segment limits drawn) |
 | `Write` with faults | `write` :1788; the store's signals mapped by `AtomicFileLog.write` | MW, fault (`InMemoryAtomicFileIO.Fault`) |
-| `ReadBack` | `write`'s `readThrough` :1826, `validate` :2049; `AtomicFileLog` answers it from the write when the write says what the object holds (errata D20), with no request, so no read fault or strict refusal: a replace's view is the checkpoint and records it wrote (`ReplayOf(s.written)`), an append's from a tail whose bytes the writer read or wrote is the replica it holds and its record, folded onto that replica (`OwnFold`); after a probe (`stale`) the version written is read back | all; strict versions: MW, fault |
+| `ReadBack` | `write`'s `readThrough` :1826, `validate` :2049; `AtomicFileLog` answers it from the write when the write says what the object holds, with no request, so no read fault or strict refusal: a replace's view is the checkpoint and records it wrote (`ReplayOf(s.written)`), an append's from a tail whose bytes the writer read or wrote is the replica it holds and its record, folded onto that replica (`OwnFold`); after a probe (`stale`) the version written is read back | all; strict versions: MW, fault |
 | `Rebase` | `catch LogConflictException` :1511 and the read after it :1521; like every read of the loop (`Commit.read` :1860), with tail reads a read of what follows the replica the commit holds (`LoopViews`), else whole | all |
 | `Refresh` | `catch LogConflictException` :1547, `probe().continues` :1580 | all |
 | `Shrink` | the read when the log was replaced :1585 | MW |
@@ -1015,8 +1015,8 @@ its record landed in, `lr`, which its compaction checkpoints) be a state the
 object held: the replay of a version in `versions`, a history of every version
 the object took. The model builds a replica as the runtime does, never from the
 live object where the runtime does not read it: a tail read folds the records
-after the replica onto it, a read through a write the writer's record (`OwnFold`,
-errata D20), and so a mistake in either is a state no version held (the 2026-11-17
+after the replica onto it, a read through a write the writer's record (`OwnFold`),
+and so a mistake in either is a state no version held (the 2026-11-17
 review's F2). The reads that start an operation (`Begin`, `BeginNested`) are
 whole reads.
 
@@ -1409,10 +1409,9 @@ landings the shared-log model has. The cross-kind, version and namespace switche
 **Not modelled.** Child namespaces (a child's drop counts in its parent's removals:
 `creates.sh`'s `nsdropnobump`); catalog transactions (a create or rename into a name its own
 record frees, of either kind, bound by the namespace's version: Bug 124 (rename into freed name
-fails), and errata D29 (txn takes no freed name), fixed); a named table's
-commits, which stay writes of
-entities; the forms, inline or pointer, and the files a drop deletes (`views.sh`'s
-`viewdeletefirst`); the fuzzers' oracle schedules on named operations.
+fails)); a named table's commits, which stay writes of entities; the forms, inline or pointer,
+and the files a drop deletes (`views.sh`'s `viewdeletefirst`); the fuzzers' oracle schedules on
+named operations.
 
 ## History
 

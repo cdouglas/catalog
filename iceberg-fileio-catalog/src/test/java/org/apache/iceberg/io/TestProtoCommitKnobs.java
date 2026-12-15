@@ -190,9 +190,8 @@ public class TestProtoCommitKnobs {
   }
 
   /**
-   * Asserts that {@code policy} compacts at {@code maxRecords} records, or when a record would
-   * take the records after the checkpoint past {@code maxBytes}, however large the checkpoint
-   * (errata D19).
+   * Asserts that {@code policy} compacts at {@code maxRecords} records, or when a record would take
+   * the records after the checkpoint past {@code maxBytes}, however large the checkpoint.
    */
   private static void assertLimits(CompactionPolicy policy, int maxRecords, long maxBytes) {
     assertThat(policy.due(log(maxRecords - 1, 0, 0, 0))).isFalse();
@@ -206,7 +205,7 @@ public class TestProtoCommitKnobs {
 
   /**
    * Once the checkpoint is past {@code max.append.size}, small commits append by the tail basis,
-   * and each compacts (a CAS of the whole object) by the object basis (errata D19).
+   * and each compacts (a CAS of the whole object) by the object basis.
    */
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(strings = {"tail", "object"})
@@ -236,7 +235,7 @@ public class TestProtoCommitKnobs {
   }
 
   @Test
-  void theObjectBasisBoundsTheWholeLog() { // errata D19, for ablation
+  void theObjectBasisBoundsTheWholeLog() { // for ablation
     Map<String, String> props = new HashMap<>();
     props.put(LogCatalogProperties.MAX_APPEND_COUNT, "100");
     props.put(LogCatalogProperties.MAX_APPEND_SIZE, "4096");
@@ -647,7 +646,7 @@ public class TestProtoCommitKnobs {
   /**
    * The same with tail reads off: each loss probes the object's length and resends, reading only
    * the probed version's last trailer (a 20-byte GET) for the incarnation its frame names; the
-   * append that lands is read back (D20).
+   * append that lands is read back.
    */
   @Test
   void appendRetry_withWholeReadsReadsOnlyTheProbedTrailer() {

@@ -32,8 +32,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * A record's manifest removals in one pass remove what a scan per removed manifest removed, and
- * find the same first removal a list lacks; replay applies a merge of a long list in time linear
- * in it (errata D55 (removals scanned per manifest)).
+ * find the same first removal a list lacks; replay applies a merge of a long list in time linear in
+ * it.
  */
 class TestRemoveEndingWith {
   private static final String PREFIX = "s3://bucket/db/tbl/metadata/";

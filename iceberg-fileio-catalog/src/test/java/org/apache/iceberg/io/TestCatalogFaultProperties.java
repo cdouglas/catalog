@@ -1711,13 +1711,13 @@ class TestCatalogFaultProperties {
   /**
    * A change a writer staged in its open catalog transaction, and its effect at the commit. The
    * commit applies a transaction's changes as LogCatalog stages them, by phase: namespace creates
-   * and properties; then the changes to the tables it loaded, each by the catalog's name the
-   * table had when the transaction loaded it; then the drops and updates of the views it had
+   * and properties; then the changes to the tables it loaded, each by the catalog's name the table
+   * had when the transaction loaded it; then the drops and updates of the views it had
    * (LogCatalog.stageViewChanges); then the renames of those tables and views, net (a name to its
    * final one), each out of a name before any into it, of either kind; then its creates, with the
-   * changes to the tables it created; then the views it created; then its namespace drops. Within
-   * a phase, in the order the transaction staged them. So a create or rename takes a name the
-   * transaction frees, of either kind (errata D29 (txn takes no freed name), fixed).
+   * changes to the tables it created; then the views it created; then its namespace drops. Within a
+   * phase, in the order the transaction staged them. So a create or rename takes a name the
+   * transaction frees, of either kind.
    */
   private static final class Staged {
     static final int NAMESPACES = 0;
@@ -4812,9 +4812,9 @@ class TestCatalogFaultProperties {
     }
 
     /**
-     * Checks that {@code was}, a table dropped keeping its files, can be registered again (errata
-     * T4): a metadata file under its location holds its last version, its UUID, snapshots and
-     * current snapshot.
+     * Checks that {@code was}, a table dropped keeping its files, can be registered again: a
+     * metadata file under its location holds its last version, its UUID, snapshots and current
+     * snapshot.
      */
     private void checkKept(TableIdentifier id, TableState was) {
       String location;
@@ -5425,7 +5425,7 @@ class TestCatalogFaultProperties {
             state.refIds.putAll(now.refIds);
           });
       // A table dropped keeping its files, by an operation that took effect, can be registered
-      // again (errata T4)
+      // again
       if (outcome == Outcome.ACKNOWLEDGED || outcome == Outcome.UNKNOWN && withDiff == null) {
         for (TableIdentifier kept : op.keeping) {
           TableState was = lastActual.get(kept);

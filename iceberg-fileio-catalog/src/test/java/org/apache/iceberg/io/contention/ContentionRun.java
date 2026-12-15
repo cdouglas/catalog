@@ -159,7 +159,7 @@ final class ContentionRun {
           + "\"expire_retry_num\": -1,"
           // an expiry lands on a table changed since its read, removing what it chose on its base
           // (fileio.catalog.expiry.merge; false pins it to the version it read, as replay held
-          // every expiry before errata D17's fix)
+          // every expiry before 2026-11-17)
           + "\"expiry_merge\": true,"
           // write every record the catalog's writes landed, in order, to log.bin (IngestBench)
           + "\"capture_log\": false,"
@@ -177,15 +177,14 @@ final class ContentionRun {
   /**
    * Keys added after the first campaign (p5, 2026-10-27), with the value the runs that recorded no
    * such key ran (race_min_wait_ms: p6's, the catalog's default then; race_basis: fixed, the only
-   * basis before 2026-11-13; expiry_merge: false, as no expiry merged before 2026-11-17, errata
-   * D17's fix; snapshot_block and snapshot_window: the catalog's defaults since 2026-11-06, which
-   * every capture in format 4 ran (runs before 2026-11-06 paged no snapshots, and hash alike, as
-   * they did before these keys); max_records: none; snapshot_paging: the ingest benchmark's
-   * log's, its only paging before 2026-12-08; generator: the log generator's turns, its only way
-   * before 2026-12-09; expire_every_unit and sim_*: its expiries by entries and ids by the system
-   * clock, before 2026-12-09): one at that value is left
-   * out of the hash, so a configuration keeps the hash its earlier runs recorded. Every driver of
-   * this package's configurations hashes with them.
+   * basis before 2026-11-13; expiry_merge: false, as no expiry merged before 2026-11-17;
+   * snapshot_block and snapshot_window: the catalog's defaults since 2026-11-06, which every
+   * capture in format 4 ran (runs before 2026-11-06 paged no snapshots, and hash alike, as they did
+   * before these keys); max_records: none; snapshot_paging: the ingest benchmark's log's, its only
+   * paging before 2026-12-08; generator: the log generator's turns, its only way before 2026-12-09;
+   * expire_every_unit and sim_*: its expiries by entries and ids by the system clock, before
+   * 2026-12-09): one at that value is left out of the hash, so a configuration keeps the hash its
+   * earlier runs recorded. Every driver of this package's configurations hashes with them.
    */
   static final Map<String, String> LATER_KEYS =
       Map.ofEntries(Map.entry("expire_older_than_s", "0"), Map.entry("race_min_wait_ms", "20"),

@@ -36,7 +36,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assumptions;
 
 /**
- * Shared inline-equivalent test bodies for the {@code *InlineTM} cloud subclasses (errata T4).
+ * Shared inline-equivalent test bodies for the {@code *InlineTM} cloud subclasses.
  *
  * <p>The upstream {@code CatalogTests} cases that we override here either resolve {@code inline://}
  * pseudo-URIs as filesystem paths (failing because no real file exists) or assert via accessors

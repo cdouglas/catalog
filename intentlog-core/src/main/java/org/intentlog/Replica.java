@@ -119,8 +119,8 @@ public final class Replica<S> {
   }
 
   /**
-   * The size of the checkpoint the intention records follow: with {@link LogTail#bytes}, what
-   * the size knob compares (errata D19).
+   * The size of the checkpoint the intention records follow: with {@link LogTail#bytes}, what the
+   * size knob compares.
    */
   public long checkpointBytes() {
     return checkpointBytes;

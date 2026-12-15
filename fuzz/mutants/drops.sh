@@ -1,9 +1,9 @@
-# Calibration of drops (anchors as of fileio 6a4c762): each mutant must fail an oracle.
-# dropnowrite writes nothing before a drop that keeps an inline table's files (errata T4: the
-# dropped table cannot be registered); dropnodelete leaves what a drop that lost its race wrote
-# (stray metadata and list files beside the ones its retry writes); purgeafter reads the history
-# of the version a purge drops only after the drop lands (Bug 94: a compaction after the drop
-# collects the table's pages, and the purge leaves every file). purgeafter needs sealed pages:
+# Calibration of drops (anchors as of fileio 6a4c762): each mutant must fail an oracle. dropnowrite
+# writes nothing before a drop that keeps an inline table's files (the dropped table cannot be
+# registered); dropnodelete leaves what a drop that lost its race wrote (stray metadata and list
+# files beside the ones its retry writes); purgeafter reads the history of the version a purge drops
+# only after the drop lands (Bug 94: a compaction after the drop collects the table's pages, and the
+# purge leaves every file). purgeafter needs sealed pages:
 # the set runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 (unless its launch sets a block), where the fault fuzzer's purge check, besides
 # the regression, should catch it.
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }

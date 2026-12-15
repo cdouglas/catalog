@@ -1,11 +1,11 @@
-# Calibration of an expiry's merge onto a changed table (errata D17's fix; anchors as of its
-# commit): each mutant must fail an oracle. expirynoreset drops the witness's read of every ref's
-# resets, admitting an expiry after a ref was reset that names none of what it removes (a rejection
-# that would not stay one, S2: a tag that came and went); expiryrefnamed also takes a record that
-# removes a snapshot a ref names on the table it lands on for an expiry, which then removes the
-# snapshot and the ref; expirynomerge refuses every removal where the record lands again, so no
-# expiry merges; expiryafterremoval drops the witness's read of snapshot removal, so an expiry
-# merges after another, and its writer's cleanup deletes the files the other kept (Bug 117).
+# Calibration of an expiry's merge onto a changed table (fileio.catalog.expiry.merge; anchors as of
+# fileio 2a9f5a40): each mutant must fail an oracle. expirynoreset drops the witness's read of every
+# ref's resets, admitting an expiry after a ref was reset that names none of what it removes (a
+# rejection that would not stay one, S2: a tag that came and went); expiryrefnamed also takes a
+# record that removes a snapshot a ref names on the table it lands on for an expiry, which then
+# removes the snapshot and the ref; expirynomerge refuses every removal where the record lands
+# again, so no expiry merges; expiryafterremoval drops the witness's read of snapshot removal, so an
+# expiry merges after another, and its writer's cleanup deletes the files the other kept (Bug 117).
 MUTANTS="expirynoreset expiryrefnamed expirynomerge expiryafterremoval"
 EQUIVALENT=""
 ORACLES=TestConflictMatrix,TestConflictAttribution,TestRebaseProperties,TestConcernVectorEncoding,TestManifestWindowEncoding

@@ -233,8 +233,8 @@ class TestParentReferences {
    * A record merging a long list (a snapshot that drops every manifest of its parent's list), on a
    * branch whose head moved since its base, is checked in time linear in the list: that the head
    * names each manifest it removes, and its list where it lands. A scan of the head's list per
-   * removed manifest, in both, took 24.5 s here at 30,000 manifests (errata D56 (merge check scanned
-   * per manifest)); one pass takes well under a second.
+   * removed manifest, in both, took 24.5 s here at 30,000 manifests; one pass takes well under a
+   * second.
    */
   @Test
   void aMergeOfALongListOnAMovedBranchIsCheckedInTimeLinearInIt() {

@@ -252,8 +252,8 @@ class TestLatencyFileIO {
 
   /**
    * The store acts on a request halfway through its latency, a read as a conditional write: a
-   * lookup sees the object as it is then (errata D24). On the "instant" profile every request takes
-   * 1 to about 1.4 ms, so a write 0.2 ms in lands in its first half, and one 0.8 ms in, its second.
+   * lookup sees the object as it is then. On the "instant" profile every request takes 1 to about
+   * 1.4 ms, so a write 0.2 ms in lands in its first half, and one 0.8 ms in, its second.
    */
   @Test
   void aLookupSeesTheObjectHalfwayThroughItsRequest() {
@@ -266,7 +266,7 @@ class TestLatencyFileIO {
     assertThat(timed.newInputFile(CATALOG).getLength()).isEqualTo(SIZE + 1);
   }
 
-  /** A GET serves the version the store holds halfway through the request (errata D24). */
+  /** A GET serves the version the store holds halfway through the request. */
   @Test
   void aGetServesTheVersionHeldHalfwayThroughIt() throws IOException {
     VirtualClock clock = new VirtualClock();

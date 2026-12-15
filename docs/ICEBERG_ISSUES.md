@@ -67,8 +67,9 @@ with a fix of its main case open. C29, which a search of upstream's
 record for fileio-catalog's Bug 86 (load racing a purge) found on
 2026-11-12, was fixed that day; it reproduces on main at `e70a2efcd0`,
 and upstream has no report of it. C30, which fileio-catalog's encoding
-contract found on 2026-11-17 with errata D17's fix, was fixed that day; it
-reproduces on main at `a6bc1f95e3`, and upstream has no report of it.
+contract found on 2026-11-17 once expiries merged onto changed tables,
+was fixed that day; it reproduces on main at `a6bc1f95e3`, and upstream
+has no report of it.
 C31, which a check of Iceberg's catalogs for fileio-catalog's Bug 117
 (merged expiry cleans stale base) found on 2026-11-18, reproduces on
 1.12.0 and on main at `a6bc1f95e3`; upstream has no report of it, and the
@@ -1024,9 +1025,10 @@ gone changes nothing.
   back), so from it only on a table with no snapshots left; a client that
   sends one update with every id meets it whenever its removal names more
   snapshots than remain.
-- **Found by:** fileio-catalog's `ConflictEncodingContract` with errata
-  D17's fix (2026-11-17): a merged expiry's record names every id, and the
-  replay check applies it through the builder.
+- **Found by:** fileio-catalog's `ConflictEncodingContract` once expiries
+  merged onto changed tables (`fileio.catalog.expiry.merge`, 2026-11-17):
+  a merged expiry's record names every id, and the replay check applies it
+  through the builder.
 - **Fork:** fixed on `core-fixes` by e1853ce, "Core: Remove the snapshots
   a table has when a removal names more": the size is at least zero. Its
   test is `TestTableMetadata.testRemovingMoreSnapshotsThanTheTableHas`.

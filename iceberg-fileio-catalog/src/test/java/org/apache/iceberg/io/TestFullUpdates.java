@@ -112,8 +112,7 @@ class TestFullUpdates {
   }
 
   /**
-   * A statistics change is a delta (until 2026-11-16 it went as full metadata: errata D9
-   * (statistics force full mode)): files set (a partition statistics file too) and replaced, a
+   * A statistics change is a delta: files set (a partition statistics file too) and replaced, a
    * statistics file removed by a commit that changes nothing else, and a partition statistics file
    * removed with an expiry that takes a snapshot's statistics with it.
    */

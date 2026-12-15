@@ -192,7 +192,7 @@ TailViews(R, cur, watch) ==
 LoopViews(s) == IF TailReads THEN TailViews(s.base, s.cur, s.txn.id) ELSE {LiveOf(s)}
 Kept(R) == IF TailReads THEN R ELSE LiveR
 
-\* The view a read through a write returns (AtomicFileLog.readThrough, D20):
+\* The view a read through a write returns (AtomicFileLog.readThrough):
 \* a replace says what the object holds, the checkpoint and records it wrote;
 \* so does an append from a tail whose bytes the writer read or wrote (not
 \* stale), whose view is the replica it holds and then its record, which the

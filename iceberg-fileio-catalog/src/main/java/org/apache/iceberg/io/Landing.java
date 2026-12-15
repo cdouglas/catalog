@@ -422,7 +422,7 @@ final class Landing {
         return "it numbers a new schema, spec or sort order on its base";
       } else if (update instanceof InlineDeltaCodec.RemoveSchemasUpdate
           || update instanceof InlineDeltaCodec.RemovePartitionSpecsUpdate) {
-        // a commit since may use them (an expiry's snapshots its witness judged: errata D17)
+        // a commit since may use them (an expiry's snapshots are its witness's to judge)
         return "it removes what it found unused on its base";
       } else if (update instanceof InlineDeltaCodec.SetCurrentSchemaUpdate) {
         if (table.schema(((InlineDeltaCodec.SetCurrentSchemaUpdate) update).schemaId)
@@ -520,8 +520,7 @@ final class Landing {
       for (DeltaUpdate update : delta.updates) {
         if (update instanceof RemoveManifestUpdate
             && ((RemoveManifestUpdate) update).snapshotId == first) {
-          // one pass over the head's list, not one per removed manifest (errata D56 (merge check
-          // scanned per manifest))
+          // one pass over the head's list, not one per removed manifest (ManifestSuffixes)
           List<String> removed =
               removed((RemoveManifestUpdate) update, adds, builder, tableId, back);
           if (ManifestSuffixes.firstEndingNone(removed, headList) != null) {

@@ -53,7 +53,7 @@ option java_outer_classname = "CatalogProto";
 // (the codec tags), and read a negative int32 correctly only in the short
 // form.
 //
-// Two tests keep this file and the codecs in step (errata T5):
+// Two tests keep this file and the codecs in step:
 //   * `CatalogProto` walks every catalog file the test suites write
 //     (`CheckpointRoundTrip`) against this schema: each field must be
 //     declared here, with a type of the wire type it was written with,

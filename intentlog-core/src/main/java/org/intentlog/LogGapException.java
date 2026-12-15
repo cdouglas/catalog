@@ -23,7 +23,7 @@ package org.intentlog;
  * position and whose records follow another, or a view of records alone that does not follow the
  * tail it was read after. The records between are missing (a gap: a log that trimmed past its
  * checkpoint, or lost them) or are another log's (a splice), and replaying the view would hold a
- * state the log never held, so the read fails (P1, docs/TAIL_READS.md "Positions"; errata S4).
+ * state the log never held, so the read fails (P1, docs/TAIL_READS.md "Positions").
  */
 public class LogGapException extends IllegalStateException {
   public LogGapException(String message) {

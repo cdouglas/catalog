@@ -161,11 +161,11 @@ class TestPooledManifests {
   }
 
   /**
-   * Errata U9 (record restates pooled path): a record whose lists name one path the pool lacks
+   * Bug 136 (record restates its own manifest): a record whose lists name one path the pool lacks
    * with two entries (round p26-r0's rebase.4, a retried transaction's two snapshots, the
-   * manifest's sequence numbers differing, before C36 was fixed) passed the check against the
-   * pool before it, and replay then pooled one entry over the other (under the replay check, a
-   * {@code ReplayCheckError}). It restates its own pooled entry: it does not apply.
+   * manifest's sequence numbers differing, before C36 was fixed) passed the check against the pool
+   * before it, and replay then pooled one entry over the other (under the replay check, a {@code
+   * ReplayCheckError}). It restates its own pooled entry: it does not apply.
    */
   @Test
   void aDeltaThatNamesANewManifestTwiceWithDifferentEntriesDoesNotApply() {
@@ -183,9 +183,9 @@ class TestPooledManifests {
   }
 
   /**
-   * A writer whose commit's lists name one manifest path with two entries (errata U9) writes a
-   * metadata file, as for a list that would restate a pooled entry, rather than send a record that
-   * replay refuses on every retry: each list file holds its own entry.
+   * A writer whose commit's lists name one manifest path with two entries (Bug 137 (writer compared
+   * only row ids)) writes a metadata file, as for a list that would restate a pooled entry, rather
+   * than send a record that replay refuses on every retry: each list file holds its own entry.
    */
   @Test
   void aCommitWhoseListsNameAManifestTwiceWithDifferentEntriesWritesAMetadataFile() {

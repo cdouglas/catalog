@@ -32,8 +32,8 @@ import org.junit.jupiter.api.Test;
 
 /**
  * {@link SharedMap}: a builder's map is the map its changes make, a map built never changes, and a
- * builder that continues a built map copies only the buckets it changes (errata D25: a fold onto a
- * replica of a large catalog cost a copy of every table-keyed map its records changed).
+ * builder that continues a built map copies only the buckets it changes, so a fold onto a replica
+ * of a large catalog does not copy every table-keyed map its records change.
  */
 class TestSharedMap {
 

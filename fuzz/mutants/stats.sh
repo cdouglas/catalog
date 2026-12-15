@@ -1,9 +1,9 @@
-# Calibration of statistics files in a delta (errata D9 (statistics force full mode)'s fix; anchors
-# as of this set's last commit): each mutant must fail an oracle. statsnoremove sends no removal of
-# a statistics file of a snapshot the commit keeps: a delta with another update replays to a table
-# that keeps the file its writer dropped, and a removal alone leaves the delta empty, so the commit
-# goes as full metadata, which carries it (D9 again, which TestFullUpdates'
-# aStatisticsChangeIsADelta refuses); pstatsnoremove is its partition statistics twin.
+# Calibration of statistics files in a delta (anchors as of this set's last commit): each mutant
+# must fail an oracle. statsnoremove sends no removal of a statistics file of a snapshot the commit
+# keeps: a delta with another update replays to a table that keeps the file its writer dropped, and
+# a removal alone leaves the delta empty, so the commit goes as full metadata, which carries it
+# (which TestFullUpdates' aStatisticsChangeIsADelta refuses); pstatsnoremove is its partition
+# statistics twin.
 # statsnativeset makes native replay drop a set statistics file, which the builder sets (the replay
 # check, -Dfileio.catalog.replay.check, compares them on every apply); statspartition sends a
 # partition statistics file as a table statistics removal of its snapshot (the replayed table lacks

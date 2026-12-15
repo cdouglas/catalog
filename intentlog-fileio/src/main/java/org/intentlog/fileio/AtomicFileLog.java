@@ -90,10 +90,10 @@ import org.intentlog.wire.ProtoWire;
  *
  * <p>A read through a write reads nothing when the write says what the object holds: a replace
  * holds what it wrote, and an append conditioned on a tail whose bytes this log read or wrote holds
- * those bytes and the record (errata D20). The condition names the version the tail is bound to,
- * which no write since can have left in place (each write lands a record with an id of its own, so
- * no version recurs); a read of the object between the lookup that bound it and the append read
- * that version. An append from a tail that only {@link #probe} found reads the object back.
+ * those bytes and the record. The condition names the version the tail is bound to, which no write
+ * since can have left in place (each write lands a record with an id of its own, so no version
+ * recurs); a read of the object between the lookup that bound it and the append read that version.
+ * An append from a tail that only {@link #probe} found reads the object back.
  *
  * <p>A read is of one version (SupportsAtomicOperations). On a store whose reads record the version
  * they found ({@link SupportsAtomicOperations#readsRecordVersion()}: S3, ADLS), a read is one GET,
@@ -781,12 +781,13 @@ public final class AtomicFileLog implements SharedLog {
   private LogView parse(InputFile file) {
     // The bytes read must be the version the tail binds, as a replace from the view needs. Where
     // reads record their version (S3, ADLS), the read is first: one GET to the end of the version
-    // it finds, which the file keeps. Elsewhere (GCS) the stream opens lazily, after the
-    // lookup (getLength) binds the version, and asks for it (if-generation-match): a write after
-    // the lookup fails the read as stale. So the view an append's receipt holds is the object
-    // (D20). (Looking up before opening would make a store that reads by version fail a read a
-    // write raced, where opening first reads the version it binds: InMemoryAtomicFileIO's OPEN.)
-    // A version shorter than the lookup found is a store serving another version: a torn read.
+    // it finds, which the file keeps. Elsewhere (GCS) the stream opens lazily, after the lookup
+    // (getLength) binds the version, and asks for it (if-generation-match): a write after the
+    // lookup fails the read as stale. So the view an append's receipt holds is the object as the
+    // append found it. (Looking up before opening would make a store that reads by version fail a
+    // read a write raced, where opening first reads the version it binds: InMemoryAtomicFileIO's
+    // OPEN.) A version shorter than the lookup found is a store serving another version: a torn
+    // read.
     byte[] bytes;
     try (SeekableInputStream in = file.newStream()) {
       bytes = readFirst ? in.readAllBytes() : readFully(in, (int) file.getLength());

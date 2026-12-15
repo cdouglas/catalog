@@ -139,9 +139,9 @@ final class LogViewOperations extends BaseViewOperations {
 
   /**
    * Commits as {@link BaseViewOperations#commit} does, then takes the replica the commit landed in
-   * as the view's current state, as a table's operations do (errata D20), so a look at the view
-   * after the commit reads nothing: a pointer view holds the metadata it wrote rather than reading
-   * it back. If the view cannot be loaded from it, the next {@link #current()} refreshes.
+   * as the view's current state, as a table's operations do, so a look at the view after the commit
+   * reads nothing: a pointer view holds the metadata it wrote rather than reading it back. If the
+   * view cannot be loaded from it, the next {@link #current()} refreshes.
    */
   @Override
   public void commit(ViewMetadata base, ViewMetadata metadata) {

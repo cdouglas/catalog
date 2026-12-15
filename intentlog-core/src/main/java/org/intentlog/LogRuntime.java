@@ -1362,8 +1362,8 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   /**
    * The number of records of {@code view} that {@code prior}'s view holds, if {@code view}
    * continues it byte for byte and none of them is a record of {@code watch}; else -1. Whether one
-   * is, from the ids replay decoded where prior has them (errata D25), past the first {@code
-   * clean}, which hold none ({@link #holds}); else by decoding each.
+   * is, from the ids replay decoded where prior has them, past the first {@code clean}, which hold
+   * none ({@link #holds}); else by decoding each.
    */
   private static int continued(Replica<?> prior, LogView view, UUID watch, long clean) {
     LogView before = prior.view();

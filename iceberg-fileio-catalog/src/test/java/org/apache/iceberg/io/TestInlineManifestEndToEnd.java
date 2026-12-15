@@ -419,11 +419,10 @@ public class TestInlineManifestEndToEnd {
     }
 
     /**
-     * Errata D1: a transaction that mixes a property update with statistics
-     * must not silently drop the statistics. The bug was: the presence of a
-     * non-stats change made computeDelta return a non-empty list, the commit
-     * picked delta mode, and stats were never encoded (a delta then had no
-     * statistics updates; since errata D9's fix it carries them).
+     * Errata D1: a transaction that mixes a property update with statistics must not silently drop
+     * the statistics. The bug was: the presence of a non-stats change made computeDelta return a
+     * non-empty list, the commit picked delta mode, and stats were never encoded (a delta then had
+     * no statistics updates; a delta now carries them).
      */
     @Test
     void transactionWithStatisticsAndPropertiesSurvivesReload() {
@@ -451,11 +450,10 @@ public class TestInlineManifestEndToEnd {
     }
 
     /**
-     * A stats-only commit is a delta of one SetStatistics update (errata D9
-     * until 2026-11-16: it went as full_metadata). Sharper than {@link
-     * #transactionWithStatisticsAndPropertiesSurvivesReload} (which only
-     * checks the round-trip outcome): this test cracks open the appended
-     * transaction and asserts on the action's payload variant.
+     * A stats-only commit is a delta of one SetStatistics update. Sharper than {@link
+     * #transactionWithStatisticsAndPropertiesSurvivesReload} (which only checks the round-trip
+     * outcome): this test cracks open the appended transaction and asserts on the action's payload
+     * variant.
      */
     @Test
     void statsOnlyCommitEmitsADelta() throws IOException {
@@ -964,10 +962,9 @@ public class TestInlineManifestEndToEnd {
     }
 
     /**
-     * CherryPickOperation: stage an append off-current via stageOnly, then
-     * cherry-pick it back to the main branch. The cherry-pick produces a new
-     * snapshot whose manifest list (= staged snapshot's data) must round-trip
-     * through the inline-ML pool. Errata T1.
+     * CherryPickOperation: stage an append off-current via stageOnly, then cherry-pick it back to
+     * the main branch. The cherry-pick produces a new snapshot whose manifest list (= staged
+     * snapshot's data) must round-trip through the inline-ML pool.
      */
     @Test
     void cherryPickCommitAndReload() {
@@ -1007,9 +1004,8 @@ public class TestInlineManifestEndToEnd {
     }
 
     /**
-     * BaseRowDelta (newRowDelta): adding a position-delete file produces a
-     * delete manifest that must round-trip alongside the data manifest in the
-     * inline pool. Errata T1.
+     * BaseRowDelta (newRowDelta): adding a position-delete file produces a delete manifest that
+     * must round-trip alongside the data manifest in the inline pool.
      */
     @Test
     void rowDeltaCommitAndReload() {

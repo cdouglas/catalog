@@ -1210,12 +1210,11 @@ public class TestCatalogRegressions {
   // ============================================================
 
   /**
-   * Errata D29 (txn takes no freed name), fixed: a catalog transaction's create or rename takes a
-   * name the same transaction frees, of a table or a view, by a drop or a rename out. Its record
-   * frees the name before it takes it, and binds what takes it by the namespace's version, as
-   * every action verifies on the state before the record, which still holds the name (Bug 124's
-   * rule for a table's rename, for every kind). Before, the commit failed as {@code
-   * AlreadyExistsException}, with nothing applied.
+   * A catalog transaction's create or rename takes a name the same transaction frees, of a table or
+   * a view, by a drop or a rename out. Its record frees the name before it takes it, and binds what
+   * takes it by the namespace's version, as every action verifies on the state before the record,
+   * which still holds the name (Bug 124's rule for a table's rename, for every kind). Before, the
+   * commit failed as {@code AlreadyExistsException}, with nothing applied.
    */
   @Nested
   class TransactionsTakeNamesTheyFree {
@@ -2407,13 +2406,11 @@ public class TestCatalogRegressions {
     }
   }
 
-  // ============================================================
-  // Writers that store table metadata differently, on one catalog -- a
-  // pointer writer (metadata files), an inline-TM writer and an inline-ML
-  // writer -- and tables that leave inline storage and come back. Found by
-  // reading the commit paths for errata D3, and by TestCatalogFaultProperties
-  // with a storage mode per writer.
-  // ============================================================
+  // ============================================================ Writers that store table metadata
+  // differently, on one catalog -- a pointer writer (metadata files), an inline-TM writer and an
+  // inline-ML writer -- and tables that leave inline storage and come back. Found by reading the
+  // commit paths of a table leaving inline storage, and by TestCatalogFaultProperties with a
+  // storage mode per writer. ============================================================
 
   private static final String WAREHOUSE = "mem:///w";
   private static final String CATALOG = WAREHOUSE + "/catalog-c";
@@ -2555,16 +2552,13 @@ public class TestCatalogRegressions {
     }
   }
 
-  // ============================================================
-  // Bug 28 (errata D3): a metadata file written for a table with inline
-  // manifest lists -- by a writer that does not inline them, or by an
-  // eviction -- named no manifest list file for the inline snapshots.
-  // Iceberg wrote their manifests as a v1 embedded list of paths, which
-  // reads back with sequence number 0, spec 0 and the snapshot's own id for
-  // every manifest. The writer now writes each inline snapshot's list to an
-  // Avro file first, and an inline-ML table can leave inline storage (it
-  // used to be kept inline past the size limit instead).
-  // ============================================================
+  // ============================================================ Bug 28: a metadata file written
+  // for a table with inline manifest lists -- by a writer that does not inline them, or by an
+  // eviction -- named no manifest list file for the inline snapshots. Iceberg wrote their manifests
+  // as a v1 embedded list of paths, which reads back with sequence number 0, spec 0 and the
+  // snapshot's own id for every manifest. The writer now writes each inline snapshot's list to an
+  // Avro file first, and an inline-ML table can leave inline storage (it used to be kept inline
+  // past the size limit instead). ============================================================
 
   @Nested
   class MetadataFileForInlineManifestLists {
@@ -3612,12 +3606,12 @@ public class TestCatalogRegressions {
     }
   }
 
-  // ============================================================
-  // Errata T4 (2026-11-17): a drop that keeps a table's files (purge false, Spark's DROP TABLE,
-  // REST's default) leaves a pointer table's metadata file, which registerTable brings back, as any
-  // Iceberg catalog's dropped table comes back. An inline table's metadata was only in the log, so
-  // its drop left its data files with nothing to name them. Such a drop now first writes the table
-  // to its metadata directory, as a pointer table's is (LogCatalogProperties.DROP_MATERIALIZE).
+  // ============================================================ A drop that keeps a table's files
+  // (purge false, Spark's DROP TABLE, REST's default) leaves a pointer table's metadata file, which
+  // registerTable brings back, as any Iceberg catalog's dropped table comes back. An inline table's
+  // metadata was only in the log, so its drop left its data files with nothing to name them. Such a
+  // drop now first writes the table to its metadata directory, as a pointer table's is
+  // (LogCatalogProperties.DROP_MATERIALIZE).
   // ============================================================
 
   @Nested
@@ -8698,9 +8692,9 @@ public class TestCatalogRegressions {
 
   /**
    * Bug 117 (merged expiry cleans stale base): an expiry merged onto a table changed since its
-   * writer read it (errata D17's fix), and its writer then cleaned up files as Iceberg's
-   * RemoveSnapshots does, from the table it read to the table after its commit. If another
-   * writer's expiry had removed snapshots in between, keeping their files ({@code
+   * writer read it ({@code fileio.catalog.expiry.merge}), and its writer then cleaned up files as
+   * Iceberg's RemoveSnapshots does, from the table it read to the table after its commit. If
+   * another writer's expiry had removed snapshots in between, keeping their files ({@code
    * cleanExpiredFiles(false)}), the cleanup took those snapshots for its own and deleted their
    * files: a manifest list, a manifest, a data file a later snapshot deleted. An expiry no longer
    * merges past another removal of snapshots (it reads snapshot removal, {@code concern: snapshot

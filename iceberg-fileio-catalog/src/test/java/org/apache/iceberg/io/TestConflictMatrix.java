@@ -105,7 +105,7 @@ class TestConflictMatrix {
         // first: b0 is at main's head) changes nothing the commit reads
         row("snapshot expiry", "append", "RRMMMM",
             cmd(Kind.EXPIRE_SNAPSHOTS, 0, 1), cmd(Kind.FAST_APPEND, 0, 2)),
-        // an expiry lands after commits that add snapshots, removing what it chose (errata D17)
+        // an expiry lands after commits that add snapshots, removing what it chose
         row("append", "snapshot expiry", "RRMMMM",
             cmd(Kind.FAST_APPEND, 0, 2), cmd(Kind.EXPIRE_SNAPSHOTS, 0, 1)),
         row("property change", "snapshot expiry", "RMMMMM",

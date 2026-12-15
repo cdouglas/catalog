@@ -30,9 +30,9 @@ import java.util.Set;
  * removes by their path suffixes under the table's prefix (or by their whole paths, by index in its
  * parent's list), and a path is removed if it ends with one of them. A scan of the list per removed
  * manifest made that O(L x R) for a list of L manifests losing R, on every replica that folds the
- * record, which a merge of a long list makes large: replay's apply (errata D55 (removals scanned
- * per manifest)) and a merge's check (D56 (merge check scanned per manifest)). Here the suffixes
- * are grouped by length, so a path is matched with one set lookup per distinct length.
+ * record, which a merge of a long list makes large: replay's apply ({@link InlineDeltaCodec}) and a
+ * merge's check ({@link Landing}). Here the suffixes are grouped by length, so a path is matched
+ * with one set lookup per distinct length.
  */
 final class ManifestSuffixes {
   private final Map<Integer, Set<String>> byLength = new HashMap<>();
