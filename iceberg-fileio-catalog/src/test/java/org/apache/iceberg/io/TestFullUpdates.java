@@ -45,8 +45,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 /**
  * A full update of an inline table (one a delta cannot express, such as a removed ref) carries the table's head with only the snapshots the version it read lacks and its refs'
  * targets, and names the snapshots of that version it drops; replay keeps the rest
- * (SNAPSHOT_PAGING.md step 1, {@code NativeDelta.full}). A pointer table returning to inline
- * storage is sent whole.
+ * (SNAPSHOT_PAGING.md, "Native replay"; {@code NativeDelta.full}). A pointer table returning
+ * to inline storage is sent whole.
  */
 class TestFullUpdates {
   private static final TableIdentifier TABLE = TableIdentifier.of("ns", "t");

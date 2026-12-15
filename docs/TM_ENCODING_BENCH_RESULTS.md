@@ -186,9 +186,15 @@ Notes:
 
 ## Snapshots-per-4-MiB headroom
 
-The operational metric: how many inline snapshots fit in the 4 MiB budget
-before the catalog falls back to pointer mode. Pin-point cell:
-`Scenario.NORMAL` × MEDIUM intensity, 100 snapshots.
+The operational metric when measured: how many inline snapshots fit in the
+4 MiB budget before the catalog falls back to pointer mode. Pin-point cell:
+`Scenario.NORMAL` × MEDIUM intensity, 100 snapshots. The catalog's bound is
+now on a table update (`fileio.catalog.inline.max.update.size`, SPEC_TM.md
+"Size Budget"), a full update of an inline table carries its head and new
+snapshots only, and old snapshots are paged out of the checkpoint
+(SNAPSHOT_PAGING.md), so the budget limits a table's metadata only where a
+record carries it whole: a create, or a pointer table coming back inline,
+less the history it puts in import pages.
 
 | candidate | bytes/snapshot | snapshots-in-4-MiB | vs json-gzip |
 |---|---:|---:|---:|
@@ -242,16 +248,20 @@ codec. The wins are:
 - **1.69× more snapshots fit** in the 4 MiB inline budget at the median
   pin-point cell.
 - **4.2–7.4× faster** `decodeCurrentSnapshotOnly` on five of eight
-  scenarios — enabling a future read path that doesn't materialize all
-  snapshots when the caller only needs the current one.
+  scenarios — enabling a read path that doesn't materialize all
+  snapshots when the caller only needs the current one, which replay's
+  decode now is: it makes each snapshot when first read (design.md
+  "Replay State").
 - **No regression** on scenarios the encoder doesn't target — bytes track
   gzip(JSON) within ~1% on `VERBOSE_PROPERTIES`.
 
 The wire format is well-defined, hand-rolled (no proto codegen), and the
-encoder/decoder is self-contained in a single file. It has since been wired
-into `FileIOCatalog` as `StructuralInlineMetadataCodec`, the default (since
-revised to layout version 2, which stores metadata-log paths and summary
-values exactly: Bug 43).
+encoder/decoder is self-contained in a single file. The catalog's codec is
+`StructuralInlineMetadataCodec`, the default: this layout at layout version
+2, which stores metadata-log paths and summary values exactly, and writes a
+snapshot block's summaries as their keys, their shapes and a column per key
+(`SummaryBlock`) rather than as the bench's key set and typed values. The
+bench's encoders (`bench/encoders/`) are the ones measured here.
 
 ## Caveats
 

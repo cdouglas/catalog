@@ -31,13 +31,13 @@
   <artifactId>iceberg-fileio-spark-it</artifactId>
   <name>FileIOCatalog on Spark</name>
   <description>
-    Spark 4.2 integration tests (docs/ENGINE_INTEGRATION.md, stages 2 and 5): the fork's Iceberg
-    Spark runtime and the catalog's runtime jar, the catalog configured by properties alone, in
-    every storage mode, against Iceberg's JdbcCatalog. Failsafe runs them twice in every mvn
-    verify: in the test JVM (local[2]) over in-memory stores, then on a local cluster
-    (local-cluster[2,1,1024]: two executors in processes of their own) over an S3 store in Docker
-    (versitygw). -DskipTests or -DskipITs skips both, -DskipLocalIT the first, -DskipClusterIT
-    the second.
+    Spark 4.2 integration tests (docs/ENGINE_INTEGRATION.md, "Spark in the build" and "Across
+    processes"): the fork's Iceberg Spark runtime and the catalog's runtime jar, the catalog
+    configured by properties alone, in every storage mode, against Iceberg's JdbcCatalog. Failsafe
+    runs them twice in every mvn verify: in the test JVM (local[2]) over in-memory stores, then on a
+    local cluster (local-cluster[2,1,1024]: two executors in processes of their own) over an S3
+    store in Docker (versitygw). -DskipTests or -DskipITs skips both, -DskipLocalIT the first,
+    -DskipClusterIT the second.
   </description>
   <packaging>jar</packaging>
 
@@ -170,10 +170,10 @@
           </execution>
           <!-- the same scenarios on a local cluster, a master and two workers in the test JVM whose
                executors are processes of their own, the FileIOCatalogs' stores in one S3 store in
-               Docker (stage 5). The workers start executors from a Spark home (SPARK_HOME, its
-               jars/ empty: the executors' class path is the test's, Lakes) and need Spark's Scala
-               version, which a distribution's launcher finds beside its jars. Reports apart, in
-               the first's summary file, as flink-it's -->
+               Docker ("Across processes"). The workers start executors from a Spark home
+               (SPARK_HOME, its jars/ empty: the executors' class path is the test's, Lakes) and
+               need Spark's Scala version, which a distribution's launcher finds beside its jars.
+               Reports apart, in the first's summary file, as flink-it's -->
           <execution>
             <id>cluster</id>
             <goals>

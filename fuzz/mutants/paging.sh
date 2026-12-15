@@ -1,4 +1,4 @@
-# Calibration of paging the committed set (docs/COMMITTED_PAGING.md stage 4; anchors as of
+# Calibration of paging the committed set (docs/COMMITTED_PAGING.md "Testing"; anchors as of
 # d15036e, pageown's as of bc5d500, which renamed its variable): each mutant of intentlog-core
 # must fail a commit-protocol fuzzer, on the shared log or on one object. The TLA+ switches are
 # floorgapB, absentpage, nodigest, sweepabove, mintH, pageown and missingfail; the rest are

@@ -1020,7 +1020,7 @@ class TestCatalogFaultProperties {
     TXN_SET_NAMESPACE_PROPERTY,
     TXN_REMOVE_NAMESPACE_PROPERTY,
     /**
-     * View changes in the open catalog transaction (VIEWS.md "Stage 2"), through its view catalog,
+     * View changes in the open catalog transaction (VIEWS.md), through its view catalog,
      * as their namesakes without TXN_ pick their operands: a create, a replace of its version, a
      * property, a rename and a drop. The commit applies them net, as BaseCatalogTransaction sends
      * them: a view it created as created last, one it had, changed only on the version it first
@@ -2019,7 +2019,8 @@ class TestCatalogFaultProperties {
       // command can follow (TAIL_READS.md, errata T6)
       io.readMode(reads);
       Statistics.label("reads").collect(reads);
-      // and record the version they find, one GET a read with no lookup, or not (step 7)
+      // and record the version they find, one GET a read with no lookup, or not (TAIL_READS.md
+      // "Reads")
       io.setReadsRecordVersion(recordingReads);
       Statistics.label("reads record their version").collect(recordingReads);
       if (segmentLimit > 0 && !modes.get(0).azureLog) {
@@ -2072,7 +2073,7 @@ class TestCatalogFaultProperties {
         if ((gcWriters >> i & 1) == 1) {
           writerProperties.put(LogCatalogProperties.COMMITTED_RETENTION_MS, "0");
         }
-        if ((wholeReaders >> i & 1) == 1) { // tail reads off (TAIL_READS.md step 5)
+        if ((wholeReaders >> i & 1) == 1) { // tail reads off (TAIL_READS.md "Tail reads off")
           writerProperties.put(LogCatalogProperties.READ_TAIL, "false");
         }
         if ((fusedWriters >> i & 1) == 1) { // a commit past the limits replaces the catalog
@@ -2370,7 +2371,7 @@ class TestCatalogFaultProperties {
     }
 
     /**
-     * The drain (the 2026-11-17 review's A4, oracles 2 and 3 of docs/SNAPSHOT_PAGING.md "Testing"),
+     * The drain (the 2026-11-17 review's A4, docs/SNAPSHOT_PAGING.md "Testing"),
      * on storage that no longer fails, after its check that the records replay rejected stay
      * rejected at the log's tail ({@link #checkRejectedStayRejected}): a compaction lands, its
      * root's pages put first, as it must whatever puts of them failed or lost their replies before
@@ -4344,7 +4345,7 @@ class TestCatalogFaultProperties {
     }
 
     /**
-     * A view change in {@code w}'s open catalog transaction (VIEWS.md "Stage 2"), through its view
+     * A view change in {@code w}'s open catalog transaction (VIEWS.md), through its view
      * catalog, with operands as {@link #viewOp}'s namesake picks them. It stages nothing the
      * commit's effect reads but {@code w}'s view of it ({@link Writer#views}), which follows
      * BaseCatalogTransaction's: a view it had, from its first load; one it created.

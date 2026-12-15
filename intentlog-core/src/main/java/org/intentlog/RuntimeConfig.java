@@ -137,7 +137,8 @@ public record RuntimeConfig(
    * This configuration, reading the log's tail ({@code true}: a read from a replica, and the commit
    * loop's reads after a lost race, an ambiguous write or a conflict, read only what follows the
    * replica's tail, {@link SharedLog#readAfter}) or reading it whole ({@code false}, as before
-   * docs/TAIL_READS.md step 5: the commit loop probes after a lost append race and resends).
+   * docs/TAIL_READS.md "Tail reads off": the commit loop probes after a lost append race and
+   * resends).
    */
   public RuntimeConfig withTailReads(boolean tail) {
     return new RuntimeConfig(maxAttempts, maxThrottleAttempts, throttleMinWaitMs, raceMinWaitMs,

@@ -17,9 +17,9 @@ real replays; and one piece of shared state, [conflict_state](conflict/stamps.md
 | Action | Record | Judged by | Page |
 |---:|---|---|---|
 | 1 | `CreateNamespace` | its namespace's condition | [CreateNamespace](records/CreateNamespace.md) |
-| 2 | `DropNamespace` | the namespace's version | [DropNamespace](records/DropNamespace.md) |
-| 3 | `SetNamespaceProperty` | the namespace's version | [SetNamespaceProperty](records/SetNamespaceProperty.md) |
-| 4 | `RemoveNamespaceProperty` | the namespace's version | [RemoveNamespaceProperty](records/RemoveNamespaceProperty.md) |
+| 2 | `DropNamespace` | the namespace's version (its children's) | [DropNamespace](records/DropNamespace.md) |
+| 3 | `SetNamespaceProperty` | the version of the namespace's properties, or (by key) its existence | [SetNamespaceProperty](records/SetNamespaceProperty.md) |
+| 4 | `RemoveNamespaceProperty` | the version of the namespace's properties, or (by key) its existence | [RemoveNamespaceProperty](records/RemoveNamespaceProperty.md) |
 | 5 | `CreateTable` | its namespace's condition | [CreateTable](records/CreateTable.md) |
 | 6 | `DropTable` | the table's version | [DropTable](records/DropTable.md) |
 | 7 | `UpdateTableLocation` | the conflict encoding (the version) | [UpdateTableLocation](records/UpdateTableLocation.md) |
@@ -30,7 +30,7 @@ real replays; and one piece of shared state, [conflict_state](conflict/stamps.md
 | 12 | `SetConflictEncoding` | an empty catalog | [SetConflictEncoding](records/SetConflictEncoding.md) |
 | 13 | `SetSnapshotPaging` | an empty catalog | [SetSnapshotPaging](records/SetSnapshotPaging.md) |
 | 14 | `CreateView` | its namespace's condition | [CreateView](records/CreateView.md) |
-| 15 | `UpdateView` | the view's version | [UpdateView](records/UpdateView.md) |
+| 15 | `UpdateView` | the view's version, or (properties by key) its existence | [UpdateView](records/UpdateView.md) |
 | 16 | `DropView` | the view's version | [DropView](records/DropView.md) |
 | 17 | `RenameView` | the view's version and its new namespace's condition | [RenameView](records/RenameView.md) |
 

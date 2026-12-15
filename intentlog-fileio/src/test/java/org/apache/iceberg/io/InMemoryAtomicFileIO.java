@@ -191,7 +191,7 @@ public class InMemoryAtomicFileIO implements SupportsAtomicOperations, SupportsP
     /**
      * The stream's first read is the GET, of the version a lookup bound or else the live one,
      * which it binds; a GET of a version a write superseded fails as stale, as S3's and ADLS's
-     * {@code If-Match} and GCS's {@code if-generation-match} do (step 0).
+     * {@code If-Match} and GCS's {@code if-generation-match} do (TAIL_READS.md "Reads").
      */
     PINNED,
     /** As {@link #PINNED}, but the GET of a superseded version returns the live one's bytes. */

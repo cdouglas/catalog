@@ -1,6 +1,6 @@
 # Committed-transaction-set encoding benchmarks
 
-JMH results for four candidate encodings of the checkpoint's committed-transaction set, then `repeated bytes committed_transaction_ids` then `Checkpoint.committed_transactions` (message `CommittedTransactions`, field 20), and now the log envelope's `LogCheckpoint.committed` (field 3).
+JMH results for four candidate encodings of the committed-transaction set, the measurements behind its encoding. When they were taken, the set was a `repeated bytes` field of 16-byte ids in the catalog's checkpoint; it is now the log envelope's `LogCheckpoint.committed` (message `CommittedTransactions`, [LOG.md](LOG.md) "The envelope").
 
 - **D**: status quo at the time. 16 raw bytes per UUID. Decoder materializes into a `HashSet<UUID>` for O(1) lookups.
 - **A**: successive deltas (varint), descending sort, linear scan with early exit. Operates on compressed bytes — no materialization.
@@ -14,7 +14,7 @@ mvn -pl intentlog-core test-compile exec:java -Dexec.mainClass=org.intentlog.ben
   -Dexec.args="-f 0 -wi 2 -i 3 -r 1s -w 1s -rf json -rff target/jmh-results.json"
 ```
 
-The class's `main` passes its arguments to JMH, runs only this class's benchmarks (`org.openjdk.jmh.Main` would also run `TableMetadataEncodingBench`), and prints the encoded-size table.
+The class's `main` passes its arguments to JMH, runs only this class's benchmarks (`org.openjdk.jmh.Main` would also run `CommittedSetBench`, the blocked set's benchmark), and prints the encoded-size table.
 
 ## Encoded sizes
 
@@ -33,9 +33,9 @@ The class's `main` passes its arguments to JMH, runs only this class's benchmark
 | 10000 | SPARSE_1Y | 16.0, 160000 | 13.5, 135109 | 18.0, 180012 | 14.3, 142616 |
 
 Notes:
-- D's 16.0 here excludes the 2-byte tag+length per entry the wire format adds; effective today is ~18.0 bytes/entry. So D and B end up the same on the wire.
+- D's 16.0 here excludes the 2-byte tag+length per entry the wire format adds; effective on the wire, ~18.0 bytes/entry. So D and B end up the same on the wire.
 - A is the smallest at every distribution, ~30% smaller than the status quo at 10K entries with clustered timestamps; degrades to ~16% smaller for SPARSE_1Y where timestamp deltas are larger.
-- B doesn't compress — it pays the same per-entry cost as today, but is binary-searchable on the wire.
+- B doesn't compress — it pays the same per-entry cost as D, but is binary-searchable on the wire.
 - C's skip-list overhead (~0.75 bytes/entry) puts it consistently between A and the next-larger option.
 
 ## Per-lookup latency
@@ -93,7 +93,7 @@ The benchmark exposes a clean three-way tradeoff that's worth being explicit abo
 | A on-compressed | 30% smaller | μs at 10K | 12 B/entry |
 | B on-compressed | same | 30 ns | 18 B/entry |
 
-**Key observation**: lookup speed on the wire format only matters if we forgo HashSet materialization. The current codec materializes; under that pattern, the wire format choice is orthogonal to query latency.
+**Key observation**: lookup speed on the wire format only matters if we forgo HashSet materialization. The codec of the time materialized; under that pattern, the wire format choice is orthogonal to query latency.
 
 The user's stated motivation was wire-size compression (driven by unbounded growth of the dedup set). Under "compress wire, keep materialization":
 - **A wins**: ~30% smaller catalog files, identical runtime query performance.
@@ -104,12 +104,12 @@ If a future deployment is memory-constrained (millions of committed-txn entries,
 
 ## Decision
 
-Implement **encoding A** for the committed set (then `Checkpoint.committed_transactions`, now the log envelope's `LogCheckpoint.committed`). Keep HashSet materialization at decode time. This delivers the requested compression with zero query-latency regression.
+Implement **encoding A** for the committed set. Keep HashSet materialization at decode time. This delivers the requested compression with zero query-latency regression.
 
-As built (a19051a), lookups do not materialize a HashSet: they scan the encoded bytes (`ProtoCodec.committedSetContains`, now `CommittedSetCodec.contains` in intentlog-core), a linear scan like A's above. Only a builder's in-flight additions are held in a `HashSet`.
+As built, lookups do not materialize a HashSet: they scan encoding A's bytes in place. The set is cut into blocks of at most 2^16 ids on a grid over the ids' timestamps ([LOG.md](LOG.md) "The committed set's encoding", [COMMITTED_PAGING.md](COMMITTED_PAGING.md) "Blocks: the index"), each block's entries in encoding A, so `CommittedSet.contains` finds an id's block by its node and scans only that block, not the whole set as A's linear scan above does. `CommittedSetCodec.contains` scans a whole encoded set, as the reference. Only a builder's in-flight additions are held in a `HashSet`.
 
-Defer encoding B / on-compressed lookup as a future option; the wire format leaves room to add a "skip materialization" mode without changing the bytes.
+Encoding B was not built: the blocks bound a lookup's scan instead.
 
 ## Caveat
 
-`-f 0` (in-process, no fork). Numbers should be treated as ballpark — the relative ordering between encodings is robust, but absolute latencies will shift under a properly-forked run. Re-run with `-f 1` once the JMH classpath issue is sorted out (the Maven `exec:java` plugin doesn't propagate the test classpath to JMH's forked JVM).
+`-f 0` (in-process, no fork). Numbers should be treated as ballpark — the relative ordering between encodings is robust, but absolute latencies will shift under a properly-forked run. The Maven `exec:java` plugin doesn't propagate the test classpath to JMH's forked JVM, so a forked run (`-f 1`) runs `org.openjdk.jmh.Main CommittedTxnsBench` on intentlog-core's test classpath directly, as `CommittedSetBench` is run.

@@ -1,7 +1,8 @@
 # UpdateView
 
-**Action 15** · `message UpdateView` in [catalog.proto][proto] · judged by the view's version,
-not the conflict encoding · changes a view
+**Action 15** · `message UpdateView` in [catalog.proto][proto] · judged by the view's version
+(a whole update, or versioned properties) or its existence alone (properties by key), not the
+conflict encoding · changes a view
 
 Sets a view's whole next metadata: a replace (a new version of its SQL), a location change, a
 property change of a view in a metadata file or by a writer that does not inline. It sends the

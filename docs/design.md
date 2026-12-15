@@ -4,14 +4,16 @@ High-level design, invariants, and best practices for working in this
 codebase. For the intention log the catalog runs on see [LOG.md](LOG.md),
 for the catalog file's layout [ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md), and
 for the catalog's messages [SPEC.md](SPEC.md), [SPEC_TM.md](SPEC_TM.md) and
-[SPEC_ML.md](SPEC_ML.md). For known shortcuts and open issues see
+[SPEC_ML.md](SPEC_ML.md). Every setting the catalog reads is in
+[CONFIGURATION.md](CONFIGURATION.md). For known shortcuts and open issues see
 [errata.md](errata.md).
 
 ## What This Is
 
 `FileIOCatalog` is an Iceberg catalog whose entire state — namespaces,
-tables, optionally table metadata, optionally manifest lists — lives in a
-single object in cloud storage. There is no separate metastore. All
+tables, views, optionally table metadata, optionally manifest lists — lives
+in cloud storage, by default in a single object. There is no separate
+metastore. All
 mutation goes through cloud-storage conditional writes (`if-match` ETag,
 generation number, append offset), provided by the `SupportsAtomicOperations`
 extension to `FileIO`.
@@ -19,9 +21,13 @@ extension to `FileIO`.
 The catalog is a state machine replicated through an intention log
 (intentlog-core, [LOG.md](LOG.md)), and the object is one provider of that
 log (`AtomicFileLog`). `LogCatalog`, the catalog's code, runs on any provider:
-`FileIOCatalog` is `LogCatalog` over an `AtomicFileLog`, and the test suites
-also run it on a shared log whose checkpoints are stored apart from its
-records (`InMemorySharedLog`).
+`FileIOCatalog` is `LogCatalog` over an `AtomicFileLog` by default, and over
+the log its `fileio.catalog.log` names otherwise: the segmented log on Azure
+Append Blobs (`azure-append`, [LOG_SEGMENTS.md](LOG_SEGMENTS.md)), whose
+catalog object holds the checkpoint and its records are in segments, or the
+stream log (`kafka`, [KAFKA_LOG.md](KAFKA_LOG.md)), whose records are in a
+Kafka topic. The test suites also run it on a shared log whose checkpoints are
+stored apart from its records (`InMemorySharedLog`).
 
 The catalog absorbs successive levels of Iceberg state:
 
@@ -30,7 +36,7 @@ The catalog absorbs successive levels of Iceberg state:
 | Catalog (this project)| —              | always                              |
 | `TableMetadata` (JSON)| metadata.json  | `fileio.catalog.inline=true`        |
 | Manifest list (Avro)  | snap-*.avro    | `fileio.catalog.inline.manifests=true` |
-| Manifest files (Avro) | external       | (not absorbed)                      |
+| Manifest files (Avro) | external       | small ones, `fileio.catalog.inline.manifest.content=true` ([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md)) |
 | Data files            | external       | (not absorbed)                      |
 
 When fully inlined, a typical data commit is one ~250-byte atomic write to
@@ -68,9 +74,10 @@ on it and commits them atomically:
    (`commitOnAFreshRead`), after the same wait, up to five times, and
    Iceberg re-applies a table commit; a catalog transaction is staged
    again once, on the read its record was rejected on, if only its writes
-   that read nothing failed there, and fails otherwise
-   ([errata.md](errata.md) §D12; [CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md)
-   "One read"). See
+   that read nothing failed there (or on a fresh read, if a change was
+   refused as it staged on the newest read its catalog had), and fails
+   otherwise ([errata.md](errata.md) §D12;
+   [CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) "One read"). See
    [LOG.md](LOG.md) §"The commit loop".
 
 ### Two Mutation Strategies
@@ -80,25 +87,28 @@ On the catalog file, every commit is either:
 - **Append** — append a length-prefixed intention record to the end of
   the file, conditional on the file's current length.
 - **CAS** — atomically replace the entire file with
-  `[header][checkpoint][gc][record]`, conditional on the file's
+  `[header][checkpoint][gc][page-outs][record]`, conditional on the file's
   ETag/generation.
 
 Append is fast and incremental; CAS is full-rewrite but compacts the log.
-The format alternates between them based on log-size thresholds. See
-[ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) §"Commits on one object". On a
-shared log with checkpoints apart, every commit appends, and a writer
-whose commit landed compacts by the same thresholds: a GC record, a
-checkpoint through it, a trim ([LOG.md](LOG.md) §"Compaction").
+A commit appends while it can, and its writer compacts after it landed once
+the log passes its thresholds, by a CAS that holds no record of its own
+(§"Compaction Trigger"); a commit replaces the file with its record where
+it cannot append (the store takes no append, or refused one as full). See
+[ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) §"Commits on one object". On a log with checkpoints apart, every commit
+appends, and a writer whose commit landed compacts by its log's
+compaction policy: a GC record, a checkpoint through it, a trim
+([LOG.md](LOG.md) §"Compaction").
 
 ### Codec Layout
 
 Three codecs cooperate at write/read time:
 
 - `ProtoCodec` handles catalog-level messages: `Checkpoint`, `Intention`,
-  `Action` oneof, all catalog/namespace/table actions. The envelope around
+  `Action` oneof, all catalog/namespace/table/view actions. The envelope around
   them (log.proto) is intentlog-core's `LogEnvelope`.
 - `InlineDeltaCodec` handles inline TM delta messages:
-  `TableMetadataDelta`, all 15 `TableMetadataUpdate` types,
+  `TableMetadataDelta`, every `TableMetadataUpdate` type,
   `CompactSummary`. The `ManifestFileEntry` an `AddManifestDelta`
   carries is encoded by `ProtoCodec`, which also writes it in the
   checkpoint's manifest pool.
@@ -106,8 +116,9 @@ Three codecs cooperate at write/read time:
   `StructuralInlineMetadataCodec` and `GzipInlineMetadataCodec`)
   encodes full `TableMetadata` bytes inside `InlineTable`,
   `CreateTableInline`, and `UpdateTableInline.full_metadata`. The codec
-  used is identified by a per-record tag on the wire (`structural` /
-  `gzip`); see [SPEC_TM.md](SPEC_TM.md) §"Inline-TM codecs". The
+  used is identified by a per-record tag on the wire
+  (`CODEC_STRUCTURAL` / `CODEC_JSON_GZIP`); see
+  [SPEC_TM.md](SPEC_TM.md) §"Inline-TM codecs". The
   writer's `fileio.catalog.inline.tm.codec` property selects the codec
   for new writes; decode always follows the wire tag, so codecs can
   mix freely within a single catalog file.
@@ -116,7 +127,7 @@ Three codecs cooperate at write/read time:
 generated from `catalog.proto`. Inline TM bytes are opaque `bytes`
 fields in it, in the format their codec tag names. `catalog.proto`
 declares every field the codecs write, with the wire type they use, and
-two tests hold it to that (516e9c4): `CatalogProto` checks every catalog
+two tests hold it to that: `CatalogProto` checks every catalog
 file the suites and fuzzers write against it (through
 `CheckpointRoundTrip`), and `TestFormatExplorer` checks the codecs'
 field-number constants against it in both directions. So a protobuf
@@ -151,7 +162,7 @@ which `TableFields` implements, and which adapts a `TableMetadata` too.
   removal of schemas and specs) go through the builder on the table's
   head, its metadata without snapshots, refs, logs or statistics, none of
   which they read. So no record's replay builds the whole table
-  (SNAPSHOT_PAGING.md step 1).
+  (SNAPSHOT_PAGING.md "Native replay").
 - A full update of an inline table is head only (`head_only`): the
   table's head with only the snapshots its base lacks and its refs'
   targets, and the ids of the base's snapshots it drops
@@ -177,8 +188,8 @@ which `TableFields` implements, and which adapts a `TableMetadata` too.
   are persistent maps (`PersistentMap`, a hash array mapped trie), so a
   change copies the few nodes on its path and building a state copies
   nothing; a table's conflict-encoding state is copied on its first change in a
-  builder. The committed set is kept in
-  runs that a build prepends to (LOG.md "The committed set and GC"). So a
+  builder. The committed set is kept as blocks of packed runs, which a
+  build prepends to (LOG.md "The committed set and GC"). So a
   fold costs its records, not the catalog. A load reuses the
   `InlineSnapshot`s earlier loads made (`LogCatalog.InlineSnapshots`),
   which the catalog forgets with the pages it read of the table once the
@@ -194,9 +205,39 @@ which `TableFields` implements, and which adapts a `TableMetadata` too.
   the metadata it commits (`LogCatalog.checkFullUpdate`); and every encode
   of an inline table must round-trip exactly (I11).
 
-Replay went from about 200 records/s on a 300-snapshot table to over
-100,000 ([REPLAY_BENCH_RESULTS.md](REPLAY_BENCH_RESULTS.md), the JMH
+Replay folds over 100,000 records/s on a 300-snapshot inline table, where
+decoding the table, applying each delta through Iceberg's builder and
+encoding the table again managed about 200
+([REPLAY_BENCH_RESULTS.md](REPLAY_BENCH_RESULTS.md), the JMH
 `ReplayBench`).
+
+### Checkpoint memo
+
+A checkpoint writes an inline table that has not changed since a decode
+or an earlier encode of the catalog as the bytes it had then
+(`CheckpointMemo`), rather than encoding it again. A table's encoding is a
+function of its row, inline metadata, manifest prefix, pool, lists and
+conflict state, and each of those is immutable once a state holds it: a
+builder copies a pool, a list map or a conflict state before it changes
+one, and replaces a row or an inline table. So the same objects encode to
+the same bytes (I11), and the memo matches them by identity, never by
+content. A decode records each table's bytes beside the objects it made of
+them, and an encode records what it wrote.
+
+The entry is a field of the table's row (`TblEntry.encoded`), which no
+other table holds and the table's next version replaces, so it lives as
+long as some state holds the row: each line of states folded from one
+decode keeps its tables' encodings, and a line no state continues takes
+them with it, in the same collection. A map keyed weakly by the row would
+keep each entry's table, pool and lists for an old-generation cycle or
+more after the row died, and in a CAS mode, where every state has rows of
+its own, every state's tables between cycles. One memo serves one
+catalog's state machine. With `fileio.catalog.replay.check` (the suites)
+each reuse is checked against a fresh encoding (`TestCheckpointMemo`);
+`fileio.catalog.checkpoint.memoize` false encodes every table on every
+checkpoint, for ablation. The memo also lets a checkpoint the runtime
+stores leave each table as bytes alone ([CLIENT_MEMORY.md](CLIENT_MEMORY.md)
+"Rule 1: a checkpoint leaves each table it encodes as bytes").
 
 ### Component Separation
 
@@ -209,12 +250,22 @@ and the FileIO catalog itself live here, in modules:
 
 - `intentlog-core`: the intention log, with no Iceberg in it (the
   enforcer bans Iceberg, Hadoop and Guava): the SPIs, replay, the
-  committed set, the commit loop, the envelope.
-- `intentlog-fileio` and `intentlog-memory`: its providers,
-  `AtomicFileLog` and `InMemorySharedLog`.
+  committed set, the commit loop, the envelope, and the SPIs of segment
+  and record stores.
+- `intentlog-fileio`: the providers over a `SupportsAtomicOperations`
+  object: `AtomicFileLog` (the one-object log), `SegmentedLog` and
+  `StreamLog`.
+- `intentlog-memory`: `InMemorySharedLog`, a shared log with checkpoints
+  apart, and in-memory record streams.
+- `intentlog-azure` and `intentlog-kafka`: the segmented log's segments on
+  Azure Append Blobs, and the stream log's records in Kafka.
 - `intentlog-testkit`: the provider contract and the commit-protocol
   fuzzer.
 - `iceberg-fileio-catalog`: the catalog, its state machine and codecs.
+- `iceberg-fileio-catalog-runtime`: the jar an engine loads beside
+  Iceberg's runtime; the engine integration tests are in
+  `iceberg-fileio-spark-it`, `iceberg-fileio-flink-it` and
+  `iceberg-fileio-kafka-connect-it`.
 
 ## Invariants
 
@@ -309,8 +360,8 @@ the lists of only the snapshots it adds, taken from the snapshots
 themselves. A full-metadata commit (a create, or an update in full
 mode) also sends the list of every inline snapshot it names that the
 table no longer holds a list for: its handle loaded the table inline,
-and another writer has since evicted it (Bug 62: a replace transaction
-commits the snapshots it loaded). Eviction writes inline lists to
+and another writer has since evicted it (a replace transaction commits
+the snapshots it loaded). Eviction writes inline lists to
 files unchanged; a new inline snapshot on a parent whose list is a file
 carries its whole list. `TestCatalogFaultProperties` checks this after
 every operation, and in v3 tables that a data file's row ids never
@@ -330,10 +381,11 @@ for every inline table, whatever its clock. I6 and I7 rest on this: a
 compactor writes a checkpoint of the state it replayed, and a delta
 must replay to the metadata its writer committed. The location a table
 loads from does not depend on the bytes: it is
-`inline://<table>#<id>.<version>` (`FileIOCatalog.metadataLocation`;
-keyed by version since 416b2c9, and by table id since Bug 22), so
-`BaseMetastoreTableOperations` reloads when the table's version changes
-(see [SPEC_TM.md](SPEC_TM.md) §"Table Loading").
+`inline://<table>#<id>.<version>` (`LogCatalog.metadataLocation`), keyed
+by the table's id and version, so `BaseMetastoreTableOperations` reloads
+when the table's version changes, and a table dropped and created again
+under its name is another table (see [SPEC_TM.md](SPEC_TM.md) §"Table
+Loading").
 
 Two operational rules keep replay deterministic:
 
@@ -342,24 +394,23 @@ Two operational rules keep replay deterministic:
    reports, as its `metadataFileLocation`, not null. Without it,
    `Builder.buildFrom(base).discardChanges().build()` skips
    `addPreviousFile` and the new TM's metadata-log loses the entry for
-   the prior version. `NativeDelta` adds the same entry. (Before replay
-   kept tables as fields, the location was a hash of the base's bytes.)
+   the prior version. `NativeDelta` adds the same entry.
 2. Every builder replay opens is pinned to the writer's last-updated-ms,
    which the delta carries (`setLastUpdatedMillis`), **before** any update
    is applied. `Builder.lastUpdatedMillis` starts null, and both
    `Builder.setRef` for `main` and `Builder.build` then stamp
    `System.currentTimeMillis()`: setRef as the snapshot-log time of a move
    to a snapshot the builder did not add, build as the table's
-   last-updated-ms. Since Iceberg 1.12.0 `Builder.addSnapshot` no longer
-   sets the field, so a delta that only adds a snapshot needs the pin too
-   (Bug 60).
+   last-updated-ms. `Builder.addSnapshot` does not set the field
+   (Iceberg 1.12.0), so a delta that only adds a snapshot needs the pin
+   too.
 
 A delta's new snapshots are added in the same builder as its refs and
 other metadata updates, as a writer's commit adds its snapshot and moves
 the branch in one builder: Iceberg logs main's move to a snapshot that
 builder added at the snapshot's own timestamp, which replay reconstructs
 as the delta's last-updated-ms plus `timestampDeltaMs`, and a move to any
-other snapshot (a rollback) at last-updated-ms (Bug 60).
+other snapshot (a rollback) at last-updated-ms.
 
 ### I5. Inline-ML snapshots encode as sentinels, never as embedded paths
 
@@ -376,7 +427,7 @@ that keeps both codecs (`gzip` and `structural`) producing the same
 on-wire shape: a `manifest-list` field with the sentinel, no embedded
 `manifests` array, no v1-style path list.
 
-On the read side, `wrapInlineManifests` (FileIOCatalog) reverses the
+On the read side, `wrapInlineManifests` (`LogCatalog`) reverses the
 transformation by swapping each sentinel-bearing `BaseSnapshot` for an
 `InlineSnapshot` whose `manifests` come from the pool. Loading rejects
 a sentinel without a matching pool entry (`IllegalStateException`,
@@ -395,8 +446,9 @@ checkpoint and log: the log's id, the committed set and its horizon
 exactly, and the state machine's `encodeCheckpoint` of the state, which
 must round-trip (S4). So replaying the log and decoding a checkpoint of
 the result must give the same state. For the catalog: every namespace by
-id, with its version and removals, and its properties; every table by id,
-with its version, metadata location, inline metadata, codec, manifest
+id, with its version and removals, and its properties; every view by id,
+with its version and its metadata, inline or a file's location; every
+table by id, with its version, metadata location, inline metadata, codec, manifest
 list prefix, manifest pool (each manifest with its ordinal, and the
 table's next ordinal), manifest lists, sealed snapshot blocks (each
 block's digest, Merkle root, leaf count, live ids and the table version
@@ -408,9 +460,9 @@ compactor stores them, which the runtime puts before any checkpoint it
 writes (`StateMachine.pages`), and the pages a record dropped that no
 compactor has deleted yet, which a sweep finds instead. An apply step
 may not leave state a checkpoint does not represent: a table with both
-a metadata location and inline metadata (Bug 27 (pointer and inline
-both kept), which the next compaction reverted to the inline copy),
-inline state for a dropped table, an inline table without a prefix.
+a metadata location and inline metadata (the next compaction would keep
+only the inline copy), inline state for a dropped table, an inline table
+without a prefix.
 `CheckpointRoundTrip` checks every catalog file written in
 `TestCatalogFaultProperties`, `TestMultiWriterProperties` and the
 `TestLocalCatalog*` suites: it compares all of the above but the sealed
@@ -423,31 +475,30 @@ block's live snapshots).
 An inline delta must hold every change of its commit, or
 `InlineDeltaCodec.computeDelta` must refuse it (return null, so the
 commit sends the full metadata). A change the delta has no update for
-and does not refuse is lost on replay: a format-version upgrade (Bug 37)
-or a removed ref (Bug 39) made alongside another change, a schema id or
-count of 0 written as absent (Bugs 33, 38, 40), a value derived on
-replay that the commit did not derive the same way (Bugs 41, 42).
-Replay must also build as the writer did: TableMetadata.Builder checks
-the default spec and sort order against the current schema on every
-build, so a run of metadata updates is applied to one builder and built
-once (Bug 49: an intermediate state of a replace to a schema without
-the partition column did not validate), with the commit's new snapshots
-in it (Bug 60: Iceberg logs main's move to a snapshot at the snapshot's
-time only if the same builder added it). And it must number new schemas
-and specs as the writer did: the builder gives each the id of an equal
-one, else one past the last schema or spec id the table assigned, and
-replay adds before it removes (Bug 52: a transaction that cleaned up
-unused specs, then went back to one). Replay's last column, partition,
-schema and spec ids are the base's, up to the highest in the schemas and
-specs it adds, so a commit whose last id is above those goes in full (Bug
-63: a transaction that added a partition field, removed it, and cleaned
-up the spec that had it). The last schema and spec ids outlive the
-schemas and specs that raised them, so no id names two (Bug 189 (reused
-schema id regenerates); SPEC_TM.md "Schema and spec id counters").
-`TestInlineDeltaProperties` runs random Iceberg operations and checks
-that each commit's delta, replayed on its base as the inline codec
-stores it, gives the committed metadata, and that the codec stores
-every version exactly (Bug 43).
+and does not refuse is lost on replay: a format-version upgrade or a
+removed ref made alongside another change, a schema id or count of 0
+written as absent, a value derived on replay that the commit did not
+derive the same way. Replay must also build as the writer did:
+TableMetadata.Builder checks the default spec and sort order against the
+current schema on every build, so a run of metadata updates is applied
+to one builder and built once (an intermediate state of a replace to a
+schema without the partition column does not validate), with the
+commit's new snapshots in it (Iceberg logs main's move to a snapshot at
+the snapshot's time only if the same builder added it). And it must
+number new schemas and specs as the writer did: the builder gives each
+the id of an equal one, else one past the last schema or spec id the
+table assigned, and replay adds before it removes (a transaction that
+cleans up unused specs, then goes back to one). Replay's last column,
+partition, schema and spec ids are the base's, up to the highest in the
+schemas and specs it adds, so a commit whose last id is above those goes
+in full (a transaction that adds a partition field, removes it, and
+cleans up the spec that had it). The last schema and spec ids outlive
+the schemas and specs that raised them, so no id names two (SPEC_TM.md
+"Schema and spec id counters"). `TestInlineDeltaProperties` runs random
+Iceberg operations and checks that each commit's delta, replayed on its
+base as the inline codec stores it, gives the committed metadata, and
+that the codec stores every version exactly, metadata-log paths and
+summary values included.
 
 ### I8. An inline catalog reads like a pointer catalog
 
@@ -462,8 +513,8 @@ log, and every ref's live data and delete files with their sequence
 numbers and row ids. Snapshot ids, UUIDs, timestamps and the names of
 manifest and metadata files differ. `TestInlineDifferentialProperties`
 checks this after every step of generated schedules, in each inline
-mode, with tables moving in and out of inline storage (Bugs 50, 51),
-the metadata log's length (its bound changes too), and that a worker
+mode, with tables moving in and out of inline storage, the metadata
+log's length (its bound changes too), and that a worker
 sent the inline table (`SerializableTable`, as Spark and Flink send it,
 by Java serialization and by Kryo) reads it as the table.
 
@@ -478,7 +529,7 @@ run after them: return the same value or fail the same way, with the
 same namespaces, properties and tables. `TestCatalogRaceProperties`
 runs one operation with another just before its first write and a
 third just before its second, in mixed modes, against a serial run of
-the same operations on another copy (Bugs 53, 54, 55).
+the same operations on another copy.
 
 ### I10. A landed commit is never reported as failed
 
@@ -493,8 +544,7 @@ settles by reading the log; if that read fails, or the loop runs out of
 attempts while such a write may still be in flight, the commit is
 unknown. So is a commit whose id the committed set's GC horizon has
 passed, if one of its writes may have landed; otherwise it is rejected,
-since replay rejects its record from then on (Bug 64 (record below
-horizon reapplied)). A retention
+since replay rejects its record from then on. A retention
 shorter than a commit takes is legal but lossy: it makes this case
 common, but never incorrect ([LOG.md](LOG.md) "The committed set and
 GC"). A writer judges its record by replay's judgment where it landed
@@ -516,8 +566,8 @@ when the loop cannot settle it: the read that would fails; a page its
 id's lookup needs cannot be read; its id is at or below the horizon; a
 later write of the commit fails before it is sent or is refused; the
 attempts run out while the write may still land, or, on a log whose
-reads may lag, with no read past the tail its lost append named (Bug 90
-(lagging read hid the record)); or the write was the log's creation, and
+reads may lag, with no read past the tail its lost append named; or the
+write was the log's creation, and
 the read finds no creation of its own. A commit interrupted while it
 waits to send or read again is unknown too. Every other commit ends
 committed or rejected, so one none of whose writes failed, was
@@ -535,9 +585,9 @@ refused with an error the same write gets again to
 retry) and an unknown outcome to `CommitStateUnknownException`. Work after the commit lands
 does not change its outcome: the catalog deletes the metadata files that
 dropped out of a table's log through `CatalogUtil.deleteFiles`, which
-logs a failure instead of throwing it (Bug 61), and a drop with purge
-deletes the table's files once its record lands, logging a file it cannot
-read or delete (Bug 96 (transaction purge failed its commit)). A purge
+logs a failure instead of throwing it, and a drop with purge deletes the
+table's files once its record lands, logging a file it cannot read or
+delete, in a catalog transaction too. A purge
 does not run again: a writer that fails after the drop landed leaves the
 table's files, which no catalog entry names any more, for a GC by listing
 the table's location. A drop that keeps an inline table's files, forced
@@ -551,7 +601,7 @@ a drop keeps the files of. If the commit definitely failed (a
 them to the catalog's cleanup (`CommitCleanup`), which deletes them off
 its thread, on a small pool of daemon threads the JVM's catalogs share;
 after an unknown outcome they stay, as its record may name them, for a GC
-by listing (Bug 119 (failed attempts leave metadata files)). Pages are
+by listing. Pages are
 never among them: a page's name is its content's address, which another
 writer's record may name, and only a sweep deletes pages.
 `TestCatalogFaultProperties`,
@@ -566,8 +616,8 @@ reaches, whoever wrote it and whatever their clock said. So every
 checkpoint at one position is the same, and readers that start from
 different checkpoints of one log apply the same records and agree. Only a
 GC record moves the committed set's horizon; a checkpoint never filters
-the set by its writer's clock (it did before GC records, which made
-readers of a shared log disagree: `ckclock` in the TLA+ models). A
+the set by its writer's clock, which would make readers of a shared log
+disagree (the TLA+ models' `ckclock` switch). A
 compaction on the catalog file writes the checkpoint of the version it
 replaces, then its GC record, then its own record; a compaction on a
 shared log appends its GC record first and checkpoints after it
@@ -592,11 +642,12 @@ any other form, which no writer writes. The checkpoint writes what
 the catalog's state holds in maps (namespaces, tables, properties, an
 inline table's manifest pool and lists) in the
 order of their keys, not in a map's iteration order, which depends on how
-the map was built (Bug 80, found by the runtime's check of each fold of a
-read onto a replica against a replay of the whole view). A
-codec that normalized the order made a compaction's checkpoint differ
-from the replay it replaced (`TestBlindAppendEncoding`'s I11 check found
-it). In the suites, `InlineTable` checks the round trip on every encode.
+the map was built: a fold of a read onto a replica and a replay of the
+whole view build their maps differently, and the runtime's check compares
+the two. A codec that normalized an order a table's encoding keeps would
+make a compaction's checkpoint differ from the replay it replaced
+(`TestBlindAppendEncoding` checks I11). In the suites, `InlineTable`
+checks the round trip on every encode.
 
 ### I12. A conflict encoding admits only what Iceberg's retry commits
 
@@ -685,7 +736,7 @@ the same parent.
 | **DT**   | ns v | —    | ✓    | ✓    | ns v | ns v | —     | tbl v | tbl v | tbl v |
 | **UT**   | ✓    | —    | ✓    | ✓    | ✓    | ✓    | tbl v | tbl v | tbl v | tbl v |
 | **RT'**  | ns v | —    | ✓    | ✓    | ns v | ns v | tbl v | tbl v | tbl v | tbl v |
-| **RT**   | ✓    | ✓    | ✓    | ✓    | ✓    | ✓    | tbl v | tbl v | tbl v | ✓     |
+| **RT**   | ✓    | ✓    | ✓    | ✓    | ✓    | ✓    | ✓     | ✓     | ✓     | ✓     |
 
 Views (VIEWS.md) add four actions that fall in the same pattern:
 `CreateView` binds a name as `CT` does (its row and column are `CT`'s), `RenameView` as
@@ -769,12 +820,11 @@ What the matrix says:
    table commit on a fresh read, and FileIOCatalog re-applies a catalog
    operation -- a namespace create, drop or property change, a table
    create, rename or drop -- which depends on nothing a concurrent change
-   alters but existence, checked again on the fresh read (Bugs 47, 53,
-   54). It makes five attempts, waiting before each as the commit loop
-   waits after a lost race; once they run out it throws
-   `ServiceUnavailableException`, nothing committed, and a create whose
-   table exists by then reports it existing (Bug 107 (create conflict
-   reported as exists)). A catalog transaction's writes that read nothing
+   alters but existence, checked again on the fresh read. It makes five
+   attempts, waiting before each as the commit loop waits after a lost
+   race; once they run out it throws `ServiceUnavailableException`,
+   nothing committed, and a create whose table exists by then reports it
+   existing. A catalog transaction's writes that read nothing
    (drops, renames, namespace drops and property changes, the names it
    binds) take effect at its commit, bound to the read the commit stages
    on: a record rejected only on their conditions is staged again once,
@@ -846,6 +896,15 @@ retry fails its validation (a real conflict); **once** R conflicts and
 fails, since Iceberg commits a schema, spec or ref update once, on the
 version it read.
 
+A table's first commits, where R read the table before it had a
+snapshot and W gave main its first head (`TestConflictMatrix`'s
+`firstCommitOutcomes`): R's first append to a new branch merges as the
+row "append to a branch, append to main" does (Iceberg's retry starts the
+branch from main's head); R's first append to main, or a replace,
+conflicts under every encoding and Iceberg's retry commits it (↻): moved
+onto main, which the table has where it lands, R's snapshot starts a
+fresh history there, a reset, which Iceberg commits once.
+
 What the per-encoding matrix says:
 
 1. No encoding admits what the retry would not commit (no ✓ where
@@ -873,8 +932,8 @@ What the per-encoding matrix says:
    after commits that add snapshots, and after any change but a ref's
    reset, another removal of snapshots, the table's, a schema's or a
    spec's. It does not merge after another expiry: its writer cleans up
-   files from the table it read, and would delete those the other kept
-   (Bug 117). Nor after a reset of any ref, even one that names none of
+   files from the table it read, and would delete those the other kept.
+   Nor after a reset of any ref, even one that names none of
    what it removes (the expiry rows' last): a reset's stamp is all an
    encoding keeps of it, and a rejection must stay one (S2).
 5. Buckets can collide: ref names hash into 16 buckets and partitions
@@ -902,52 +961,67 @@ Writers never allocate entity IDs. A create action carries a negative
 late-bound ID, and replay binds it to a real ID:
 
 - `CatalogMutation.intention()` sorts new namespaces by depth (parents
-  before children) and numbers new namespaces and tables `-1, -2, ...`
-  (separate sequences). Actions later in the same transaction reference
-  a new entity by its late-bound ID.
+  before children) and numbers new namespaces, tables and views `-1, -2,
+  ...` (separate sequences). Actions later in the same transaction
+  reference a new entity by its late-bound ID.
 - A namespace's version field is set to `-1` when the namespace was
   created in the same txn, and only then: replay fails the read on -1
-  with a concrete id, and on a version with a late-bound one. What a drop, rename or update names is never
-  late-bound, and its version, which its writer read, is 0 or more: replay
-  fails the read on a negative one ([SPEC.md](SPEC.md) §"Pointer-Mode Action
-  Messages").
+  with a concrete id, and on a version with a late-bound one. What a
+  drop, rename or update names is never late-bound, and its version,
+  which its writer read, is 0 or more: replay fails the read on a
+  negative one ([SPEC.md](SPEC.md) §"Pointer-Mode Action Messages").
 - On replay, `CatalogIntention.apply` binds each late-bound ID, at its
-  defining create, to the replaying state's next namespace / table ID
-  (`ProtoCodec.IdBinding`), and resolves later references to it. Every
+  defining create, to the replaying state's next namespace, table or view
+  ID (`ProtoCodec.IdBinding`), and resolves later references to it. Every
   reader replays the log in the same order, so every reader assigns the
   same IDs.
-- `CatalogIntention.verify` rejects a record that references a late-bound
-  ID before (or without) the create that defines it, or whose create
-  names a concrete ID ([SPEC.md](SPEC.md) §"Late-Binding").
+- A record that references a late-bound ID before (or without) the
+  create that defines it, whose create names a concrete ID, or one of
+  whose actions references what another of its actions drops, fails the
+  read (`CatalogIntention`'s well-formedness check, `selfConsistent`;
+  `ProtoCodec.UndefinedValueException`): no writer sends one
+  ([SPEC.md](SPEC.md) §"Late-Binding").
 
-Binding at replay is what keeps concurrent creates apart. When writers
-allocated IDs from their own snapshot, two writers that read the same
-snapshot and created unrelated entities -- e.g. tables in different
-namespaces -- wrote records with the same ID. Both records verified, and replay let the second overwrite the
-first.
+Binding at replay is what keeps concurrent creates apart. Were writers to
+allocate IDs from their own read, two writers that read the same state
+and created unrelated entities -- e.g. tables in different namespaces --
+would write records with the same ID; both records would verify, and
+replay would let the second overwrite the first.
 
 ## Compaction Trigger
 
-Compaction happens at write time when the log's observable state
-crosses either threshold (`CompactionPolicy.limits`):
+Compaction is the writer's, and needs no on-disk hint: atomic append and
+atomic CAS at the storage layer are enough to linearize commits, and every
+write is conditional, so writers configured differently disagree only on
+when to compact. The policy (`CompactionPolicy`) says when the log is due,
+from the replica a commit landed in or staged on:
 
-- the read the commit staged on holds at least `max.append.count`
-  intention records after its checkpoint (GC records not counted), or
-- the record would take the records after the checkpoint past
-  `max.append.size` bytes (with `max.append.size.basis` `object`, for
-  ablation, the whole log: a checkpoint past it then compacts on every
-  commit).
+- on one object (`CompactionPolicy.limits`), once the log holds
+  `max.append.count` intention records after its checkpoint (GC records
+  not counted), or the record would take what
+  `max.append.size.basis` counts past `max.append.size`: the records after
+  the checkpoint (`tail`, the default), or the whole object (`object`, for
+  ablation, under which a checkpoint past the size compacts on every
+  commit);
+- on the segmented log (`CompactionPolicy.share`), once the records since
+  the checkpoint reach a share of its bytes
+  (`fileio.catalog.log.checkpoint.share`), no fewer than a floor of bytes
+  nor more than `max.append.size` or a count of records
+  ([AZURE_LOG.md](AZURE_LOG.md) "Configuration").
 
-No on-disk hint is needed. Atomic append + atomic CAS at the storage
-layer are sufficient to linearize commits, and either writer in a race
-will independently decide to compact based on the live file's length
-and the record count of the last version it read. After a lost append
-race the loop resends without reading the file again, so its count is
-a lower bound; the count limit is soft. Field 2 of `Intention` (formerly
-a `sealed` bool flag) is reserved. On a shared log with checkpoints
-apart, a writer whose commit landed checks the same thresholds against
-the log it landed in, and compacts after the commit
-([LOG.md](LOG.md) §"Compaction").
+Both limits are soft: after a lost append race the loop resends without
+reading the log again, so its count is a lower bound. By default
+(`fileio.catalog.compact.after.commit`) a commit past the limits still
+appends, and its writer compacts after it landed, at a point past the
+limits it draws, backing off after each compaction that lost; a compaction
+that lost to appends is sent again with the records that beat it while it
+is likely to land, else dropped, and the commit stands either way. With
+`compact.after.commit` false the commit past the limits replaces the log
+with its record, fused, for ablation. A commit replaces the log with its
+record also where it cannot append ([LOG.md](LOG.md) §"Compaction";
+[TAIL_READS.md](TAIL_READS.md) "Compaction after the commit"). On a log
+with checkpoints apart, a writer whose commit landed checks the same policy
+against the log it landed in, and compacts after the commit.
 
 ## Best Practices
 
@@ -960,15 +1034,17 @@ the log it landed in, and compacts after the commit
    `TestFormatExplorer` fails until the constants match `catalog.proto`
    and the fixtures are current.
 2. Implement `ProtoCodec.Action` (an interface: `verify`, `apply`,
-   `bind`) and add a branch for it to `encodeAction` and `decodeAction`.
-3. An action that references a namespace or table id must implement
-   `bind(IdBinding)`, defining the late-bound ids it creates and
-   resolving the ones it references (808bca7). The default `bind`
-   returns the action unchanged: its late-bound ids would reach `apply`
-   unbound, and `CatalogIntention.verify`, which rejects a record whose
-   reference precedes its create when `bind` throws, would not see
-   them. Add it to `CatalogIntention.selfConsistent` too, so a record that
-   also drops what it references is rejected (Bug 14).
+   `explain`, `bind`) and add a branch for it to `encodeAction` and
+   `decodeAction`. `explain` says, in the form `<what>: <why>`, which of
+   its own checks failed; conflicts are counted by it.
+3. An action that references a namespace, table or view id must
+   implement `bind(IdBinding)`, defining the late-bound ids it creates
+   and resolving the ones it references. The default `bind` returns the
+   action unchanged: its late-bound ids would reach `apply` unbound, and
+   `CatalogIntention`'s well-formedness check, which fails the read on a
+   record whose reference precedes its create when `bind` throws, would
+   not see them. Add it to `CatalogIntention.selfConsistent` too, so a
+   record that also drops what it references fails the read.
 4. `apply` must bump the version of every entity whose state it mutates,
    including the parent namespace if it changes the namespace's
    children set (I2), and the namespace's removals if it frees a name
@@ -1034,17 +1110,22 @@ the replica it holds (tail reads, [TAIL_READS.md](TAIL_READS.md)) pays
 for each record once. In the contention benchmark before tail reads,
 when every read replayed every record after the checkpoint (fast
 appends on S3 Express, lab/ `c4-knobs`), 100 beat both a replace on
-every commit and 1000, under `lamport` and `blind-append`. The stores'
-append caps (S3 Express 10,000 parts, Azure Append Blob 50,000 blocks)
-only bound the count: a count above a store's cap costs a refused
-append, then a compaction (Bug 66 (full object stopped commits)). The
+every commit and 1000, under `lamport` and `blind-append`; with tail
+reads, 1,000 beat 100 at every point but one, where one run an arm is
+noise (S3 Express, campaigns `tr6k` and `tr6m`). The stores' append caps
+(S3 Express 10,000 parts, Azure Append Blob 50,000 blocks) only bound the
+count: a count above a store's cap costs a refused append, then a
+compaction. The
 best count depends on the store's latencies and the catalog's size, so it
 should be measured per store or set by a principled rule
-([errata.md](errata.md) §D14 (knobs fixed, not per store)). GCS has no append, and the format commits every write there by
-CAS whatever the setting (`GCSFileIO.supportsAppend()` is false), and so
-does an S3 general-purpose bucket, which supports conditional full-object
-replace but not conditional append (`S3FileIO.supportsAppend(location)` is
-true for directory buckets only).
+([errata.md](errata.md) §D14 (knobs fixed, not per store)). GCS has no
+append, and the format commits every write there by CAS whatever the
+setting (`GCSFileIO.supportsAppend()` is false), and so does an S3
+general-purpose bucket, which supports conditional full-object replace but
+not conditional append (`S3FileIO.supportsAppend(location)` is true for
+directory buckets only), and an Azure catalog object kept as a Block Blob
+(`adls.atomic.blob-type` `block-blob`, which `auto`, the default, picks on
+an account without a hierarchical namespace).
 
 A writer that loses a race for the object (another writer's append or
 replace landed first) waits before it reads again and resends: a time
@@ -1063,8 +1144,10 @@ a committed operation lost 13.7 races on average.
 
 The default `max.append.size = 16 MiB` is a soft target for the records
 after the checkpoint: what a reader replays and a compaction rewrites
-beyond the checkpoint. It no longer bounds the checkpoint, whose size is
-the catalog's (docs/CHECKPOINT_PLAN.md pages it).
+beyond the checkpoint. It does not bound the checkpoint, whose size is the
+catalog's; the committed set's old ids and inline tables' old snapshots
+are paged out of it ([COMMITTED_PAGING.md](COMMITTED_PAGING.md),
+[SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md)).
 
 ### Inline TM only vs TM+ML
 
@@ -1076,6 +1159,9 @@ the catalog's (docs/CHECKPOINT_PLAN.md pages it).
 - `inline=true, inline.manifests=true` saves both writes; it also needs
   the fork's `ManifestListSink`, `InlineSnapshot` and
   `TableMetadata.Builder.replaceSnapshots`.
+- `inline.manifest.content=true` (with inline lists) also keeps small
+  manifests' content in their pool entries instead of writing their files
+  ([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md)); off by default.
 
 Every mode needs the Iceberg fork for `SupportsAtomicOperations`. The
 fork's `core-fixes` branch also fixes the Iceberg core issues in
@@ -1122,31 +1208,35 @@ classes handle this for you; manual codecs require it as a discipline.
 | `TestProtoCommitKnobs` | `max.append.count` / `max.append.size` thresholds; `MockIO` |
 | `TestInlineDelta` | Inline TM delta encode/decode/apply, `computeDelta`, ML delta types |
 | `TestInlineManifestEndToEnd` | End-to-end commit→reload across BASELINE / TM_ONLY / TM_ML configs; per-`SnapshotProducer` operation coverage; codec-axis subclass parameterized over `gzip` / `structural` |
-| `CatalogTests`, `CatalogTransactionTests` | Abstract suites consumed from `iceberg-core-tests.jar` (commit `35076d6`) and run by the local and cloud subclasses |
-| `TestLocalCatalog`, `TestLocalCatalogTransaction` | Both abstract suites in every `LocalCatalogMode`: append / CAS / compact × pointer / inline TM / inline ML over `InMemoryAtomicFileIO`, and the `MEMLOG*` modes on an `InMemorySharedLog` |
-| `TestCatalogFaultProperties` | jqwik: several writers run Iceberg operations through the catalog on faulty storage, in mixed modes, on one object, a shared log or Append Blobs; the catalog must match a model after every operation (I3a, I6, I10, I11); and every record replay rejected stays rejected (S2): none whose id replay rejected applies later in the log, a late copy of one lands rejected and changes nothing, and at the drain a copy of each is rejected at the log's tail |
-| `TestCatalogRaceProperties` | jqwik: a catalog operation raced by others must end as a serial run (I9), on one object, a shared log or Append Blobs |
+| `CatalogTests`, `CatalogTransactionTests`, `ViewCatalogTests` | Abstract suites consumed from the fork's `iceberg-core` test jar and run by the local and cloud subclasses |
+| `TestLocalCatalog`, `TestLocalCatalogTransaction`, `TestLocalViewCatalog` | The abstract suites in every `LocalCatalogMode`: append / CAS / compact × pointer / inline TM / inline ML over `InMemoryAtomicFileIO`, the `MEMLOG*` modes on an `InMemorySharedLog`, the `AZLOG*` modes on the segmented log (its segments on Append Blobs in memory) and the `KAFLOG*` modes on the stream log (its records in memory) |
+| `TestCatalogFaultProperties` | jqwik: several writers run Iceberg operations through the catalog on faulty storage, in mixed modes, on one object, a shared log, the segmented log or the stream log; the catalog must match a model after every operation (I3a, I6, I10, I11); and every record replay rejected stays rejected (S2): none whose id replay rejected applies later in the log, a late copy of one lands rejected and changes nothing, and at the drain a copy of each is rejected at the log's tail |
+| `TestCatalogRaceProperties` | jqwik: a catalog operation raced by others must end as a serial run (I9), on one object, a shared log, the segmented log or the stream log |
 | `TestInlineDeltaProperties` | jqwik: each commit's delta replays to the committed metadata, and each codec stores every version exactly (I7) |
 | `TestInlineDifferentialProperties` | jqwik: the same schedule on a pointer catalog and an inline one commits alike and reads the same (I8) |
-| `Test*Encoding` (`ConflictEncodingContract`), `TestRebaseProperties`, `TestConflictMatrix` | The conflict encodings: each one's contract, the oracle against Iceberg's retry, and the per-encoding matrix (I12) |
+| `Test*Encoding` (`ConflictEncodingContract`), `TestRebaseProperties`, `TestConflictMatrix`, `TestConflictAttribution` | The conflict encodings: each one's contract, the oracle against Iceberg's retry, the per-encoding matrix (I12), and conflicts counted by their reasons |
+| `TestSnapshotPaging`, `TestSnapshotPages` | Old snapshots sealed into pages, loads and bring-backs through them, page GC ([SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md)) |
 | `TestCatalogRegressions` | One nested group per catalog bug, with the smallest scenario that reproduces it |
 | `TestCommittedSetBlocks`, `TestCommittedSetRuns`, `TestCommittedSetGc`, `TestCommittedTransactions`, `TestUuidV7` (intentlog-core) | Committed-set encoding: blocks on the grid against a whole-set reference and the block rule, with stamps drawn at every mark (every suite runs with blocks of 16 ids); runs, GC merge and horizon, tri-state lookup ([LOG.md](LOG.md) "The committed set and GC"; [COMMITTED_PAGING.md](COMMITTED_PAGING.md)); UUIDv7 minting |
 | `TestReplay`, `TestLogRuntime` (intentlog-core) | Replay, and the commit loop branch by branch on a scripted log laid out as one object, each test named for the TLA+ action it drives |
 | `TestSharedLogRuntime` (intentlog-memory) | The commit loop on a shared log with checkpoints apart: the append branch, creation, compaction, refresh, and the schedules the shared-log model found (`dup`, `lagread`, `p3`), with copies of records that must never apply again |
-| `TestAtomicFileLog`, `TestAtomicFileLogContract`, `TestInMemorySharedLogContract` | Each provider's layout and signals, and `SharedLogContract` (P1, P3-P5, I11) on each |
-| `TestMemoryCommitProtocol`, `TestAtomicFileCommitProtocol` | jqwik: the testkit's `CommitProtocol` on each provider, over `EntityVersionsMachine` paging its history (the runtime's handling of a machine's pages: puts, deletes, sweeps from stale replicas): faults, compactors and GC records inside commits, stale and P3-breaking reads, delayed appends, and copies of any record that ever landed (I2, I10, I11) |
-| `TestIcebergCoreIssues` | Canaries asserting each Iceberg core issue C1-C30 ([ICEBERG_ISSUES.md](ICEBERG_ISSUES.md)) is absent |
+| `TestAtomicFileLog`, `TestAtomicFileLogContract`, `TestInMemorySharedLogContract`, `TestSegmentedLog`, `TestSegmentedLogContract`, `TestStreamLog`, `TestStreamLogContract` | Each provider's layout and signals, and `SharedLogContract` (P1, P3-P5, I11) on each |
+| `TestMemoryCommitProtocol`, `TestAtomicFileCommitProtocol`, `TestSegmentedCommitProtocol`, `TestStreamCommitProtocol` | jqwik: the testkit's `CommitProtocol` on each provider, over `EntityVersionsMachine` paging its history (the runtime's handling of a machine's pages: puts, deletes, sweeps from stale replicas): faults, compactors and GC records inside commits, stale and P3-breaking reads, delayed appends, and copies of any record that ever landed (I2, I10, I11) |
+| `TestIcebergCoreIssues` | Canaries asserting each Iceberg core issue ([ICEBERG_ISSUES.md](ICEBERG_ISSUES.md)) is absent; those in Iceberg's Flink module are in the Flink integration tests |
+| `TestLoadableByName` | What an engine needs to load the catalog by name: a public no-arg constructor, `io-impl` with atomic operations, the catalog built from its properties alone in every one-object mode |
 | `TestSerializableInlineTable` | A table shipped to a worker as Spark and Flink ship one (`SerializableTable`, by Java serialization and Kryo), in pointer and inline modes: the copy, and a copy of each metadata table, reads as the table |
 | `TestWindow`, `TestInlineSnapshotReuse` | Replay's shared lists: a `Window` against `TableMetadata.Builder`'s trim of the metadata log, appending to older lists and changing bounds; a load's reuse of the `InlineSnapshot`s earlier loads made, and their release once the table is dropped or leaves inline storage |
 | `CheckpointRoundTrip` | Not a test class: checks a catalog file against `catalog.proto` and its replayed state against a checkpoint of it (I6), and a compaction's checkpoint against a replay of what it replaced (I11); the local suites and the fault and multi-writer fuzzers run it on every write and every stored checkpoint, and other suites use it too |
 | `TestFormatExplorer` | Codec field-number constants against `catalog.proto` both ways; explorer fixtures current |
 | `spec/` (`TestCodecProperties`, `TestInvariantProperties`, `TestCanonicalStateProperty`, `TestVerifyStabilityProperties`, `TestMultiWriterProperties`) | jqwik at the format layer: codec round trip and determinism, well-formedness (references intact, names unique within a parent), builder state through the codec, N1 (every action's verify is stable, S2: an action rejected where its record lands is rejected on every later state, so a late copy of its record never applies), and a multi-writer fuzzer of the commit protocol on one object and on a shared log, with copies of records and late landings |
-| `GCSCatalogTest`, `TestS3Catalog`, `ADLSCatalogTest` | Cloud integration tests, pointer mode; append mode on S3 and ADLS, CAS on GCS (require credentials/emulators) |
+| `GCSCatalogTest`, `TestS3Catalog`, `ADLSCatalogTest` | Cloud integration tests, pointer mode; append mode on S3 and ADLS, CAS on GCS (require credentials/emulators); `ADLS*Segmented*` on the segmented log |
 | `*CAS`, `*InlineTM`, `*InlineML` subclasses | Cloud matrix subclasses overriding `maxAppendCount()` / `inlineTM()` / `inlineML()` -- see [COMPAT.md](COMPAT.md) for status |
 
 The end-to-end suite uses an in-memory `MemoryFileIO`, and the local
 suites and fuzzers `InMemoryAtomicFileIO`, which enforces conditional
-CAS and append, or `InMemorySharedLog`, so commit→reload cycles run
-without storage. Cloud tests
-verify that the actual provider APIs honour `SupportsAtomicOperations`
-semantics.
+CAS and append, `InMemorySharedLog`, `InMemoryAppendBlobStore` or
+`InMemoryRecordStreams`, so commit→reload cycles run without storage.
+Cloud tests verify that the actual provider APIs honour
+`SupportsAtomicOperations` semantics; the engines' integration tests
+(Spark, Flink, Kafka Connect's coordinator) are
+[ENGINE_INTEGRATION.md](ENGINE_INTEGRATION.md)'s.

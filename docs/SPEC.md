@@ -5,14 +5,16 @@ its state, the checkpoint that holds it, and the intentions (a transaction's
 actions) that change it, with the rules replay verifies and applies them by.
 The intention log replicates it ([LOG.md](LOG.md): the envelope, replay, the
 committed set and its GC, the commit loop), on any provider: `FileIOCatalog`
-keeps it in one object ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md): the catalog
-file's layout and commits), and `LogCatalog` runs on any `SharedLog`.
+keeps it in one object by default ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md):
+the catalog file's layout and commits), or in a catalog object with its
+records in Azure Append Blobs ([AZURE_LOG.md](AZURE_LOG.md)) or in Kafka
+([KAFKA_LOG.md](KAFKA_LOG.md)), and `LogCatalog` runs on any `SharedLog`.
 
 For inline-table extensions, see:
 - [SPEC_TM.md](SPEC_TM.md) — inline table metadata (field 13 of `Checkpoint`,
   `CreateTableInline` / `UpdateTableInline` actions, `TableMetadataDelta`).
-- [SPEC_ML.md](SPEC_ML.md) — inline manifest lists (fields 7–8 of
-  `InlineTable`, `AddManifestDelta` / `RemoveManifestDelta` updates).
+- [SPEC_ML.md](SPEC_ML.md) — inline manifest lists (fields 7, 8, 11 and 12
+  of `InlineTable`, `AddManifestDelta` / `RemoveManifestDelta` updates).
 
 For an interactive byte-level walkthrough of these structures, open
 [format-explorer/index.html](format-explorer/index.html) in a browser.
@@ -36,8 +38,11 @@ the schema, and `TestFormatExplorer` checks the codecs' field-number constants
 against it. A protobuf tool given the `.proto` file can decode the output.
 Where the bytes differ from `protoc`'s, readers `protoc` generates accept them:
 a negative `int32` is a 5-byte varint, not proto3's 10-byte sign extension;
-zero-valued fields are written; and the repeated scalar fields are unpacked,
-as the `.proto` declares (`[packed = false]`). Interop does not hold the other
+zero-valued fields are written; fields go in the order the `.proto` declares
+them, which is not always field-number order (`CatalogProto` rejects a file
+whose fields are out of it); and repeated numbers are packed, as proto3's
+default, but where a field declares `[packed = false]` (`RemoveSnapshots`,
+`RemoveSchemas`, `RemovePartitionSpecs`). Interop does not hold the other
 way: `ProtoCodec`'s 32-bit varint reader decodes `protoc`'s 10-byte form only
 for -1 to -8 (a ninth late-bound id, -9, reads as -1), and `protoc` omits
 zero-valued fields that the decoders require, such as a `CODEC_JSON_GZIP` (0)
@@ -63,7 +68,7 @@ log stores apart from its records.
 ```protobuf
 message Checkpoint {
   // The reader version this checkpoint needs: 2 when it holds a view, else 1
-  // (ProtoCodec SUPPORTED_READER_VERSION, now 2). Written first; required.
+  // (ProtoCodec SUPPORTED_READER_VERSION is 2). Written first; required.
   int32  min_reader_version        = 4;
   // Replay binds a transaction's late-bound ids to these, in log order.
   int32  next_namespace_id         = 2;
@@ -92,9 +97,9 @@ fails if it is absent or exceeds `ProtoCodec.SUPPORTED_READER_VERSION`.
 A table ID appears in either `tables` (pointer mode) or `inline_tables`
 (inline mode), never both.
 
-A checkpoint that holds a view says `min_reader_version` 2, so a reader from
-before views refuses it rather than drop its views; one without a view says
-1, its bytes as they were before views.
+A checkpoint that holds a view says `min_reader_version` 2, so a reader of
+version 1, which knows no views, refuses it rather than drop its views; one
+without a view says 1.
 
 A checkpoint is a function of the state it holds (I11): the encoder writes
 `namespaces`, `tables`, `inline_tables` and `views` in order of id, and
@@ -102,10 +107,11 @@ A checkpoint is a function of the state it holds (I11): the encoder writes
 table, `manifest_pool` in order of ordinal and `snapshot_refs` in the table's
 snapshot order ([SPEC_ML.md](SPEC_ML.md)). The order of a map in memory depends
 on how it was built (decoded from a checkpoint, or copied from a state and
-changed), so writing in it made two replicas of one state write different
-checkpoints (Bug 80). A reader fails a checkpoint whose rows are not what the
-encoder writes (`ProtoCodec.CheckpointRows`, checked as the rows come, with no
-second walk): each kind by ascending id, the root's namespace row first; a
+changed), so two replicas of one state written in it would write different
+checkpoints (`TestCatalogRegressions$CheckpointOrderOfMaps`). A reader fails a
+checkpoint whose rows are not what the encoder writes
+(`ProtoCodec.CheckpointRows`, checked as the rows come, with no second walk):
+each kind by ascending id, the root's namespace row first; a
 namespace after its parent, which has a lower id; a table, a view or a
 property after its namespace; a name once among its parent's namespaces, and
 once among its namespace's tables and views; properties by namespace id, then
@@ -220,12 +226,12 @@ namespace, and each drop applies to an empty namespace.
 Each action carries version fields for optimistic conflict detection. A
 create names its new entity by a late-bound (negative) id, `-1, -2, ...` for
 namespaces and, separately, for tables and for views, in the order of their
-creates; later
-actions of the same transaction may name it (see [Late-Binding](#late-binding)).
-A `*_version` of -1 means the namespace it names is late-bound, so there is
-no version to check, and a late-bound namespace's is always -1: a concrete
-namespace with -1, or a late-bound one with a version, is no pairing a writer
-sends and fails the read, as a negative version below does. What a drop, rename, update or read names by id
+creates; later actions of the same transaction may name it (see
+[Late-Binding](#late-binding)). A `*_version` of -1 means the namespace it
+names is late-bound, so there is no version to check, and a late-bound
+namespace's is always -1: a concrete namespace with -1, or a late-bound one
+with a version, is no pairing a writer sends and fails the read, as a
+negative version below does. What a drop, rename, update or read names by id
 (`DropNamespace`, `DropTable`, `RenameTable`'s table, `UpdateTableLocation`,
 `ReadTable`, `UpdateTableInline`, `UpdateView`, `DropView`, `RenameView`'s
 view) is never late-bound, and its `version` is the one its writer read, 0 or
@@ -238,10 +244,9 @@ drop", say). An operator may skip the record by its id ([LOG.md](LOG.md)
 
 An action that binds a name (`CreateNamespace`, `CreateTable`,
 `CreateTableInline`, `CreateView`, and `RenameTable`'s and `RenameView`'s new
-names) says what it requires of
-the namespace it binds the name in, in a oneof its writer chooses
-(`fileio.catalog.create.condition`; each record says which, so writers may
-differ), its member written even when 0:
+names) says what it requires of the namespace it binds the name in, in a
+oneof its writer chooses (`fileio.catalog.create.condition`; each record says
+which, so writers may differ), its member written even when 0:
 
 - `*_version` (`namespace`): the namespace is at the version the writer read,
   which any change of its children moves (not of its properties);
@@ -254,7 +259,7 @@ differ), its member written even when 0:
 
 ```protobuf
 message CreateNamespace {
-  int32  id             = 1;    // late-bound (negative); 0, the root, is rejected
+  int32  id             = 1;    // late-bound (negative); any other fails the read
   int32  parent_id      = 3;    // 0 = root; negative if created in this transaction
   oneof parent_condition {
     int32 parent_version  = 4;  // must match; -1 if the parent is late-bound
@@ -303,7 +308,7 @@ message CreateTable {
 
 message DropTable {  // bumps its namespace's version and removals
   int32 id      = 1;
-  int32 version = 2; // must match current; FileIOCatalog.dropTable retries on a
+  int32 version = 2; // must match current; LogCatalog.dropTable retries on a
                      // fresh read when another commit changed the table, and a
                      // purge deletes the dropped version's files once it lands;
                      // a drop that keeps an inline table's files writes the
@@ -447,18 +452,21 @@ message RenameView {
 ## Worked examples
 
 Two end-to-end layouts of a catalog file ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)),
-a checkpoint and the records after it. The RFC frames are schematic (see the
-caveat under its §"Layout"); a protobuf body's internal fields are listed in
-the grammar rather than placed at fixed offsets. With the default retention,
-every replace writes a GC record between its checkpoint and its own record;
-here it drops nothing.
+a checkpoint and the records after it. `framed<M>` is a frame: a varint length,
+the message `M` and its 20-byte trailer (the object's incarnation, the frame's
+offset and a CRC32C; ATOMIC_FILE_LOG.md §"Layout"). The RFC frames are
+schematic (see the caveat under that section); a protobuf body's internal
+fields are listed in the grammar rather than placed at fixed offsets. With the
+default retention, every replace writes a GC record between its checkpoint
+and its own record; here it drops nothing.
 
 ### Create a namespace and a table
 
 The file `FileIOCatalog.initialize` creates, then `createNamespace("db")` and
 `createTable("db.t")`, shown *before* compaction so the appended records are
 visible (the format explorer's `empty-bootstrap` and
-`txn-multi-action-with-late-bind` scenarios walk the bytes the code writes):
+`txn-multi-action-with-late-bind` scenarios walk the bytes of records like
+these):
 
 ```abnf
 file       = header checkpoint gc record-1 record-2 record-3
@@ -470,65 +478,77 @@ gc         = framed<LogRecord{ advance_horizon=AdvanceHorizon{
                watermark_ms=now - retention } }>                         ; drops nothing
 record-1   = framed<LogRecord{ id=…, intention=Intention{
                SetConflictEncoding(encoding=ConflictEncoding{
-                 name="lamport", bucket_hash=BUCKET_HASH_NONE,
-                 ref_buckets=0, partition_buckets=0}) } }>               ; the encoding
+                 name="partition-vector", bucket_hash=MURMUR3_X86_32,
+                 ref_buckets=16, partition_buckets=64}),
+               SetSnapshotPaging(paging=SnapshotPaging{
+                 block=256, window=1024}) } }>                           ; the settings
 record-2   = framed<LogRecord{ id=…, intention=Intention{
-               CreateNamespace(id=-1, version=1,
-                               parent_id=0, parent_removals=0, name="db") } }>
+               CreateNamespace(id=-1, parent_id=0, parent_removals=0,
+                               name="db") } }>
 record-3   = framed<LogRecord{ id=…, intention=Intention{
-               CreateTable(id=-1, version=1,
-                           namespace_id=1, namespace_removals=0,
+               CreateTable(id=-1, namespace_id=1, namespace_removals=0,
                            name="t", metadata_location="…/meta-A.json") } }>
 ```
 
 `FileIOCatalog.initialize` creates the file with a replace of the absent
 object ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) §"Commits on one object"): a
 checkpoint holding only the root row, a GC record, then the bootstrap
-record, which sets the catalog's conflict encoding
-(`fileio.catalog.conflict.encoding`, default `partition-vector`) with its
-buckets (`fileio.catalog.conflict.ref.buckets`, default 16;
-`fileio.catalog.conflict.partition.buckets`, default 64;
-`fileio.catalog.conflict.bucket.hash`, default and only `murmur3_x86_32`; 0
-and `BUCKET_HASH_NONE` for what the encoding does not bucket) and whose id
-joins the committed set like any other. Replay
-binds record 2's namespace -1 to `next_namespace_id`, 1, and bumps the root to
-version 1; `parent_removals` is the root's removals when the writer read it,
-and the record applies while they are unchanged and no top-level namespace is
-named `db`. Record 3's writer read `db` as id 1 with no name freed in it;
-replay binds the table -1 to id 1 and bumps `db` to version 2. Created in one
-transaction, the two actions would share one record, the `CreateTable` naming
-the namespace by its late-bound id (`namespace_id=-1, namespace_removals=-1`).
-A writer with `fileio.catalog.create.condition` `namespace` sends
-`parent_version=0` and `namespace_version=1` in their place.
+record, whose id joins the committed set like any other. It sets the
+catalog's conflict encoding (`fileio.catalog.conflict.encoding`) with its
+buckets and their hash (`fileio.catalog.conflict.ref.buckets`,
+`.partition.buckets`, `.bucket.hash`; 0 and `BUCKET_HASH_NONE` for what the
+encoding does not bucket), and its snapshot paging
+(`fileio.catalog.snapshot.block` and `.window`; a log without a page store
+pages nothing, and its bootstrap record carries no `SetSnapshotPaging`), here
+at their defaults ([CONFIGURATION.md](CONFIGURATION.md)). Replay binds record
+2's namespace -1 to `next_namespace_id`, 1, gives it version 1, and bumps the
+root to version 1; `parent_removals` is the root's removals when the writer
+read it, and the record applies while they are unchanged and no top-level
+namespace is named `db`. Record 3's writer read `db` as id 1 with no name
+freed in it; replay binds the table -1 to id 1 and bumps `db` to version 2.
+Created in one transaction, the two actions would share one record, the
+`CreateTable` naming the namespace by its late-bound id (`namespace_id=-1,
+namespace_removals=-1`). A writer with `fileio.catalog.create.condition`
+`namespace` sends `parent_version=0` and `namespace_version=1` in their place.
 
-<!-- protocol "Magic = LCAT:32,Format Version = 2:32,CP Length (varint):16,Checkpoint - empty (root row; next ids 1):48,GC Length (varint):16,GC record - AdvanceHorizon (drops nothing):48,Rec1 Length (varint):16,Record 1 - SetConflictEncoding (initialize):48,Rec2 Length (varint):16,Record 2 - CreateNamespace (id=-1 v=1 db):48,Rec3 Length (varint):16,Record 3 - CreateTable (id=-1 v=1 ns=1 t):48" -->
+<!-- protocol "Magic = LCAT:32,Format Version = 3:32,CP Length (varint):16,Checkpoint - empty (root row; next ids 1):48,Trailer (20 bytes):32,GC Length (varint):16,GC record - AdvanceHorizon (drops nothing):48,Trailer (20 bytes):32,Rec1 Length (varint):16,Record 1 - SetConflictEncoding, SetSnapshotPaging:48,Trailer (20 bytes):32,Rec2 Length (varint):16,Record 2 - CreateNamespace (id=-1 db):48,Trailer (20 bytes):32,Rec3 Length (varint):16,Record 3 - CreateTable (id=-1 ns=1 t):48,Trailer (20 bytes):32" -->
 ```
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                          Magic = LCAT                         |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Format Version = 2                      |
+|                       Format Version = 3                      |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |       CP Length (varint)      |                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
 |           Checkpoint - empty (root row; next ids 1)           |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Trailer (20 bytes)                      |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |       GC Length (varint)      |                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
 |           GC record - AdvanceHorizon (drops nothing)          |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Trailer (20 bytes)                      |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |      Rec1 Length (varint)     |                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
-|          Record 1 - SetConflictEncoding (initialize)          |
+|       Record 1 - SetConflictEncoding, SetSnapshotPaging       |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Trailer (20 bytes)                      |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |      Rec2 Length (varint)     |                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
-|           Record 2 - CreateNamespace (id=-1 v=1 db)           |
+|             Record 2 - CreateNamespace (id=-1 db)             |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Trailer (20 bytes)                      |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |      Rec3 Length (varint)     |                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
-|           Record 3 - CreateTable (id=-1 v=1 ns=1 t)           |
+|             Record 3 - CreateTable (id=-1 ns=1 t)             |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Trailer (20 bytes)                      |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
@@ -538,6 +558,8 @@ writes a checkpoint of the replayed state, a GC record, and its own record:
 ```
 checkpoint: log_id   committed: the ids of records 1-3
             state: min_reader_version=1  next_ns_id=2  next_tbl_id=2
+              conflict_encoding: partition-vector, MURMUR3_X86_32, 16, 64
+              snapshot_paging: block 256, window 1024
               Namespace{ id=0  v=1  parent=0  "" }     ; root, bumped by the create of db
               Namespace{ id=1  v=2  parent=0  "db" }   ; bumped by the create of t
               Table{ id=1  v=1  ns=1  "t" -> …/meta-A.json }
@@ -569,22 +591,26 @@ record-1   = framed<LogRecord{ id=…, intention=Intention{
                UpdateTableLocation(id=4, version=7, metadata_location="…/d-8.json") } }>
 ```
 
-<!-- protocol "Magic = LCAT:32,Format Version = 2:32,CP Length (varint):16,Checkpoint - Tables a(v3) b(v5) c(v2) d(v7):48,Record Length (varint):16,Record - 4x UpdateTableLocation bumps a-d:48" -->
+<!-- protocol "Magic = LCAT:32,Format Version = 3:32,CP Length (varint):16,Checkpoint - Tables a(v3) b(v5) c(v2) d(v7):48,Trailer (20 bytes):32,Record Length (varint):16,Record - 4x UpdateTableLocation bumps a-d:48,Trailer (20 bytes):32" -->
 ```
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                          Magic = LCAT                         |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Format Version = 2                      |
+|                       Format Version = 3                      |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |       CP Length (varint)      |                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
 |          Checkpoint - Tables a(v3) b(v5) c(v2) d(v7)          |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Trailer (20 bytes)                      |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |     Record Length (varint)    |                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
 |           Record - 4x UpdateTableLocation bumps a-d           |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Trailer (20 bytes)                      |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
@@ -605,9 +631,12 @@ rejected):
 The codecs use standard protobuf encoding:
 
 - **Field tag** = `(field_number << 3) | wire_type`
-- **Wire type 0** (varint): `int32`, `int64`, `bool`, enums, and `sint64`
-- **Wire type 1** (fixed64): snapshot IDs and the committed set's
-  timestamps (`highest_dropped_timestamp_ms`, `floor_ms`)
+- **Wire type 0** (varint): `int32`, `int64`, `uint32`, `uint64`, `bool`,
+  enums, and `sint64`
+- **Wire type 1** (fixed64): snapshot IDs (but `RemoveSnapshots` and
+  `UpdateTableInline.removed_snapshot_ids`, varints) and the envelope's
+  timestamps (log.proto: `highest_dropped_timestamp_ms`, `floor_ms`,
+  `max_timestamp_ms`, `watermark_ms`, `retired_at_ms`)
 - **Wire type 2** (length-delimited): `string`, `bytes`, nested messages
 - **Wire type 5** (fixed32): only `TableMetadataDelta.manifest_prefix_digest`
   (SPEC_TM, the CRC32 of the manifest prefix it was built with)
@@ -619,44 +648,48 @@ continuation). `int32` and `int64` are not zigzag-encoded: a negative `int32`
 (SPEC_TM), is zigzag-encoded.
 
 Unlike proto3, `ProtoCodec` writes the fields of the catalog entities and
-actions unconditionally, zero and empty values included (an id or version of 0,
-the root's `parent_id = 0`, an empty string such as the root's name). Optional
-fields are written only when present: the envelope's `committed` (omitted by
-`LogEnvelope` when the set is empty with no horizon),
-`highest_dropped_timestamp_ms` (omitted when 0), the one case of `UpdateTableInline`'s payload, and the optional inline
-fields SPEC_TM and SPEC_ML describe. Some fields are omitted at their default:
+actions unconditionally, zero and empty values included (an id or version of
+0, the root's `parent_id = 0`, an empty string such as the root's name).
+Optional fields are written only when present: the envelope's `committed`
+(omitted by `LogEnvelope` when the set is empty with no horizon),
+`highest_dropped_timestamp_ms` (omitted when 0), the one case of
+`UpdateTableInline`'s payload, and the optional inline fields SPEC_TM and
+SPEC_ML describe. Some fields are omitted at their default:
 `Checkpoint.next_view_id` while it is 1 (no view was ever created),
 `conflict_state` while every stamp is 0, `CompactSummary.operation` for an
-append and its derived counts where replay derives them as the summary has them
-([SPEC_TM.md](SPEC_TM.md) §"Derived counts"), `PartitionFieldSummaryEntry.contains_null` and `contains_nan` when
-false, and the zero scalars of the envelope's `PageOut`, `InstallSegment`,
-`RetiredSegment` and `CommittedPage` (log.proto). `ManifestFileEntry` omits zero or null
-counts, a zero spec id or sequence number, and the content of a data manifest. A decoder takes an
-absent scalar as zero or empty, but some fields are required, and their absence
-fails the read: `LogCheckpoint.min_reader_version`, `log_id` and `state`,
+append and its derived counts where replay derives them as the summary has
+them ([SPEC_TM.md](SPEC_TM.md) §"Derived counts"),
+`PartitionFieldSummaryEntry.contains_null` and `contains_nan` when false, and
+the zero scalars of the envelope's `PageOut`, `InstallSegment`,
+`RetiredSegment` and `CommittedPage` (log.proto). `ManifestFileEntry` omits
+zero or null counts, a zero spec id or sequence number, and the content of a
+data manifest. A decoder takes an absent scalar as zero or empty, but some
+fields are required, and their absence fails the read:
+`LogCheckpoint.min_reader_version`, `log_id` and `state`,
 `Checkpoint.min_reader_version`, a `LogRecord`'s body and, with an intention,
-its id,
-every inline-metadata codec tag (`InlineTable.metadata_codec`,
-`CreateTableInline.metadata_codec`, and `UpdateTableInline.full_metadata_codec`
-with `full_metadata`; 0 included), and `TableMetadataDelta.last_updated_ms`.
+its id, every inline-metadata codec tag (`InlineTable.metadata_codec`,
+`CreateTableInline.metadata_codec`, and
+`UpdateTableInline.full_metadata_codec` with `full_metadata`; 0 included),
+and `TableMetadataDelta.last_updated_ms`.
 
 ## Replay
 
 The log replays each record ([LOG.md](LOG.md) §"Replay"): it skips a record
-whose id the committed set holds or that is at or below its GC horizon, and
-fails the read on one whose id is not a UUIDv7; it decodes the rest with `CatalogStateMachine`,
-and applies an intention if `CatalogIntention.verify` accepts it on the state
-the record lands on ([Action Verification Rules](#action-verification-rules)),
-binding its late-bound ids ([Late-Binding](#late-binding)). A record that
-fails verification is skipped silently, not an error: concurrent writers
-append transactions that conflict, and the one that lands second has no
-effect.
+whose id the committed set holds or that is at or below its GC horizon or its
+floor (COMMITTED_PAGING.md), and fails the read on one whose id is not a
+UUIDv7; it decodes the rest with `CatalogStateMachine`, and applies an
+intention if `CatalogIntention.verify` accepts it on the state the record
+lands on ([Action Verification Rules](#action-verification-rules)), binding
+its late-bound ids ([Late-Binding](#late-binding)). A record that fails
+verification is skipped silently, not an error: concurrent writers append
+transactions that conflict, and the one that lands second has no effect.
 
-Inline-mode `UpdateTableInline` actions in delta mode fold their delta into
-the replayed state with `InlineDeltaCodec.applyDeltaWithManifests`. The
-replay must be byte-stable so that every reader of the same records rebuilds
-the same metadata, whatever its clock — see [SPEC_TM.md](SPEC_TM.md)
-§"Replay determinism" for the two pinning rules.
+An `UpdateTableInline` delta applies to the table's fields as replay keeps
+them (`NativeDelta`, which computes what Iceberg's `TableMetadata.Builder`
+would; design.md §"Replay State"), its manifest updates to the table's pool
+and lists. The replay must be byte-stable so that every reader of the same
+records rebuilds the same metadata, whatever its clock — see
+[SPEC_TM.md](SPEC_TM.md) §"Replay determinism" for the two pinning rules.
 
 ## Conflict Encodings
 
@@ -669,12 +702,12 @@ conflict witness from it, and validates the witness against the table
 where the record lands (`ReplayView`) and against what the encoding keeps
 of the table (`EncodingState`, in `Table.conflict_state` /
 `InlineTable.conflict_state`). `lamport` is the Lamport clock: an action
-applies only on the version its writer read. `manifest-window`, the
-default, merges the most (design.md §"The same table, per conflict
-encoding"). Other
-encodings separate a table's concerns, so that replay applies a commit
-Iceberg's retry would have repaired, merged onto the commits that landed
-first.
+applies only on the version its writer read. The other encodings separate a
+table's concerns, so that replay applies a commit Iceberg's retry would have
+repaired, merged onto the commits that landed first. `partition-vector`, the
+default, judges a record by a fixed set of stamps; `manifest-window` merges
+the most, by walking each record's window in every reader's replay (design.md
+§"The same table, per conflict encoding").
 
 - `UpdateTableInline`, `UpdateTableLocation` and `ReadTable` verify through
   the encoding (`ConflictEncodings.admits`); their applies, and a rename's,
@@ -686,8 +719,8 @@ first.
   §"Late-bound fields"), or a read witness, which changes nothing
   ([Commits](#commits)). A metadata location, full metadata, a read pin
   and a pinned update (one Iceberg commits once, or a catalog transaction's
-  update of a table that is not an inline delta, errata D12) apply only on
-  that version.
+  update of a table that is not an inline delta: errata D12 (other txn
+  updates pin version)) apply only on that version.
 - A read witness reads the stamps of every change to the refs it read: a
   commit to one, and any other move (`ref: advanced`, `ref: reset`), and
   of every schema change (`concern: schema`: a branch's scan reads with
@@ -719,92 +752,87 @@ The encodings:
 | `partition-vector` | as `blind-append`; for a validated record (every new snapshot's producer `VALIDATED` or `BLIND`, on one branch), no base version: blind-append's guards (but no snapshots removed since its base) and the schema, and for each of its checks, no change of the check's kind in the partition buckets its scope covers | `concern-vector`'s and 3 × `partition_buckets` more (246 at the defaults): for each partition bucket, the version at which delete files were last added, data files added, and data files removed there | as `blind-append`, and overwrites, row deltas (MERGE, UPDATE, DELETE), deletes, rewrites (compaction) and dynamic overwrites racing commits in other partitions, or commits their checks do not read (a compaction racing appends) |
 | `manifest-window` | as `concern-vector`; for a blind or validated record of one snapshot on one branch: blind-append's guards (and, if validated, the schema and no snapshots removed since its base), and its checks, judged against each manifest written by the snapshots from its parent to its branch's head where it lands | `concern-vector`'s (54 at the default 16 ref buckets) | as `partition-vector`, and a check whose scope buckets cannot name (a range filter), and commits on other branches |
 
-The concern encodings (`ConcernEncoding`) keep the Lamport witness for
-what Iceberg commits once: a schema or partition-spec update, or a ref
-change through `manageSnapshots`. Its writer pins such an update
+The concern encodings (`ConcernEncoding`) keep the Lamport witness for what
+Iceberg commits once: a schema or partition-spec update, or a ref change
+through `manageSnapshots`. Its writer pins such an update
 (`UpdateTableInline.pinned`), from the commit's own updates
 (`TableMetadata.changes()`, a table transaction's all together:
 `LogCatalog.commitsOnce`), and `TableChange` derives the same from the delta
-(a ref moved to a snapshot the record does not add, or given new
-retention, or a ref the table has moved to a new snapshot that starts a
-fresh history: a replace).
-Under `concern-vector` a data commit (one that adds snapshots) reads the
-table, schema and specs, and each branch it advances (main, for a
-snapshot it stages). Every encoding that merges also reads main's resets
-for a commit to another branch whose chain lands off the snapshot its
-writer built it on (`TableChange.landsOffItsParent`): the branch absent
-where it lands, whose chain then lands on main's head as Iceberg's retry
-starts a branch the table lacks, or its head there not the chain's parent.
-What the merge reads of main's head there (an inline list, and one for each
-snapshot since the record's base back to its parent, `Landing`;
-`manifest-window`'s window) holds on a later version while main only
-advances, not across a reset of main, from whose new head a copy of a
-record refused on the old one would pass (Bug 188 (absent branch read
-main's head)); and a record does not say whether its branch was there at
-its base, so a branch present but moved since may have been created since
-on main's head, after such a reset. The condition changes over later
-versions only by the branch's own reset, which the commit reads, so a
-rejection stays one (S2). A branch whose head is still the chain's parent
-reads nothing of main; a new branch's first commit past main's advances
-merges onto main's head. A change of properties alone by key reads the table
-itself, and the schema if it sets a column's metrics mode ([Property
-Changes](#property-changes)); a versioned one, and a property change with
-other changes, reads properties (and the schema, for a column's metrics
-mode), a location change the table, a sort-order change the sort orders and
-schema. Of snapshot
-removal, a blind data commit (every new snapshot's producer `BLIND`: its
-retry validates nothing), under every encoding that merges or stamps
-concerns, reads only what it builds on: where the removal stamp moved
-since its base, its parents (the snapshots its new ones were built on,
-that it does not add) must still be in the table, inline or sealed, and so
-must every snapshot the table numbered after its base's last sequence
-number, none of them behind the sealing line (`ConcernEncoding.Kept`). A
-parent's list is what its delta is a change of. A snapshot added since its
-base may be its own retry's: Iceberg's producers keep a snapshot's id and
-its new manifests across retries, so a copy of a record rejected where it
-landed, judged once its retry's snapshot was removed, would add that
-snapshot and its files a second time. An expiry of older snapshots, the
-commit's parent kept, removes none of these, so a blind commit lands after
-it. Both are lookups in the table where the record lands: the parents by
-id, and the snapshots since its base among its newest (a table numbers its
-snapshots in the order it adds them, one apart). A removed snapshot never
-returns, and the last sequence number and the sealing line only grow, so a
-rejection stays one (S2). Any other data commit reads any removal since
-its base. A validated one's retry validates the history from the snapshot
-its caller named (`validateFromSnapshot`), which may be older than its
-parent, or, none named, from the table's first snapshot (a row delta's
-deletion vectors), and fails where an expiry since removed one there
-(`Cannot determine history`), which its record does not say; an opaque
-one's may read any snapshot (a cherry-pick's source). So does a blind one
-on a table without sequence numbers (v1), which has no snapshots since its
-base to look up. An expiry (a
-delta that removes snapshots, none a ref names on the table it lands on,
-and changes nothing else) reads the table, schema, specs and snapshot
-removal, and the reset stamp of every ref bucket: it lands after commits
-that only add snapshots and move branches to them, on any branch, and
+(a ref moved to a snapshot the record does not add, or given new retention,
+or a ref the table has moved to a new snapshot that starts a fresh history: a
+replace). Under `concern-vector` a data commit (one that adds snapshots)
+reads the table, schema and specs, and each branch it advances (main, for a
+snapshot it stages). Every encoding that merges also reads main's resets for
+a commit to another branch whose chain lands off the snapshot its writer
+built it on (`TableChange.landsOffItsParent`): the branch absent where it
+lands, whose chain then lands on main's head as Iceberg's retry starts a
+branch the table lacks, or its head there not the chain's parent. What the
+merge reads of main's head there (an inline list, and one for each snapshot
+since the record's base back to its parent, `Landing`; `manifest-window`'s
+window) holds on a later version while main only advances, not across a reset
+of main, from whose new head a copy of a record refused on the old one would
+pass (`TestCatalogRegressions$ARecordOnABranchTheTableLacks`); and a record
+does not say whether its branch was there at its base, so a branch present
+but moved since may have been created since on main's head, after such a
+reset. The condition changes over later versions only by the branch's own
+reset, which the commit reads, so a rejection stays one (S2). A branch whose
+head is still the chain's parent reads nothing of main; a new branch's first
+commit past main's advances merges onto main's head. A change of properties
+alone by key reads the table itself, and the schema if it sets a column's
+metrics mode ([Property Changes](#property-changes)); a versioned one, and a
+property change with other changes, reads properties (and the schema, for a
+column's metrics mode), a location change the table, a sort-order change the
+sort orders and schema. Of snapshot removal, a blind data commit (every new
+snapshot's producer `BLIND`: its retry validates nothing), under every
+encoding that merges or stamps concerns, reads only what it builds on: where
+the removal stamp moved since its base, its parents (the snapshots its new
+ones were built on, that it does not add) must still be in the table, inline
+or sealed, and so must every snapshot the table numbered after its base's
+last sequence number, none of them behind the sealing line
+(`ConcernEncoding.Kept`). A parent's list is what its delta is a change of. A
+snapshot added since its base may be its own retry's: Iceberg's producers
+keep a snapshot's id and its new manifests across retries, so a copy of a
+record rejected where it landed, judged once its retry's snapshot was
+removed, would add that snapshot and its files a second time. An expiry of
+older snapshots, the commit's parent kept, removes none of these, so a blind
+commit lands after it. Both are lookups in the table where the record lands:
+the parents by id, and the snapshots since its base among its newest (a table
+numbers its snapshots in the order it adds them, one apart). A removed
+snapshot never returns, and the last sequence number and the sealing line
+only grow, so a rejection stays one (S2). Any other data commit reads any
+removal since its base. A validated one's retry validates the history from
+the snapshot its caller named (`validateFromSnapshot`), which may be older
+than its parent, or, none named, from the table's first snapshot (a row
+delta's deletion vectors), and fails where an expiry since removed one there
+(`Cannot determine history`), which its record does not say; an opaque one's
+may read any snapshot (a cherry-pick's source). So does a blind one on a
+table without sequence numbers (v1), which has no snapshots since its base to
+look up. An expiry (a delta that removes snapshots, none a ref names on the
+table it lands on, and changes nothing else) reads the table, schema, specs
+and snapshot removal, and the reset stamp of every ref bucket: it lands after
+commits that only add snapshots and move branches to them, on any branch, and
 removes the snapshots it chose on the table it read (`Landing` skips those
-already gone). Iceberg's
-retry would choose again on the table it lands on (a retained count counts
-the new snapshots), so the merge is a different serialization of the same
-history: the expiry ran first, its record applied after the commits that
-beat it. A reset since (a ref created on a snapshot the table had, a
-rollback, a fast-forward, a ref's removal) may have named one of them, and
-a rejection must stay one on every later version (S2), so any reset fails
-it, whether or not the ref names one now. Its writer's file cleanup
-compares the table it read with a refresh after the commit, as Iceberg's
-`RemoveSnapshots` does after a REST server applied its removal to newer
-metadata: it reads the manifest lists of every snapshot there, the
-commits' since included, and cleans incrementally only if every snapshot
-it removed and every snapshot left is on main's history. So another
-removal since fails it: the cleanup would take that removal's snapshots
-for the expiry's own and delete the files it kept (Bug 117 (merged expiry
-cleans stale base)); Iceberg's retry cleans up from a fresh read. Writers
-with `fileio.catalog.expiry.merge` off pin their expiries (an ablation). An
-applied delta
-stamps the concerns its updates change; full metadata stamps what changed
-if only properties or statistics did, and every stamp otherwise; a metadata
-location or a rename stamps every one. A stamp is a table version, so it
-only grows (`ConcernStamps`).
+already gone). Iceberg's retry would choose again on the table it lands on (a
+retained count counts the new snapshots), so the merge is a different
+serialization of the same history: the expiry ran first, its record applied
+after the commits that beat it. A reset since (a ref created on a snapshot
+the table had, a rollback, a fast-forward, a ref's removal) may have named
+one of them, and a rejection must stay one on every later version (S2), so
+any reset fails it, whether or not the ref names one now. Its writer's file
+cleanup compares the table it read with a refresh after the commit, as
+Iceberg's `RemoveSnapshots` does after a REST server applied its removal to
+newer metadata: it reads the manifest lists of every snapshot there, the
+commits' since included, and cleans incrementally only if every snapshot it
+removed and every snapshot left is on main's history. So another removal
+since fails it: the cleanup would take that removal's snapshots for the
+expiry's own and delete the files it kept
+(`TestCatalogRegressions$AnExpiryAfterAnotherExpiry`); Iceberg's retry cleans
+up from a fresh read. Writers with `fileio.catalog.expiry.merge` off pin
+their expiries (an ablation). An applied delta stamps the concerns its
+updates change; full metadata stamps what changed if only properties or
+statistics did, and every stamp otherwise; a metadata location or a rename
+stamps every one. A stamp is a table version, so it only grows
+(`ConcernStamps`).
 
 A concern encoding keeps only the stamps its witnesses read, its layout
 (`ConcernStamps.Layout`, the table's State column above): a change stamps
@@ -869,9 +897,9 @@ not data added), so both admit fewer than Iceberg's retry would, never more.
 summaries (a partition's spec and values, hashed), or in every bucket if it
 spans partitions or holds an unpartitioned spec's delete files; a commit
 whose snapshot has a manifest-list file (a writer that does not inline
-lists) sends no manifests, and stamps every bucket (Bug 97 (list-file
-writers stamp no partition)). It reads,
-for a filter, the buckets of the partitions its inclusive projection onto
+lists) sends no manifests, and stamps every bucket
+(`TestCatalogRegressions$AValidatedOverwritePastAListFileWritersAppend`). It
+reads, for a filter, the buckets of the partitions its inclusive projection onto
 each spec names by equality (every bucket for a range). `manifest-window`
 keeps no partition stamps: it walks its branch from the head where it
 lands back to the record's parent and reads each manifest those snapshots
@@ -888,26 +916,30 @@ A rejected table action explains itself (`ConflictEncodings.rejection`,
 called only on a rejection): `table: gone`; `whole: <why>` where the witness
 is the table's version (`lamport`, `removes snapshots`, `removes a snapshot a
 ref names`, `commit once: a schema change`, `pinned (a catalog transaction's
-table)`, `pinned: an expiry (fileio.catalog.expiry.merge off)`, `a read pin`, `full
-metadata`, `a pointer table`, ...); the first stamp it reads that moved
-(`concern: <concern>`, `ref: <advanced | reset | dropped manifests>`,
-`ref: reset (any ref)` for an expiry, `partition: <kind>`); `removal: its
-parent` or `removal: a snapshot added since its base` where a removal
-since took what a blind record builds on, or `sealed: a
-snapshot added since its base` where the sealing line has passed one;
-`window: <why>` for `manifest-window`'s
-walk; or `merge: <Landing's reason>` for a record the encoding admitted that
-cannot merge where it lands (a delta on its base that names what the table
-lacks there fails the read instead). Other actions say
+table)`, `pinned: an expiry (fileio.catalog.expiry.merge off)`, `a read pin`,
+`full metadata`, `a pointer table`, ...); the first stamp it reads that moved
+(`concern: <concern>`, `ref: <advanced | reset | dropped manifests>`, `ref:
+reset (any ref)` for an expiry, `partition: <kind>`); `removal: its parent`
+or `removal: a snapshot added since its base` where a removal since took what
+a blind record builds on, or `sealed: a snapshot added since its base` where
+the sealing line has passed one (the other `sealed: ...` reasons are
+[SPEC_TM.md](SPEC_TM.md) §"Sealed snapshot blocks"); `window: <why>` for
+`manifest-window`'s walk; or `merge: <Landing's reason>` for a record the
+encoding admitted that cannot merge where it lands (a delta on its base that
+names what the table lacks there fails the read instead). Other actions say
 what of their own check failed: `namespace: version` or `table: version` (the
-version they read moved), `namespace: gone`, `table: gone`, a binding's `name: taken`, `name: a name freed since`, `name: namespace
-gone` (the conditions of a name, [Pointer-Mode Action Messages](#pointer-mode-action-messages)), `view: version`, `view: gone`, `encoding:
-already set`, `paging: the catalog has had tables`. No code branches on a
-reason: a writer's exception comes from the state its commit lost to.
-Writers count their conflicts by reason
+version they read moved), `namespace: properties`, `namespace: gone`, `table:
+gone`, a binding's `name: taken`, `name: a name freed since`, `name:
+namespace gone` (the conditions of a name, [Pointer-Mode Action
+Messages](#pointer-mode-action-messages)), `view: version`, `view: gone`,
+`view: in a metadata file`, `view: renamed or moved` ([Property
+Changes](#property-changes)), `encoding: already set`, `encoding: the catalog
+has had tables`, `paging: already set`, `paging: the catalog has had tables`.
+No code branches on a reason: a writer's exception comes from the state its
+commit lost to. Writers count their conflicts by reason
 (`CatalogLog.CommitCounts.conflictReasons`), and a replay of a log can count
-its rejected records the same way (LOG.md §"Replay"); `TestConflictAttribution`
-races one commit ahead of another for each kind.
+its rejected records the same way (LOG.md §"Replay");
+`TestConflictAttribution` races one commit ahead of another for each kind.
 
 ## Property Changes
 
@@ -1072,6 +1104,15 @@ the one before built, and a JSON round trip changes nothing the builder
 reads. Under `fileio.catalog.replay.check` each making is checked against a
 decode, apply and encode of each change in turn.
 
+The metadata replay makes is the one the writer committed, its properties
+perhaps in another order: a writer sends the keys only where the view as it
+read it, with them applied, is its new metadata, and the whole metadata
+otherwise. An inline view's metadata is held to
+`fileio.catalog.inline.max.update.size` only where a writer sends it whole: a
+change of its properties alone, in either form, leaves the view inline
+whatever its size, where a whole update past the bound moves it to a
+metadata file.
+
 A pointer writer (`fileio.catalog.inline` false), and any writer of a view
 in a metadata file, writes a metadata file and sends its location, which
 applies only at the version read: replay cannot change a file.
@@ -1101,7 +1142,10 @@ property set) reads the properties too, whatever its writer's setting.
 - **The schema,** for a key `write.metadata.metrics.column.<name>`:
   Iceberg's `PropertiesUpdate` checks those keys against the schema it
   applies to (`MetricsConfig.validate`), and a schema change since may have
-  dropped or renamed the column.
+  dropped or renamed the column, where Iceberg's retry of the update fails:
+  a record that read only the properties would be admitted where the retry
+  commits nothing (I12). The conflict matrix holds both forms to the retry
+  (`TestConflictMatrix.metricsModeOutcomes`).
 - **`lamport`** stays the strict arm: the version.
 - **A pointer table's** update and full metadata keep the Lamport witness:
   their record carries the whole table.
@@ -1138,32 +1182,6 @@ property set) reads the properties too, whatever its writer's setting.
   holds; one by key as above, but for the table keys a multi-key update
   leaves unchanged.
 
-### Exactly the earlier rule
-
-The versioned form is the rule property changes had before changes by key:
-a namespace's `properties_version`, field for field and byte for byte; a
-table's delta, its bytes and its witness; a view's version. It differs in
-three places:
-
-- **A table's column metrics mode.** A versioned delta that sets one
-  (`write.metadata.metrics.column.<name>`) reads the schema too, which the
-  earlier rule did not. Iceberg's retry of such an update fails where a
-  schema change since renamed or dropped the column (`MetricsConfig.validate`),
-  so the earlier rule admitted a record the retry would not commit (I12);
-  the conflict matrix holds both forms to the retry
-  (`TestConflictMatrix.metricsModeOutcomes`).
-- **A view's payload.** Its record carries the keys, not the view's whole
-  next metadata, and replay makes that metadata (the view at the version
-  read, the keys applied through Iceberg's builder) where its writer sent it
-  whole. The metadata is the one the writer committed, its properties
-  perhaps in another order (a writer sends the keys only where the view read
-  with them applied is its new metadata).
-- **A view's size.** An inline view's metadata is held to
-  `fileio.catalog.inline.max.update.size` only where a writer sends it
-  whole: a change of its properties alone, in either form, leaves the view
-  inline whatever its size, where a whole update past the bound moved it to
-  a metadata file.
-
 ### Wire bytes
 
 Measured with `ProtoCodec` on w3's shapes: a namespace of Polaris' tree
@@ -1173,19 +1191,21 @@ properties, no snapshots); key `bench.key3` set to a 20-character value,
 ids and versions below 128 (one byte each). The intention, without the log
 record's envelope:
 
-| Record | Before changes by key (versioned) | By key alone (prop-deltas) | Versioned | By key |
-|---|---:|---:|---:|---:|
-| namespace property set | 42 B | 40 B | 42 B (43 B past properties version 127) | 42 B |
-| view property set | 576 B: the whole view (611 B on catalog-bench's w3 view), ~20 B more for each key the view gains | 46 B | 46 B | 46 B |
-| table property set (an inline delta) | 59 B | 59 B | 59 B | 60 B |
+| Record | Versioned | By key |
+|---|---:|---:|
+| namespace property set | 42 B (43 B past properties version 127) | 42 B |
+| view property set | 46 B | 46 B |
+| table property set (an inline delta) | 59 B | 60 B |
 
 A versioned namespace change carries its `properties_version` (2-3 B); a
 namespace change by key its empty `merge` (2 B). The view's two forms differ
 only in the oneof's field number; the table's by key takes a field number
-past 15, whose tag is two bytes. Checkpoint rows: `Namespace.properties_version`
-(2-3 B) is on a namespace only once a property of it changed;
-`View.identity_version` (2-3 B) on a view only once it was renamed, or moved
-between a file and inline.
+past 15, whose tag is two bytes. A whole update of the same view, which
+carries its metadata (`UpdateView.inline_metadata`), is 576 B (611 B on
+catalog-bench's w3 view), about 20 B more for each key the view gains.
+Checkpoint rows: `Namespace.properties_version` (2-3 B) is on a namespace
+only once a property of it changed; `View.identity_version` (2-3 B) on a
+view only once it was renamed, or moved between a file and inline.
 
 ## Commits
 
@@ -1199,6 +1219,9 @@ pending changes into actions ([Late-Binding](#late-binding)).
 |---|---|
 | returned | nothing: the transaction took effect, once |
 | rejected, `CONFLICT` | `CatalogMutation.explain` of the state it lost to: `AlreadyExistsException` if a pending create or rename destination now collides, `NoSuchTableException` if a rename's source is gone (checked first, as `renameTable` does), else `CommitFailedException` |
+| rejected, `BEYOND_FLOOR` or `BEYOND_HORIZON` (no copy of the record can apply) | none at first: the record is sent again under an id minted past the floor of the read that found it passed, up to the commit loop's attempts; then `CommitFailedException` |
+| rejected, `TOO_LARGE` (on a log that cannot replace itself) | `RecordTooLargeException`, a `CleanableFailure` Iceberg does not retry: the same record is as large again ("Size Budget" in [SPEC_TM.md](SPEC_TM.md)) |
+| rejected, `REFUSED` (the store refused the write with a client error) | `CommitRefusedException`, a `CleanableFailure` Iceberg does not retry: the store refuses the same write again |
 | rejected, any other reason | `CommitFailedException` |
 | unknown | `CommitStateUnknownException` |
 
@@ -1216,31 +1239,32 @@ out, an operation throws `ServiceUnavailableException`, a `CleanableFailure`
 that says nothing took effect and the operation may be run again; a create
 reads the catalog once more first, and if its table exists by then throws
 the conflict, which Iceberg's builder reports as `AlreadyExistsException`, so
-no create reports a table that does not exist as existing (Bug 107 (create
-conflict reported as exists)). `commitTransaction` does not retry; a
-catalog transaction's commit, staged on its catalog's newest read, is staged
-again once, on a newer read, where that read may be what fails it: a refused
-change, a table whose metadata file there is gone, or a record rejected only
-on its writes that read nothing ([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md)
-"One read"). A
-catalog transaction sends its update of an inline table that adds snapshots
-and moves branches to them as a delta from the version it first read, which
-the encoding judges where the record lands and the commit loop carries over
-lost races, so its rejection is a real conflict; it pins any other update of
-a table it writes, at the version it first read ([errata.md](errata.md)
-§D12).
+no create reports a table that does not exist as existing
+(`TestCatalogRegressions$CreatesThatKeepLosingToSiblings`). `commitTransaction`
+does not retry; a catalog transaction's commit, staged on its catalog's newest
+read, is staged again once, on a newer read, where that read may be what
+fails it: a refused change, a table whose metadata file there is gone, or a
+record rejected only on its writes that read nothing
+([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) "One read"). A catalog
+transaction sends its update of an inline table that adds snapshots and moves
+branches to them as a delta from the version it first read, which the
+encoding judges where the record lands and the commit loop carries over lost
+races, so its rejection is a real conflict; it pins any other update of a
+table it writes, at the version it first read ([errata.md](errata.md) D12
+(other txn updates pin version)).
 
 Under serializable isolation the record also says what the transaction read
 of each table, as its commit checked it on the state it builds on: a
-`ReadTable` at that version whose refs are the branches and tags it scanned (a
-read witness; a load is not a read, docs/CATALOG_TRANSACTIONS.md). The encoding judges it by what changed of those refs, and of the schema, since, as
-it judges a table update ([Conflict Encodings](#conflict-encodings)), so
+`ReadTable` at that version whose refs are the branches and tags it scanned
+(a read witness; a load is not a read, CATALOG_TRANSACTIONS.md). The encoding
+judges it by what changed of those refs, and of the schema, since, as it
+judges a table update ([Conflict Encodings](#conflict-encodings)), so
 another writer's change landing first that leaves them alone (a property, an
 expiry, another branch) need not fail it, and a rejection stays one (S2). A
 branch it read that had no snapshot, and a declared read of the whole table
 (`CatalogTransaction.declareRead`), hold the table's version: a `ReadTable`
-without refs (a read pin). `fileio.catalog.txn.read.witness` `false` sends every read as a pin
-(for ablation).
+without refs (a read pin). `fileio.catalog.txn.read.witness` `false` sends
+every read as a pin (for ablation).
 
 A commit that deletes old metadata files
 (`write.metadata.delete-after-commit.enabled`) deletes, once it has landed,
@@ -1248,27 +1272,30 @@ the real files the metadata log of the version it read names and that of
 the table as its commit landed does not: a delta merged onto a changed
 table lands with the log replay keeps, under the bound
 (`write.metadata.previous-versions-max`) the table has there, which may keep
-files the writer's own metadata drops (Bug 110 (merge deleted logged metadata
-files)). A writer that cannot load the table it landed deletes none.
+files the writer's own metadata drops
+(`TestCatalogRegressions$MetadataFilesDeletedAfterAMergedCommit`). A writer
+that cannot load the table it landed deletes none.
 
 A load reads the catalog, then a pointer table's metadata file, and a drop
 with purge or a commit that deletes old metadata files
 (`write.metadata.delete-after-commit.enabled`) may land between the two and
 delete the file. A load or refresh whose pointer's file is missing reads the
-catalog again (`FileIOTableOperations.readPastMissing`, Bug 86 (load racing a
-purge)): a table dropped is `NoSuchTableException`, a pointer moved on loads
-the file it names, and only a file the catalog still names is
-`NotFoundException`, a lost file. An operation that loads a table from the
-read it stages on (a drop with purge, `reinline`, `commitTransaction`) takes
-the file gone as a change since its read (`LogCatalog.tableOpsAsRead`, Bug 87
-(staged read racing a purge)): `NoSuchTableException` if the table was
-dropped, else `CommitFailedException`, which the drop and the reinline retry
-on a fresh read. Iceberg's own refresh reported the race as the missing file
-too: C29 (load racing a purge) in [ICEBERG_ISSUES.md](ICEBERG_ISSUES.md),
-fixed on the fork's `core-fixes`; the catalog does not depend on that fix.
-A drop with purge whose table's metadata file is lost (a fresh read still
-names it) drops the table and leaves its files, as Iceberg's metastores do
-(apache/iceberg#5510; Bug 88 (purge of a lost file)).
+catalog again (`FileIOTableOperations.readPastMissing`;
+`TestCatalogRegressions$LoadRacingAPurge`): a table dropped is
+`NoSuchTableException`, a pointer moved on loads the file it names, and only
+a file the catalog still names is `NotFoundException`, a lost file. An
+operation that loads a table from the read it stages on (a drop with purge,
+`reinline`, `commitTransaction`) takes the file gone as a change since its
+read (`LogCatalog.tableOpsAsRead`;
+`TestCatalogRegressions$StagedReadRacingAPurge`): `NoSuchTableException` if
+the table was dropped, else `CommitFailedException`, which the drop and the
+reinline retry on a fresh read. Iceberg's own refresh reports the race as the
+missing file too: C29 (load racing a purge) in
+[ICEBERG_ISSUES.md](ICEBERG_ISSUES.md), fixed on the fork's `core-fixes`; the
+catalog does not depend on that fix. A drop with purge whose table's metadata
+file is lost (a fresh read still names it) drops the table and leaves its
+files, as Iceberg's metastores do (apache/iceberg#5510;
+`TestCatalogRegressions$PurgeOfATableWithALostMetadataFile`).
 
 A drop that keeps the table's files (`purge` false: Spark's `DROP TABLE`
 without `PURGE`, REST's drop) leaves a table any Iceberg catalog can bring
@@ -1294,10 +1321,13 @@ The catalog's log properties (`LogCatalogProperties`) configure the commit
 loop: `fileio.catalog.max.append.count` and `max.append.size` set when it
 compacts ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) §"Commits on one object"),
 `fileio.catalog.committed.retention.ms` how long the committed set keeps an id
-([LOG.md](LOG.md) §"The committed set and GC"), and
+([LOG.md](LOG.md) §"The committed set and GC"),
 `fileio.catalog.throttle.retry.min-wait-ms` the backoff after a throttled
 write, and `fileio.catalog.race.retry.basis` (with `race.retry.min-wait-ms`)
-the backoff after a lost race.
+the backoff after a lost race. None of them is in a record: each writer's own
+settings decide how it commits, and writers with different settings share a
+catalog. [CONFIGURATION.md](CONFIGURATION.md) lists every property with its
+default.
 
 ## Late-Binding
 
@@ -1305,8 +1335,8 @@ Writers never allocate entity IDs. A create action carries a negative
 late-bound ID, and replay binds it to a real ID:
 
 - `CatalogMutation.intention()` sorts new namespaces by depth (parents
-  before children) and numbers new namespaces and tables `-1, -2, ...`
-  (separate sequences). Actions later in the same transaction reference
+  before children) and numbers new namespaces, tables and views `-1, -2,
+  ...` (separate sequences). Actions later in the same transaction reference
   a new entity by its late-bound ID.
 - A create carries no version of its own: replay gives the new entity
   version 1. A field that names another entity's version or removals
@@ -1315,7 +1345,7 @@ late-bound ID, and replay binds it to a real ID:
   entity is created in the same txn; a property change by key names such a
   namespace by its late-bound ID alone.
 - On replay, `CatalogIntention.apply` binds each late-bound ID, at its
-  defining create, to the replaying state's next namespace / table ID
+  defining create, to the replaying state's next namespace, table or view ID
   (`ProtoCodec.IdBinding`), and resolves later references to it. Every
   reader replays the log in the same order, so every reader assigns the
   same IDs.
@@ -1324,20 +1354,20 @@ late-bound ID, and replay binds it to a real ID:
   ID, which could bring back an ID a drop retired, fails the read: no writer
   sends one.
 
-Binding at replay is what keeps concurrent creates apart. When writers
-allocated IDs from their own snapshot, two writers that read the same
-snapshot and created unrelated entities -- e.g. tables in different
-namespaces -- wrote records with the same ID. Both records verified,
-and replay let the second overwrite the first.
+Binding at replay is what keeps concurrent creates apart. Were writers to
+allocate IDs from their own read, two writers that read the same state and
+created unrelated entities (tables in different namespaces, say) would write
+records with the same ID; both records would verify, and replay would let the
+second overwrite the first.
 
 ## State Model
 
-The catalog state is held in `CatalogState` (immutable snapshot). A read of
-the log (`Replica`, [LOG.md](LOG.md) §"Replay") pairs it with the log's
-identity (`logId`, a UUIDv7), its committed set (`committed`, the inner
-`CommittedTransactions` bytes, queried in place), the tail the read ended at,
-and the number of intention records after the checkpoint
-(`intentionRecords`):
+The catalog state is held in `CatalogState` (immutable). A read of the log
+(`Replica`, [LOG.md](LOG.md) §"Replay") pairs it with the log's identity
+(`logId`, a UUIDv7), its committed set (`committed`, a `CommittedSet`), the
+tail the read ended at, and the number of intention records after the
+checkpoint (`intentionRecords`). A builder that continues a state shares its
+maps (`SharedMap`) and copies only the buckets a record changes:
 
 | Field                | Type                             | Description                          |
 |----------------------|----------------------------------|--------------------------------------|
@@ -1351,19 +1381,24 @@ and the number of intention records after the checkpoint
 | `tableLookup`        | `Map<TableIdentifier, Integer>`  | Table name → ID (derived)            |
 | `viewById`           | `Map<Integer, ViewEntry>`        | View ID → entry                      |
 | `viewLookup`         | `Map<TableIdentifier, Integer>`  | View name → ID (derived)             |
-| `tblInlineMetadata`  | `Map<Integer, byte[]>`           | Table ID → encoded TableMetadata bytes |
-| `tblInlineMetadataCodec` | `Map<Integer, Byte>`         | Table ID → codec tag of those bytes  |
-| `tblManifestPrefix`  | `Map<Integer, String>`           | Table ID → manifest-list prefix      |
+| `tblInlineMetadata`  | `Map<Integer, InlineTable>`      | Table ID → its metadata: encoded bytes with their codec, and/or the fields replay keeps |
+| `tblManifestPrefix`  | `Map<Integer, String>`           | Table ID → manifest prefix           |
 | `manifestPool`       | `Map<Integer, Map<String, ManifestFile>>` | Per-table manifest pool     |
 | `snapshotManifests`  | `Map<Integer, Map<Long, List<String>>>`   | Per-snapshot manifest paths |
-| `conflictEncoding`   | `String`                         | The conflict encoding's name; null: unset (`lamport`) |
+| `poolOrdinals`, `nextOrdinal` | `Map<Integer, Map<String, Integer>>`, `Map<Integer, Integer>` | Per-table pooled manifests' ordinals, and the next |
+| `sealedBlocks`       | `Map<Integer, SortedMap<Long, SealedBlock>>` | Per-table sealed snapshot blocks |
+| `conflictEncoding`   | `ConflictEncodings.Config`       | The conflict encoding, its buckets and hash; null: unset (`lamport`) |
+| `snapshotBlock`, `snapshotWindow` | `int`, `int`        | Snapshot paging; block 0 pages nothing |
 | `conflictStates`     | `Map<Integer, EncodingState>`    | Table ID → the encoding's state of it |
 
-Inline-only fields (`tblInlineMetadata`, `tblInlineMetadataCodec`,
-`tblManifestPrefix`, `manifestPool`, `snapshotManifests`) are described in
-[SPEC_TM.md](SPEC_TM.md) and [SPEC_ML.md](SPEC_ML.md). The committed set is
-queried in place (`CommittedSet.contains`); `ids()` decodes a `Set<UUID>` on
-demand, for tests and tooling.
+Inline-only fields (`tblInlineMetadata`, `tblManifestPrefix`, `manifestPool`,
+`snapshotManifests`, `poolOrdinals`, `nextOrdinal`, `sealedBlocks`) are
+described in [SPEC_TM.md](SPEC_TM.md) and [SPEC_ML.md](SPEC_ML.md); an
+`InlineTable` is design.md §"Replay State"'s. A state also keeps what no
+checkpoint encodes: the pages its records dropped that no compactor has
+deleted yet, and how many of each table's pooled data manifests have no first
+row id. The committed set is queried in place (`CommittedSet.contains`);
+`ids()` decodes a `Set<UUID>` on demand, for tests and tooling.
 
 **The root namespace** is an ordinary `NsEntry` row with id 0
 (`parentId = 0`, `name = ""`), present in every catalog and written to
@@ -1376,11 +1411,11 @@ reserved:
 
 - it is not addressable by name: `namespaceLookup` omits it, so
   `Namespace.empty()` does not exist as far as callers are concerned;
-- no action may create or drop it (`CreateNamespace` / `DropNamespace`
-  with id 0 fail verification);
+- no action may create or drop it: a `CreateNamespace` or `DropNamespace`
+  with id 0 fails the read;
 - tables and namespace properties cannot live on it. Writers enforce
   this, not replay: `CatalogMutation` treats the empty namespace as one
-  that does not exist, and `FileIOCatalog.isValidIdentifier` rejects a
+  that does not exist, and `LogCatalog.isValidIdentifier` rejects a
   table identifier with an empty namespace.
 
 **Entry classes:**
@@ -1388,11 +1423,11 @@ reserved:
 - `NsEntry(int parentId, String name, int version, int removals, int
   propertiesVersion)` — namespace metadata; `version` is its children's,
   `removals` counts the names it has freed, `propertiesVersion` its
-  properties' changes.
-  The `namespaceLookup` map is rebuilt from `namespaceById` by walking
-  parent chains.
+  properties' changes. The `namespaceLookup` map is rebuilt from
+  `namespaceById`, by walking parent chains, by a build that adds a
+  namespace.
 - `TblEntry(int namespaceId, String name, int version, String metadataLocation)`
-  — table metadata. For inline tables `metadataLocation` is null; the actual
+  — table metadata. For inline tables `metadataLocation` is null; the
   metadata lives in `tblInlineMetadata`.
 - `ViewEntry(int namespaceId, String name, int version, ...)` — a view: its
   metadata file's location, or its metadata inline with its codec, exactly one
@@ -1413,14 +1448,14 @@ would lose its metadata file there.
 ## Action Verification Rules
 
 Replay applies a record only if the committed set admits its id (not in the
-set, and above its GC horizon; [LOG.md](LOG.md) §"The committed set and GC")
-and `CatalogIntention.verify` accepts it. A record it cannot replay (its id
-is not a UUIDv7; its intention, or a `TableMetadataDelta` it carries, does not
-decode; a value this build does not know, such as a conflict encoding or an
-inline metadata codec; a value no writer sends) is not rejected: replay fails
-the read, naming it, unless the reader skips it by its id
-(`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay"). Among the values
-no writer sends, checked against the record alone:
+set, and above its GC horizon and its floor; [LOG.md](LOG.md)
+§"The committed set and GC") and `CatalogIntention.verify` accepts it. A record it cannot
+replay (its id is not a UUIDv7; its intention, or a `TableMetadataDelta` it
+carries, does not decode; a value this build does not know, such as a
+conflict encoding or an inline metadata codec; a value no writer sends) is
+not rejected: replay fails the read, naming it, unless the reader skips it by
+its id (`fileio.catalog.replay.skip`; [LOG.md](LOG.md) §"Replay"). Among the
+values no writer sends, checked against the record alone:
 
 - a late-bound id referenced before (or without) its defining create,
   or defined twice, or a create that names a concrete id
@@ -1461,7 +1496,8 @@ could otherwise apply once the entry caught up.
 | UpdateView               | view version matches (every encoding), and a versioned change of an inline view's properties alone the view is inline there; one by key: the view is inline at that version or later, its `identity_version` at most it ([Property Changes](#property-changes)) |
 | DropView                 | view version matches                                      |
 | RenameView               | view version matches; the new name binds in the destination namespace (below) |
-| SetConflictEncoding      | the catalog has no encoding and has never had a table; a configuration of its encoding ([Conflict Encodings](#conflict-encodings)) |
+| SetConflictEncoding      | the catalog has no encoding and has never had a table; another configuration than one of its encoding fails the read ([Conflict Encodings](#conflict-encodings)) |
+| SetSnapshotPaging        | the catalog has no paging and has never had a table; a block below 1 or a negative window fails the read |
 
 A version that must match is one its writer read, 0 or more: a negative one
 fails the read ([Pointer-Mode Action Messages](#pointer-mode-action-messages)).
@@ -1485,9 +1521,11 @@ Every action verifies on the state before the record, so a create or rename
 into a name its own record frees, of a table or a view (a `DropTable` or
 `DropView` of what holds it, or a `RenameTable` or `RenameView` of it out),
 goes by `*_version`: by `*_removals` the name would be taken
-(CATALOG_TRANSACTIONS.md). The record frees a name before it takes it: drops
-first, then updates, then renames, each after any rename out of the name it
-takes, then creates, then namespace drops (`CatalogMutation.intention`). A
+(CATALOG_TRANSACTIONS.md). The record frees a name before it takes it: after
+the namespaces it creates and the property changes, its drops of tables and
+views come first, then table updates and reads, then renames, each after any
+rename out of the name it takes, then creates of tables and views, then
+namespace drops (`CatalogMutation.intention`). A
 table or a view and a namespace may share a name under either condition.
 The `name` condition is stable (S2, [LOG.md](LOG.md) §"Unconditional
 appends"): namespace ids are never reused, removals only grow, and a taken
@@ -1498,16 +1536,16 @@ would apply once the table was dropped, from a late copy of its record.
 
 Each `apply()` bumps the version of any entity whose state it mutates: a
 table update or rename bumps the table (an update from its version where
-the record lands), and a create starts its entity at the record's
-`version` (1). A namespace's version covers its children: creating,
+the record lands), and a create starts its entity at version 1. A
+namespace's version covers its children: creating,
 dropping or renaming a child bumps the parent namespace (a rename bumps
 both, when they differ). Its properties have a version of their own
 (`properties_version`), which setting or removing a property bumps, in
 either form, and which only a versioned property change reads (one by key
 reads only that the namespace exists): a property change and a change of
 the children never conflict, as a table's concerns are stamped apart
-([Property Changes](#property-changes)). A namespace's removals count the names
-freed in it: `DropTable` and `DropView` add one to their namespace's,
+([Property Changes](#property-changes)). A namespace's removals count the
+names freed in it: `DropTable` and `DropView` add one to their namespace's,
 `DropNamespace` to its parent's, and `RenameTable` and `RenameView` to the
 namespace they leave, even when the new name is in the same namespace. A
 view's create, drop and rename bump namespaces' versions as a table's do, so
@@ -1523,14 +1561,15 @@ that falls out of these rules.
 Protobuf's forward and backward compatibility applies: new field numbers
 can be added without breaking old readers. The format has never been
 deployed, so a removed field's number is not reserved, and some numbers are
-unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in `CreateNamespace`,
-`CreateTable`, `CreateTableInline` and `CreateView`).
+unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in
+`CreateNamespace`, `CreateTable`, `CreateTableInline` and `CreateView`).
 
-- Unknown fields are silently skipped during decode (`ProtoCodec.skipField`,
-  for wire types 0, 1, 2 and 5); an unknown wire type throws, failing the
-  read. A newer writer's field that changes what a record does would part
-  the readers that skip it from those that know it ([errata.md](errata.md)
-  D33); with one implementation, none arrives.
+- Unknown fields are silently skipped during decode (`ProtoWire.skipField`
+  and `InlineDeltaCodec`'s own, for wire types 0, 1, 2 and 5); an unknown
+  wire type throws, failing the read. A newer writer's field that changes
+  what a record does would part the readers that skip it from those that
+  know it ([errata.md](errata.md) D33 (no scope witness)); with one
+  implementation, none arrives.
 - An action type the reader does not know fails the read: an engine that
   knows it would apply it, so one that rejected the record, or applied the
   rest of it, would hold another state. So does a table metadata update type
@@ -1538,10 +1577,11 @@ unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in `CreateNamespace`,
 - A reader refuses a checkpoint or record that names a conflict encoding it
   does not know (`ConflictEncodings.byName`).
 - `Checkpoint.min_reader_version` gates changes a reader cannot skip safely:
-  every checkpoint carries `ProtoCodec.SUPPORTED_READER_VERSION` (1), and a
-  reader refuses one that lacks the field or carries more than it supports. It
-  gates checkpoints only: a record appended to a checkpoint is read by any
-  reader that accepts the checkpoint.
+  every checkpoint carries the version it needs (2 if it holds a view, else
+  1), and a reader refuses one that lacks the field or carries more than it
+  supports (`ProtoCodec.SUPPORTED_READER_VERSION`, 2). It gates checkpoints
+  only: a record appended to a checkpoint is read by any reader that accepts
+  the checkpoint.
 - The envelope has its own reader version, `LogCheckpoint.min_reader_version`
   ([LOG.md](LOG.md) §"The envelope"), and the catalog file's header its
   format version ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) §"Schema
@@ -1556,6 +1596,9 @@ unused (`Checkpoint` 1 and 8-9, `Intention` 1 and 2, and 2 in `CreateNamespace`,
 | `iceberg-fileio-catalog/src/main/java/.../CatalogState.java` | Immutable catalog state + builder |
 | `iceberg-fileio-catalog/src/main/java/.../ProtoCodec.java` | Wire encoding/decoding, `CatalogIntention`, action types |
 | `iceberg-fileio-catalog/src/main/java/.../InlineDeltaCodec.java` | Inline TM/ML delta encode/decode/apply |
+| `iceberg-fileio-catalog/src/main/java/.../NativeDelta.java` | Replay of a delta on a table's fields |
+| `iceberg-fileio-catalog/src/main/java/.../Landing.java` | A delta's late-bound fields where it lands, and what cannot merge |
+| `iceberg-fileio-catalog/src/main/java/.../ConflictEncodings.java` | The conflict encodings by name, and a table action's verdict |
 | `iceberg-fileio-catalog/src/main/java/.../CatalogMutation.java` | A transaction staged on a read, with its intention |
 | `iceberg-fileio-catalog/src/main/java/.../CatalogLog.java` | The catalog's log: reads, commits, Iceberg's exceptions |
 | `iceberg-fileio-catalog/src/main/java/.../LogCatalog.java` | Catalog + `FileIOTableOperations`, over any log |

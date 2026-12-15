@@ -196,7 +196,7 @@ abstract class MultiWriterStorage {
      * One object, its reads binding at the open, or pinned, live or spliced after a lookup that
      * another writer's preemption can follow ({@code reads}; TAIL_READS.md, errata T6); its reads
      * recording the version they find, one GET a read with no lookup, if {@code recordingReads}
-     * (S3, ADLS; TAIL_READS.md step 7).
+     * (S3, ADLS; TAIL_READS.md "Reads").
      */
     File(boolean strictVersions, InMemoryAtomicFileIO.ReadMode reads, boolean recordingReads,
         int segmentLimit, boolean tailReads) {

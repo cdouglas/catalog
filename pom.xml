@@ -168,9 +168,9 @@
   </build>
 
   <profiles>
-    <!-- The engines' integration tests (docs/ENGINE_INTEGRATION.md: Spark, stage 2; Flink,
-         stage 4) run in every build but one that sets skipEngineIT: an offline build whose
-         repository holds no engine, as the fuzz image's does (fuzz/image.sh, fuzz/ce-fuzz) -->
+    <!-- The engines' integration tests (docs/ENGINE_INTEGRATION.md "Tests") run in every build
+         but one that sets skipEngineIT: an offline build whose repository holds no engine, as
+         the fuzz image's does (fuzz/image.sh, fuzz/ce-fuzz) -->
     <profile>
       <id>engine-it</id>
       <activation>

@@ -17,7 +17,7 @@
 # specific language governing permissions and limitations
 # under the License.
 #
-# Flink on real cloud (docs/ENGINE_INTEGRATION.md, stage 5).
+# Flink on real cloud (docs/ENGINE_INTEGRATION.md, "Flink on real cloud").
 #
 # Usage: run.sh <outdir> [store ...]      stores: s3-express s3-standard gcs adls (default: all)
 #

@@ -9,55 +9,68 @@ listed below are the specs of record; this page restates only enough to name the
 | Layer | Documents | What they cover |
 |---|---|---|
 | The intention log, for any state machine on any provider | [LOG.md](LOG.md), schema `intentlog-core/src/main/proto/log.proto` | The `SharedLog` interface and what a provider must guarantee (P1–P6), the checkpoint and record envelope, replay, the committed set and its GC, the commit loop, compaction, providers |
-| The log in one object | [ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) | The catalog file: header, checkpoint, appended records; commits on one object |
+| The log in one object | [ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md), [TAIL_READS.md](TAIL_READS.md) | The catalog file: header, checkpoint, appended records, each frame's trailer; commits on one object; why a read of the tail alone is sound |
+| The log on Azure Append Blobs | [LOG_SEGMENTS.md](LOG_SEGMENTS.md), [AZURE_LOG.md](AZURE_LOG.md), [AZURE_LOG_FORMAT.md](AZURE_LOG_FORMAT.md) | The segmented log: a catalog object holding the checkpoint and the segments' Installs, records in segments (D1–D13, SG1–SG11); its requests on Azure; its format and protocol, for review |
+| The log on Kafka | [KAFKA_LOG.md](KAFKA_LOG.md) | The stream log: a catalog object holding the checkpoint, records in a Kafka topic (K1–K16) |
 | The catalog as a state machine | [SPEC.md](SPEC.md), schema `iceberg-fileio-catalog/src/main/proto/catalog.proto` | The catalog's checkpoint and intentions, worked examples, wire format, replay, verification rules |
-| Conflict encodings | [SPEC.md](SPEC.md) §"Conflict Encodings", [SPEC_TM.md](SPEC_TM.md) §"Late-bound fields" | Each encoding's witness, the state it keeps per table and what it admits beyond `lamport`; how a delta admitted on a newer version is finalized there |
+| Each record, message and checkpoint entity | [manual/](manual/README.md) | A page per record: its fields byte by byte, where it applies, what it changes, an example, the code; generated tables checked by the build |
+| Conflict encodings | [SPEC.md](SPEC.md) §"Conflict Encodings", [SPEC_TM.md](SPEC_TM.md) §"Late-bound fields", [manual/conflict/](manual/conflict/README.md) | Each encoding's witness, the state it keeps per table and what it admits beyond `lamport`; how a delta admitted on a newer version is finalized there |
 | Inline table metadata | [SPEC_TM.md](SPEC_TM.md) | Codecs, when a commit sends a delta, full metadata or a pointer, the delta's structure, replay determinism |
-| Inline manifest lists | [SPEC_ML.md](SPEC_ML.md) | The manifest pool and per-snapshot lists, and how writers in different modes interoperate |
-| Invariants and conflict matrices | [design.md](design.md) | I1–I12 (I11: a checkpoint is the replay of the log; I12: an encoding admits only what Iceberg's retry commits); pairs of operations under each encoding |
+| Inline manifest lists and manifests | [SPEC_ML.md](SPEC_ML.md), [INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) | The manifest pool and per-snapshot lists, and how writers in different modes interoperate; small manifests' content held in the pool |
+| Views and catalog transactions | [VIEWS.md](VIEWS.md), [CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md) | A view's records and checkpoint rows; a multi-table transaction's record and what it reads |
+| Invariants and conflict matrices | [design.md](design.md) | I1–I13 (I11: a checkpoint is the replay of the log; I12: an encoding admits only what Iceberg's retry commits); pairs of operations under each encoding |
 | Bytes | [format-explorer/](format-explorer/index.html) | A decoder of catalog files in the browser, with scenarios generated from the codecs |
 | Paging | [COMMITTED_PAGING.md](COMMITTED_PAGING.md), [SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md) | The committed set's old ids and tables' old snapshots paged out of checkpoints |
-| Known costs and shortcuts | [errata.md](errata.md), [REPLAY_BENCH_RESULTS.md](REPLAY_BENCH_RESULTS.md), the lab's ingest pages | Fixed commit knobs and windows, expiry starvation, inline-ML growth, unbounded stamps, the latency models |
+| Settings | [CONFIGURATION.md](CONFIGURATION.md) | Every property the catalog reads, its default and its effect; which the catalog's first record fixes |
+| Known costs and shortcuts | [errata.md](errata.md), [REPLAY_BENCH_RESULTS.md](REPLAY_BENCH_RESULTS.md), the lab's ingest pages | Commit knobs, windows and segment limits not derived from the store, inline-ML growth, commit ids' unbounded stamps, the record and checkpoint sizes not yet measured on production-like data |
 
 ## The parts
 
 A log is a checkpoint and the records after it. On one object (`AtomicFileLog`) both are in the
-catalog file: an 8-byte header, the checkpoint, then each record, each framed by its length. On
-a shared log the records are the log's entries and checkpoints are stored apart, each the state
-through a position.
+catalog file: an 8-byte header, the checkpoint, then each record, each frame its length, its
+message and a 20-byte trailer (the object's incarnation, the frame's offset, a CRC32C;
+ATOMIC_FILE_LOG.md). On a log with checkpoints apart (the segmented and stream logs, and the
+in-memory shared log) the records are the log's entries and a checkpoint is stored apart, the
+state through a position.
 
 ```
 LogCheckpoint                                  log.proto
   log_id                                       the log's UUIDv7
-  committed: CommittedTransactions             ids replay applied within the retention, ~11 B each
+  through                                      the position it covers, on a log with checkpoints apart
+  committed: CommittedTransactions             ids replay applied: those inside the admission
+                                                 window as blocks, ~11 B each; older ones as pages
   state: Checkpoint                            catalog.proto
-    namespaces, tables                         ids, versions, names, properties
+    namespaces, tables, views                  ids, versions, names, properties
     Table                                      a pointer table: its metadata file's location
     InlineTable                                an inline table:
       metadata                                   TableMetadata, structural codec (gzip at its fastest level)
-      manifest_prefix, manifest_pool             every manifest its snapshots list, once each
-      snapshot_refs                              per snapshot, its list as indices into the pool
+      manifest_prefix, manifest_pool             every manifest its inline lists name, once each, with its ordinal
+      snapshot_refs                              per snapshot, its list as ordinals, or as its parent's changed
+      sealed_blocks                              old snapshots sealed into pages: names, roots, live ids
       conflict_state                             what the catalog's encoding keeps of the table
-    conflict_encoding                            the encoding, its bucket hash and bucket counts
+    conflict_encoding, snapshot_paging         the encoding, its bucket hash and counts; B and W
 
 LogRecord                                      log.proto
   id                                           the commit's UUIDv7
   intention: Intention                         catalog.proto: the transaction's actions, e.g.
     UpdateTableInline                            a table commit:
       id, version, pinned                          the table, the version its writer read
-      delta: TableMetadataDelta                    or full_metadata, or metadata_location
+      delta: TableMetadataDelta                    or full_metadata (a move to a metadata file
+                                                     is UpdateTableLocation)
         AddSnapshot                                  id, parent, summary (CompactSummary), footprint
         SetSnapshotRef                               the branch it moves
         AddManifestDelta, RemoveManifestDelta        the snapshot's list against its parent's
         RemoveSnapshots, AddSchema, ...              other updates
   | advance_horizon: AdvanceHorizon            a GC of the committed set
+  | page_out: PageOut                          the oldest inline block of ids sealed into its page
 ```
 
 Replay folds each record onto the state in log order: it decodes the record, the catalog's
 conflict encoding judges each table action where it lands (verify), and an admitted action
-applies to the table's fields (`NativeDelta`, or Iceberg's `TableMetadata.Builder` for what it
-does not cover) and to the manifest pool and lists. A reader publishes the state after a batch of
-records (builds it); a compaction encodes the state as a checkpoint.
+applies to the table's fields (`NativeDelta`, with the head updates through Iceberg's
+`TableMetadata.Builder` on the table's head) and to the manifest pool and lists. A reader
+publishes the state after a batch of records (builds it); a compaction encodes the state as a
+checkpoint.
 
 ## What a record holds
 
@@ -113,8 +126,8 @@ the others); on generated logs with production-sized totals (1.5 TB a table), 31
 ## What a checkpoint holds
 
 The checkpoint at the end of the capture, from the ingest benchmark's breakdown
-(`compactions.jsonl`; campaign `i14-summary`, the baseline workload's capture made again on this
-build, 184,300 records in):
+(`compactions.jsonl`; campaign `i14-summary`, 2026-12-09, the baseline workload's capture made
+again on that build, 184,300 records in):
 
 | Part | Bytes | Share of the state |
 |---|---|---|
@@ -123,18 +136,24 @@ build, 184,300 records in):
 | Inline table metadata (16 tables, about 8 KB each at about 181 snapshots each: about 45 B a snapshot) | 129 KB | 29% |
 | Conflict state, namespaces, pointer tables, the rest | 24 KB | 5% |
 | **The state** | **449 KB** | |
-| The committed set: rate × retention ids at about 11 B each | 2 MB at 100 records/s, 20 MB at 1,000 (30 minutes) | |
+| The whole committed set: rate × retention ids at about 11 B each | 2 MB at 100 records/s, 20 MB at 1,000 (30 minutes) | |
 
 A pool entry was about 108 B (i8-shapes, i9-format), mostly its path; named under its table's
 prefix it is about 59 B, in every workload. A table's inline metadata was about 65 B a snapshot
 before the structural codec wrote snapshot summaries as a block's keys, shapes and columns
 (`SummaryBlock`): 176 KB for 2,729 snapshots on a capture of the same workload. At 1,000
-records/s the committed set is 98% of the checkpoint; without it, the pools and lists are 66%.
+records/s the whole committed set would be 98% of the checkpoint; without it, the pools and lists
+are 66%. A checkpoint holds inline only the ids inside the admission window (5 minutes), and
+names pages for the older ones while the inline set exceeds its threshold (1 MiB;
+[COMMITTED_PAGING.md](COMMITTED_PAGING.md)): at 1,000 commits a second, the set was 3.4 MB of a
+4.1 MB checkpoint at the median compaction (ingest campaign `i11-paging`).
 
 ## What replay costs
 
-One thread, no storage (`IngestFoldBench`, JMH, the capture with its ids retimed to 1,000
-records/s and the committed set at its steady state for 30 minutes):
+Measured 2026-10-28, on that day's build: the committed set whole in the checkpoint, and replay
+applying snapshots, refs and properties to a table's fields and every other update through
+Iceberg's builder. One thread, no storage (`IngestFoldBench`, JMH, the capture with its ids
+retimed to 1,000 records/s and the committed set at its steady state for 30 minutes):
 
 | | Ids in order, evenly spaced | Ids as commits mint them (Poisson landings, lognormal lateness, clock skew) |
 |---|---|---|
@@ -178,12 +197,29 @@ Where an encode's time goes:
   one every 100 records (campaign `i6-compaction`, cbe9410's profile), gzip of the inline metadata
   is about 30% of the encode, the structural snapshots block 14%, and the pools and lists 18%.
 
+The record formats of 2026-10-29 (records naming summary entries a snapshot shares with its
+parent and removed manifests by index in the parent's list; then manifests named by UUID and
+number under their table's prefix, and a delta's one new snapshot's id written once) were timed
+side by side with the format before them (JMH `IngestFoldBench` on havoc, campaign `j1-fold`,
+each build on its own capture of the same workload, steady set, batches of 64). Replay was within
+JMH's error of the old format's in six of the seven workloads (one table 15% faster, at the edge
+of the error: removals by index). On merge2, whose lists hold one or two manifests so that a
+record's fixed costs dominate, j1-fold measured it 35% slower beside two other runs and a fuzz
+round; alone, with three forks, 16% slower (37.2k to 31.2k records/s). Most of that was the
+table's metadata log, up to 100 entries copied for every record, which cost more as the new
+records changed what else replay touched (memory stalls: a lookup made faster, or a step skipped
+outright, moved the time to the next one). Replay extends the log in place (`Window`), which
+brings merge2 back to 37.2k and leaves the baseline workload within its forks' noise (-1% over
+four runs); a lazier summary or skipping the reference checks gained nothing measurable. With a
+compaction every 100 records, the three formats ingest within 5% of each other (campaign
+`h1-shapes`).
+
 ## How it grows
 
 | Part | Grows with | Cost now |
 |---|---|---|
-| A record | the commit's changes: the manifests it adds, its snapshot's summary | 241 B on average (744 B before records referred to their parents, 333 B before they named manifests by number) |
-| The committed set | rate × retention | about 11 B per id |
+| A record | the commit's changes: the manifests it adds, its snapshot's summary | 241 B on average |
+| The committed set | rate × admission window inline, older ids in pages | about 11 B per id |
 | A table's manifest pool | its live manifests | about 59 B per manifest (108 B with paths as text) |
 | A table's lists | its retained snapshots × the manifests they change | about 19 B per snapshot here |
 | A table's inline metadata | its retained snapshots, schemas and specs | about 45 B per snapshot |
@@ -200,41 +236,14 @@ In order of what the measurements say each would save:
   - a validated commit's row filter, Iceberg's expression JSON (`FootprintCheck.filter`; 10 B
     per record on average, from the 5% of records that validate);
   - the delta's `last_updated_ms` as a varint of the epoch (7 B), where the snapshot's timestamp
-    is already a small delta from it;
-  - done (2026-10-29): summary entries a snapshot shares with its parent, and removed manifests,
-    by index in the parent's list (together 55% of the baseline's bytes, above). Replay (JMH
-    IngestFoldBench on havoc, campaign j1-fold: the builds side by side, each on its own capture
-    of the same workload, steady set, batches of 64) is within JMH's error of the old format's in
-    six of the seven workloads (one table 15% faster, at the edge of the error: removals by
-    index). On merge2, whose lists hold one or two manifests so that a record's fixed costs
-    dominate, j1-fold measured it 35% slower beside two other runs and a fuzz round; alone, with
-    three forks, 16% slower (37.2k to 31.2k records/s). Most of that was the table's metadata
-    log, up to 100 entries copied for every record, which cost more as the new records changed
-    what else replay touched (memory stalls: a lookup made faster, or a step skipped outright,
-    moved the time to the next one). Replay now extends the log in place (`Window`), which brings
-    merge2 back to 37.2k and leaves the baseline workload within its forks' noise (-1% over four
-    runs); a lazier summary or skipping the reference checks gained nothing measurable.
-  - done (2026-10-29): manifests named by UUID and number under their table's prefix, and a
-    delta's one new snapshot's id written once (another 26% of every workload's bytes). Replay is
-    within JMH's error of the format before them in every workload (j1-fold). With a compaction
-    every 100 records, the three formats ingest within 5% of each other (campaign h1-shapes).
-  - done (2026-12-07): a summary's derived counts (`total-*`, and an inline list's
-    `manifests-created` and `manifests-kept`) left to replay where it derives the same (above:
-    21 B, 9.7%, on the u1 captures). Replay derives them wherever a record lands, from the
-    parent's summary and the size its inline list keeps; its cost in a fold is not yet measured
-    (IngestFoldBench).
-- **Checkpoints:**
-  - the committed set paged out ([COMMITTED_PAGING.md](COMMITTED_PAGING.md)): 20 MB to 1-4 MB at
-    1,000 records/s;
-  - lists packed or delta-encoded against their parents (errata D18), now the largest part of
-    the state;
-  - done (2026-10-29): pool entries named by UUID and number under their table's prefix (108 B
-    to 59 B each).
-- **Replay** (the fold's profile above):
+    is already a small delta from it.
+- **Replay** (the fold's profile above, of 2026-10-28):
   - a snapshot's list built without copying its parent's (19%);
   - `TableChange.of` computed once per action, not by each of its users;
   - expiry's list cleanup by reference counts instead of a scan of every list (9% for 2% of the
-    records).
+    records);
+  - the cost in a fold of deriving a summary's counts where a record lands (SPEC_TM.md "Derived
+    counts"), not yet measured (`IngestFoldBench`).
 - **Encoding a checkpoint:** lists kept as pool indices, so a checkpoint writes them without
   looking each manifest up by its path (a sixth of the state's encode); the committed set
   written into the envelope without a copy.

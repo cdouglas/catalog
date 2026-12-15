@@ -35,7 +35,8 @@ import org.intentlog.testkit.CommitProtocol;
  * check of each tail read against a whole read runs under the first two. Whether its reads record
  * the version they find is drawn too: if they do (S3, ADLS), a read is one GET with no lookup
  * before it, and a tail read that finds the object replaced reads the rest of the version it found
- * by a second GET, which the modes after the first may serve live or spliced (step 7).
+ * by a second GET, which the modes after the first may serve live or spliced (TAIL_READS.md
+ * "Reads").
  */
 class TestAtomicFileCommitProtocol {
 

@@ -267,8 +267,8 @@ class TestSegmentedCommitProtocol {
   }
 
   /**
-   * Each instance's install-ahead margin (LOG_SEGMENTS.md "Installing"): the default (1% of K, one
-   * index at the run's small limits), two, or the whole segment, so that a segment is installed
+   * Each instance's install-ahead margin (LOG_SEGMENTS.md "Installing"): the default (a tenth of K,
+   * at least one index), two, or the whole segment, so that a segment is installed
    * while the one before has room; instances whose margins differ install at their own indices,
    * and race.
    */

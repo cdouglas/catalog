@@ -36,7 +36,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 /**
  * A checkpoint writes the inline tables that have not changed as the bytes they had: from the
  * checkpoint a replica was decoded from, or the last one its catalog encoded (CheckpointMemo,
- * docs/CHECKPOINT_PLAN.md R0.2). The suites run with {@code fileio.catalog.replay.check}, under
+ * docs/design.md "Checkpoint memo"). The suites run with {@code fileio.catalog.replay.check}, under
  * which every table written from the memo is checked against its fresh encoding.
  */
 class TestCheckpointMemo {

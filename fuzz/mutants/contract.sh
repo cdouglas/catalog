@@ -40,7 +40,7 @@
 # CREATE (a write that requires the name to be free, for an object nothing appends to; the fork's
 # AtomicOutputFile.Strategy.CREATE): pagecas puts a page by a CAS from a file that has seen no
 # version, which atomically creates it too but, on Azure, by a staged Append Blob and a rename (a
-# hundred writes' cost, D58 (Azure needs hierarchical namespace)); TestAtomicFileLog's
+# hundred writes' cost: errata D58 (Block Blob catalog object)); TestAtomicFileLog's
 # aPageIsPutByACreate fails it. createascas makes the store's CREATE a CAS from the file's snapshot,
 # which replaces an object the file looked up; the contract's createFailsWhereTheObjectExists fails
 # it (2026-12-10).

@@ -7,7 +7,7 @@ table state (the manifest list). It builds on inline table metadata
 
 ## Why
 
-Today, every data commit writes three files:
+Without inlining, every data commit writes three files:
 
 1. **Manifest file(s)** — Avro files containing data file entries.
 2. **Manifest list** — Avro file listing the manifest files for a snapshot.
@@ -31,9 +31,10 @@ Inlining manifest lists into the catalog intention record:
 - carries forward unchanged manifests at zero per-commit cost (they live
   in the catalog's manifest pool, not in every snapshot's list).
 
-Manifest *files* and data files remain external. The catalog now absorbs
-two levels of table state; everything below `ManifestFile` stays where it
-is.
+Manifest *files* and data files remain external, but for small manifests,
+whose content the catalog may hold too
+([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md)). The catalog absorbs two levels
+of table state; everything below `ManifestFile` stays where it is.
 
 ## Storage Model
 
@@ -55,6 +56,8 @@ verbatim.
 // On CatalogState
 Map<Integer, Map<String, ManifestFile>> manifestPool;     // tblId → path → entry
 Map<Integer, Map<Long, List<String>>>    snapshotManifests; // tblId → snapId → ordered paths
+Map<Integer, Map<String, Integer>>       poolOrdinals;     // tblId → path → ordinal
+Map<Integer, Integer>                    nextOrdinal;      // tblId → next ordinal
 ```
 
 In memory, manifest references are path-keyed (not index-keyed) so that
@@ -65,7 +68,7 @@ snapshots' references.
 
 ```protobuf
 message InlineTable {
-  // fields 1-6, 9 and 10: see SPEC_TM.md
+  // fields 1-6, 9, 10 and 13: see SPEC_TM.md
   repeated ManifestFileEntry     manifest_pool  = 7;
   repeated uint32                pool_ordinals  = 12;
   uint32                         next_ordinal   = 11;
@@ -93,6 +96,9 @@ message ManifestFileEntry {
   bool    no_partitions          = 17;  // partitions is null, not an empty list
   bytes   key_metadata           = 15;
   int64   first_row_id           = 16;  // present whenever set, 0 included
+  InlineManifest inline_manifest = 21;  // the manifest's content, held in
+                                        //   the catalog (INLINE_MANIFESTS.md);
+                                        //   absent: the manifest is a file
 }
 
 message PartitionFieldSummaryEntry {
@@ -121,9 +127,10 @@ that is smaller (`ManifestLists`): the parent's list less the manifests at
 manifests the list holds in the parent's order; a whole list starts every
 chain of 64. The lists go in the table's snapshot order, a parent's before
 its children's. So the checkpoint grows with the snapshots plus the
-manifests, not their product (errata D18), and it is a function of the
-state (I11, Bug 80): the ordinals and the counter are state, and the choice
-of whole or change reads only the lists and the snapshots' parents.
+manifests, not their product (but errata D18 (root grows with unmerged
+manifests)), and it is a function of the state (I11): the ordinals and the
+counter are state, and the choice of whole or change reads only the lists
+and the snapshots' parents.
 A checkpoint writes a `SnapshotManifestRefs` for every snapshot with an
 inline list, even an empty one and even when the pool is empty: the
 snapshot's `inline://` manifest-list location resolves through it.
@@ -178,7 +185,8 @@ inline list (empty for none). On apply:
   The pool holds a path only while an inline list names it, so one update
   can restate the pool on a version and not on a later one, where the
   lists that named the path expired or sealed, and a copy of a rejected
-  record would apply there (Bug 185 (late copy passed pool check)). So a
+  record would apply there
+  (`TestCatalogRegressions$ARecordRejectedForRestatingThePool`). So a
   delta merged on a later version (SPEC_TM.md §"Late-bound fields") adds
   no path the table holds that one of its own snapshots wrote, which is
   new to the table on its writer's word (Iceberg names each manifest by a
@@ -195,9 +203,10 @@ inline list (empty for none). On apply:
   inline, before the delta. A snapshot's list never changes, so the paths
   there are the writer's wherever the parent is; a record whose parent the
   table has no list for does not apply (`Landing.unresolved`): on a later
-  version, where a merge would need that list anyway (Bug 79), it refuses
-  the merge; on its base, where its writer read the list, it is one no
-  writer sends, and fails the read, as do indices past the list's end.
+  version, where a merge would need that list anyway
+  (`TestCatalogRegressions$ParentListEvicted`), it refuses the merge; on its
+  base, where its writer read the list, it is one no writer sends, and fails
+  the read, as do indices past the list's end.
 - A manifest one of the delta's snapshots wrote takes, where a conflict
   encoding admits the delta on a later version of the table, the sequence
   numbers and (v3) first row id that snapshot gets there, as does a
@@ -208,9 +217,11 @@ inline list (empty for none). On apply:
   pool entries no remaining list references, after the delta's other
   updates: against the lists of its new snapshots as the delta leaves
   them (an expiry in a transaction may remove the snapshot whose
-  manifest a new snapshot's list drops; Bug 82). A full-mode update
-  prunes the lists of the snapshots its new metadata lacks the same way.
-  So a table's pool holds exactly the manifests its lists name.
+  manifest a new snapshot's list drops:
+  `TestCatalogRegressions$ExpiryInATransactionCollectsThePool`). A
+  full-mode update prunes the lists of the snapshots its new metadata lacks
+  the same way. So a table's pool holds exactly the manifests its lists
+  name.
 - `ExportManifests` names pooled manifests whose content the writer wrote
   to their files before the record (INLINE_MANIFESTS.md MD4): after the
   delta's other updates, each keeps its pool entry without its content, and
@@ -240,7 +251,9 @@ of its parent's, not at all.
 ## Sink Integration
 
 `SnapshotProducer.apply()` checks whether the bound `TableOperations`
-implements `ManifestListSink`:
+implements `ManifestListSink` (and the table does not encrypt its manifest
+lists with Iceberg's `StandardEncryptionManager`: an inline list would be
+stored unencrypted, so such a table keeps its lists in files):
 
 ```java
 public interface ManifestListSink {
@@ -271,21 +284,25 @@ When the sink is present, the producer:
 4. Returns an `InlineSnapshot` (an Iceberg-core class with
    `manifestListLocation() == null`) holding the full in-memory list, so
    the same JVM session can continue without reading the manifest list
-   from storage, and the commit can send it.
+   from storage, and the commit can send it, with the producer's commit
+   footprint (SPEC_TM.md, AddSnapshot).
 
 **No `snap-*.avro` file is written** when the sink path is taken.
 
 When `ops` does not implement `ManifestListSink`, the producer writes the
-manifest list to a `snap-*.avro` file as before and returns a normal
-`BaseSnapshot`. The default path is unchanged.
+manifest list to a `snap-*.avro` file and returns a `BaseSnapshot`, as
+Iceberg does.
 
 ## FileIOCatalog Integration
 
-`FileIOCatalog.newTableOps()` instantiates `InlineManifestTableOperations`
+`LogCatalog.newTableOps` instantiates `InlineManifestTableOperations`
 (extends `FileIOTableOperations` and implements `ManifestListSink`) when
-`fileio.catalog.inline.manifests=true`. Otherwise it uses the existing
-`FileIOTableOperations`. This ensures `SnapshotProducer` only takes the
-sink path when the catalog is prepared to store ML deltas.
+`fileio.catalog.inline.manifests=true`, and `FileIOTableOperations`
+otherwise. So `SnapshotProducer` takes the sink path only when the catalog
+stores inline lists. A table transaction's operations, and those of a create
+transaction of a table found absent, pass the sink on (the fork's
+`BaseTransaction` and `BaseMetastoreCatalog`), so its producers stage their
+lists through the catalog too.
 
 A commit takes each new snapshot's list from the snapshot: the snapshots
 in the new metadata that are `InlineSnapshot`s and not in the base, which
@@ -331,13 +348,14 @@ that lists it. The first snapshot of a table upgraded to v3 lists the
 data manifests it keeps with first row ids they did not have before
 (v3 spec: every data manifest in a v3 snapshot's list has one), so its
 entries differ from the pooled ones; replacing those would change the
-lists of the snapshots before it (design.md I3a). Such a commit, and
-any whose lists give a path another entry than the pool's or than
-another list of the commit (a retried transaction's two snapshots
-naming one manifest at different sequence numbers, before C36 was
-fixed), writes a metadata file, which holds each snapshot's list as it
-is, and the table returns inline with a later update that fits in
-full.
+lists of the snapshots before it (design.md I3a). Such a commit
+(errata D22 (v3 upgrade evicts inline-ML table)), and any whose lists give a
+path another entry than the pool's or than another list of the commit (a
+retried transaction's two snapshots naming one manifest at different
+sequence numbers, which Iceberg without the fork's fix of C36 (retry keeps
+stale manifest seqs) commits), writes a metadata file, which holds each
+snapshot's list as it is, and the table returns inline with a later update
+that fits in full.
 
 The commit does not use the deltas the sink is offered: it would have
 to find them through the table handle that received them, and a catalog
@@ -390,7 +408,7 @@ the new snapshots' lists land atomically with the TM replacement.
 
 Writers sharing a catalog need not agree on `fileio.catalog.inline*`:
 each writer's properties decide only how *it* writes. A table is either
-inline or a pointer table, never both: an `UpdateTable` record (a
+inline or a pointer table, never both: an `UpdateTableLocation` (a
 metadata file location) clears the table's inline state, pool included.
 
 - A **pointer writer** (no inline TM) committing to an inline-ML table,
@@ -405,9 +423,12 @@ metadata file location) clears the table's inline state, pool included.
   the manifests are already final, so they are copied unchanged). The
   snapshot then names that file. A v3 table's snapshot without a first
   row id (from before the upgrade) gets the v2 list it had; an encrypted
-  snapshot (`key_id` set) cannot be written, and the commit fails. The
-  lists are written before the catalog commit; a commit that fails
-  leaves them behind, as it leaves its metadata file.
+  snapshot (`key_id` set) cannot be written, and the commit fails. Each
+  manifest whose content the catalog holds is written to its file first
+  ([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) MD7). The lists are written
+  before the catalog commit; a commit that definitely fails hands them,
+  with its metadata file, to the catalog's cleanup (SPEC_TM.md
+  §"Inline → Pointer (Eviction)").
 - An **inline-TM writer** committing a snapshot to an inline-ML table
   writes an Avro manifest list for it; the table stays inline, in mixed
   mode.
@@ -422,12 +443,15 @@ inline or a file, so any writer reads the same manifests.
 ### Loading
 
 `loadFrom(CatalogState)` detects inline tables and, for each snapshot whose
-ID is in the table's `snapshotManifests` map, replaces the parsed
-`BaseSnapshot` with an `InlineSnapshot` carrying the resolved manifest
-list from the pool. Snapshots without inline ML (older pointer-mode
-snapshots that survived a migration) remain as `BaseSnapshot` with their
-original `manifestListLocation`. A snapshot whose location is the
-`inline://` sentinel but which has no inline list fails the load
+ID is in the table's `snapshotManifests` map, makes an `InlineSnapshot`
+whose manifest list resolves from the pool, on first use where loads are
+lazy (`fileio.catalog.load.lazy`, the default); a snapshot whose list is the
+same object in the state as at an earlier load keeps the `InlineSnapshot`
+that load made (`LogCatalog.InlineSnapshots`). Snapshots without inline ML
+(from a writer that does not inline lists, or from before an eviction) stay
+`BaseSnapshot`s with their `manifestListLocation`; sealed snapshots come
+from their pages (SNAPSHOT_PAGING.md §"Loads"). A snapshot whose location is
+the `inline://` sentinel but which has no inline list fails the load
 (catalog state corrupt). A table with both inline lists and list files
 (mixed mode) loads with a warning, or fails with
 `fileio.catalog.inline.strict=true`.
@@ -437,24 +461,24 @@ The `InlineSnapshot`'s manifests are Iceberg's own classes,
 not the catalog's decoded entries. Iceberg compares manifests by
 equality, which for `GenericManifestFile` is by path: expiry's
 `ReachableFileCleanup` finds the manifests retained snapshots still
-use that way, and found none of the catalog's own entries, which are
-equal only to themselves, so it deleted their files. And Iceberg's
-Avro manifest-list writer takes only `GenericPartitionFieldSummary`
-records, so a writer that does not inline, or an eviction, could not
-write a list holding a partitioned table's inline manifest.
+use that way, and would find none among entries equal only to
+themselves, and delete their files. And Iceberg's Avro manifest-list
+writer takes only `GenericPartitionFieldSummary` records, so a writer
+that does not inline, or an eviction, could not otherwise write a list
+holding a partitioned table's inline manifest.
 
 ## Configuration
 
-| Property                          | Default | Description |
-|-----------------------------------|---------|-------------|
-| `fileio.catalog.inline`           | `false` | Inline TM (see SPEC_TM.md). |
-| `fileio.catalog.inline.manifests` | `false` | Inline ML. Requires `inline=true`. |
-| `fileio.catalog.inline.max.update.size` | 4,190,208 | Largest inline table update, manifest updates included; the log's bound on a record also applies (see SPEC_TM.md). |
-| `fileio.catalog.inline.strict`    | `false` | Fail loading a mixed-mode table (inline lists and list files) instead of logging a warning (see "Loading"). |
-
-Setting `inline.manifests=true` without `inline=true` raises
-`IllegalArgumentException` at catalog initialization. ML requires TM
-because manifest-list deltas are carried inside the TM intention record.
+`fileio.catalog.inline.manifests` has a writer keep the manifest lists of
+the snapshots it commits inline, through the sink; it needs
+`fileio.catalog.inline` (inline table metadata), since the lists' updates
+ride in the table's update, and a catalog given one without the other fails
+to initialize (`IllegalArgumentException`). The lists count toward
+`fileio.catalog.inline.max.update.size` and the log's bound on a record
+(SPEC_TM.md §"Size Budget"). `fileio.catalog.inline.strict` makes a load of
+a mixed-mode table fail rather than warn ("Loading"). Each is a writer's own
+setting ("Writers in Different Modes"); [CONFIGURATION.md](CONFIGURATION.md)
+lists each with its default.
 
 Valid combinations:
 
@@ -482,10 +506,11 @@ the two types.
 ## What Remains External
 
 ```
-Catalog file (single object):
+The catalog (its log, and its pages):
   ├── Catalog state (namespaces, table registry)
   ├── Per-table: TableMetadata (schemas, specs, properties, snapshot history)
-  └── Per-table: Manifest list (ManifestFile entries in the pool)
+  ├── Per-table: Manifest list (ManifestFile entries in the pool)
+  └── Per-table, if enabled: small manifests' content (INLINE_MANIFESTS.md)
 
 External storage:
   ├── Manifest files (.avro) — data file entries with column statistics
@@ -493,24 +518,30 @@ External storage:
 ```
 
 Query engines reading an inline-ML snapshot get the manifest list from the
-catalog (no `snap-*.avro` read) but still read individual manifest files
-from external storage.
+catalog (no `snap-*.avro` read) but still read individual manifest files:
+from external storage, or, for a manifest whose content the catalog holds,
+through the table's FileIO ([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) MD1).
 
 ## Iceberg-Core Hooks
 
-The iceberg fork adds these extension points (all on its `atomicio`
-branch, alongside the atomic-operations hooks):
+The iceberg fork's `atomicio` branch adds these extension points to core
+for inline tables, beside the atomic-operations hooks:
 
 | Hook | File | Notes |
 |------|------|-------|
-| `ManifestListSink` interface       | `core/.../ManifestListSink.java`  | Sink interface |
-| `SnapshotProducer.apply()` sink check | `core/.../SnapshotProducer.java` | Routes to sink when `ops` implements it |
-| `InlineSnapshot` class             | `core/.../InlineSnapshot.java`    | Public; constructable from `org.apache.iceberg.io` |
+| `ManifestListSink` interface       | `core/.../ManifestListSink.java`  | A `TableOperations` mix-in a snapshot producer hands its manifest-list delta to |
+| `SnapshotProducer.apply()` sink check | `core/.../SnapshotProducer.java` | Routes to the sink when `ops` implements it, unless the table encrypts its manifest lists |
+| `InlineSnapshot` class             | `core/.../InlineSnapshot.java`    | Public; a snapshot that holds its manifest list in memory, or makes it on first use; equal by scalar identity |
+| Sink forwarding                    | `core/.../BaseTransaction.java`, `BaseMetastoreCatalog.java` | A table transaction's operations, and a create transaction's of a table found absent (`AbsentTableOperationsWithSink`), are a sink where the table's are |
+| `CommitFootprint`, `SnapshotProducer.footprint` | `core/.../CommitFootprint.java`, `SnapshotProducer.java` | What a producer's commit depends on, on its `InlineSnapshot` (SPEC_TM.md, AddSnapshot) |
 | `BaseSnapshot.equals` loosened     | `core/.../BaseSnapshot.java`      | Accepts any `Snapshot` with matching scalars |
-| `TableMetadata.Builder.replaceSnapshots` | `core/.../TableMetadata.java` | Used to swap parsed snapshots for `InlineSnapshot` |
+| `TableMetadata.Builder.replaceSnapshots` | `core/.../TableMetadata.java` | Swaps snapshot implementations: an `InlineSnapshot` for a `BaseSnapshot` naming its sentinel before an encode, or its list file at an eviction |
+| `TableMetadata.Builder.setLastUpdatedMillis` | `core/.../TableMetadata.java` | Lets replay pin the writer's last-updated-ms (SPEC_TM.md §"Replay determinism") |
+| `SerializableTable`, `ShippableSnapshots` | `core/.../SerializableTable.java`, `ShippableSnapshots.java` | A table without a `metadata.json` ships to a worker with its metadata as JSON and its inline snapshots' manifests; a lazily loaded one ships the supplier of the snapshots it has not loaded |
+| `RewriteTablePathUtil`             | `core/.../RewriteTablePathUtil.java` | Refuses a snapshot without a manifest-list file (errata D4 (path rewrite refuses inline tables)) |
 
-The first three are clean upstream candidates. The
-`BaseSnapshot.equals` change and the `replaceSnapshots` builder addition
-are tracked as integration debt in [errata.md](errata.md) — both are
-candidates for replacement with a parser-level wrap that avoids the core
-fork.
+`ManifestListSink`, `InlineSnapshot` and `CommitFootprint` are additions an
+upstream Iceberg could take as they are. The equality and builder changes
+are errata S1 (fork changes Builder and BaseSnapshot): a catalog on a stock
+Iceberg would need them upstreamed, or replaced by a parser-level wrap that
+builds `InlineSnapshot`s from the `inline://` sentinel.

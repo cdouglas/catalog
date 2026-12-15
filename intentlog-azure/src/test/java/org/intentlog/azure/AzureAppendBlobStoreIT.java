@@ -50,9 +50,9 @@ import reactor.core.publisher.Mono;
  * {@link AzureAppendBlobStore} on a real account ({@link CloudAccount}): the store contract
  * ({@link AppendBlobStoreContract}; each test under a prefix of its own), and reads at a blob's
  * end, where Azurite differs: a GET whose range starts at the blob's length is 416 InvalidRange
- * (Azurite answers 206 with no bytes; AZURE_LOG.md Q6), so {@link AzureAppendBlobStore#read}
- * starts at the byte before and a read from the end is one request. Run explicitly: {@code mvn
- * -o -pl intentlog-azure test -Dtest=AzureAppendBlobStoreIT}.
+ * (Azurite answers 206 with no bytes; AZURE_LOG.md "The store's requests"), so {@link
+ * AzureAppendBlobStore#read} starts at the byte before and a read from the end is one request.
+ * Run explicitly: {@code mvn -o -pl intentlog-azure test -Dtest=AzureAppendBlobStoreIT}.
  */
 @EnabledIfEnvironmentVariable(named = "AZURE_LOG_IT_CONTAINER_URL", matches = ".+")
 class AzureAppendBlobStoreIT extends AppendBlobStoreContract {

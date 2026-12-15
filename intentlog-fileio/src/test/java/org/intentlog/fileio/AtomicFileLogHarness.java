@@ -50,7 +50,7 @@ import org.intentlog.wire.LogEnvelope;
  * as none. It reads in a mode drawn per run ({@link InMemoryAtomicFileIO.ReadMode}): in all but
  * {@code OPEN} a write can land between a read's lookup and its GET, which a pinned store fails as
  * stale and an unpinned one serves live or spliced (a third of the time at a frame's end, a third
- * inside the checkpoint's frame), as S3 before step 0 could (TAIL_READS.md, errata T6). Every view a read returns must be a state the log held:
+ * inside the checkpoint's frame), as an unpinned S3 read could (TAIL_READS.md, errata T6). Every view a read returns must be a state the log held:
  * a version's checkpoint and a prefix of its records ({@link #checkpointViolations}). A copy of a record is appended at the object's offset, or, on a store without append,
  * by a CAS of the object with the copy after its records (another writer's write either way).
  * Every other CAS must write the replay of the version it replaced (I11), checked with {@code

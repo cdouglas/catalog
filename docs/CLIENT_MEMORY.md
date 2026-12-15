@@ -1,21 +1,20 @@
 # What a client catalog keeps in memory
 
-Status: design and implementation, 2026-12-03. A catalog keeps every inline table in its
-encoded form and holds its decoded forms within a budget: a checkpoint leaves each table it
-encodes as bytes, and the catalog evicts the decoded forms of the tables it used least recently,
-weighed by size.
+A catalog keeps every inline table in its encoded form and holds its decoded forms within a
+budget: a checkpoint leaves each table it encodes as bytes (rule 1), and the catalog evicts the
+decoded forms of the tables it used least recently, weighed by size (rule 2).
 
 ## What a client holds
 
 A client catalog's replica is the catalog's state: per table its row, and for an inline table its
 metadata encoded (`InlineTable`'s bytes), its manifest lists and pool, and its sealed blocks. That
 is the **canonical** form: everything else of a table is a pure function of it (design.md "Replay
-State", invariant I11). On top of it a catalog makes, and until this change kept for as long as
-the table's version was current:
+State", invariant I11). On top of it a catalog makes, and keeps within its budget (rule 2):
 - **fields** (`TableFields`): replay's decoded form, made by a record that touches the table, or by
   a load of a table that was bytes alone;
-- **metadata** (`InlineTable.metadata`): a `TableMetadata` made from the fields, by a checkpoint's
-  encode of a table replay changed (with every snapshot, eagerly) and by eager loads;
+- **metadata** (`InlineTable.metadata`): a `TableMetadata` made whole from the fields or the bytes,
+  for an eager load or another reader that needs the table whole, kept for the location it was
+  made at;
 - **loaded** (`InlineTable.loaded`): the `TableMetadata` a load made, with, once a client asks for
   history (an expiry, time travel, `snapshots`), every snapshot, sealed ones included;
 - **made snapshots** (`LogCatalog.InlineSnapshots`): the `InlineSnapshot`s and the list copies loads
@@ -39,11 +38,11 @@ go, and evicts every table, the heap measured after collections (MB, all 20 tabl
 
 After a history read the derived forms hold 2.3 MB a table against 0.3 MB of canonical form (1.6
 against 1.0 at the default window, where nothing is sealed). A client that loads and plans holds
-0.2 to 0.5 MB a table more than its replica. Nothing bounded either: a long-lived client (a Spark
-session, a Flink job's committer, a maintenance service) kept the derived forms of every table it
-ever read until another writer's checkpoint replaced its state, and a client that compacts (each
-writer does, `compact.after.commit`) did not even have that, since its state goes on from its own
-checkpoint.
+0.2 to 0.5 MB a table more than its replica. Unbounded, a long-lived client (a Spark session, a
+Flink job's committer, a maintenance service) would keep the derived forms of every table it ever
+read until another writer's checkpoint replaced its state, and a client that compacts (each
+writer does, `compact.after.commit`) would keep them longer still, since its state goes on from
+its own checkpoint.
 
 A table's handles hold what their loads made whatever the catalog keeps (a `Table` holds its
 `TableMetadata`), as with any catalog. The budget is the catalog's own. A table's FileIO also
@@ -64,15 +63,20 @@ handle, and replay every record 16 times.
 
 ## Rule 1: a checkpoint leaves each table it encodes as bytes
 
-A checkpoint's encode of a table replay changed made a `TableMetadata` with every inline snapshot
-to encode it and kept it, and kept the fields too. Now `InlineTable.bytes()` keeps only the bytes
-(the metadata it encodes is made for the encode alone: a load makes its own, at its location),
-and once the runtime has encoded a checkpoint to store, whether or not it lands, the catalog
-leaves every inline table that has its bytes as those alone (`StateMachine.checkpointed`,
-`InlineTable.leaveEncoded`): the next record or load that touches a table decodes it again,
-lazily (`Chain.lazy`). A writer that compacts then holds after its checkpoint what a reader of that
-checkpoint holds. The cost is one lazy decode per table that a record or load touches again,
-which a reader pays after any checkpoint it reads.
+A checkpoint's encode of a table replay changed makes a `TableMetadata` with every inline
+snapshot, and `InlineTable.bytes()` keeps only the bytes: the metadata it encodes is made for the
+encode alone (a load makes its own, at its location). Once the runtime has encoded a checkpoint to
+store, whether or not it lands, the catalog leaves every inline table that has its bytes as those
+alone (`StateMachine.checkpointed`, `InlineTable.leaveEncoded`): the next record or load that
+touches a table decodes it again, lazily (`Chain.lazy`). A writer that compacts then holds after
+its checkpoint what a reader of that checkpoint holds. The cost is one lazy decode per table that
+a record or load touches again, which a reader pays after any checkpoint it reads.
+
+Rule 1 rests on the checkpoint memo (`CheckpointMemo`, design.md "Checkpoint memo"): a
+checkpoint writes an inline table unchanged since a decode or an earlier encode as the bytes it
+had, matching the objects the encoding is a function of by identity. Its entry for a table is kept
+on the table's row (`TblEntry.encoded`), which the table's next version replaces, so it lives as
+long as some state holds the row and goes with it in the same collection.
 
 The encodes the runtime's replay check compares are not checkpoints to store, and leave the tables
 as they are. Without a checkpoint memo (`fileio.catalog.checkpoint.memoize` false, for ablation)
@@ -85,9 +89,9 @@ decode every such table again.
 The catalog keeps the decoded forms of its tables, `InlineSnapshots`'s entries and the
 `InlineTable` caches above, within `fileio.catalog.decoded.budget` bytes (estimated, below).
 
-**Unit.** A table: its entry holds its made snapshots, the pages its history reads read (no
-longer a page cache of its own, which kept 256 pages whatever their size), and the caches of the
-`InlineTable` it was last used at. Evicting it drops all of those:
+**Unit.** A table: its entry holds its made snapshots, the pages its history reads read (the
+catalog keeps no page cache apart from its tables'), and the caches of the `InlineTable` it was
+last used at. Evicting it drops all of those:
 - its made snapshots and list copies (the next load makes those it needs);
 - its pages (the next history read reads them again: a GET each);
 - from the `InlineTable` of the catalog's newest state and of the version it was last used at, the
@@ -136,8 +140,9 @@ While a handle is held it keeps what its loads made, whatever the catalog evicts
 32 MiB with every handle held.
 
 **Budget.** `fileio.catalog.decoded.budget`, bytes, per catalog: by default an eighth of the JVM's
-maximum heap (provisional, as the other client knobs, errata D14), 0 keeps nothing past each use
-(the test mode), a negative value no bound (the behaviour before, for ablation).
+maximum heap (provisional, as the other client knobs, errata D14 (knobs fixed, not per store)), 0
+keeps nothing past each use (the test mode), a negative value no bound (for ablation)
+([CONFIGURATION.md](CONFIGURATION.md)).
 
 ## Snapshot summaries
 
@@ -161,10 +166,10 @@ read.
 A summary encodes as the map it reads as, so a table decoded and encoded again is the same bytes
 (I11).
 
-Against the `ImmutableMap`s a replica kept before (compressed oops; lab runs `summary-heap`, whose
-writer makes fast appends, and `summary-retained`, the shape above):
+Against a replica that keeps each summary as an `ImmutableMap` (compressed oops; lab runs
+`summary-heap`, whose writer makes fast appends, and `summary-retained`, the shape above):
 
-| | before | after |
+| | `ImmutableMap` | `SummaryMap` |
 |---|---:|---:|
 | a replica that replayed every record: 200 tables of 25 snapshots, B a snapshot | 2,681 | 1,649 |
 | the same, 4 tables of 2,000 (most of it their lists and pools) | 5,161 | 4,568 |
@@ -193,10 +198,12 @@ equal to the old. Iceberg compares manifests by path and snapshots by id.
 - `TestDecodedResidency`: the segmented LRU on its own (admission, promotion, demotion, the order of
   eviction, weights changing in place, a table over the whole budget).
 - `TestClientMemory`: catalogs over the in-memory store. Rule 1 (after a checkpoint the state's
-  inline tables are bytes alone); the budget (after loads and history reads of many tables the
-  catalog holds at most its budget, and a pass over every table leaves a table used twice resident);
-  each table read back after eviction as before it (`TableViews.physical` and `logical`, its history,
-  a commit on it); a table changed since the last checkpoint keeps its fields.
+  inline tables are bytes alone; without a memo they stay decoded); the budget (after loads and
+  history reads of many tables the catalog holds at most its budget, and a pass over every table
+  leaves a table used twice resident); each table read back after eviction as before it
+  (`TableViews.physical` and `logical`, its history, a commit on it); a table changed since the
+  last checkpoint keeps its fields; a table's FileIO holds no load of its earlier versions; a
+  client's handles fold their commits onto one replica; a dropped table is forgotten.
 - The catalog module's surefire sets `fileio.catalog.test.decoded.budget=0`, so every suite and
   fuzz round evicts every table after each use, as `fileio.catalog.test.snapshot.block=4` pages
   every catalog; the tests of reuse (`TestInlineSnapshotReuse`) set no bound. The fault and race
@@ -205,6 +212,10 @@ equal to the old. Iceberg compares manifests by path and snapshots by id.
   bytes branch: the branches for a table without bytes are `TestClientMemory`'s unit test's.
 - Calibration set `fuzz/mutants/eviction.sh`: eviction that drops a table's fields without its
   bytes, or its only metadata; a checkpoint that leaves a table without bytes without its fields;
-  a catalog that never evicts, never promotes, or keeps an evicted table's made snapshots.
+  a catalog that never evicts, never promotes, or keeps an evicted table's made snapshots; a
+  table's FileIO whose length of an earlier version holds that version.
+- `TestSummaryMap` and `TestSummaryBlock`: a summary of either form reads, serializes and encodes
+  as the `ImmutableMap` of its entries; calibration set `fuzz/mutants/summarymaps.sh` breaks the
+  rows, the shared keys, the integer typing and the block's column forms.
 - `RetainedSizes` with a budget: the heap after every table's history read stays within the
   replica and the budget.

@@ -25,7 +25,7 @@ import org.apache.iceberg.ManifestFile;
 
 /**
  * The encodings of a catalog's inline tables, kept so that a checkpoint writes a table that has
- * not changed as the bytes it had (docs/CHECKPOINT_PLAN.md R0.2): a decode records each table's
+ * not changed as the bytes it had (docs/design.md "Checkpoint memo"): a decode records each table's
  * bytes beside the objects it made of them, and an encode records what it wrote. A table's
  * encoding is a function of its row, inline metadata, manifest prefix, pool, lists and conflict
  * state, and each of those is immutable once a state holds it (a builder copies a pool, a list

@@ -1192,7 +1192,7 @@ holds a client, and its finalizer warns with the stack that made it.
   `ManifestEntriesTableTaskParser` call `FileIOParser.fromJson` and hand
   the FileIO to a task that never closes it (since 1.7.0, PR #10735).
 - **Found by:** fileio-catalog's Flink integration tests on a cluster of
-  processes over an S3 store (docs/ENGINE_INTEGRATION.md stage 5,
+  processes over an S3 store (docs/ENGINE_INTEGRATION.md "Across processes",
   2026-12-02): 206 finalizer warnings from the TaskManagers in one run;
   then on S3 Express, 8 from two splits whose reads a cancelled
   maintenance job cut short, which the fork's first commit missed.

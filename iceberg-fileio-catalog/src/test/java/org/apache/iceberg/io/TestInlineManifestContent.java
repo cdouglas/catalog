@@ -61,7 +61,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Manifests whose content the catalog holds (docs/INLINE_MANIFESTS.md, stage 1): a small commit's
+ * Manifests whose content the catalog holds (docs/INLINE_MANIFESTS.md "Design"): a small commit's
  * manifest is inline, not a file, and reads through the table's FileIO as its writer wrote it; a
  * metadata file names only files.
  */

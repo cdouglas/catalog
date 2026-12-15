@@ -17,12 +17,11 @@ in Iceberg's Flink module, in the Flink integration tests: `MaintenanceIT`,
 
 An entry's ID is not reused: a finished entry is deleted and its ID retired.
 Retired: S3-S5, D1-D3, D5-D7, D9, D10, D11, D15, D17, D19, D20, D23, D24, D25, D26, D29, D30, D31,
-D32, D34, D35, D36, D37, D47, D48, D52, D54, D55, D56, T1, T2, T4, T5, T7, T8, T10, U2, U3, U6, U7,
-U8, U9
-(`git log -p docs/errata.md` has each; the plans in TAIL_READS.md,
-CHECKPOINT_PLAN.md and SNAPSHOT_PAGING.md cite them by ID and summary). Five
-IDs (S2, D9, D10, T4, T5) were reused before this rule, so an older code
-comment or commit citing one may mean an earlier entry.
+D32, D34, D35, D36, D37, D47, D48, D52, D54, D55, D56, T1, T2, T4, T5, T7, T8, T9, T10, U2, U3, U6,
+U7, U8, U9
+(`git log -p docs/errata.md` has each). Five IDs (S2, D9, D10, T4, T5) were
+reused before this rule, so an older code comment or commit citing one may
+mean an earlier entry.
 
 ## Current Shortcuts
 
@@ -31,28 +30,33 @@ comment or commit citing one may mean an earlier entry.
 `TableMetadata.Builder.replaceSnapshots(Map<Long, Snapshot>)` swaps a
 table's snapshots in place: `LogCatalog` uses it to give inline-ML
 snapshots their sentinel before an encode (design.md I5) and their
-manifest-list files when a table leaves inline storage. It is a 28-line
-addition to `TableMetadata.Builder` in the iceberg fork (with a
-`snapshotsReplaced` flag wiring it into `hasChanges()`). A load does not
+manifest-list files when a table leaves inline storage. It is an
+addition to `TableMetadata.Builder` in the iceberg fork, with a
+`snapshotsReplaced` flag wiring it into `hasChanges()`. A load does not
 use it: `wrapInlineManifests` builds the metadata with its
 `InlineSnapshot`s directly (`InlineTableMetadata.create`, which calls
 `TableMetadata`'s package-private constructor from this project's
 `org.apache.iceberg` package, as `ManifestListFiles` does, with no fork
 change). The fork makes three more changes to core for inline tables:
 
-- `TableMetadata.Builder.setLastUpdatedMillis` (17 lines, 6085f96f4)
-  lets replay pin the writer's last-updated-ms, which `buildFrom`
-  resets and `setRef` and `build` otherwise take from the clock; a delta
-  that only adds a snapshot needs it too (design.md I4, Bug 60).
+- `TableMetadata.Builder.setLastUpdatedMillis` lets replay pin the
+  writer's last-updated-ms, which `buildFrom` resets and `setRef` and
+  `build` otherwise take from the clock; a delta that only adds a
+  snapshot needs it too (design.md I4).
 - `BaseSnapshot.equals` accepts any `Snapshot`, not only a
-  `BaseSnapshot` (d0b03bc1b), so a `BaseSnapshot` and an
-  `InlineSnapshot` of the same snapshot are equal both ways.
+  `BaseSnapshot`, so a `BaseSnapshot` and an `InlineSnapshot` of the
+  same snapshot are equal both ways.
 - `SerializableTable` ships a table whose metadata location is not a
   `metadata.json` with its metadata as JSON and its `InlineSnapshot`s'
-  manifests (0f44056ccf), which a worker rebuilds with
-  `replaceSnapshots`. Stock Iceberg loads a shipped table's metadata
-  from its file, which an inline table does not have, so on it a Spark or
-  Flink worker cannot read one (`TestSerializableInlineTable`).
+  manifests, which a worker rebuilds with `replaceSnapshots`. Stock
+  Iceberg loads a shipped table's metadata from its file, which an
+  inline table does not have, so on it a Spark or Flink worker cannot
+  read one (`TestSerializableInlineTable`).
+
+Beside them, the fork's core holds the classes an inline list is made of
+(`InlineSnapshot`, and the `ManifestListSink` a producer writes its list
+through) and the footprints its producers attach to a snapshot
+(`CommitFootprint`), which the conflict encodings read.
 
 These work, but they are builder and equality changes in core that
 would have to be upstreamed — or rewritten — before this catalog could
@@ -72,16 +76,16 @@ upstream's prototype (apache/iceberg#6948, closed unmerged) and differs from it:
 
 - `commitTransaction(CatalogCommit)` takes the transaction's net effect on the catalog as it found
   it (namespace changes; table updates staged on the version first read, renames and drops; tables
-  created) and, under serializable isolation, what it read. The prototype took only table commits
-  and a set of table names: drops and renames went straight to the catalog, each its own commit,
-  a table's `newTransaction()` committed directly, and a change landing between the client's check
-  of a read and the catalog's commit went unseen (Bug 21).
+  and views created and changed) and, under serializable isolation, what it read, so the catalog
+  checks the reads in the commit that writes. The prototype took only table commits and a set of
+  table names: drops and renames went straight to the catalog, each its own commit, a table's
+  `newTransaction()` committed directly, and a change landing between the client's check of a read
+  and the catalog's commit went unseen.
 - A serializable transaction reads what it scanned (a ref's rows under the scan's filter, as of
   the snapshot it named) and what it declares (`declareRead`), not every table it loaded; a
   read-only transaction's commit checks its reads.
-- `BaseCatalogTransaction` stages a table's updates on the version the transaction read (Bug 23),
-  knows a table by the identifier it was loaded by (Bug 59), and stages partition statistics with
-  the rest (Bug 91).
+- `BaseCatalogTransaction` stages a table's updates on the version the transaction read, knows a
+  table by the identifier it was loaded by, and stages partition statistics with the rest.
 
 So this catalog is not a drop-in replacement in an existing Iceberg deployment: anything that
 implements or calls `commitTransaction` must use this API. `RESTCatalog` commits snapshot-isolation
@@ -102,22 +106,18 @@ the records after its replica onto it by position, and the replica that fold mak
 checkpoint, which no view the replica kept can be matched to (`LogRuntime.continued`), so it
 replays the view whole: the checkpoint and every record after it, up to `max.append.count`
 (1,000 by default). Measured 2026-12-03 on this runtime: 60 of 60 commits replayed whole, their
-views 36 to 156 records on average as the log grew, while every client read folded. The log
-generator (`LogTrace`), whose writers share one memory log, slowed from about 400 entries a minute
-to about 60 past 13,000 entries. The `MEMLOG*` modes compact every 3 records, so the suites barely
-notice. Neither of the other logs does this: on one object a tail read's view holds the replica's
-checkpoint, which a fold continues, and on the segmented log both reads are positional. It costs
-time only: a fold and a whole replay of a view build the same state, which surefire's
-`intentlog.replay.check` checks on every fold.
+views 36 to 156 records on average as the log grew, while every client read folded; the log
+generator (`LogTrace`), whose writers then shared the memory log directly, slowed from about 400
+entries a minute to about 60 past 13,000 entries. The `MEMLOG*` modes compact every 3 records, so
+the suites barely notice. None of the other logs does this: on one object a tail read's view
+holds the replica's checkpoint, which a fold continues, and on the segmented and stream logs both
+reads are positional. It costs time only: a fold and a whole replay of a view build the same
+state, which surefire's `intentlog.replay.check` checks on every fold.
 
-The log generator no longer meets it: its writers reach the memory log through wrappers that
+The log generator does not meet it: its writers reach the memory log through wrappers that
 declare positional reads and read through a write by position (`LogTrace`'s `Turns` and `Own`),
-so its commits fold too, and the memory log measures a tail's bytes from prefix sums rather than
-by summing its records. The `MEMLOG*` modes and the fuzzers keep the shape.
-
-The memory log is also the fuzzers' only provider of this shape: records alone after a tail,
-commits' views from a checkpoint. A first Kafka provider that has not yet implemented positional
-reads through a write would be another.
+so its commits fold too. The `MEMLOG*` modes and the fuzzers keep the shape, and the memory log is
+the fuzzers' only provider of it: records alone after a tail, commits' views from a checkpoint.
 
 **Trigger to revisit:** a provider of this shape, or a suite that needs the `MEMLOG*` modes'
 commits to fold. Then give the memory log positional reads through a write (the records after
@@ -140,7 +140,7 @@ action writes anything (docs/ENGINE_INTEGRATION.md E5,
 `RewriteTablePathIT`). Past that, the path-rewrite utility writes a new
 manifest list file for each snapshot, and an inline-ML snapshot has none
 to rewrite: the fork's `RewriteTablePathUtil` fails fast with
-`IllegalStateException` (`checkSnapshotIsNotInline`, fork 904c23865) on a
+`IllegalStateException` (`checkSnapshotIsNotInline`) on a
 snapshot without a manifest list location, in both `replacePaths` and
 `rewriteManifestList`. Rewriting the paths of an inline table is
 unsupported: evict it to pointer mode first (a commit through a catalog
@@ -311,8 +311,9 @@ full metadata (one past the inline size), and a
 schema, partition-spec or ref change, which Iceberg commits only on the
 version it read. Applying those to a changed version, checked only by the
 requirements Iceberg derives, as its REST server does, loses what the change
-did (Bug 70): another writer's property change that a schema update's name
-mapping rewrote, or a tag on a snapshot the transaction expired. Under
+did: another writer's property change that a schema update's name
+mapping rewrote, or a tag on a snapshot the transaction expired
+(`TestCatalogRegressions$WrittenTableChangedSinceRead`). Under
 serializable isolation the record names the branches the transaction scanned of
 each table (a read witness, SPEC.md §"Commits"), which the encoding judges by
 what changed of them and of the schema; a branch read with no snapshot, and a
@@ -327,17 +328,20 @@ cases (`conflictsOnTableVersions`: a pointer table's; and
 creates, in every mode). Its failure cases race real conflicts, which every
 catalog rejects.
 
-A transaction is not retried: `BaseCatalogTransaction` doesn't (its "TODO:
-should this be retryable?"), and a rejected delta is a real conflict. A
-caller whose transaction failed runs it again. The fork's `RESTCatalog`
-ignores the read set: its server checks only the requirements.
+A transaction's table updates and reads are not retried: a record rejected on
+one of their conditions is a real conflict, and a caller whose transaction
+failed runs it again. Only its writes that read nothing (drops, renames,
+namespace changes, the names it binds) are staged again, once, on the read the
+record was rejected on (`LogCatalog.commitTransaction`;
+CATALOG_TRANSACTIONS.md "One read"). The fork's `RESTCatalog` ignores the read
+set: its server checks only the requirements.
 
 Deferred:
 
 - **Commit-once updates judged by what they change.** A ref change by the ref
   and the snapshot it names, a schema change by the schema, through the
   encodings' concern stamps (`TableChange`) rather than the whole version:
-  what REST's requirements check, without Bug 70's losses (the properties
+  what REST's requirements check, without the losses above (the properties
   concern catches the name mapping). The record would say an update is a
   transaction's, so a table commit's stays pinned as Iceberg commits it.
 - **Scan reads judged by their filter.** A scan read is unchanged where nothing
@@ -354,19 +358,21 @@ Deferred:
   `fuzz/mutants/reads.sh` calibrates it, `readfilter` among its mutants: a
   filter judged by the data files added alone, which misses delete files,
   removals and resets.
-- **The rebase oracle for transactions.** `TestRebaseProperties` lands table
-  commits, and transactions' scan reads, after a window of commits they did not
-  see; a transaction's deltas are checked only by the race fuzzer's serial run
-  and the fault fuzzer's model, both of whose transactions append.
+- **The rebase oracle for catalog transactions.** `TestRebaseProperties` lands
+  table commits, table transactions
+  (`anAdmittedTransactionIsWhatItsRetryWouldCommit`) and catalog transactions'
+  scan reads after a window of commits they did not see; a catalog
+  transaction's deltas are checked only by the race fuzzer's serial run and
+  the fault fuzzer's model, both of whose transactions append.
 
 **Trigger to revisit:** a workload whose transactions change refs, schemas or
 partition specs while other commits race them. For scan reads judged by their
-filter: E5r (catalog-bench `configs/e5r-*.json`, not yet run), whose arm that
-scans the last closed partition (`read_slot` 1) meets no real conflict: every
-read its serializable FileIOCatalog runs reject is a false one, by an append to
-the current partition (which judging by filter would commit) or by a compaction
-of the scanned one (which it would commit only if it also judged a rewrite by
-the rows it keeps).
+filter: catalog-bench's w4 on mix G (`configs/w4-*-mixg.json`, not yet run),
+whose arm that scans the last closed partition (`read_slot` 1) meets no real
+conflict: every read its serializable FileIOCatalog runs reject is a false
+one, by an append to the current partition (which judging by filter would
+commit) or by a compaction of the scanned one (which it would commit only if
+it also judged a rewrite by the rows it keeps).
 
 ### D13. `partition-vector` retries a validated commit that `concern-vector` merges
 
@@ -460,7 +466,7 @@ estimate from the rate its log grows and its last compaction's time, and skip
 compactions that cannot land. A compaction that lost to appends is sent again
 by that estimate (`CompactionPolicy.resend`), but the first one is not
 skipped. Measured on S3 Express (campaigns `tr6k` and `tr6m`): 1,000 beat 100
-at every point but one where one run an arm is noise. At E1's 1,000-table
+at every point but one where one run an arm is noise. At w1's 1,000-table
 knee, writers began 2,680 compactions in four runs and 2 landed; the store's
 cap of 10,000 appends bounded the log.
 
@@ -486,7 +492,7 @@ at w1's rates) should derive it, from the read cost per block under appends agai
 cost a rotation.
 
 The next segment is installed ahead by the writer whose append lands at the first index of a
-margin before K (LOG_SEGMENTS.md "Installing"): a tenth of K, so that an Install lands before
+margin before K (LOG_SEGMENTS.md "Writing"): a tenth of K, so that an Install lands before
 writers reach the end at any rate the store takes (at 1%, campaign w1sk2's 1,000 commits a second
 outran a 50 ms margin and created 15 blobs a rotation). A tenth is not derived either, but
 installing early costs only an empty segment that exists sooner.
@@ -494,69 +500,20 @@ installing early costs only an empty segment that exists sooner.
 **Trigger to revisit:** the next Azure campaigns (w1-w4 on the segmented log), before the paper's
 runs.
 
-### D58. On Azure the segmented log's catalog object is a Block Blob: each Install uploads it whole
+### D58. On Azure each Install uploads the segmented log's whole catalog object
 
 A catalog on the segmented log (`fileio.catalog.log` `azure-append`) that loads its FileIO gives
 the fork's `ADLSFileIO` `adls.atomic.blob-type` `block-blob` unless its properties name a type
 (`FileIOCatalog.ioProperties`): its catalog object is a Block Blob that every change replaces whole
 with one Put Blob conditioned on the version its writer read (`If-Match`, or `If-None-Match: *` to
-create), checkpoints and Installs alike, on any account, with a hierarchical namespace or without.
-The one-object log keeps the FileIO's default, `auto`: on a hierarchical account an Append Blob
-that its commits append to and a staged rename replaces, as appends may pay at higher throughput;
-on a flat-namespace account a Block Blob, CAS-only. A catalog given its FileIO keeps the FileIO's
-setting. Before the fork's `block-blob`, every conditional replace on Azure was a temp Append Blob
-renamed onto its target, which is atomic only with a hierarchical namespace and billed as an
-iterative write, about a hundred writes, so the catalog ran only on hierarchical accounts.
-
-**What a flat-namespace account does** (the fork's `AzureBlockBlobProbe`, 2026-12-10, on a flat
-Standard account and, alike, on the hierarchical Standard and Premium accounts):
-
-- Iceberg's `ADLSFileIO` works there at `abfss://` and `wasbs://` locations: Data Lake creates
-  (create, append, flush), existence, length, reads and ranged reads, `listPrefix`, `deleteFile`,
-  `deleteFiles`, `deletePrefix`, a CREATE (Put Blob), an APPEND to an Append Blob (probe
-  `adlsFileIO`). The Data Lake endpoint answers on a flat account.
-- The staged rename does not: it fails with 404 `RenameDestinationParentPathNotFound` where the
-  target's parent is no directory (a warehouse prefix never is on a flat namespace), and with 409
-  `InvalidSourceOrDestinationResourceType` onto a parent that Create Directory made (`renameOnto`).
-- Put Blob is an atomic CAS: a stale `If-Match` fails 412, `If-None-Match: *` on a blob 409
-  `BlobAlreadyExists`; six rounds of eight racing 8 MiB replaces landed one each, and four readers
-  polling meanwhile (about 2,800 reads an account) read only whole versions (`putBlobCas`). A GET
-  streaming 32 MiB while a Put Blob replaced the blob ended with the version it began on
-  (`streamedReadAcrossReplace`); `ADLSInputStream`'s reads of more than one block ask for that
-  version and fail as stale, and the log reads again, as across a rename.
-- Neither blob type replaces the other: Put Blob onto an Append Blob fails 409 `InvalidBlobType`,
-  with `If-Match` or without, as do Append Block and an Append Blob's creation onto a Block Blob
-  (`typeChange`). An object keeps the blob type it was created with: writers of one catalog object
-  must agree on it, as the segmented log's do by the catalog's default.
-
-**The design.** The fork's `adls.atomic.blob-type`:
-
-- `block-blob`: a CAS is one Put Blob of a Block Blob conditioned on the version its snapshot saw
-  (`If-Match`), or on the object's absence (`If-None-Match: *`), carrying its MD5. Nothing appends:
-  `supportsAppend(location)` is false, `maxAppendBytes` 0, and an APPEND fails in `prepare`,
-  unsent. A Put Blob refused with 409 `InvalidBlobType` on its only attempt (onto an Append Blob)
-  is a `StorageRefusedException`.
-- `append-blob`: Append Block appends and the staged rename (hierarchical accounts only).
-- `auto` (the default): `block-blob` where the account has no hierarchical namespace, else
-  `append-blob`, asked once an account (Get Account Information's `x-ms-is-hns-enabled` header;
-  the SDK's container-level `StorageAccountInfo` reports false whatever the header says).
-
-A CREATE (pages) is one Put Blob either way. intentlog-fileio's `AtomicFileLog.append`, where the
-store takes no append, is a Put Blob conditioned on the tail's version writing that version's bytes
-and the frame, of its incarnation: the object the append would have left, byte for byte, so tail
-reads continue across it and TAIL_READS.md's argument holds as for an append (ATOMIC_FILE_LOG.md
-"Operations"). The runtime never appends there (`capabilities()` says no append); the segmented
-log's Installs do. So:
-
-| Object | Blob type | Operation | Request |
-|---|---|---|---|
-| catalog object | Block Blob | create; checkpoint (`putCheckpoint`) | Put Blob, `If-None-Match: *`; Put Blob, `If-Match` |
-| | | Install of a segment | Put Blob, `If-Match`: the object's bytes and the Install's frame |
-| | | read, tail read | Get Blob (whole, or from N - 20), as before |
-| segment | Append Blob | create, append, read, sweep | as before (AZURE_LOG.md "The store's requests") |
-| page | Block Blob | put | Put Blob, `If-None-Match: *`, as before |
-
-The log's bytes and format are as on an Append Blob: only the catalog object's blob type differs.
+create), on any account, with a hierarchical namespace or without (AZURE_LOG.md "The catalog
+object's blob type").
+That holds for an Install as for a checkpoint: where the store takes no append,
+`AtomicFileLog.append` is a Put Blob of the tail's version's bytes and the Install's frame, the
+object the append would have left (ATOMIC_FILE_LOG.md "Operations"). With `append-blob` (an
+Append Blob that Installs append to and a staged rename replaces, on a hierarchical account only)
+an Install is one Append Block of about 80 bytes. The one-object log keeps the FileIO's default,
+`auto`: `block-blob` on a flat-namespace account, else `append-blob`.
 
 **Cost.** Per operation on the catalog object, at westus list prices read 2026-12-10 (per 10,000:
 write $0.055 flat, $0.072 hierarchical; Premium $0.0228 and $0.0296; read $0.0044 and $0.006,
@@ -569,11 +526,11 @@ page bills a read or write per 4 MiB it moves):
 | Install, once per K records | one Append Block of about 80 bytes: $7.2e-6, Premium $2.96e-6 | one Put Blob of S + 80 bytes: $5.5e-6, Premium $2.28e-6 |
 | lost race | the same requests, billed | the same request, billed |
 
-A checkpoint costs about 130 times less; an Install the same request count, carrying the whole
-object, which is this entry's cost. The objects w1az5's and w3az5's compactions wrote
-(catalog-bench's lab, `compaction_io`): w1's ten tables median 1.1 MB at 100 commits/s, 2.3 MB at
-300, 3.3 MB at 701 (largest 7.7 MB; w1azx5 on Premium 4.2 MB at 981, largest 12.7 MB); w3's 40
-tables 0.19-0.53 MB (largest 0.87 MB). At K = 5,000 and 701 commits/s an Install is due about
+A checkpoint costs about 130 times less as a Block Blob; an Install the same request count,
+carrying the whole object, which is this entry's cost. The objects w1az5's and w3az5's compactions
+wrote (catalog-bench's lab, `compaction_io`): w1's ten tables median 1.1 MB at 100 commits/s, 2.3
+MB at 300, 3.3 MB at 701 (largest 7.7 MB; w1azx5 on Premium 4.2 MB at 981, largest 12.7 MB); w3's
+40 tables 0.19-0.53 MB (largest 0.87 MB). At K = 5,000 and 701 commits/s an Install is due about
 every 7 s: about 0.5 MB/s more upload for one writer. Over w1az5's request mix at 701/s on
 Standard, per million commits: the catalog object's checkpoints (547: renames and their temps)
 $0.40 hierarchical, $0.003 as Block Blobs flat; Batavia's whole bill (segment appends, GETs,
@@ -589,50 +546,29 @@ and 43 ms by Put Blob on Standard (131 and 36 ms on Premium), at 1 MiB 378 and 2
 of the segment's end (LOG_SEGMENTS.md "Writing"), so its latency delays an append only where the
 segment fills first.
 
-**Which logs run on a flat account.** The segmented log, as above. The stream log (`kafka`),
-whose catalog object only a checkpoint replaces. The one-object log in CAS-only mode, as on GCS
-and S3 general-purpose buckets: sound, not refused, but each commit replaces the whole object
-(checkpoint and record, a fresh incarnation, so readers read it whole) and the writers'
-conditional writes take turns, so it is not for contended catalogs.
-
-**Soundness.** A Put Blob that the SDK sent again after an attempt that landed fails its
-`If-Match` and reads as a lost race; a conflict proves nothing (LOG.md "Failures"), and an
-Install's or a checkpoint's writer reads again and finds its own write (its segment's name; I11's
-same checkpoint). Appending to a Block Blob (Put Block, then Put Block List of the blocks and the
-new one, `If-Match`) was probed and not taken: block ids must differ per writer (two writers
-staging one id, the commit took the later staging's bytes), and Put Blob's content has no block
-id to name, so each append would cost a Get Block List and two writes.
-
-**Tests.** The fork's `AdlsFileIOAtomicTest` (block-blob cases besides the contract) on the flat
-account (`auto`), and on Standard and Premium in `block-blob` and `auto` (`append-blob` there);
-`TestADLSOutputFileCreate` (a stub of the service) for the Put Blob CAS's requests and errors.
-fileio's `TestAtomicFileLog` and `TestSegmentedLog` for appends by replace; the `AZLOG` modes of
-`TestLocalCatalog`, `TestLocalCatalogTransaction` and `TestLocalViewCatalog` on a store without
-appends (`-Dfileio.catalog.test.azure.block-blobs=false` appends); the fuzzers
-(`TestSegmentedCommitProtocol`, `TestCatalogFaultProperties`, `TestCatalogRaceProperties`) draw
-a catalog object with appends or without, one per catalog; calibration set `segments`' append-by-
-replace mutants (`replacedrops`, `replacereorders`, `replaceincarnation`, `reincarnate`,
-`replacelive`); `TestLoadableByName` for the default. On real accounts, `ADLS*Segmented*`
-(`CatalogTests` and `CatalogTransactionTests` on the segmented log, catalogs loaded by name, the
-catalog object through `ADLSFileIO` and checked a Block Blob, its segments Append Blobs).
+Appending to a Block Blob instead (Put Block, then Put Block List of the blocks and the new one,
+`If-Match`) was probed and not taken: block ids must differ per writer (two writers staging one
+id, the commit took the later staging's bytes), and Put Blob's content has no block id to name,
+so each append would cost a Get Block List and two writes.
 
 **Trigger to revisit:** Installs' uploads in the segmented log's latency or ingress at a knee
 (catalog objects of several MB at K = 5,000): then a larger K on Azure, or a catalog object kept
-small (checkpoints in pages, CHECKPOINT_PLAN.md).
+small (the catalog's state in pages under a small root, as the committed set's old ids and old
+snapshots already are: COMMITTED_PAGING.md, SNAPSHOT_PAGING.md).
 
 ### D44. A load reads the log even where the client holds a recent replica
 
 Every load through the catalog's API (`loadTable`, `loadView`, the listings) reads the log: a tail
 read from the newest replica the client holds, one GET on the segmented log and on one object.
-Two savings since 2026-12-06: a catalog transaction reads the log once for every table it
-loads and for its commit (CATALOG_TRANSACTIONS.md "One read"), and a commit's first attempt
-stages on what the table's operations hold rather than refreshing: on a log whose appends are
-blind however long ago they read it, on one object only within one read latency (TAIL_READS.md "A
-commit's first attempt"). With both, catalog-bench's fast append (a load, then
-the append) reads the log once, for the load, and again only through an append that other
+Two reads are saved already: a catalog transaction reads the log once for every table it loads
+and for its commit (CATALOG_TRANSACTIONS.md "One read"), and a commit's first attempt stages on
+what the table's operations hold rather than refreshing: on a log whose appends are blind however
+long ago they read it, on one object only within one read latency (TAIL_READS.md "A commit's
+first attempt"; `fileio.catalog.commit.refresh`). With both, catalog-bench's fast append (a load,
+then the append) reads the log once, for the load, and again only through an append that other
 records beat. The load itself could be served from the client's newest replica, unread, while
-that replica is younger than a bound (the investigation's option B, deferred): then a client
-that loads and commits in a loop would read the log only through its appends.
+that replica is younger than a bound: then a client that loads and commits in a loop would read
+the log only through its appends. Not built.
 
 Its hazards, which the two savings do not have:
 
@@ -711,16 +647,15 @@ bring-back's proof. Until its compactor stores a page, the replica keeps the pag
 (`SnapshotPages.Pending`): a client that folds its log (the segmented and Kafka logs) holds every
 page it sealed since it last compacted.
 
-In catalog-bench's driver profile of w1 (havoc, 2026-12-09: 128 clients in one JVM at 1,000
-commits/s offered, the Kafka log, paging at its defaults; fileio before 971882e6), sealing was 28%
-of the driver's CPU (the leaves about 11%); with paging off a record's fold took 127-149 us rather
-than 364-436, and goodput rose 60-75%. Paging stays on. On a capture of a w1-like log (40,028
-records, 10 tables, 36 blocks sealed, lists of up to 1,300 manifests), a replica's fold took
-1,665 us of CPU a record before the fixes of 2026-12-09 (sealing 79% of it) and 131 us after them
-(sealing about a quarter; allocation 1,638 KB a record to 115; best of six passes each, on a loaded
-dev box; the pages and checkpoints the same bytes): the leaves from the entries the page encoded,
-once a block (971882e6), each manifest looked up once a block (ded03fe6), and a fast append's list
-indexed from its parent's (edc41223), beside the merge check's and apply's own fixes.
+Measured (2026-12-09). In catalog-bench's driver profile of w1 (havoc: 128 clients in one JVM at
+1,000 commits/s offered, the Kafka log, paging at its defaults), with a seal that encoded each
+manifest entry once a list and looked each manifest up per list, sealing was 28% of the driver's
+CPU (the leaves about 11%); with paging off a record's fold took 127-149 us rather than 364-436,
+and goodput rose 60-75%. Paging stays on. On a capture of a w1-like log (40,028 records, 10
+tables, 36 blocks sealed, lists of up to 1,300 manifests), a replica's fold took 1,665 us of CPU a
+record with that seal (sealing 79% of it) and 131 us with the seal as it is (sealing about a
+quarter; allocation 1,638 KB a record to 115; best of six passes each, on a loaded dev box; the
+pages and checkpoints the same bytes), with the merge check's and apply's own costs cut alike.
 
 What is left is the leaves' hashing: each leaf hashes every entry of its snapshot's list, so a block
 of fast appends hashes its table's manifest entries about once a snapshot, 256 times (the leaf is
@@ -742,9 +677,9 @@ must cover a block built late as one built at once.
 
 On long lists it dominates. catalog-bench's long-history w1 (driver memory pass, havoc,
 2026-12-09, config `mem-w1-deep`: 64 clients, 10 tables aged 300 s of fast appends, about 8,000
-manifests in a list), on fileio edf2552f, spent 81% of the driver's CPU sealing (the leaves 56%,
-`ProtoCodec.encodeManifestFileEntry` 55%: each entry encoded once a list, which 971882e6 made once a
-block), a record's fold 12-34 ms, and committed in bursts with 20-40 s stalls (9.8 appends/s and 7.9
+manifests in a list), on fileio edf2552f (the earlier seal), spent 81% of the driver's CPU
+sealing (the leaves 56%, `ProtoCodec.encodeManifestFileEntry` 55%: each entry encoded once a list,
+now once a block), a record's fold 12-34 ms, and committed in bursts with 20-40 s stalls (9.8 appends/s and 7.9
 catalog transactions/s over the window; about 250 operations a second offered).
 
 **Trigger to revisit:** w1 above 1,000 commits/s, or a replay-cost measurement (catalog-bench's
@@ -755,10 +690,10 @@ u1) where sealing shows.
 Under `blind-append` and `partition-vector`, a snapshot whose manifest list is a file (a writer
 that does not inline lists) sends no manifests in its delta, so it stamps every partition bucket
 (`BlindAppendEncoding.stamp`; SPEC.md "Conflict Encodings"): a record that reads partitions, a
-validated one or a blind append on a v3 table, fails if such a snapshot landed since its base. That
-stamp was what kept a merge from passing a snapshot whose changes the encoding cannot see. Since the
-merge also walks its branch's history back to the record's parent and refuses any snapshot there
-without an inline list (`Landing.inlineSinceBase`), the walk refuses every such record on its own
+validated one or a blind append on a v3 table, fails if such a snapshot landed since its base. The
+stamp keeps a merge from passing a snapshot whose changes the encoding cannot see; so does the
+merge's walk of its branch's history back to the record's parent, which refuses any snapshot there
+without an inline list (`Landing.inlineSinceBase`), and so refuses every such record on its own
 branch whatever the stamps say. Partition stamps are the table's, not a branch's, so what the stamp
 still refuses that the walk does not is a record whose branch never held the list-file snapshot:
 one a list-file writer's commit to another branch, or to a branch since reset, fails, though
@@ -784,7 +719,8 @@ threshold T (1 MiB; COMMITTED_PAGING.md). All three are provisional. What the
 set must cover is how late a copy of a record can land, which a store may bound
 (SigV4 and Azure Shared Key reject a request signed about 15 minutes earlier;
 to be checked per store), and how long a writer may ask whether its commit
-landed, which the snapshot oracle (LOG.md) answers past the horizon. A commit
+landed, which a writer's second oracle answers past the horizon (LOG.md "The
+committed set and GC"). A commit
 whose id the floor passes before it applies is rejected (`BEYOND_FLOOR`) and its
 record sent again under a new id (LOG.md "The commit loop"), so a commit slower
 than A costs a resend: A should outlast a commit's retries, which the runtime
@@ -800,9 +736,9 @@ questions" has the rest, and D21 the stamps the set leaves unbounded.
 Snapshot paging ([SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md)) keeps an inline-ML
 table's recent snapshots in the catalog's root and seals the older ones, with
 their lists, into pages that replay never reads, and stores each list as a
-change of its parent's. At E3's 7,200 snapshots of merge appends a table's
-root holds 0.36 MB, and 1.07 MB lies in 24 pages (SNAPSHOT_PAGING.md
-"Sizes"). What still grows:
+change of its parent's. At 7,200 snapshots of merge appends (catalog-bench's
+u5, then E3) a table's root holds 0.36 MB, and 1.07 MB lies in 24 pages
+(SNAPSHOT_PAGING.md "Sizes"). What still grows:
 
 - A fast-append table's head list names every manifest it has, which only a
   merge shrinks, and fast appends never merge.
@@ -810,17 +746,25 @@ root holds 0.36 MB, and 1.07 MB lies in 24 pages (SNAPSHOT_PAGING.md
   expiry leaves.
 - Eviction is by the size of an update (`fileio.catalog.inline.max.update.size`)
   or of its record (the log's bound, SPEC_TM.md "Size Budget"), so a table
-  whose deltas fit stays inline however large it grows. A per-table
-  size threshold would evict it to pointer mode (SNAPSHOT_PAGING.md step 6,
-  cold-table eviction, deferred).
+  whose deltas fit stays inline however large it grows. A writer's policy
+  that evicts a table untouched for a while, or past a size, to pointer mode
+  is not built (SNAPSHOT_PAGING.md "Whole tables"): an idle table of 3,000
+  snapshots costs the root 134 KB with inline table metadata and 216 KB with
+  inline lists too, one of 7,200 an estimated 190-270 KB, so 100 such tables
+  add 13-27 MB to every read of the catalog; evicting one costs, once, a
+  metadata file of its whole history and a list file per inline-ML snapshot,
+  and its next write brings it back. Iceberg's default expiry (5 days, at
+  least one snapshot kept) shrinks an idle table within 5 days where
+  maintenance runs.
 
-**Trigger to revisit:** an inline-ML workload of mostly fast appends, or
-tables whose history expiry does not bound.
+**Trigger to revisit:** an inline-ML workload of mostly fast appends,
+tables whose history expiry does not bound, or a workload with many idle
+deep tables.
 
 ### D21. A commit id's timestamp has no upper bound
 
 A commit's id is a UUIDv7 stamped by its writer's clock, at least one past the
-horizon the writer read (LOG.md, Bug 64). Replay admits a record above the
+horizon the writer read (LOG.md "The committed set and GC"). Replay admits a record above the
 horizon however far ahead its stamp is, and a GC record's watermark is its
 writer's clock less the retention. Exactly-once holds whatever the clocks say;
 a clock far ahead costs retention and liveness:
@@ -865,7 +809,7 @@ A v3 table gives every data row an id (row lineage). The first commit after
 an upgrade gives each data manifest it keeps, and that had none, a first row
 id (`SnapshotProducer`), so the new snapshot lists that manifest's path with
 an entry that differs from the one the table's pool holds. A pooled path's
-entry never changes (SPEC_ML.md; CHECKPOINT_PLAN.md decision 3), so the
+entry never changes (SPEC_ML.md "Delta Updates"), so the
 writer evicts the table instead (`LogCatalog.restatesAManifest`): it writes
 a metadata file and a list file per snapshot. An inline-TM table is not
 affected: its lists are files.
@@ -875,7 +819,7 @@ writer re-inlines it (SPEC_TM.md, "Pointer → Inline"): a pointer table has no
 pool, so its new lists start one with the upgraded entries, and the old
 snapshots keep the list files the eviction wrote; with snapshot paging, a
 table of any depth comes back, its history in import pages
-(SNAPSHOT_PAGING.md step 5). `TestSnapshotPaging.aTableUpgradedToV3ComesBackInline`
+(SNAPSHOT_PAGING.md "Re-inlining"). `TestSnapshotPaging.aTableUpgradedToV3ComesBackInline`
 checks both. What the upgrade costs is the one eviction: a list file for
 every inline-ML snapshot (read from its pages, if sealed) and a metadata
 file.
@@ -946,7 +890,7 @@ writes any manifest or list to a file would still bind the id itself. Data files
 not schema ids, so they constrain nothing here. A read makes an inline manifest's header from the
 table's schema of the id the content names, which is that writer's schema because no id is ever
 assigned twice; a header digest that would check it instead (`InlineManifest.header_digest`, a
-format change; Bug 189 (reused schema id regenerates)) is kept, unmerged, as tag
+format change) is kept, unmerged, as tag
 `archive/bug189-im-header-digest`, should ids ever be reassigned or bound by replay.
 
 **Trigger to revisit:** inline manifest content (`fileio.catalog.inline.manifest.content`) on by
@@ -979,7 +923,7 @@ A pointer table's or view's metadata location is a full string in every
 record that moves it and in every checkpoint: catalog.proto
 `Table.metadata_location`, `UpdateTableLocation`, `View.metadata_location`,
 about 115-130 bytes for `s3://<bucket>/<warehouse>/<ns>/<name>/metadata/00003-<uuid>.gz.metadata.json`
-(129 in VIEWS.md's M1).
+(129 in VIEWS.md "Sizes").
 
 A compact form would record the entity's location once, empty when it is the
 catalog's default for its identifier at create, and per version a 16-byte
@@ -987,8 +931,8 @@ nonce and the version number, 17 bytes. The writer would name its file
 `<metadata dir>/<version>-<nonce>.metadata.json`. `registerTable` and
 `registerView` adopt a file of any name, so they keep the full string as the
 oneof's other case. That saves about 100 bytes per pointer entity in every
-checkpoint, and per record that moves one: 0.3 MB of E1's 3,000-table pointer
-checkpoint; at 10,000 views, 0.45 MB against 1.5 MB (M1: a checkpoint row of 46
+checkpoint, and per record that moves one: 0.3 MB of w1's 3,000-table pointer
+checkpoint; at 10,000 views, 0.45 MB against 1.5 MB (VIEWS.md "Sizes": a checkpoint row of 46
 bytes against 161; a replace's record of 29 against 145).
 
 **Trigger to revisit:** checkpoint bytes of a pointer catalog with many tables
@@ -1097,7 +1041,7 @@ refuses commits with nothing to clear it. A purge writes nothing before its
 record, so it does not starve this way.
 
 Within Iceberg's semantics, a try could write only what earlier tries did not:
-a pooled manifest's content never changes (MI1), nor does an inline-ML
+a pooled manifest's content never changes (INLINE_MANIFESTS.md MI1), nor does an inline-ML
 snapshot's list, so a retry needs only the lists and manifests of the
 snapshots the table gained since. That needs a try's lists kept, not deleted,
 when it loses. Not built.
@@ -1139,7 +1083,7 @@ and a `last_assigned_partition_id` that need careful handling.
 
 For the delta-update path the marginal benefit over gzip(JSON) is small
 — these updates fire only when those types change, which is rare. The
-dominant cost (full `TableMetadata` JSON in `inline_tables.metadata`)
+dominant cost (full `TableMetadata` JSON in `InlineTable.metadata`)
 is already addressed by the `structural` codec.
 
 **Trigger to revisit:** when we decide to upstream / drop the iceberg
@@ -1147,6 +1091,19 @@ fork — at that point the package-peer factory becomes load-bearing
 elsewhere and a typed encoder removes it from the wire format
 altogether. PartitionSpec is the cheaper of the two to lift next if a
 workload motivates it independently.
+
+### D60. Manifests' content in the catalog is built but unmeasured; inline data is not built
+
+The catalog can hold small manifests' content in its records
+(`fileio.catalog.inline.manifest.content`, off by default; [INLINE_MANIFESTS.md](INLINE_MANIFESTS.md)):
+written, served, bounded per table and paged, and run by the local suites and the engines'
+integration tests with it on. Not done: the measurement that would show what it saves against
+inline lists alone, transcoding manifests into a denser form, and deletion vectors in v4 manifests
+(INLINE_MANIFESTS.md "Deferred"). Inline data, small writes' rows in the log's records, which
+needs it, is designed and not built ([INLINE_DATA.md](INLINE_DATA.md)). Both wait until the
+paper's results are done.
+
+**Trigger to revisit:** the paper's results done; INLINE_MANIFESTS.md's measurement first.
 
 ## Test Coverage Gaps
 
@@ -1177,11 +1134,11 @@ canary fails and the upgrader knows to delete the workaround.
   exactly one winner. No open-source S3 emulator implements S3 Express
   append (checked 2026-10: versitygw, SeaweedFS and LocalStack ignore or lack
   it; RustFS rejects it with 501); AWS's own does, below.
-- **Azurite** (3.37.0): no Data Lake endpoint. `ADLSFileIO` keeps the
-  catalog file as an Append Blob: APPEND is one conditional
-  `AppendBlock`, and CAS stages a temp Append Blob and renames it onto
-  the catalog file through the Data Lake API, which Azurite answers with
-  HTTP 400. Every test in `ADLSCatalogTest` /
+- **Azurite** (3.37.0): no Data Lake endpoint. `ADLSFileIO` with
+  `adls.atomic.blob-type` `append-blob` keeps the catalog file as an
+  Append Blob: APPEND is one conditional `AppendBlock`, and CAS stages a
+  temp Append Blob and renames it onto the catalog file through the Data
+  Lake API, which Azurite answers with HTTP 400. Every test in `ADLSCatalogTest` /
   `ADLSFileIOCatalogTransactionTests` starts with a CAS (creating the
   catalog file), so on Azurite the whole class skips.
   `AzuriteEmulatorCanaries#azuriteRejectsDataLakeRename` asserts the gap;
@@ -1245,14 +1202,6 @@ mode, so a catalog's FileIO should leave them off, and nothing makes it.
 **Trigger to revisit:** when a catalog's FileIO enables an accelerated read
 path.
 
-### T9. No format explorer scenario holds conflict stamps
-
-Every catalog the explorer's scenarios write keeps an empty `conflict_state`,
-so its decoding into named stamps (build mode's stamp view) has no fixture;
-`build-check.mjs` checked it against the 4,169 non-empty states the suites
-wrote, all matching their encoding's layout. A scenario of a table under `blind-append` after appends on two branches would
-cover it.
-
 ### T11. The Kafka Connect sink runs in no worker
 
 The paper's claims need no run of the sink, so it is not one of
@@ -1273,6 +1222,20 @@ catalog's FileIO; tables created and evolved by several tasks at once.
 
 **Trigger to revisit:** a benchmark of the sink, or a user who runs it.
 
+### T12. Real-cloud runs leave out the newer logs, views and the default encoding
+
+[COMPAT.md](COMPAT.md) "Not covered" lists what no recorded cloud run of the store suites covers:
+the one-object suites under the default `partition-vector`, the one-object log on a
+flat-namespace ADLS account, the Kafka log with its catalog object on a cloud store, the
+segmented log with its catalog object off Azure, the `gzip` codec and inline manifest content.
+Beyond the store suites: the stream and log contracts (`KafkaRecordStreamsIT`,
+`StreamLogOnKafkaIT`) run only on a broker each starts in Docker, never on MSK, where the paper's
+runs put Kafka; `AzureLogCatalogIT` runs `CatalogTests` and `CatalogTransactionTests` with
+segments on a real account, but not `ViewCatalogTests`; and the engines' integration tests run
+the one-object log alone, never `azure-append` or `kafka`.
+
+**Trigger to revisit:** the next real-cloud run of the suites, before the paper's results freeze.
+
 ## Known Unknowns
 
 These are pending measurement or validation. None block current work;
@@ -1280,22 +1243,16 @@ each has a stated trigger condition.
 
 ### U1. Per-commit byte counts in production-like workloads
 
-The size estimates in [SPEC_TM.md](SPEC_TM.md) (~80–115 B for an
-`AddSnapshot` delta) and [SPEC_ML.md](SPEC_ML.md) (~150 B per
-`AddManifestDelta`) come from local synthetic commits and partition
-specs we control. We have not measured against:
+The record sizes in [FORMAT.md](FORMAT.md) ("What a record holds": 241 B on
+average on the ingest benchmark's capture, 16 writers on 16 tables, mostly
+merge appends; a p50 of 170 B on catalog-bench's u1 captures) come from
+synthetic data files and partition specs we control. We have not measured
+against:
 
 - partitioned tables with high-cardinality string partitions (long
   bounds → larger `PartitionFieldSummaryEntry`);
 - snapshot summaries with many `extra` entries;
 - v3+ row-lineage tables.
-
-The ingest benchmark's capture (16 writers on 16 tables, mostly merge
-appends with some fast appends, validated overwrites and compactions, over
-the contention driver's synthetic data files; lab page `ingest`) averages
-721 B a record. The estimates above are per delta; a record holds a
-snapshot's delta, the manifests it adds and removes, and its producer's
-footprint. The cases listed above remain unmeasured.
 
 **Trigger:** before publishing comparative benchmarks, validate the
 estimates with an instrumented run.
@@ -1326,12 +1283,11 @@ we have not exhaustively walked all upstream Iceberg code that builds
 sets of snapshots — there could be a path that legitimately wants
 manifest-list equality.
 
-The manifest side is settled: expiry's `ReachableFileCleanup` compares
-`ManifestFile` objects, and inline snapshots hold `GenericManifestFile`
-copies, equal by path as Iceberg expects (Bug 44).
-`TestCatalogFaultProperties` expires snapshots of tables with tags,
-branches and replaced histories, and checks that every retained
-snapshot's manifests exist.
+Manifests are compared as Iceberg expects: expiry's `ReachableFileCleanup`
+compares `ManifestFile` objects, and inline snapshots hold
+`GenericManifestFile` copies, equal by path. `TestCatalogFaultProperties`
+expires snapshots of tables with tags, branches and replaced histories, and
+checks that every retained snapshot's manifests exist.
 
 **Trigger:** any retention or cleanup bug report that involves an
 inline-ML table.

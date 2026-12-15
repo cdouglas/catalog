@@ -91,8 +91,8 @@ class TestAtomicFileLog {
 
   /**
    * A segmented log's catalog object is format 4 (docs/LOG_SEGMENTS.md "Finding the log"): a log
-   * that keeps no segments refuses it, so it never appends to it (OI-1 (nothing records which
-   * log)); and a segmented log's refuses format 3's object.
+   * that keeps no segments refuses it, so it never appends to it; and a segmented log's refuses
+   * format 3's object.
    */
   @Test
   void formatsThreeAndFourRefuseEachOther() {
@@ -834,7 +834,7 @@ class TestAtomicFileLog {
 
   /**
    * Where the store's reads record the version they find (S3, ADLS), a read is one GET with no
-   * lookup before it (TAIL_READS.md step 7): a whole read, and a tail read of the object extended;
+   * lookup before it (TAIL_READS.md "Reads"): a whole read, and a tail read of the object extended;
    * a tail read of an object replaced by a longer one reads the rest of the version it found by a
    * second GET, and one replaced by an object shorter than the tail less 20 reads it whole after a
    * GET that found nothing. Elsewhere (GCS) a read looks the object up first. Without the suites'

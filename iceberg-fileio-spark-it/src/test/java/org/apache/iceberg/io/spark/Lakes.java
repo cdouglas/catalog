@@ -262,8 +262,8 @@ final class Lakes {
    * Configures a local cluster's executors. A worker starts its executor from the Spark home it
    * finds in {@code SPARK_HOME}, as a distribution's, whose {@code jars/} this leaves empty: the
    * executors' class path is the test's (Spark's jars, Iceberg's runtime jar, the catalog's runtime
-   * jar and the AWS SDK's bundle), as flink-it's processes have it. Stage 3's smoke run is where
-   * an application's jars reach the executors as {@code --jars} sends them.
+   * jar and the AWS SDK's bundle), as flink-it's processes have it. The smoke run on real cloud is
+   * where an application's jars reach the executors as {@code --jars} sends them.
    */
   private static void cluster(SparkSession.Builder builder) {
     String home = System.getenv("SPARK_HOME");

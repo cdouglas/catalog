@@ -157,8 +157,8 @@ CONFIGS = {
     # default) or probes and resends framed from the probed version's last trailer; with GC a
     # replace can make the object longer than the version a writer read.
     "probe": ({"TailReads": "FALSE"}, "pass"),
-    # long and faults2 as the probe path takes them (tail reads, the default since TAIL_READS
-    # step 5, read after a lost race instead): the witnesses of a shrunk file, a CAS after a
+    # long and faults2 as the probe path takes them (tail reads, the default: TAIL_READS.md
+    # "Reads", read after a lost race instead): the witnesses of a shrunk file, a CAS after a
     # fresh read and a final read are reached only there
     "probe-long": ({"Shapes": "<- Long", "MaxCount": "2", "MaxAttempts": "4",
                     "TailReads": "FALSE"}, "pass"),
@@ -175,7 +175,7 @@ CONFIGS = {
                       "TailReads": "FALSE"}, "pass"),
     "tail-long": ({"Shapes": "<- Long", "MaxCount": "2", "MaxAttempts": "4", "Retention": "0",
                    "MaxTime": "1"}, "pass"),
-    # Their switches: a tail read that compares lengths only (FileTail.continues before step 5),
+    # Their switches: a tail read that compares lengths only (FileTail.continues by length alone),
     # a whole read whose frames are not checked (format 2: a splice decodes), a resend after a
     # probe framed with the incarnation the writer last read.
     "lengthonly": ({"Retention": "0", "MaxTime": "2", "Shapes": "<- TwoEach", "MaxCount": "1",
@@ -455,7 +455,7 @@ LOG_CONFIGS = {
     "log-ckpt": ({"MaxCkpt": "2", "MaxTrim": "2"}, "pass"),
     "log-gc": ({**COMPACT}, "pass"),
     # A compactor's read served with a gap after its checkpoint (S4): the runtime refuses it
-    # (TAIL_READS.md step 3); with "nojoint" it checkpoints a state the log never held.
+    # (TAIL_READS.md "Positions"); with "nojoint" it checkpoints a state the log never held.
     "log-nojoint": ({**COMPACT, "Shapes": "<- TwoEach", "Bugs": '{"nojoint"}'},
                     {"CheckpointIsReplay", "Deterministic"}),
     "log-lag": ({**COMPACT, "Lag": "TRUE"}, "pass"),

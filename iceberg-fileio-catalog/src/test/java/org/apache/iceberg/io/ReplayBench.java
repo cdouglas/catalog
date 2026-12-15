@@ -183,10 +183,11 @@ public class ReplayBench {
    * One more commit after the appends, to t0, whose record ends the log (with {@code fresh} 1,
    * {@link #fold} replays it): {@code none}; {@code expire}, of its oldest snapshot; {@code
    * schema}, a column added; {@code stats}, a statistics file for its current snapshot. Replay
-   * built the whole table for the last three until SNAPSHOT_PAGING.md step 1. {@code reinline}
-   * (with {@code mode} pointer): an inline catalog's {@link LogCatalog#reinline}, which brings t0
-   * back in full, or with {@code block} above 0, its history behind the line in import pages
-   * (step 5); its tables delete old metadata files, so a deep capture fits in the heap.
+   * built the whole table for the last three before native replay (SNAPSHOT_PAGING.md, "Native
+   * replay"). {@code reinline} (with {@code mode} pointer): an inline catalog's {@link
+   * LogCatalog#reinline}, which brings t0 back in full, or with {@code block} above 0, its history
+   * behind the line in import pages ("Re-inlining"); its tables delete old metadata files, so a
+   * deep capture fits in the heap.
    */
   @Param({"none"})
   public String last;

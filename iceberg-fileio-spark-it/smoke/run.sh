@@ -17,7 +17,7 @@
 # specific language governing permissions and limitations
 # under the License.
 #
-# The Spark smoke test on real cloud (docs/ENGINE_INTEGRATION.md, stage 3).
+# The Spark smoke test on real cloud (docs/ENGINE_INTEGRATION.md, "Spark on real cloud").
 #
 # Usage: run.sh <outdir> [store ...]      stores: s3-express s3-standard gcs adls (default: all)
 #

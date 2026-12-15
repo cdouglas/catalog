@@ -43,7 +43,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
  * Iceberg's orphan-file action, listing through the table's FileIO (prefix listing), as {@code
  * remove_orphan_files} runs it: it deletes exactly the files under the table's location that no
  * version of the table reaches, in every storage mode and in the reference, held to the exact set
- * of orphans the test put there. The test calls the action, not the procedure, as stage 3's smoke
+ * of orphans the test put there. The test calls the action, not the procedure, as the cloud smoke
  * run does: the procedure refuses a cutoff within a day unless the session says it is testing, and
  * these orphans are seconds old where the store records when a file was written.
  */

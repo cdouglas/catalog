@@ -32,8 +32,8 @@ import org.apache.iceberg.io.SupportsPrefixOperations;
 /**
  * The store in which the FileIOCatalogs of a cluster of processes keep their files: the S3 emulator
  * ({@link S3Emulator}) in the build, or a store on real cloud named by {@code flink.it.store}
- * (docs/ENGINE_INTEGRATION.md stage 5; {@code cloud/run.sh}): {@code s3-express} or {@code
- * s3-standard} through {@code S3FileIO}, {@code gcs} through {@code GCSFileIO}, {@code adls}
+ * (docs/ENGINE_INTEGRATION.md "Flink on real cloud"; {@code cloud/run.sh}): {@code s3-express} or
+ * {@code s3-standard} through {@code S3FileIO}, {@code gcs} through {@code GCSFileIO}, {@code adls}
  * through {@code ADLSFileIO}, every catalog's files under {@code flink.it.store.base}, a prefix of
  * the run's own, which {@link #main} deletes once the run is over. The module's profile of the
  * store puts its SDK bundle on the class path, as a distribution's {@code lib/} would hold it.

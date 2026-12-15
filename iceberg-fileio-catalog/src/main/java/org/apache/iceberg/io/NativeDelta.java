@@ -75,8 +75,8 @@ import org.intentlog.ReplayCheckError;
  * head updates (location, schemas, specs, sort orders, and the removal of schemas and specs) go
  * through the builder on the table's head ({@link TableFields#head}): its metadata without
  * snapshots, refs, logs or statistics, none of which they read. So no replay of a record needs a
- * table's history beyond its snapshot ids, its refs' targets and its logs (SNAPSHOT_PAGING.md, step
- * 1).
+ * table's history beyond its snapshot ids, its refs' targets and its logs (SNAPSHOT_PAGING.md,
+ * "Native replay").
  *
  * <p>A delta's table updates apply in passes, as {@link InlineDeltaCodec#applyDelta} builds them:
  * the updates between two of its manifest updates, each pass one build of the table. That replay,

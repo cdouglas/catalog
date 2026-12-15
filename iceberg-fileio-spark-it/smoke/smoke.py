@@ -16,14 +16,14 @@
 # specific language governing permissions and limitations
 # under the License.
 #
-"""The Spark smoke test on real cloud (docs/ENGINE_INTEGRATION.md, stage 3).
+"""The Spark smoke test on real cloud (docs/ENGINE_INTEGRATION.md, "Spark on real cloud").
 
 A PySpark application, run by spark-submit from a Spark 4.2 distribution with the fork's Iceberg
 runtime, a cloud bundle and the catalog's runtime jar (run.sh). It configures four catalogs by
 properties alone, over one store: Iceberg's JdbcCatalog on SQLite as the reference, and
 FileIOCatalog in pointer, inline-table and inline-list modes. Each scenario runs in every catalog
 and must read as the reference does: rows, every snapshot by time travel, and the metadata tables,
-with snapshot ids as sequence numbers and paths left out (stage 2's Lakes.describe).
+with snapshot ids as sequence numbers and paths left out (the build's Lakes.describe).
 
 Roles (one per process):
   scenarios    the scenarios named by --scenarios, in every catalog (local-cluster: two executor
@@ -91,7 +91,7 @@ def catalog_properties(args, kind):
     else:
         props.update({
             "catalog-impl": "org.apache.iceberg.io.FileIOCatalog",
-            # compacting every few commits, and paging old snapshots, as in stage 2
+            # compacting every few commits, and paging old snapshots, as in the build
             "fileio.catalog.max.append.count": "3",
             "fileio.catalog.snapshot.block": "4",
             "fileio.catalog.snapshot.window": "8",
@@ -326,7 +326,7 @@ class Lake:
 
 
 # ---------------------------------------------------------------------------------------------
-# Scenarios: each runs in catalog `c` and returns its lines (stage 2's ITs)
+# Scenarios: each runs in catalog `c` and returns its lines (the build's ITs)
 
 
 def insert_events(lake, t, start):

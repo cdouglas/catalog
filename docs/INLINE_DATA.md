@@ -1,9 +1,10 @@
-# Inline data (design)
+# Inline data
 
-Status: proposed 2026-11-30, revised twice the same day in review. Nothing is built. The bytes go
-in the segmented log's records ([LOG_SEGMENTS.md](LOG_SEGMENTS.md)). It requires inline manifests
-([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md)), as inline lists require inline metadata. Its purpose
-is the paper's: to show that the log's mechanisms (records judged by replay, the conflict
+A design that nothing implements: it is deferred, with the rest of the inline manifest work
+([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) "Deferred"), until the paper's results are solid. The
+bytes go in the segmented log's records ([LOG_SEGMENTS.md](LOG_SEGMENTS.md)). It requires inline
+manifests, which are built (INLINE_MANIFESTS.md), as inline lists require inline metadata. Its
+purpose is the paper's: to show that the log's mechanisms (records judged by replay, the conflict
 encodings, paging, compaction) reach the data layer. It is sized for a prototype measured on
 synthetic workloads, not for production.
 
@@ -45,10 +46,11 @@ What it costs: every replica reads every inline byte, so a budget bounds it
   This is DuckLake's case, small inserts from one client, not streaming ingestion's.
 - **Inline by size.** A commit inlines only while its record fits two limits:
   - the inline budget, `fileio.catalog.inline.data.max.bytes`, provisionally 256 KiB;
-  - the log's record bound, about 4 MiB on Append Blobs (Bug 115 (segment that cannot end)).
+  - the log's record bound, about 4 MiB on Append Blobs (SPEC_TM.md "The record's bound").
 
-  A larger commit writes files, as an oversized inline update is evicted to a metadata file today
-  (`CatalogMutation.evictLargest`).
+  A larger commit writes files, as a record past the bound writes its inline manifests to their
+  files and then evicts inline updates to metadata files (`CatalogMutation.shedLargest`,
+  `evictLargest`; INLINE_MANIFESTS.md MD3).
 - **Nested inlining.** Table metadata, manifest lists, manifests and data nest; each can be inline
   only if the one above it is. Data needs inline manifests for three reasons:
   - a data file in the log, named by a manifest on storage, would tie a segment's lifetime to a
@@ -57,10 +59,12 @@ What it costs: every replica reads every inline byte, so a budget bounds it
   - pieces' sizes and DVs' offsets are projections, which only replay can write into entries.
 - **Format v3 tables, unencrypted.** Deletes are deletion vectors. Parquet's modular encryption
   binds row-group ordinals, which a seal renumbers.
-- **Readers through the catalog's FileIO,** as for inline manifest lists today. Exporting a table
-  writes its projections out as files ([Exporting](#exporting)).
+- **Readers through the catalog's FileIO,** as for inline manifest lists and manifests. Exporting
+  a table writes its projections out as files ([Exporting](#exporting)).
 
-## From the discussion to this design
+## The sketch and this design
+
+The first sketch of inline data, and what this design does instead:
 
 | The sketch | Here | Why |
 |---|---|---|
@@ -108,11 +112,11 @@ What it costs: every replica reads every inline byte, so a budget bounds it
      lacks. The writer's Puffin file is cumulative, so subtracting the DV it was built on leaves
      the record's own deletes.
 3. **Append.** The record goes in one append. If it is over the log's bound or the budget, the
-   catalog first writes buffered files to their paths, largest first, then evicts metadata as
-   today.
+   catalog first writes buffered files to their paths, largest first, then sheds manifests and
+   evicts metadata as it does for inline manifests (INLINE_MANIFESTS.md MD3).
 4. **Replay** judges the update as any other. An inline append's footprint is BLIND, as an append
-   of files is, so every encoding merges it. Deletes are judged by
-   [Concurrent deletes](#concurrent-deletes).
+   of files is, so the encodings that merge (SPEC.md "Conflict Encodings") merge it. Deletes are
+   judged by [Concurrent deletes](#concurrent-deletes).
    - If the update applies, its row groups join their open files, in landing order. Replay notes
      each row group's offset in the segment: the frame's offset, plus its header, plus the bytes
      field's offset in the body. Records are not compressed, so the bytes sit verbatim. Its
@@ -142,8 +146,8 @@ Reads:
 - **Stock readers.** rmow-bench reads the same kind of view with Iceberg's stock readers
   (`SplitFile.views`: an object's row groups followed by a footer built in memory).
 - **Footers.** A footer projection is in memory, so a file's row groups don't each cost a footer
-  read, as they do in stock readers (rmow-bench docs/DESIGN.md, "Costs"). Inline files carry no
-  split offsets, so each is one split.
+  read, as they do in stock readers (rmow-bench docs/DESIGN.md, "Costs a reader of the results
+  should know"). Inline files carry no split offsets, so each is one split.
 - **Caching.** A replica that read a record in its tail may keep its bytes, in a bounded cache,
   and serve them with no GET.
 - **Workers.** A table shipped to workers (`SerializableTable`) carries its inline files' footer
@@ -179,10 +183,10 @@ granular. Limits:
   overlapping (write skew), so its checks stand. So does a catalog transaction's read witness.
 - **Deletion vectors only.** A concurrent equality delete has no positions, so the filter check
   stands for it.
-- **A deliberate divergence.** Iceberg's retry would fail. Every encoding so far admits fewer
-  commits than Iceberg's retry, never more (SPEC.md, "Conflict Encodings"). This rule is the
-  first to admit more, so design.md's I12 gains an exception with its own oracle: the window's
-  logical view followed by R's deletes and inserts.
+- **A deliberate divergence.** Iceberg's retry would fail. Every encoding admits fewer commits
+  than Iceberg's retry, never more (SPEC.md, "Conflict Encodings"; design.md I12). This rule
+  would be the first to admit more, so I12 would gain an exception with its own oracle: the
+  window's logical view followed by R's deletes and inserts.
 - **Seals compose.** A delete on a piece that a seal replaced translates through the seal's map,
   then meets the same rule ([Sealing](#sealing)).
 
@@ -355,13 +359,15 @@ with Azure's append and ranged-read profiles.
 
 ## Testing
 
+The catalog's harnesses, extended; none of this exists.
+
 - **Differential** (`TestInlineDifferentialProperties`): one schedule on an inline-data table and
   on one writing files must read alike under `TableViews.logical`. Concurrent disjoint deletes
   are the exception: there the reference is the logical view of both, applied.
-- **Fault fuzzer.** Commits draw tiny row groups (one row, as its data files are one-byte objects
-  today), with concurrent updaters of one file. It already checks that every file a snapshot
-  reaches exists; that check now resolves through the overlay (DI5), and at the drain no data
-  page is unnamed (DI6).
+- **Fault fuzzer.** Commits draw tiny row groups (one row, as its data files are one-byte
+  objects), with concurrent updaters of one file. It checks that every file a snapshot reaches
+  exists; for an inline file that check resolves through the overlay (DI5), and at the drain no
+  data page may be unnamed (DI6).
 - **Commit protocol** (`TestSegmentedCommitProtocol`): projections from records under short
   reads, void appends and late copies (DI2, DI3).
 - **Rebase oracle.** A seal as R and as a window step, against Iceberg's retry; disjoint deletes
@@ -381,15 +387,16 @@ with Azure's append and ranged-read profiles.
 
 ## Plan
 
+Inline manifests, which the design requires, are built (INLINE_MANIFESTS.md). The rest, in order:
+
 | Stage | Work | Done when |
 |---|---|---|
 | 0. Spikes | Iceberg's generic and vectorized readers on a piece's virtual file with a canonical footer. On the real account, Put Block From URL with a range of an append blob into a block blob. A bytes field's offset from a frame's offset | each a recorded yes or no |
-| 1. Inline manifests | INLINE_MANIFESTS.md, designed and built | its own plan |
-| 2. One-append commits | Buffers, records with row groups and positions, open files, projections, reads, the budget and eviction | differential and fault properties green |
-| 3. Updates | The admission rule for concurrent deletes, with its refusal and oracle reference; cut copies of small regions | DI4 mutants caught; a hot row in a piece of its own after its first update |
-| 4. Paging | Page-out at checkpoints, page GC, repacking, export | DI5 and DI6 oracles; their mutants caught |
-| 5. Sealing | The base-offset map, the lineage projection, the sequence-number rule | rebase oracle; DI8 mutants caught |
-| 6. Measure | catalog-bench: a single-process archetype of small commits and updates on the Azure profile, inline data against inline lists with files: commit latency, conflicts, replica read bytes, scan requests | numbers for the paper |
+| 1. One-append commits | Buffers, records with row groups and positions, open files, projections, reads, the budget and eviction | differential and fault properties green |
+| 2. Updates | The admission rule for concurrent deletes, with its refusal and oracle reference; cut copies of small regions | DI4 mutants caught; a hot row in a piece of its own after its first update |
+| 3. Paging | Page-out at checkpoints, page GC, repacking, export | DI5 and DI6 oracles; their mutants caught |
+| 4. Sealing | The base-offset map, the lineage projection, the sequence-number rule | rebase oracle; DI8 mutants caught |
+| 5. Measure | catalog-bench: a single-process archetype of small commits and updates on the Azure profile, inline data against inline lists with files: commit latency, conflicts, replica read bytes, scan requests | numbers for the paper |
 
 ## Later
 

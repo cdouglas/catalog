@@ -1520,7 +1520,7 @@ public class TestCatalogRegressions {
      * staging of the drop counts the namespace's views (the fork's {@code BaseCatalogTransaction})
      * and refuses it. A view created after the transaction staged the drop fails its commit, and
      * nothing applies. Found by the fault fuzzer's calibration (views-cal-views, unmutated), whose
-     * model counted the view only outside a transaction; before stage 2 (VIEWS.md), only the commit
+     * model counted the view only outside a transaction; before views joined txns, only the commit
      * refused the drop.
      */
     @ParameterizedTest
@@ -1647,7 +1647,7 @@ public class TestCatalogRegressions {
     }
 
     /**
-     * A catalog transaction's view drop does what {@code dropView} does (VIEWS.md V9, stage 2): a
+     * A catalog transaction's view drop does what {@code dropView} does (VIEWS.md V9): a
      * pointer view's metadata file is deleted once the transaction lands, not before; an inline view
      * with {@code gc.enabled} false is written to a file first, which {@code registerView} brings
      * back.
@@ -5731,7 +5731,7 @@ public class TestCatalogRegressions {
    * runtime's check of each fold of a read onto a replica against a replay of the whole view found
    * it. A checkpoint now writes everything it holds in maps in an order of the state, not of the
    * maps (ProtoCodec): by key, and a table's pool by its manifests' ordinals and its lists in the
-   * table's snapshot order (since SNAPSHOT_PAGING.md step 2).
+   * table's snapshot order (SNAPSHOT_PAGING.md, "Lists").
    */
   @Nested
   class CheckpointOrderOfMaps {
@@ -5920,13 +5920,13 @@ public class TestCatalogRegressions {
 
   /**
    * Bug 83: a lazy load's metadata held the read it was made from. The supplier of every snapshot
-   * (LogCatalog's lazy loads, snapshot paging step 3) called the loading operations' methods and,
+   * (LogCatalog's lazy loads, SNAPSHOT_PAGING.md) called the loading operations' methods and,
    * since 7fba41f, the read's state, so it held both, and the operations held their last read: a
    * replica, the catalog object's bytes and state. The metadata is kept on the version's
    * InlineTable, which later states share while the table is unchanged, so an unchanged table's
    * metadata held an old read, whose other tables' kept metadata held older ones in turn.
    * catalog-bench's e3-sp found it: 95 replicas live in 8 clients at 1,000 snapshots, live heap
-   * 1.5-3x before step 3's, and an OutOfMemoryError at 7,200 unpaged snapshots, where a read is
+   * 1.5-3x e3-d20's, and an OutOfMemoryError at 7,200 unpaged snapshots, where a read is
    * about 30 MB. The supplier is now made by a static method from what it needs.
    */
   @Nested
@@ -6119,7 +6119,7 @@ public class TestCatalogRegressions {
   /**
    * Bug 84: a lazy InlineSnapshot held its load's manifest pool until its list was first used. A
    * catalog keeps the InlineSnapshots its loads made, per table, for later loads to reuse; one
-   * made lazily (snapshot paging step 3) made its list from the pool of the state it was loaded
+   * made lazily (SNAPSHOT_PAGING.md "Loads") made its list from the pool of the state it was loaded
    * from, which it held until then, and an old snapshot's list is seldom used. A lazy load wraps
    * only its refs' targets, so nothing dropped the rest: in a CAS mode, where a read decodes the
    * catalog anew, each kept InlineSnapshot held the whole pool of the decode that made it, and in

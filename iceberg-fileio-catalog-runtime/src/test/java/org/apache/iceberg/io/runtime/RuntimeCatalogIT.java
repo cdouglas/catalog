@@ -40,7 +40,7 @@ import org.junit.jupiter.params.provider.EnumSource;
  * beside the runtime's, no Azure SDK and no Kafka clients (the jar holds the logs that need them,
  * and a catalog on one object needs neither). The catalog is loaded by name and configured by
  * properties, as an engine does, and {@link RuntimeScenario} drives it through Iceberg's API in
- * every storage mode (docs/ENGINE_INTEGRATION.md, stage 1).
+ * every storage mode (docs/ENGINE_INTEGRATION.md, "The runtime jar").
  */
 class RuntimeCatalogIT {
 

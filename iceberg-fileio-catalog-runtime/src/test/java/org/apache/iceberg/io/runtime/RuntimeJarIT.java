@@ -33,7 +33,7 @@ import org.junit.jupiter.api.Test;
 /**
  * The runtime jar as an engine loads it beside {@code iceberg-spark-runtime} (or {@code
  * iceberg-flink-runtime}, which relocates alike): what it holds, and that everything it refers to
- * resolves there (docs/ENGINE_INTEGRATION.md, stage 1).
+ * resolves there (docs/ENGINE_INTEGRATION.md, "The runtime jar").
  */
 class RuntimeJarIT {
 

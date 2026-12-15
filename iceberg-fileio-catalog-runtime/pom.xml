@@ -35,7 +35,7 @@
     iceberg-flink-runtime): the catalog and its intention log in one jar, Jackson relocated as
     Iceberg's runtime relocates it, and nothing of Iceberg, its relocated Guava, the cloud SDKs or
     Kafka's clients, which the runtime, its cloud bundles and, for the log on Kafka, the
-    kafka-clients jar provide (docs/ENGINE_INTEGRATION.md, stage 1).
+    kafka-clients jar provide (docs/ENGINE_INTEGRATION.md, "The runtime jar").
   </description>
 
   <properties>

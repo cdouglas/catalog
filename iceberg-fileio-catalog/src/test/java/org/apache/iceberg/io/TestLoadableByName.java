@@ -55,7 +55,7 @@ import org.junit.jupiter.params.provider.MethodSource;
  * {@code SparkCatalog}, Flink's {@code CatalogLoader} and the Kafka Connect sink do: through
  * {@link CatalogUtil#buildIcebergCatalog} or {@link CatalogUtil#loadCatalog} with {@code
  * catalog-impl}, the store named by {@code io-impl} and the catalog's settings passed as
- * properties (docs/ENGINE_INTEGRATION.md, stage 0).
+ * properties (docs/ENGINE_INTEGRATION.md E1).
  */
 class TestLoadableByName {
 

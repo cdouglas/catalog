@@ -8,9 +8,9 @@ manifest-list extension that builds on this one.
 
 ## Why
 
-Today, every table update is a two-write operation: write a full
-`v<N>.metadata.json` to storage, then atomically commit an
-`UPDATE_TABLE_LOCATION` action pointing to that file. A typical data commit
+In pointer storage, every table update is a two-write operation: write a
+full `v<N>.metadata.json` to storage, then atomically commit an
+`UpdateTableLocation` action pointing to that file. A typical data commit
 adds ~700 bytes of new information but rewrites the full metadata file
 every time. After 10 commits, ~92% of every write is redundant.
 
@@ -63,21 +63,22 @@ message InlineTable {
 catalog file. Storing the bytes opaque keeps the catalog codec decoupled
 from `TableMetadataParser`.
 
-Fields 7–8 belong to the manifest-list extension (see SPEC_ML.md).
-Field 6, `manifest_prefix`, is a per-table dictionary entry: the table's
-metadata directory (its `write.metadata.path`, or its location's `metadata/`
-folder) when it went inline, a create or a return from pointer storage,
-which replay derives from the metadata (empty if it does not decode) and a
-checkpoint copies. A manifest `SnapshotProducer` named under it
-(`<commit UUID>-m<N>.avro`) is written as the UUID's 16 bytes and N
+Fields 7, 8, 11 and 12 belong to the manifest-list extension (see
+SPEC_ML.md), field 13 to snapshot paging ("Sealed snapshot blocks"). Field 6,
+`manifest_prefix`, is a per-table dictionary entry: the table's metadata
+directory (its `write.metadata.path`, or its location's `metadata/` folder)
+when it went inline, a create or a return from pointer storage, which replay
+derives from the metadata (empty if it does not decode) and a checkpoint
+copies. A manifest `SnapshotProducer` named under it (`<commit
+UUID>-m<N>.avro`) is written as the UUID's 16 bytes and N
 (`ManifestFileEntry.manifest_uuid`, `manifest_number`), in the table's pool
 and in its deltas; any other path is written whole (`manifest_path`). A
 delta that names a manifest so states the digest of the prefix it is under
 (`TableMetadataDelta.manifest_prefix_digest`), and does not merge where the
 table's prefix differs: a table that left inline storage and returned under
 another location. On the version its writer read the prefix is the writer's,
-and a delta whose digest is another fails the read. A manifest list's path (`AddSnapshot.manifest_list`) is
-written whole.
+and a delta whose digest is another fails the read. A manifest list's path
+(`AddSnapshot.manifest_list`) is written whole.
 
 ### Inline-TM codecs
 
@@ -148,8 +149,9 @@ carries them only where they differ there: replacing a table that has no
 snapshot with its own schema gives the delta of a first append to an empty
 table, which a merging encoding may land on a version where another writer
 changed the schema, and the change would stay, where Iceberg's retry of
-the replace rebuilds the replacement on that version (Bug 81; Bug 73 is the
-same delta landing on a version with snapshots). Replay applies a delta
+the replace rebuilds the replacement on that version
+(`TestCatalogRegressions$ReplaceRestatesTheSchema`; on a version with
+snapshots, `$ReplaceIsNotAnAppend`). Replay applies a delta
 that sets any of the three only on its version, under every encoding
 (`TableChange`), and on that version they change nothing. Iceberg's REST
 client restates them for the same reason: a REST server applies a
@@ -206,8 +208,10 @@ message UpdateTableInline {
 }
 ```
 
-`CreateTableInline` verifies the same way as `CreateTable` (namespace
-version check, late-bind support). `UpdateTableInline` verifies through
+`CreateTableInline` verifies the same way as `CreateTable`: its name binds
+in its namespace by the condition it names, and its namespace may be
+late-bound (SPEC.md §"Action Verification Rules"). `UpdateTableInline`
+verifies through
 the catalog's conflict encoding, like `UpdateTableLocation` (SPEC.md
 §"Conflict Encodings"): under `lamport`, on the table version. A delta the
 encoding admits on a later version is finalized there ("Late-bound
@@ -215,8 +219,8 @@ fields" below). `pinned` holds an update to its version under every
 encoding: `LogCatalog.commitTransaction` sends a transaction's delta of
 snapshots and their branches' moves unpinned, from the version it first read,
 and pins any other update of a table it writes, which must be at that version
-(errata D12), and a
-table commit pins an update Iceberg commits once (a schema or spec update,
+(errata D12 (other txn updates pin version)), and a table commit pins an
+update Iceberg commits once (a schema or spec update,
 a ref change through `manageSnapshots`: `LogCatalog.commitsOnce`; a
 replace).
 
@@ -294,7 +298,7 @@ message AddSnapshot {
   fixed64        snapshot_id          = 1;
   string         manifest_list        = 2;   // the path, whole; empty for
                                              // inline-ML snapshots
-  CompactSummary summary              = 3;   // typed summary (replaces map)
+  CompactSummary summary              = 3;   // typed summary, not a map
   sint64         timestamp_delta_ms   = 4;   // signed delta from the delta's
                                              // last_updated_ms
   int32          schema_id            = 5;   // present (0 included) unless it is
@@ -333,21 +337,21 @@ message PartitionValue { bytes value = 1; }   // single-value form; absent: null
 beyond what it writes (Iceberg's `SnapshotProducer.footprint`, carried by
 the `InlineSnapshot` an inline-ML producer returns): `BLIND` for a fast or
 merge append that validates nothing, whose retry commits on any version of
-its branch; `VALIDATED` for a merging producer (an overwrite, a row delta,
-a rewrite, a delete, a dynamic partition overwrite) whose retry checks only
-its `checks`: each of its validations, in its scope, and for a row filter
-it deletes by or a partition it drops, that no data or delete files were
-added there (the retry would delete them too); `OPAQUE` for anything else
-(a commit that validates its ancestry, appends a manifest that keeps its
-path, has no parent, or cherry-picks, and a merging producer that names a
-file to delete, by path or as a file, that its parent lacks: it deleted
-nothing for the name, where its retry on a table that has the file deletes
-it). A partition value is the field's
-Iceberg single-value serialization, as a manifest's partition summaries
-bound it. A footprint or check of a kind a reader does not know fails the
-read: a reader that knew the kind might merge the record. A snapshot whose producer the writer
-does not know (one with a manifest list file) has none, and a conflict
-encoding that needs it judges the record by its version (`blind-append`).
+its branch; `VALIDATED` for a merging producer (an overwrite, a row delta, a
+rewrite, a delete, a dynamic partition overwrite) whose retry checks only
+its `checks`: each of its validations, in its scope, and for a row filter it
+deletes by or a partition it drops, that no data or delete files were added
+there (the retry would delete them too); `OPAQUE` for anything else (a
+commit that validates its ancestry, appends a manifest that keeps its path,
+has no parent, or cherry-picks, and a merging producer that names a file to
+delete, by path or as a file, that its parent lacks: it deleted nothing for
+the name, where its retry on a table that has the file deletes it). A
+partition value is the field's Iceberg single-value serialization, as a
+manifest's partition summaries bound it. A footprint or check of a kind a
+reader does not know fails the read: a reader that knew the kind might merge
+the record. A snapshot whose producer the writer does not know (one with a
+manifest list file) has none, and a conflict encoding that needs it judges
+the record by its version (`blind-append`).
 
 **Fields derived from the base metadata (not transmitted)**, for the
 delta's k-th new snapshot (k = 1, 2, ...):
@@ -386,8 +390,8 @@ carries that file's path.
 
 ### CompactSummary
 
-Replaces the snapshot summary `map<string, string>` with typed fields.
-Field numbers serve as an implicit key dictionary.
+Holds a snapshot summary, a `map<string, string>` in Iceberg, in typed
+fields. Field numbers serve as an implicit key dictionary.
 
 ```protobuf
 enum OperationType { APPEND = 0; OVERWRITE = 1; DELETE = 2; REPLACE = 3; }
@@ -544,7 +548,8 @@ ids, replay would derive otherwise (see "Delivery Modes"). Replay reads
 builder also binds each sort order and spec it adds to the schema current
 by then, the commit's, while Iceberg's metadata parser binds sort orders
 other than the default unchecked: an order that names a column the commit
-dropped goes in full too (Bug 65).
+dropped goes in full too
+(`TestCatalogRegressions$SortOrderOnAColumnDroppedInOneCommit`).
 
 Schemas and partition specs are serialized as gzip-wrapped JSON via
 Iceberg's existing parsers (`SchemaParser`, `PartitionSpecParser`). The
@@ -554,8 +559,9 @@ applied unconditionally — for some payloads it is roughly a wash, but
 always compressing puts a ceiling on the worst case (a wide nested
 schema) which would otherwise risk pushing the append log past
 `max.append.size` and triggering compaction earlier than snapshot
-volume alone warrants. Future revisits to a typed-protobuf encoding
-for `Schema` and `PartitionSpec` are tracked in [errata.md §D8](errata.md).
+volume alone warrants. A typed-protobuf encoding of `Schema` and
+`PartitionSpec` is not built: [errata.md](errata.md) D8 (typed protobuf for
+structural types).
 
 Sort orders are encoded structurally. The `SortField` grammar is closed
 (8 transform kinds: identity, year, month, day, hour, bucket[N],
@@ -566,8 +572,8 @@ grammar, so silent data loss on grammar evolution is impossible. The
 than proto3 zero-defaults) let the decoder distinguish "missing" from
 "valid value" and reject incomplete messages. The apply path
 synthesizes the canonical Iceberg JSON form and hands it to
-`SortOrderParser` — equivalent to the legacy gzip(JSON) path, but
-without an intermediate JSON blob on disk. A round-trip property test
+`SortOrderParser`: the order a gzip(JSON) encoding would carry, without a
+JSON blob on the wire. A round-trip property test
 exercises every transform kind to catch upstream Iceberg adding new
 fields to `SortField`.
 
@@ -608,28 +614,44 @@ updates after all table metadata updates.
 
 ## Delta Application
 
-An `UpdateTableInline` delta replays through
-`InlineDeltaCodec.applyDeltaWithManifests(baseBytes, baseCodec, deltaBytes, catalogBuilder, tableId)`:
-it decodes the base record with its codec, applies the table metadata
-updates through `TableMetadata.Builder` and the manifest updates to the
-table's manifest pool and snapshot lists (SPEC_ML), and re-encodes the
-result with the base's codec. `AddSnapshot` reconstructs the derived
-fields (sequence number, timestamp, manifest-list path, schema when field
-5 is absent) from the base metadata.
+An `UpdateTableInline` delta replays on the table's fields as replay keeps
+them (`InlineTable`, `TableFields`; design.md §"Replay State"), never on a
+`TableMetadata` of the whole table. `NativeDelta` applies the snapshot
+updates (snapshots added and removed, refs), the properties, the statistics
+and both logs field for field as `TableMetadata.Builder` computes them, its
+checks included; the head updates (location, schemas, specs, sort orders,
+and the removal of schemas and specs) through the builder on the table's
+head alone (`TableFields.head`: no snapshots, refs, logs or statistics); and
+the manifest updates to the table's manifest pool and snapshot lists
+(SPEC_ML). The table metadata updates apply in passes split at the manifest
+updates. `AddSnapshot` reconstructs the derived fields (sequence number,
+timestamp, manifest-list path, schema when field 5 is absent) from the table
+where the record lands. The table keeps its codec: a checkpoint encodes it
+with the base record's.
+
+The builder's replay is the reference:
+`InlineDeltaCodec.applyDeltaWithManifests(baseBytes, baseCodec, deltaBytes,
+catalogBuilder, tableId)` decodes a table's bytes with their codec, applies
+the delta through `TableMetadata.Builder`, and re-encodes the result with the
+base's codec. Under `fileio.catalog.replay.check` (the test suites set it),
+each native apply to a table without sealed blocks is also run there, and the
+two must make the same metadata, or both reject the record.
 
 `InlineDeltaCodec.computeDelta(oldMeta, newMeta, manifestListPrefix)` diffs
 two `TableMetadata` instances and produces a minimal list of `DeltaUpdate`
-objects covering 13 update types (new snapshots, removed snapshots, ref
-changes, schema add/remove, partition spec add/remove, sort orders,
-property changes, location changes). It returns null, and the commit
-takes full mode, when it finds no update or cannot express the change
-(see "Delivery Modes").
+objects covering 17 update types: every table metadata update
+(`TableMetadataUpdate` fields 1-11 and 14-19; a change of properties alone
+goes by key, field 21, through `TableChange.byKey`), the commit adding the
+manifest updates (fields 12-13) and exports (field 20). It returns null, and
+the commit takes full mode, when it finds no update or cannot express the
+change (see "Delivery Modes").
 
 ### Replay determinism
 
 Replay must produce **byte-stable** output for repeated replays of the
 same inputs, equal to the metadata the writer committed. Two properties
-make this work:
+make this work, in the builder's replay and in `NativeDelta`'s, which
+computes the same fields from the same inputs:
 
 1. **Synthetic base location.** `TableMetadataParser.fromJson(json)` (the
    no-location overload) leaves `metadataFileLocation = null`, which makes
@@ -651,13 +673,14 @@ make this work:
    `SetSnapshotRefUpdate` for the `main` branch (`Builder.setRef`) when it
    stamps a new `SnapshotLogEntry` for a snapshot the builder did not add.
    Replay pins the writer's last-updated-ms, which the delta carries, on
-   each builder it opens, before calling `update.applyTo(builder)`. The run
-   of table metadata updates up to the delta's first manifest update, its
-   `AddSnapshotUpdate`s included, goes to one builder: Iceberg logs
-   main's move to a snapshot the same builder added at the snapshot's
-   timestamp (Iceberg 1.12.0 no longer takes last-updated-ms from
-   `addSnapshot`), so the snapshot and the ref that moves to it must be
-   applied together, as the writer did.
+   each builder it opens, before calling `update.applyTo(builder)`
+   (`Builder.setLastUpdatedMillis`, a fork addition: SPEC_ML.md
+   §"Iceberg-Core Hooks"). The run of table metadata updates up to the
+   delta's first manifest update, its `AddSnapshotUpdate`s included, goes
+   to one builder: Iceberg 1.12.0 logs main's move to a snapshot the same
+   builder added at the snapshot's timestamp (its `addSnapshot` does not
+   set last-updated-ms), so the snapshot and the ref that moves to it must
+   be applied together, as the writer did.
 
 Without the first, the replayed metadata log loses the prior version's
 entry; without the second, each replay stamps the reader's clock, so
@@ -721,7 +744,9 @@ the record landing on a later version is rejected by the encoding or the
 merge first, and the counters only grow, so the verdict on each record is
 the same in every reader. A pointer table's ids are its metadata file's,
 which replay never reads; a writer that re-inlines one carries its
-counters in the head.
+counters in the head. That writers assign these ids and replay only checks
+them, where it binds the catalog's own ids, is errata D50 (writers assign
+schema, spec ids).
 
 ### Late-bound fields
 
@@ -759,9 +784,9 @@ computes them there (`SnapshotProducer.apply` and `summary`), with
   record lands, the one replay makes on its base. `manifests-replaced`
   counts the manifests the delta itself rewrote or folded, and stays the
   writer's. A snapshot with no parent (a replace's, or a table's first)
-  moved onto a ref the table has where it
-  lands starts a fresh history there, which `TableChange` reads as a reset
-  (commit once: Bug 73 (replace merged as append)); one moved onto a branch
+  moved onto a ref the table has where it lands starts a fresh history
+  there, which `TableChange` reads as a reset (commit once:
+  `TestCatalogRegressions$ReplaceIsNotAnAppend`); one moved onto a branch
   the table lacks, a table's first commit to it, takes main's head, as
   Iceberg's retry does.
 - **Timestamps.** The snapshots' timestamps and the table's last-updated-ms
@@ -781,53 +806,60 @@ snapshot whose id, or a manifest it wrote whose path, is in the table
 already, brings sealed snapshots back, or adds a manifest another snapshot
 wrote that its parent's inline list does not name (verify judges both
 against the table's pool where the record lands, which holds a path only
-while an inline list names it: SPEC_ML.md, AddManifestDelta; Bug 185
-(late copy passed pool check)), has a
+while an inline list names it: SPEC_ML.md, AddManifestDelta;
+`TestCatalogRegressions$ARecordRejectedForRestatingThePool`), has a
 snapshot whose manifest list is a file and moves, advances a branch that
 is gone or is a tag, re-parents a snapshot whose parent or new parent has
 no inline list, or onto a branch whose history back to its parent holds a
 snapshot numbered after its base's last sequence number without one (the
 head an earlier copy of the record met, whose list file refused it, stays
 on that history while its witness holds, where the head may have moved on
-to a snapshot with an inline list: Bug 187 (late copy passed head check)),
-or which removes a manifest the new parent does not list,
-adds a snapshot whose parent has no inline list where it lands (replay
-builds its list on that one, and the delta's manifests are relative to the
-list its writer read, which an eviction since wrote to a file and dropped:
-Bug 79), stages a snapshot (a new snapshot that no ref the record moves
-reaches, its parent another new snapshot of the record or not: its record
-names no branch, and Iceberg stages on its producer's, whose head, or
-main's if it has none, is the parent, its totals counted from that head:
-Bug 132 (staged snapshot merged as main's), Bug 134 (staged snapshot on
-new parent merged)), or lands on v3 from an earlier base. Nor where the
-list of its snapshot where it lands (its new parent's inline list, or its
-own on a table whose sequence numbers or row ids moved) is not the list
-Iceberg's retry would commit:
-it keeps v3 data manifests without row ids, which the retry gives ids
-(only a head the delta did not see can hold one: a rollback); it would
+to a snapshot with an inline list:
+`TestCatalogRegressions$ARecordRejectedForAHeadWithoutAnInlineList`), or
+which removes a manifest the new parent does not list, adds a snapshot whose
+parent has no inline list where it lands (replay builds its list on that
+one, and the delta's manifests are relative to the list its writer read,
+which an eviction since wrote to a file and dropped:
+`TestCatalogRegressions$ParentListEvicted`), stages a snapshot (a new
+snapshot that no ref the record moves reaches, its parent another new
+snapshot of the record or not: its record names no branch, and Iceberg
+stages on its producer's, whose head, or main's if it has none, is the
+parent, its totals counted from that head:
+`TestCatalogRegressions$AStagedSnapshotNamesNoBranch`), or lands on v3 from
+an earlier base. Nor where the list of its snapshot where it lands (its new
+parent's inline list, or its own on a table whose sequence numbers or row
+ids moved) is not the list Iceberg's retry would commit: it keeps v3 data
+manifests without row ids, which the retry gives ids (only a head the delta
+did not see can hold one: a rollback;
+`TestCatalogRegressions$RowIdsOfManifestsWrittenBeforeTheUpgrade`); it would
 replace a manifest the table's pool holds with one of another first row id
 (the pool's entry is every list's: design.md I3a); or its producer is not
 blind, and the list keeps a delete manifest with files older than its
 oldest data (the table's last sequence number and its data manifests'
 with live files: one without, which the list keeps from the list it lands
-on and the retry drops, holds no data file, ICEBERG_ISSUES.md C41):
-`MergingSnapshotProducer` drops the delete files older than every data file
-it keeps from each delete manifest it reads, every one once it removes a
-data file, which can drop files the delta does not (Bugs 75 and 76). These
-are what the finalization needs; whether a merge is correct is the
-encoding's to judge, and it must make each of them stable where it
-admits.
+on and the retry drops, holds no data file: ICEBERG_ISSUES.md C41 (dead
+manifest kept stale deletes)): `MergingSnapshotProducer` drops the delete
+files older than every data file it keeps from each delete manifest it
+reads, every one once it removes a data file, which can drop files the
+delta does not (`TestCatalogRegressions$DeleteFilesARetryDrops`). These are
+what the finalization needs; whether a merge is correct is the encoding's to
+judge, and it must make each of them stable where it admits.
 
 ## Configuration
 
-| Property                          | Default       | Description |
-|-----------------------------------|---------------|-------------|
-| `fileio.catalog.inline`           | `false`       | Enable inline TM. When true, `doCommit()` uses delta/full/pointer mode selection instead of writing external metadata files. |
-| `fileio.catalog.inline.tm.codec`  | `structural`  | Codec for newly-written inline `TableMetadata` bytes. `structural` (binary, columnar) or `gzip` (gzipped JSON). Decode is always driven by the on-wire codec tag, so changing this setting affects only new writes. |
-| `fileio.catalog.inline.max.update.size` | 4,190,208 | Largest inline table update in bytes (a delta, or full metadata with its manifest updates). A larger update writes a metadata file, as does one whose record is larger than the log stores. See "Delivery Modes" and "Size Budget". |
-
-`fileio.catalog.max.append.count` and `fileio.catalog.max.append.size`
-(see [ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)) still apply.
+A writer's settings decide only how it writes: every record names its own
+form and codec, so writers with different settings share a catalog, and
+readers decode by the tags on the wire. `fileio.catalog.inline` has a
+writer stage table updates by the delivery modes above rather than as
+metadata files (off, the writer is a pointer writer, whose commits to an
+inline table move it out); `fileio.catalog.inline.tm.codec` picks the codec
+of what it writes in full (`structural` or `gzip`; a delta keeps its
+table's); and `fileio.catalog.inline.max.update.size` bounds one table's
+update, a delta or full metadata with its manifest updates
+("Delivery Modes"), beside the log's bound on a record ("Size Budget"). The
+commit knobs ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)) apply to inline
+records as to any. [CONFIGURATION.md](CONFIGURATION.md) lists each property
+with its default.
 
 ## Commit Protocol
 
@@ -872,17 +904,19 @@ function writeUpdateMetadata(metadata):
 ```
 
 `doCommit` and the multi-table `commitTransaction` both stage through
-these, then commit the catalog file once.
+these, then commit one record. The sketch leaves out what the commit
+brings back from sealed blocks ("Sealed snapshot blocks"), the pages it
+imports ("Pointer → Inline"), and the manifest content it holds or exports
+([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md)).
 
 The `delta` payload on `createTableInlineWithManifests` is `null` for a
-create without inline-ML snapshots; the format reverts to the
-single-action `createTableInline` shape (the `delta` field is simply
-omitted from the encoded action — see "Action Messages" above). The
+create without inline-ML snapshots, and the encoded action then has no
+`delta` field (see "Action Messages" above). The
 `rewriteInlineSnapshotsForFullEncode` step uses
-`TableMetadata.Builder.replaceSnapshots` — the same hook
-`wrapInlineManifests` uses on the read side — to swap each
-`InlineSnapshot` (whose `manifestListLocation()` is null) for a
-`BaseSnapshot` carrying `inline://<snapshotId>`. This makes the encoded
+`TableMetadata.Builder.replaceSnapshots` (a fork hook: SPEC_ML.md
+§"Iceberg-Core Hooks") to swap each `InlineSnapshot` (whose
+`manifestListLocation()` is null) for a `BaseSnapshot` carrying
+`inline://<snapshotId>`. This makes the encoded
 TM uniform across both codecs: both the `gzip` and `structural` write
 paths see a snapshot with a non-null sentinel `manifest-list` and emit
 it verbatim, rather than falling into Iceberg's v1-embedded-manifests
@@ -892,12 +926,16 @@ branch (which would lose per-manifest `partitionSpecId` on decode).
 
 `FileIOTableOperations.loadFrom(CatalogState)` detects inline tables via
 `CatalogState.isInlineTable()` and calls
-`BaseMetastoreTableOperations.refreshFromMetadataLocation(syntheticLoc, null, 0, customLoader)`
-with a `Function<String, TableMetadata>` that parses from the catalog's
-inline bytes.
+`BaseMetastoreTableOperations.refreshFromMetadataLocation(syntheticLoc, null, 0, loader)`
+with a loader that makes the version's metadata from what the catalog holds
+of it: the table's fields (`InlineTable`), its snapshots made on first use
+by default (`fileio.catalog.load.lazy`; SNAPSHOT_PAGING.md §"Loads"), or the
+metadata a commit of this catalog built where it landed on the version it
+read (`LogCatalog.adopted`). Loading needs no change to
+`BaseMetastoreTableOperations`: its protected API takes a custom loader.
 
 The synthetic location is `inline://<tableIdentifier>#<tableId>.<version>`
-(`FileIOCatalog.metadataLocation`): the table version bumps on every
+(`LogCatalog.metadataLocation`): the table version bumps on every
 commit, and the table id tells apart tables that held the name in turn.
 The `BaseMetastoreTableOperations.refreshFromMetadataLocation` cache
 check relies on it: when the table hasn't changed, the synthetic
@@ -909,9 +947,7 @@ check (`base != underlyingOps.refresh()`). The synthetic location reaches
 partitions, manifests, ...), which take the length of the table's metadata
 file: a table's FileIO (`InlineMetadataFileIO`) reads its current synthetic
 location as a file of the stored metadata's length, which cannot be opened,
-and is the catalog's FileIO otherwise. **No changes to `BaseMetastoreCatalog` or
-`BaseMetastoreTableOperations` are required** — the existing protected
-API supports this integration cleanly.
+and is the catalog's FileIO otherwise.
 
 ## Rename
 
@@ -921,11 +957,12 @@ so every id-keyed map (`tblInlineMetadata`, `tblManifestPrefix`,
 `manifestPool`, `snapshotManifests`) follows by construction — no inline
 state is copied across, and no migration can leak it.
 
-Implementation: `FileIOCatalog.renameTable` calls
-`format.from(catalogFile).renameTable(from, to).commit(io)`. Pointer-mode
-and inline (TM, TM+ML) tables all take the same path. The wire action is
-`RenameTable(id, version, new_namespace_id, new_namespace_version |
-new_namespace_removals, new_name)`, its new name binding as a create's does
+Implementation: `LogCatalog.renameTable` stages `CatalogMutation.renameTable`
+on a fresh read and commits it, retrying a conflict on a fresh read
+(`commitOnAFreshRead`). Pointer-mode and inline (TM, TM+ML) tables all take
+the same path. The wire action is `RenameTable(id, version,
+new_namespace_id, new_namespace_version | new_namespace_removals,
+new_name)`, its new name binding as a create's does
 (SPEC.md §"Action Verification Rules"); on apply it bumps the source and
 destination namespaces' children-set versions, exactly like `DropTable` +
 `CreateTable` would have, and the source namespace's removals, for the name
@@ -963,18 +1000,21 @@ snapshot log keeps naming them, and an expiry removes them from `live_ids`
 sealed snapshot's content without carrying it does not apply, with reason
 `sealed: ...`: a delta whose parent is sealed, a ref moved onto a sealed
 snapshot, a branch's history back to a delta's parent that reaches one (on a
-later version than the delta read: Bug 139 (ref move read as sealed window)), a
-head-only full update that holds one; and a delta that adds snapshots, on a
-later version than it read, where the sealing line crossed since its base the
-block of the snapshots numbered after its base's last sequence number or of a
-parent it does not add, though what it needed may be inline again (Bug 179
-(sealed rejection not stable)); and a delta an encoding admits on a later
-version than it read whose new branch head's parent was behind the sealing
-line at its base and is not that branch's head where it lands, which its
-base may have held sealed (Bug 186 (late copy passed parent check);
-SNAPSHOT_PAGING.md). A record may bring a sealed snapshot
-back inline first (a rollback, a tag on an old snapshot, the parent of a
-snapshot it adds: Bug 172 (sealed parent not brought back)):
+later version than the delta read: on its base, a transaction that appends
+to main and fast-forwards a branch onto it reaches none,
+`TestSnapshotPaging#aTransactionFastForwardingABranchOntoItsAppendCommits`),
+a head-only full update that holds one; and a delta that adds snapshots, on
+a later version than it read, where the sealing line crossed since its base
+the block of the snapshots numbered after its base's last sequence number or
+of a parent it does not add, though what it needed may be inline again, so
+that the rejection is stable (`TestCatalogRegressions$ARecordRejectedForASealedSnapshot`);
+and a delta an encoding admits on a later version than it read whose new
+branch head's parent was behind the sealing line at its base and is not that
+branch's head where it lands, which its base may have held sealed
+(`TestCatalogRegressions$ARecordRejectedForASealedParent`;
+SNAPSHOT_PAGING.md). A record may bring a sealed snapshot back inline first
+(a rollback, a tag on an old snapshot, the parent of a snapshot it adds:
+`TestSnapshotPaging#aTransactionCommitsOnTheSealedSnapshotItMovesARefOnto`):
 
 ```protobuf
 message BroughtBack {
@@ -997,8 +1037,10 @@ neither as a delta nor in full, restates a pooled manifest (SPEC_ML), or
 is in a record larger than the log stores ("Size Budget" below).
 On eviction:
 
-1. Write each inline-ML snapshot's manifest list to an Avro file
-   (`snap-<snapshotId>-<uuid>.avro`) and point the snapshot at it.
+1. Write each manifest whose content the catalog holds to its file
+   ([INLINE_MANIFESTS.md](INLINE_MANIFESTS.md) MD7), then each inline-ML
+   snapshot's manifest list to an Avro file
+   (`snap-<snapshotId>-<uuid>.avro`), and point the snapshot at it.
 2. Serialize the resulting `TableMetadata` to a metadata file in the
    table's metadata directory.
 3. Record the file location in an `UpdateTableLocation` action. On
@@ -1017,8 +1059,9 @@ operation hands them, once its outcome is known, to the catalog's
 cleanup (`CommitCleanup`), which deletes them off the operation's
 thread; Iceberg's retry writes new ones. A commit whose outcome is
 unknown keeps them, since its record may have landed; a file the
-cleanup could not delete is left for a GC by listing (Bug 119 (failed
-attempts leave metadata files)). The cleanup never deletes a page.
+cleanup could not delete is left for a GC by listing
+(`TestCatalogRegressions$FailedAttemptsLeaveNoFiles`, `TestCommitCleanup`).
+The cleanup never deletes a page.
 
 ### Pointer → Inline (Re-inlining)
 
@@ -1090,8 +1133,10 @@ itself has one: on Azure Append Blobs, a segment's frame, the smaller of
 a block and a 49,999th of a blob less a seal frame, less the frame's 17
 bytes (4,194,370 B on a real account, whatever K: a record may land in a
 segment whose installer set any K up to the blob's 50,000 blocks;
-AZURE_LOG.md); a shared log's record limit. `AtomicFileLog` writes a record larger than
-an append stores in a replace, so a catalog on one object has none.
+AZURE_LOG.md); on Kafka, the topic's message limit less a batch's overhead
+(KAFKA_LOG.md K8); on another shared log, its record limit. `AtomicFileLog`
+writes a record larger than an append stores in a replace, so a catalog on
+one object has none.
 Typical records are small (the benchmark's captures average about
 460 B), but megabytes are plausible: a full update of an inline table
 with a wide schema and a long schema history, an inline-ML delta from a
@@ -1123,8 +1168,8 @@ read its catalog holds, often the transaction's own
 (CATALOG_TRANSACTIONS.md "One read"), so a change to the table that no
 read of the catalog has seen does not move its delta last: evicted, it
 conflicts where it lands, and the transaction run again, on a fresh read,
-lands. Its manifests go to their files
-like any other's, since the delta still applies where it lands. A record
+lands. Its manifests go to their files like any other's, since the delta
+still applies where it lands. A record
 still over the bound with nothing left inline is rejected
 (`RecordTooLargeException`, not retried). The files a record's
 evictions wrote are deleted, by the catalog's cleanup, if it does not
@@ -1134,8 +1179,10 @@ manifest they wrote. `LogCatalog.reinline` returns false for a record
 over the bound and commits nothing. Evictions count in
 `CatalogLog.CommitCounts.evicted`, manifests written in
 `InlineManifests.Counts` ("shed for the record size").
-A record is never fragmented over several appends: that protocol waits
-for records over the bound to turn out common.
+
+A record is never fragmented over several appends. A protocol that
+fragments one is not built: it waits for records over the bound to turn out
+common.
 
 ## Compatibility
 
@@ -1148,7 +1195,7 @@ fields it does not know.
 
 | Action                | Precondition                                              |
 |-----------------------|-----------------------------------------------------------|
-| `CreateTableInline`   | Namespace version matches (skip if late-bound)            |
+| `CreateTableInline`   | As `CreateTable`: the name binds in the namespace by the condition the record names, skipped for a late-bound namespace (SPEC.md "Action Verification Rules") |
 | `UpdateTableInline`   | The catalog's conflict encoding admits it (SPEC.md "Conflict Encodings"); under `lamport`, the table version matches; one that numbers a new schema or spec at or below the table's counter, or lowers a counter, fails the read ("Schema and spec id counters") |
 
 `UpdateTableInline` subsumes `UpdateTableLocation` for inline tables: a

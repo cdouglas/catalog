@@ -556,8 +556,9 @@ class TestLogRuntime {
     assertThat(r.intentionRecords()).isEqualTo(3);
   }
 
-  // Tail reads (docs/TAIL_READS.md step 5): after a lost append race the loop reads what
-  // followed the replica it holds, and appends at that tail knowing what the log holds there.
+  // Tail reads (docs/TAIL_READS.md "The runtime and the catalog"): after a lost append race the
+  // loop reads what followed the replica it holds, and appends at that tail knowing what the log
+  // holds there.
 
   @Test
   void aLostAppendRaceToAnAppendReadsTheTailAndResends() { // [TailRead]

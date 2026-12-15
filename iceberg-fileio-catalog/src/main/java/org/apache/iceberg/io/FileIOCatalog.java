@@ -38,12 +38,10 @@ import org.intentlog.fileio.AtomicFileLog;
  * location, the top-level namespace {@code catalog}), as a store with directories (ADLS with a
  * hierarchical namespace) cannot hold a path as a file and a directory at once.
  *
- * <p>Configuration (with {@link LogCatalogProperties} for how commits append and compact):
+ * <p>Configuration: docs/CONFIGURATION.md lists every property, {@link LogCatalogProperties}
+ * defines those of the log, and {@link LogCatalog} those of inline storage. The log:
  *
  * <ul>
- *   <li>{@code fileio.catalog.inline}: inline table metadata (default false)
- *   <li>{@code fileio.catalog.inline.manifests}: inline manifest lists too (default false)
- *   <li>{@code fileio.catalog.inline.max.update.size}: the largest inline table update, in bytes
  *   <li>{@code fileio.catalog.log}: {@code atomic-file} (the default: the one object); {@code
  *       azure-append}, a segmented log: the catalog object at {@code <warehouse>/catalog}, its
  *       segments Azure Append Blobs where the catalog object says, which its creator set from

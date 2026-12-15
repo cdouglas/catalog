@@ -5215,8 +5215,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
   }
 
   /**
-   * Stages a catalog transaction's changes to the views it had on {@code newCatalog} (VIEWS.md
-   * "Stage 2"), but their renames, which it returns, to stage with the tables' (a view's create is
+   * Stages a catalog transaction's changes to the views it had on {@code newCatalog} (VIEWS.md),
+   * but their renames, which it returns, to stage with the tables' (a view's create is
    * staged with the tables' creates): each applies only to the view at the version the transaction
    * read, which must be the view {@code current} has (a view's metadata is replaced whole, V6), and
    * the record holds it until it lands; but a change of an inline view's properties alone (and no

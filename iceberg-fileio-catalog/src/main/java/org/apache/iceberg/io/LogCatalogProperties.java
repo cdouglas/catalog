@@ -23,7 +23,10 @@ import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.intentlog.CompactionPolicy;
 import org.intentlog.RuntimeConfig;
 
-/** How a catalog over a shared log ({@link LogCatalog}) commits: its log's properties. */
+/**
+ * How a catalog over a shared log ({@link LogCatalog}) commits: its log's properties.
+ * docs/CONFIGURATION.md lists every property the catalog reads, these among them.
+ */
 public final class LogCatalogProperties {
 
   private LogCatalogProperties() {}
@@ -33,10 +36,9 @@ public final class LogCatalogProperties {
    * compacted: by the writer of a commit that landed past it, at a point it draws ({@link
    * #COMPACT_AFTER_COMMIT}), or by the next commit, which then replaces the catalog instead of
    * appending. Default: 1,000 (docs/TAIL_READS.md, "Compaction after the commit"; provisional,
-   * errata D14). It was 100 until 2026-11-10, the best of 0, 100 and 1000 in the contention
-   * benchmark on S3 Express before tail reads (docs/design.md, "Choosing append vs CAS"), when
-   * every read replayed every record after the checkpoint; a reader that folds only the records
-   * after its replica pays for them once. Set to 0 to replace the catalog on every commit, which an
+   * errata D14): a reader that folds only the records after its replica pays for them once, so
+   * the records may run long (docs/design.md, "Choosing append vs CAS"). Set to 0 to replace the
+   * catalog on every commit, which an
    * S3 general-purpose bucket needs: {@code S3FileIO} reports appends, which only S3 Express
    * directory buckets accept. On a store whose FileIO reports none ({@code GCSFileIO}) every
    * commit replaces the catalog, whatever this says.
@@ -58,9 +60,8 @@ public final class LogCatalogProperties {
 
   /**
    * What {@link #MAX_APPEND_SIZE} bounds: {@code tail}, the records after the checkpoint, or
-   * {@code object}, the whole catalog file, as before errata D19's stopgap, under which a
-   * checkpoint past the bound makes every commit compact (docs/CHECKPOINT_PLAN.md R0.1; for
-   * ablation). Default: {@code tail}.
+   * {@code object}, the whole catalog file, under which a checkpoint past the bound makes every
+   * commit compact (for ablation; docs/LOG.md "Compaction"). Default: {@code tail}.
    */
   public static final String MAX_APPEND_SIZE_BASIS = "fileio.catalog.max.append.size.basis";
   public static final String DEFAULT_MAX_APPEND_SIZE_BASIS = "tail";
@@ -68,8 +69,8 @@ public final class LogCatalogProperties {
   /**
    * Whether a checkpoint writes an inline table that has not changed since a decode or an
    * earlier encode of this catalog as the bytes it had then, instead of encoding it again
-   * (docs/CHECKPOINT_PLAN.md R0.2). {@code false} encodes every table on every checkpoint, as
-   * before (for ablation). Default: {@code true}.
+   * (docs/design.md "Checkpoint memo"). {@code false} encodes every table on every checkpoint (for
+   * ablation). Default: {@code true}.
    */
   public static final String CHECKPOINT_MEMOIZE = "fileio.catalog.checkpoint.memoize";
 
@@ -91,7 +92,7 @@ public final class LogCatalogProperties {
    * a conflict, read the records after the replica's tail when the log still continues it (one
    * object: a ranged GET from the last 20 bytes the replica read, see {@link #READ_LOOKUP}), and
    * the whole log otherwise. {@code false} reads the whole log every time, and the commit loop
-   * probes after a lost append race and resends, as before (for ablation). Default: {@code true}.
+   * probes after a lost append race and resends (for ablation). Default: {@code true}.
    */
   public static final String READ_TAIL = "fileio.catalog.read.tail";
   public static final boolean DEFAULT_READ_TAIL = true;
@@ -101,7 +102,7 @@ public final class LogCatalogProperties {
    * false}: on a store whose reads record the version they found (S3, ADLS), a read is one GET,
    * whose response reports the version and the object's length, and a page of the log is one GET
    * on any store; on GCS, whose reads record none, a read of the catalog object still looks it up
-   * first (docs/TAIL_READS.md step 7). {@code true}: a HEAD and a GET a read, as before (for
+   * first (docs/TAIL_READS.md "Reads"). {@code true}: a HEAD and a GET a read (for
    * ablation). Default: {@code false}.
    */
   public static final String READ_LOOKUP = "fileio.catalog.read.lookup";
@@ -183,11 +184,11 @@ public final class LogCatalogProperties {
    * changed since its writer read it, where the conflict encoding reads a table's concerns apart
    * (concern-vector, and the encodings built on it): if no ref was reset since (so none came to
    * name a snapshot it removes), no snapshots were removed since (its writer cleans up files from
-   * the table it read, and would take another removal's snapshots for its own: Bug 117), and the
-   * table, its schemas and its specs are as it read them, it removes the snapshots it chose on the
-   * table it read, after what landed first (errata D17 until 2026-11-17). {@code false} pins an expiry to the version its writer read, which Iceberg then
-   * retries on a fresh read, as it does any commit that conflicts (for ablation). Default: {@code
-   * true}.
+   * the table it read, and would take another removal's snapshots for its own), and the table,
+   * its schemas and its specs are as it read them, it removes the snapshots it chose on the table
+   * it read, after what landed first. {@code false} pins an expiry to the version its writer read,
+   * which Iceberg then retries on a fresh read, as it does any commit that conflicts (for
+   * ablation). Default: {@code true}.
    */
   public static final String EXPIRY_MERGE = "fileio.catalog.expiry.merge";
   public static final boolean DEFAULT_EXPIRY_MERGE = true;
@@ -211,7 +212,7 @@ public final class LogCatalogProperties {
    *       again (docs/SPEC.md, "Action Verification Rules").
    *   <li>{@code namespace}: the namespace is at the version the writer read, which any change
    *       there moves (a sibling created, dropped or renamed, a property set), so creates in one
-   *       namespace land one at a time, as before (for ablation).
+   *       namespace land one at a time (for ablation).
    * </ul>
    *
    * <p>Either way a create bumps its namespace's version, so a drop of the namespace, and a
@@ -299,7 +300,7 @@ public final class LogCatalogProperties {
    * replace the catalog with a checkpoint of the version it landed in, at a point past the limits
    * it draws, so that writers seldom compact at once; a compaction that loses its race to an
    * append is dropped, and the commit stands. {@code false} has the commit past the limits replace
-   * the catalog with a checkpoint and its record instead of appending, as before (for ablation).
+   * the catalog with a checkpoint and its record instead of appending (for ablation).
    * Either way a commit replaces the catalog when the store refuses an append (its cap on writes
    * to one object) or has none. Default: {@code true} (docs/TAIL_READS.md, "Compaction after the
    * commit").
@@ -362,9 +363,9 @@ public final class LogCatalogProperties {
    * own transaction's). The largest dropped timestamp becomes
    * {@code highest_dropped_timestamp_ms}: a
    * query for a UUID at or below it throws {@link org.intentlog.DedupHorizonExceededException},
-   * and replay rejects a record whose id is at or below it (Bug 64). Default: 30
-   * minutes, far longer than a commit's retries (it was 6 hours until 2026-10-28; errata
-   * D16), short enough to bound the set on long-lived catalogs. {@code Long.MAX_VALUE} disables GC. A window
+   * and replay rejects a record whose id is at or below it. Default: 30 minutes, far longer
+   * than a commit's retries, short enough to bound the set on long-lived catalogs (errata D16
+   * (retention not store-derived)). {@code Long.MAX_VALUE} disables GC. A window
    * shorter than a commit takes is legal but lossy: a writer whose id falls
    * below the horizon while it commits fails, or cannot learn whether it
    * committed (CommitStateUnknownException); {@code 0} drops everything older
@@ -377,8 +378,9 @@ public final class LogCatalogProperties {
    * The committed set's admission window A, in milliseconds: a compaction pages out (into objects
    * beside the catalog's, {@code <catalog>.committed/}) only the blocks of committed ids older than
    * this, and replay admits no record whose id is at or below the floor that paging raises. A
-   * commit slower than A is rejected and retried with a new id ({@code CommitFailedException});
-   * a writer still learns exactly whether a commit landed for the whole retention, from the pages.
+   * commit the floor passed is sent again under a new id (no copy of it can apply), and fails
+   * ({@code CommitFailedException}) only once those resends run out; a writer still learns exactly
+   * whether a commit landed for the whole retention, from the pages.
    * Paging needs a retention above it. Default: 5 minutes (provisional). See {@code
    * docs/COMMITTED_PAGING.md}.
    */
@@ -417,7 +419,7 @@ public final class LogCatalogProperties {
    * to 64 of them, so the writers who lost spread over a few write slots, then over as many as
    * there are of them, on any store and from wherever the writer runs (errata D14). On S3
    * Express as the benchmarks model it (a conditional append ~22 ms) that is ~88 ms first and
-   * ~1.4 s at most. {@code fixed}: {@link #RACE_MIN_WAIT_MS}, doubling up to 1 s, as before (for
+   * ~1.4 s at most. {@code fixed}: {@link #RACE_MIN_WAIT_MS}, doubling up to 1 s (for
    * ablation). Default: {@code latency}.
    */
   public static final String RACE_BASIS = "fileio.catalog.race.retry.basis";
@@ -519,7 +521,7 @@ public final class LogCatalogProperties {
    * (docs/SNAPSHOT_PAGING.md, "Blocks"): a block seals {@link #SNAPSHOT_WINDOW} behind the table's
    * last sequence number, and its snapshots go to a page. Fixed by the catalog's first record, as
    * the conflict encoding is: a catalog that opens an existing log uses that log's. 0 pages
-   * nothing. Default 256 (since step 5), provisional: what an idle table costs the root
+   * nothing. Default 256, provisional: what an idle table costs the root
    * grows with the window, not the block (SNAPSHOT_PAGING.md, "Open questions").
    */
   public static final String SNAPSHOT_BLOCK = "fileio.catalog.snapshot.block";
@@ -621,8 +623,8 @@ public final class LogCatalogProperties {
       LOG_KAFKA_PREFIX + "topic.max.message.bytes";
 
   /**
-   * T, how far a Kafka log's trim lags behind its newest checkpoint, in ms (K7; default 5 minutes,
-   * provisional).
+   * T, how far a Kafka log's trim lags behind its newest checkpoint, in ms (K7). Default: none, the
+   * log deletes no records.
    */
   public static final String LOG_KAFKA_TRIM_LAG_MS = LOG_KAFKA_PREFIX + "trim.lag.ms";
 

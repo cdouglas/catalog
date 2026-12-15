@@ -52,8 +52,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * A pooled manifest's entry never changes (SPEC_ML.md, AddManifestDelta; docs/CHECKPOINT_PLAN.md
- * decision 3): every inline list that names a path shares the pool's entry for it. A table update
+ * A pooled manifest's entry never changes (SPEC_ML.md, AddManifestDelta; the pool is a dedup
+ * dictionary): every inline list that names a path shares the pool's entry for it. A table update
  * that adds a pooled path with an entry that differs in any field does not apply, whether a delta
  * or a full update carries it, and one that adds it with an equal entry applies and leaves the
  * pool's entry as it was. Writers never send the first (an update that would change a pooled entry

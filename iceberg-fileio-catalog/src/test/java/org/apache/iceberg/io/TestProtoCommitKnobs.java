@@ -618,7 +618,7 @@ public class TestProtoCommitKnobs {
    * Three lost append races, then one that lands, with tail reads (the default): each loss reads
    * what followed the replica the commit holds (one request: the object is still its incarnation,
    * extended by the winner's record), and the append that lands needs no read back, since the
-   * commit knows what the object holds (TAIL_READS.md step 5).
+   * commit knows what the object holds (TAIL_READS.md "The runtime and the catalog").
    */
   @Test
   void appendRetry_readsTheTailAfterEachLostRace() {

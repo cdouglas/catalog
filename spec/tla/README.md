@@ -928,7 +928,7 @@ The shared log's fuzzers need the solo rule that `OracleMW2` gave the
 multi-writer test: a commit that no record raced, on a log that did not fail,
 commits.
 
-In Java (stage 4, 2026-11-04; docs/COMMITTED_PAGING.md "Order of work"):
+In Java (docs/COMMITTED_PAGING.md "Testing"):
 `CommitProtocol` checks `PagesOK` and more after every step, against the
 history (the set's inline ids, its pages' contents, and its bytes); it already
 had the solo rule, which catches `mintH` on both providers once stamps are
@@ -942,7 +942,7 @@ writes.
 
 ## The state's pages
 
-`docs/SNAPSHOT_PAGING.md` step 4 pages a table's old snapshots out of the root:
+`docs/SNAPSHOT_PAGING.md` pages a table's old snapshots out of the root:
 the state machine itself names pages, which a compactor puts before the root
 that names them. Both models have them (the shared-log model since the
 2026-11-17 review's F5; `SealEvery` is 0 in its other `log-*` configurations).
@@ -1000,8 +1000,8 @@ a page missing, as `LogCatalog`'s loads do).
 
 ## Tail reads
 
-[TAIL_READS.md](../../docs/TAIL_READS.md) step 4, written ahead of step 5's Java
-(2026-11-10).
+[TAIL_READS.md](../../docs/TAIL_READS.md) "Testing", written ahead of the Java of
+"Reads" (2026-11-10).
 
 **The file model.** The object carries its incarnation (`inc`) and each record
 the incarnation its frame names (`fi`): a CAS draws a fresh one (`<<w, n, nw>>`,
@@ -1031,7 +1031,7 @@ read pinned to it).
 
 | Switch | Puts back | Breaks |
 |---|---|---|
-| `lengthonly` | a tail read that compares lengths only (`FileTail.continues` before step 5): a longer replace reads as growth, and its records are folded onto a replica of another incarnation | `NoUnheldState` |
+| `lengthonly` | a tail read that compares lengths only (`FileTail.continues` by length alone): a longer replace reads as growth, and its records are folded onto a replica of another incarnation | `NoUnheldState` |
 | `notrailer` | whole reads whose frames are not checked (format 2): a read torn by a write between its lookup and its GET (`Spliced`: the bound version's checkpoint and first records, the live version's after them) is replayed | `NoUnheldState` |
 | `probeinc` | a resend after a probe framed with the incarnation the writer last read (A4 broken) | `Readable` |
 | `d20stale` | a read through an append after a probe answered from the write, as if the replica the writer holds were the version its condition named: the view misses the records that beat the first send, and a compaction of it would erase them (on `after-probe`'s bounds; without `NoUnheldState`, `HonestCommitted` breaks: the view applies a record the object rejected) | `NoUnheldState` |

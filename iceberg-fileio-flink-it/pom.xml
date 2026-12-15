@@ -31,12 +31,13 @@
   <artifactId>iceberg-fileio-flink-it</artifactId>
   <name>FileIOCatalog on Flink</name>
   <description>
-    Flink 2.3 integration tests (docs/ENGINE_INTEGRATION.md, stages 4 and 5): the fork's Iceberg
-    Flink runtime and the catalog's runtime jar, the catalog configured by properties alone
-    (CREATE CATALOG), in every storage mode, against Iceberg's JdbcCatalog. Failsafe runs them
-    twice in every mvn verify: on Flink's MiniCluster in the test JVM over in-memory stores, then on
-    a cluster of processes over an S3 store in Docker (versitygw). -DskipTests or -DskipITs skips
-    both, -DskipMiniClusterIT the first, -DskipProcessIT the second.
+    Flink 2.3 integration tests (docs/ENGINE_INTEGRATION.md, "Flink in the build" and "Across
+    processes"): the fork's Iceberg Flink runtime and the catalog's runtime jar, the catalog
+    configured by properties alone (CREATE CATALOG), in every storage mode, against Iceberg's
+    JdbcCatalog. Failsafe runs them twice in every mvn verify: on Flink's MiniCluster in the test
+    JVM over in-memory stores, then on a cluster of processes over an S3 store in Docker
+    (versitygw). -DskipTests or -DskipITs skips both, -DskipMiniClusterIT the first, -DskipProcessIT
+    the second.
   </description>
   <packaging>jar</packaging>
 
@@ -227,9 +228,10 @@
             </configuration>
           </execution>
           <!-- the same scenarios on a JobManager and two TaskManagers in processes of their own,
-               the FileIOCatalogs' stores in one S3 store in Docker (stage 5); reports apart, in
-               the first's summary file: failsafe adds a later execution's results to the summary an
-               earlier one of the build wrote, and would add them to a stale one of its own -->
+               the FileIOCatalogs' stores in one S3 store in Docker ("Across processes"); reports
+               apart, in the first's summary file: failsafe adds a later execution's results to the
+               summary an earlier one of the build wrote, and would add them to a stale one of its
+               own -->
           <execution>
             <id>processes</id>
             <goals>

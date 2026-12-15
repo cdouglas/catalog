@@ -31,10 +31,10 @@
   <artifactId>iceberg-fileio-kafka-connect-it</artifactId>
   <name>FileIOCatalog under Kafka Connect's coordinator</name>
   <description>
-    The fork's Kafka Connect sink's Coordinator committing to FileIOCatalog, driven through
-    Kafka's mock clients with no broker or worker (docs/ENGINE_INTEGRATION.md, stage 5; errata
-    T11): a restarted coordinator finds its offsets in history the catalog has sealed, and a
-    zombie coordinator's commit raced by its successor's fails on its offsets.
+    The fork's Kafka Connect sink's Coordinator committing to FileIOCatalog, driven through Kafka's
+    mock clients with no broker or worker (docs/ENGINE_INTEGRATION.md, "Kafka Connect"; errata T11):
+    a restarted coordinator finds its offsets in history the catalog has sealed, and a zombie
+    coordinator's commit raced by its successor's fails on its offsets.
   </description>
   <packaging>jar</packaging>
 

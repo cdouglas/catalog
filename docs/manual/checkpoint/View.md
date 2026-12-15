@@ -76,7 +76,7 @@ A commit to a view carries its whole metadata: inline if the writer inlines
 record names. A view's whole metadata is a few KB gzipped and views are replaced rarely, so a
 replace sends it whole, and every version a checkpoint holds reads without the ones before it.
 But an inline writer's change of an inline view's properties alone sends only its keys, which
-replay applies to the view where it lands ([UpdateView](../records/UpdateView.md#a-property-change-merges-by-key)),
+replay applies to the view where it lands ([UpdateView](../records/UpdateView.md#a-property-change-by-key)),
 and the checkpoint holds the metadata that makes. The only codec a view takes is
 `CODEC_JSON_GZIP`, Iceberg's view JSON gzipped: the structural codec is a table's.
 

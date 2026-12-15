@@ -229,9 +229,11 @@ message RetiredSegment {
 // Drops the pages whose top is at or below watermark_ms and the committed ids
 // at or below it, raises the horizon to the newest id it drops (a page's
 // max_timestamp_ms), and the floor to at least the horizon. A page that
-// straddles the watermark is kept whole. Replay applies it wherever it lands,
-// and applying it twice changes nothing. Its writer picks the watermark (now
-// less its retention), below the id of any record it writes after it.
+// straddles the watermark is kept whole. Replay applies it wherever it lands.
+// Applied again it drops the ids at or below its watermark that applied since,
+// what any GC record landing there could drop: so a writer may send it again,
+// but a copy of it is not a no-op. Its writer picks the watermark (now less its
+// retention), below the id of any record it writes after it.
 message AdvanceHorizon {
   fixed64 watermark_ms = 1;
 }

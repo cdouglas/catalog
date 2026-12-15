@@ -26,10 +26,11 @@ replay, the committed set and its GC, the commit loop, and compaction.
 
 | Module | Holds |
 |---|---|
-| `intentlog-core` | The SPIs (`StateMachine`, `Intention`, `SharedLog`), replay (`Replay`), the committed set (`CommittedSet`), the commit loop (`LogRuntime`), and the envelope (`src/main/proto/log.proto`, encoded by `org.intentlog.wire`). JDK only: the enforcer bans Iceberg, Hadoop and Guava |
-| `intentlog-fileio` | `AtomicFileLog`, over the Iceberg fork's `SupportsAtomicOperations`; `SegmentedLog`, a catalog object (`AtomicFileLog` in format 4) and segments in a `SegmentStore` ([LOG_SEGMENTS.md](LOG_SEGMENTS.md)) |
-| `intentlog-memory` | `InMemorySharedLog`, with fault, lag and delay hooks; `InMemorySegmentStore` |
+| `intentlog-core` | The SPIs (`StateMachine`, `Intention`, `SharedLog`; a segmented log's `SegmentStore`, a stream log's `RecordStreams`), replay (`Replay`), the committed set (`CommittedSet`), the commit loop (`LogRuntime`), and the envelope (`src/main/proto/log.proto`, encoded by `org.intentlog.wire`). JDK only: the enforcer bans Iceberg, Hadoop and Guava |
+| `intentlog-fileio` | `AtomicFileLog`, over the Iceberg fork's `SupportsAtomicOperations`; `SegmentedLog`, a catalog object (`AtomicFileLog` in format 4) and segments in a `SegmentStore` ([LOG_SEGMENTS.md](LOG_SEGMENTS.md)); `StreamLog`, a catalog object (format 5) and records in a `RecordStreams` stream ([KAFKA_LOG.md](KAFKA_LOG.md)) |
+| `intentlog-memory` | `InMemorySharedLog`, with fault, lag and delay hooks; `InMemorySegmentStore`; `InMemoryRecordStreams` |
 | `intentlog-azure` | `AppendBlobSegments`: a segmented log's segments on Azure Append Blobs ([AZURE_LOG.md](AZURE_LOG.md)) |
+| `intentlog-kafka` | `KafkaRecordStreams`: a stream log's records in a Kafka topic's partition ([KAFKA_LOG.md](KAFKA_LOG.md)) |
 | `intentlog-testkit` | `SharedLogContract`, `EntityVersionsMachine`, `LogHarness` and the `CommitProtocol` fuzzer, for providers' tests |
 
 ## State machines
@@ -41,7 +42,15 @@ interface StateMachine<S, B extends StateMachine.Builder<S>, I extends Intention
   byte[] encodeCheckpoint(S state);
   I decodeIntention(byte[] intention);
   byte[] encodeIntention(I intention);
+  default boolean skips(UUID id) {...}    // an operator's override: rejected unread (Replay)
   default B toBuilder(S state) { return decodeCheckpoint(encodeCheckpoint(state)); }
+  // A machine that pages part of its state (the catalog's sealed snapshot blocks):
+  default Map<String, byte[]> pages(S state) {...}        // to put before a checkpoint of it
+  default Collection<String> droppedPages(S state) {...}  // garbage once a checkpoint lands
+  default Set<String> garbagePages(S state, Collection<String> names) {...}  // a sweep's
+  default void pagesPut(S state, Collection<String> names) {}
+  default void pagesDeleted(S state, Collection<String> names) {}
+  default void checkpointed(S state) {}   // the runtime encoded it to store
   interface Builder<S> { S build(); }
 }
 
@@ -52,13 +61,18 @@ interface Intention<B> {
 }
 ```
 
-`S` is the immutable state a read returns, and `B` the builder replay
-mutates. The runtime owns what every state machine needs: the envelope,
-record ids, the committed set that applies each record once, GC of that set,
-and the commit protocol. A state machine owns its state and the bytes of its
-checkpoints and intentions, which the runtime treats as opaque. Anything the
-state machine resolves at replay, such as the catalog's late-bound ids
-([SPEC.md](SPEC.md) §"Late-Binding"), stays inside it.
+`S` is the immutable state a read returns, and `B` the builder replay mutates.
+The runtime owns what every state machine needs: the envelope, record ids, the
+committed set that applies each record once, GC of that set, and the commit
+protocol. A state machine owns its state and the bytes of its checkpoints and
+intentions, which the runtime treats as opaque. A machine that pages part of
+its state names its pages, and the runtime keeps them as it keeps the
+committed set's: it puts the pages a checkpoint names before it writes the
+checkpoint, deletes the pages a state's records dropped once a checkpoint of
+it has landed, and lets a sweep delete those `garbagePages` says no state
+after it names. Replay never reads a page. Anything the state machine resolves
+at replay, such as the catalog's late-bound ids ([SPEC.md](SPEC.md)
+§"Late-Binding"), stays inside it.
 
 A state machine must meet four obligations, on which the commit protocol's
 honesty rests:
@@ -125,17 +139,18 @@ threshold compares, and `continues(earlier)` says that the log only grew since
 read it as "did not shrink" where it cannot tell a replace from appends:
 `AtomicFileLog` compares a tail a probe found by length alone, and the runtime
 asks it only where that is safe (`LogTail.continues` says why); a log that
-cannot replace itself answers exactly. `maxRecordBytes` is the
-largest record one append stores (0: no limit): the commit loop writes a
-larger record in a replace, on a log that replaces itself, and rejects it
-before sending it (`TOO_LARGE`) on one that does not (Bug 71). A writer that
-keeps its records under the bound measures them as the loop does
+cannot replace itself answers exactly. `maxRecordBytes` is the largest record
+one append stores (0: no limit): the commit loop writes a larger record in a
+replace, on a log that replaces itself, and rejects it before sending it
+(`TOO_LARGE`) on one that does not
+(`TestLogRuntime#aRecordLargerThanAnAppendStoresIsReplaced`,
+`TestCatalogRegressions$ARecordLargerThanTheLogStores`). A writer that keeps
+its records under the bound measures them as the loop does
 (`LogRuntime.maxRecordBytes`, 0 on a log that replaces itself, and
 `recordBytes`, the envelope around the encoded intention): the catalog sends
-inline table updates to metadata files until its record fits (SPEC_TM.md
-"Size Budget"). A `Receipt` is
-a provider's acknowledgement of a write: the version written, a log position,
-an offset or a sequence number.
+inline table updates to metadata files until its record fits (SPEC_TM.md "Size
+Budget"). A `Receipt` is a provider's acknowledgement of a write: the version
+written, a log position, an offset or a sequence number.
 
 A log is created by its first write: a `replace` at a tail that does not
 exist, on a log that replaces itself; or a `putCheckpoint` at such a tail, on
@@ -143,17 +158,17 @@ one that stores checkpoints apart, which fails (`LogConflictException`) if the
 log exists with another first checkpoint. `readAfter(since)` returns the
 records after `since` as a view without a checkpoint, for `refresh` to fold
 onto the replica read at `since`, or a whole view to replay afresh; it may
-throw `TrimmedException`. `readThrough(receipt, since, wait)` is a read through
-a write for a reader that holds the replica read at `since`: the records after
-`since` through the receipt's, as a view without a checkpoint, or a whole view.
-A log whose reads after a tail are the records after it alone says so
-(`Capabilities.positionalReads`: the segmented log). Either read with a
-`catchUp` hint says how many records the reader would fold before it would
-rather replay a newer checkpoint ("Catching up", below); the hint changes no
-obligation, since either read may return a whole view, and by default a log
-ignores it.
+throw `TrimmedException`. `readThrough(receipt, since, wait)` is a read
+through a write for a reader that holds the replica read at `since`: the
+records after `since` through the receipt's, as a view without a checkpoint,
+or a whole view. A log whose reads after a tail are the records after it alone
+says so (`Capabilities.positionalReads`: the segmented and stream logs).
+Either read with a `catchUp` hint says how many records the reader would fold
+before it would rather replay a newer checkpoint ("Catching up", below); the
+hint changes no obligation, since either read may return a whole view, and by
+default a log ignores it.
 
-**Positions** ([TAIL_READS.md](TAIL_READS.md) "Positions", 2026-11-10). A
+**Positions** ([TAIL_READS.md](TAIL_READS.md) "Positions"). A
 read is right only if each record follows the one before it, starting where
 its checkpoint ends (or, for records alone, at the tail they continue). A log
 says so in positions, opaque bytes the runtime compares only for equality:
@@ -181,9 +196,10 @@ catalog that has just committed, passes the newest replica it has seen to
 behind it; `refresh(prior)` never returns one behind `prior`. On a log that
 replaces itself, a tail that does not continue an earlier one is a replace
 since, which is newer, so the floor applies only to a log that cannot
-(Bug 72). `CatalogLog` keeps the newest replica its catalog has read or
-committed in, so Iceberg's refresh of a table after committing to it sees the
-commit.
+(`TestLogRuntime#aReadOfALogReplacedSinceTheFloorIsNewer`,
+`TestSharedLogRuntime#aReadThatLagsBehindTheReadersFloorServesTheFloor`).
+`CatalogLog` keeps the newest replica its catalog has read or committed in, so
+Iceberg's refresh of a table after committing to it sees the commit.
 
 ### Obligations
 
@@ -212,14 +228,15 @@ provider's capabilities allow.
 | Signal | From | Meaning | The commit loop |
 |---|---|---|---|
 | `LogConflictException` | a conditional write | the tail is not the one expected. No proof that the write did not land: a transport retry of a write that landed fails its condition | reads, unless only the tail is needed (a lost append race) |
+| `LogVoidException` (a `LogConflictException`) | `readThrough` of a blind append | the append landed where the log will never hold it: past the end of a segmented log's segment ([LOG_SEGMENTS.md](LOG_SEGMENTS.md) D4). Proof that it is in no view of the log, now or later | a lost race that leaves nothing to settle: the commit sends again as after any lost race, not counting the void send among the writes that may have landed (but a throttled send of the same record before it makes the write ambiguous); a compaction sends its GC record or last PageOut again, up to 16 times |
 | `LogThrottledException` | a write that is safe to send again (below) | backpressure or a transient server error (a 429, a 5xx, a per-object update rate). The write may have landed even so | sends it again after a backoff, up to 8 sends; then the write is ambiguous, and a fresh read settles it. On a log without conditional appends, a throttled send before one that landed counts as a write that may have landed (`duplicate`) |
-| `LogFullException` | an append | the log holds as many writes as its store allows (S3 Express: 10,000 parts; an Azure Append Blob: 50,000 blocks). Nothing landed, and no append can | replaces, on a fresh read (Bug 66) |
+| `LogFullException` | an append | the log holds as many writes as its store allows (S3 Express: 10,000 parts; an Azure Append Blob: 50,000 blocks). Nothing landed, and no append can | replaces, on a fresh read (`TestCatalogRegressions$AppendsPastTheStoresLimit`) |
 | `LogNotSentException` | a write | preparing it failed: nothing was sent | rejects (`NOT_SENT`), unless an earlier write of the commit may have landed |
-| `LogRefusedException` (a `LogNotSentException`) | a write | the store refused it with an error the same write gets again, which proves nothing landed: a client error (a 403, a 400, a 413, a 501) on the write's only attempt (`AtomicFileLog`, from the FileIO's `StorageRefusedException`; `SegmentedLog`, from the Append Blob store's refusal) | rejects at once (`REFUSED`), with no wait and no resend, unless an earlier write of the commit may have landed (a throttled send of the same write counts: Bug 118 (refused writes reported unknown)) |
+| `LogRefusedException` (a `LogNotSentException`) | a write | the store refused it with an error the same write gets again, which proves nothing landed: a client error (a 403, a 400, a 413, a 501) on the write's only attempt (`AtomicFileLog`, from the FileIO's `StorageRefusedException`; `SegmentedLog`, from the Append Blob store's refusal; `StreamLog`, from the stream store's) | rejects at once (`REFUSED`), with no wait and no resend, unless an earlier write of the commit may have landed (a throttled send of the same write counts; `TestLogRuntime#aRefusedWriteIsRejectedAtOnce`, `#aRefusedWriteAfterOneThatMayHaveLandedIsUnknown`) |
 | `TrimmedException` | `readThrough`, `readAfter` | the records asked for are gone | `readThrough`: the outcome is unknown, and a fresh read settles it; `readAfter`: a fresh read |
 | `LogGapException` | the runtime, on a view | the records do not start where the checkpoint ends, or do not follow the tail a fold needs: a gap or a splice | the read fails (the log is unreadable; unknown if a write may have landed) |
 | `LogLagException` | `readThrough` after its wait; a commit's read that stays behind the commit's floor | a replica of the log lags its appends | `readThrough`: the write is ambiguous, and a fresh read settles it; a lagging read: the log is unreadable |
-| any other exception | a write | the outcome is unknown | waits as after a lost race, then a fresh read settles it (Bug 113 (ambiguous resends never wait)) |
+| any other exception | a write | the outcome is unknown | waits as after a lost race, then a fresh read settles it (`TestLogRuntime#anAmbiguousWriteWaitsBeforeItReadsAndResends`) |
 | any other exception | a read or probe | the log could not be read | unknown if a write may have landed; else rethrown |
 
 **Throttles and refusals by provider.** A provider throws
@@ -236,16 +253,20 @@ Install names it).
   conditioned on a tail, a lookup the append sends first included) that the
   fork's FileIO reports as `StorageThrottleException`: on S3, what the SDK's
   retry policy calls throttling (503 SlowDown, 429, ...) and 500, 502, 503 and
-  504; on ADLS, 429, 500, 502, 503 and 504; on GCS, 429 and every 5xx but 501
-  (Bug 112 (503s not treated as throttling)). It throws `LogRefusedException`
-  for the FileIO's `StorageRefusedException`: a client error on the write's
-  only attempt, which proves nothing landed (Bug 118 (refused writes reported
-  unknown)).
+  504; on ADLS, 429, 500, 502, 503 and 504; on GCS, 429 and every 5xx but 501.
+  It throws `LogRefusedException` for the FileIO's `StorageRefusedException`:
+  a client error on the write's only attempt, which proves nothing landed
+  (`TestAtomicFileLog#aRefusalIsARefusalNotAnUnknownOutcome`).
 - `SegmentedLog` on Append Blobs: an append to a segment, or the creation of a
   segment or of the log, that the store answers with 503, 429, 408, or 500
   `OperationTimedOut` or `InternalError` (AZURE_LOG.md); any other 4xx but 404
   is a refusal, since the client sends each request once. Its catalog object's
   writes are `AtomicFileLog`'s.
+- `StreamLog`: no append is throttled, since the stream store retries a write
+  itself only where a retry cannot land a record twice (Kafka's idempotent
+  producer); an append the store refused (too large, not allowed), or to a
+  stream that does not exist, is a refusal. Its catalog object's writes are
+  `AtomicFileLog`'s.
 - `InMemorySharedLog`: any write its hooks throttle.
 
 ## The envelope
@@ -271,6 +292,13 @@ message LogRecord {
     bytes          intention       = 2;    // the state machine's intention
     AdvanceHorizon advance_horizon = 3;    // a GC of the committed set; has no id
     PageOut        page_out        = 4;    // seals the oldest block into a page; has no id
+    // Providers' records, in a segmented or stream log's catalog object only;
+    // no id, and never in a view (LOG_SEGMENTS.md, KAFKA_LOG.md):
+    InstallSegment  install_segment    = 5;
+    RetiredSegment  retired_segment    = 6;
+    bytes           checkpoint_through = 7;
+    string          segment_prefix     = 8;
+    RecordStreamRef stream             = 9;
   }
 }
 
@@ -329,7 +357,11 @@ The encoder writes `min_reader_version` first, so a reader that cannot read
 the checkpoint fails before decoding the rest. A reader fails on a
 `LogCheckpoint` whose `min_reader_version` exceeds what it supports, or that
 lacks it, the log id or the state; and on a `LogRecord` with no body, with
-two, with an intention and no id, or with an id and any other body.
+two, with an intention and no id, or with an id and any other body. A
+provider's records (fields 5 to 9) are the log's own: it reads them in its
+catalog object and leaves them out of every view, and replay fails a view that
+carries one (InstallSegment, RetiredSegment and RecordStreamRef are in
+log.proto).
 
 **Pages.** The ids between the horizon and the floor live in pages: immutable
 objects the provider keeps apart from the log (`SharedLog.pages()`, a
@@ -343,7 +375,8 @@ below the floor. [COMMITTED_PAGING.md](COMMITTED_PAGING.md) is the design.
 structure of UUIDv7 to compress the set. Its ids are cut into blocks on a grid
 over their timestamps: node (k, a) is the aligned span [a·2^k, (a+1)·2^k) of
 milliseconds, and the blocks are the maximal nodes that hold at most N ids
-(2^16, a constant of the format; tests use 16), among the nodes that hold any;
+(2^16, a constant of the format; the test suites use 16, the catalog module's
+4), among the nodes that hold any;
 a millisecond is a block however many ids it holds. The blocks are a function
 of the ids alone, not of the order replay added them or where its builds fell,
 so every replica at a position writes the same bytes (I11), and they are the
@@ -396,11 +429,13 @@ function replay(machine, checkpoint, records, watch):
         if r is PageOut(p):
             set.pageOut(p)                    # seals the oldest block if it is still p's
             continue
+        if r is a provider's record: fail the read   # never in a view
         n += 1                                # intention records: what the count threshold compares
         seen |= (r.id == watch)
         if not set.mayApply(r.id):
             continue                          # a copy of one applied, or at or below the floor
         if machine.skips(r.id):               # an operator's override: rejected unread
+            if r.id == watch and outcome == NOT_SEEN: outcome = REJECTED
             continue
         if not isV7(r.id): fail the read     # no writer sends one
         i = machine.decodeIntention(r.intention)
@@ -588,15 +623,20 @@ function advanceHorizon(set, w):                   # replay of AdvanceHorizon(w)
     return CommittedTransactions(kept, horizon)
 ```
 
-Two writes carry a GC record:
+Three writes carry a GC record:
 
-- **A replace** (a compaction on a log that replaces itself) writes
-  `[checkpoint][gc][page-outs][record]`: the checkpoint of the state it
-  replaces, a GC record at `watermark(timestamp(id) - 1)`, the PageOuts of a
-  log that keeps pages, and its own record. The ceiling keeps the horizon
-  below the record that follows, which replay would otherwise reject (Bug 64),
-  and so below every id minted after this one's, such as a commit's this one
-  rebased on. The PageOuts keep the floor below it the same way.
+- **A replace with a record** (a commit that replaces a log that replaces
+  itself, [Compaction](#compaction)) writes `[checkpoint][gc][page-outs][record]`:
+  the checkpoint of the state it replaces, a GC record at
+  `watermark(timestamp(id) - 1)`, the PageOuts of a log that keeps pages, and
+  its own record. The ceiling keeps the horizon below the record that follows,
+  which replay would otherwise reject
+  (`TestCatalogRegressions$CommittedSetHorizon`), and so below every id minted
+  after this one's, such as a commit's this one rebased on. The PageOuts keep
+  the floor below it the same way.
+- **A compaction after a commit** on a log that replaces itself writes
+  `[checkpoint][gc][page-outs]`, its GC record at `watermark(∞)`, since no
+  record of its own follows ([Compaction](#compaction)).
 - **`compact()`** on a log with separate checkpoints appends a GC record at
   `watermark(∞)` before it checkpoints ([Compaction](#compaction)).
 
@@ -623,17 +663,19 @@ A non-v7 `q` returns `false` without consulting the floor.
 `LogRuntime.committed(replica, q)` answers the same, reading a page through
 the log's page store (a page GC has dropped since the replica was read sends
 it to a fresh read, which on a log whose reads may lag may not fall behind the
-view the lookup was for: Bug 125 (missing-page reread went backwards)).
+view the lookup was for:
+`TestSharedLogPaging#aReadAfterAMissingPageDoesNotLagBehindTheViewItsLookupWasFor`).
 
 **Replay rejects a record at or below the floor.** Replay asks
 `CommittedSet.Builder.mayApply`, not `contains`, which would throw for such a
-record and so fail every read of the log (Bug 64). `mayApply` admits a record
-only if the set does not hold its id (else it is a copy of one applied) and
-its timestamp is above the floor (else it may be a copy of one whose id was
-paged or aged out; replay never reads a page). Such records are reachable: a writer whose clock is behind another's by
-more than the retention, one that stalls that long between minting its id and
-writing, or a race under a short retention. The commit loop maps each to an
-outcome ([The commit loop](#the-commit-loop)).
+record and so fail every read of the log. `mayApply` admits a record only if
+the set does not hold its id (else it is a copy of one applied) and its
+timestamp is above the floor (else it may be a copy of one whose id was paged
+or aged out; replay never reads a page). Such records are reachable: a writer
+whose clock is behind another's by more than the retention, one that stalls
+that long between minting its id and writing, or a race under a short
+retention. The commit loop maps each to an outcome ([The commit
+loop](#the-commit-loop)).
 
 **A writer has a second oracle.** Past the horizon a writer can still learn
 whether its commit landed from what it committed, which it knows: a data
@@ -681,7 +723,7 @@ it read, and a record that lands at or below the horizon is rejected, never
 applied twice or left to fail reads. Skew costs resends under new ids and
 unknown outcomes. Nothing bounds a stamp from above, so a clock far ahead
 costs more: its ids stay until the clocks reach them, and its compactions can
-move the horizon ahead of every clock (errata D21).
+move the horizon ahead of every clock (errata D21 (commit stamps unbounded)).
 
 **Tests.** `TestCommittedSetGc` (intentlog-core) checks the set's rewrite
 (drops at the watermark, a horizon above the newest id kept, a monotonic
@@ -689,17 +731,20 @@ horizon), the tri-state lookup and a GC record's replay (ids replay added are
 dropped too; idempotent); `TestCommittedTransactions` the set's codec and its
 defensive decode. `CheckpointRoundTrip` checks that every checkpoint, set and
 horizon included, is the replay of what it replaced (I11).
-`TestCatalogRegressions.CommittedSetHorizon` covers Bug 64 (a CAS after a
-conflict with retention 0, a record at the horizon, a writer behind it), and
-`TestSharedLogRuntime` the shared-log cases of [The commit
-loop](#the-commit-loop), each a schedule that fails with its rule removed. The
-protocol fuzzers (`TestMemoryCommitProtocol`, `TestAtomicFileCommitProtocol`)
-and `TestMultiWriterProperties` run compactors with retention 0, inside
-commits too, and append copies of records that ever landed, none of which may
-apply; `TestCatalogFaultProperties` (`gcWriters`) and
-`TestCatalogRaceProperties` (`gc`) run writers with retention 0, accepting a
-failed or unknown operation only if the run is serial with or without it.
-`CommittedTxnsBench` (JMH) measures the set's size and lookup cost.
+`TestCatalogRegressions$CommittedSetHorizon` covers a GC record kept below the
+record after it (a CAS after a conflict with retention 0, a record at the
+horizon, a writer behind it), and `TestSharedLogRuntime` the shared-log cases
+of [The commit loop](#the-commit-loop), each a schedule that fails with its
+rule removed. The protocol fuzzers (`TestMemoryCommitProtocol`,
+`TestAtomicFileCommitProtocol`) and `TestMultiWriterProperties` run compactors
+with retention 0, inside commits too, and append copies of records that ever
+landed, none of which may apply; `TestCatalogFaultProperties` (`gcWriters`)
+and `TestCatalogRaceProperties` (`gc`) run writers with retention 0, accepting
+a failed or unknown operation only if the run is serial with or without it.
+`CommittedTxnsBench` (JMH) measures candidate encodings' size and lookup cost
+([UUID_V7_BENCH_RESULTS.md](UUID_V7_BENCH_RESULTS.md)), and
+`CommittedSetBench` the set's decode, fold, encode, GC and lookups at a steady
+state's size.
 
 ## The commit loop
 
@@ -721,22 +766,22 @@ three outcomes, and a caller can rely on each:
 
 A read failure while no write of the commit may have landed is rethrown as it
 is. The catalog maps these in one place (`CatalogLog.commit`): `CONFLICT` to
-`CatalogMutation.explain` of the state it lost to (`AlreadyExistsException`
-if a pending create or a rename's destination now collides,
+`CatalogMutation.explain` of the state it lost to (`AlreadyExistsException` if
+a pending create or a rename's destination now collides,
 `NoSuchTableException` if a rename's source is gone, else
 `CommitFailedException`), `TOO_LARGE` to `RecordTooLargeException` (a
 `CleanableFailure` that Iceberg does not retry, since the same record is as
-large), `REFUSED` to `CommitRefusedException` (likewise: the store refuses
-the same write again until whatever its error names, permissions say, is
-fixed), the other rejections to `CommitFailedException`, which Iceberg
-retries on a fresh read, and an unknown outcome to
-`CommitStateUnknownException`. `BEYOND_FLOOR` and `BEYOND_HORIZON` first send
-the record again, as it is, on the replica the rejection carries (the read
-that found its id passed), whose floor its new id is minted above, up to the
-loop's attempts: no copy of the record applied, and none can, so the new id
-applies it at most once, and an operation nothing retries (a catalog
-transaction, staged on a read that may be long past) does not fail for a
-clock behind a compactor's (Bug 176 (txn id minted at first read)).
+large), `REFUSED` to `CommitRefusedException` (likewise: the store refuses the
+same write again until whatever its error names, permissions say, is fixed),
+the other rejections to `CommitFailedException`, which Iceberg retries on a
+fresh read, and an unknown outcome to `CommitStateUnknownException`.
+`BEYOND_FLOOR` and `BEYOND_HORIZON` first send the record again, as it is, on
+the replica the rejection carries (the read that found its id passed), whose
+floor its new id is minted above, up to the loop's attempts: no copy of the
+record applied, and none can, so the new id applies it at most once, and an
+operation nothing retries (a catalog transaction, staged on a read that may be
+long past) does not fail for a clock behind a compactor's
+(`TestCatalogRegressions$ARecordWhoseIdTheFloorPassed`).
 
 The loop has one branch per capability: a log that replaces itself replaces
 itself with the commit's record when no append can carry it, and is compacted
@@ -768,7 +813,7 @@ function COMMIT(log, base, intention):
     floor   = (not caps.fusedReplace and tail.exists) ? tail : none
     oversized = caps.maxRecordBytes > 0 and len(record) > caps.maxRecordBytes
     if oversized and not caps.fusedReplace:
-        reject TOO_LARGE                          # no append can store it (Bug 71)
+        reject TOO_LARGE                          # no append can store it
 
     # Case 0: the log does not exist yet.
     if not tail.exists and caps.fusedReplace:
@@ -799,8 +844,8 @@ function COMMIT(log, base, intention):
             if stale:
                 # The replace supersedes the log at its tail, so its checkpoint must hold
                 # the state there; a checkpoint of an older read would erase every record
-                # committed since (Bug 12). Read afresh: storage fails a read pinned to a
-                # version another writer has replaced since (Bug 26).
+                # committed since. Read afresh: storage fails a read pinned to a version
+                # another writer has replaced since.
                 fresh = READ()
                 if landed(fresh, earlier()): return fresh   # an append reported lost landed
                 settle(fresh);  adopt(fresh)
@@ -823,7 +868,7 @@ function COMMIT(log, base, intention):
                 expected = caps.conditionalAppend ? tail : none
                 return validate(WRITE(log.append(record, expected)))
             catch Full:
-                full = true;  stale = true;  continue       # replace on a fresh read (Bug 66)
+                full = true;  stale = true;  continue       # replace on a fresh read
             catch Conflict as e:
                 unresolved = e;  lostAt(expected)   # a shared log: the furthest such tail
                 raceBackoff()                       # interrupted: unknown
@@ -849,7 +894,7 @@ function COMMIT(log, base, intention):
         # carries the same record (and, if conditional, a condition on the tail it saw),
         # so replay applies it once. A rejection stays one: S2. Wait first, as after a
         # lost race: an error the log does not classify (a 5xx past the SDK's retries)
-        # is otherwise read and resent at once, every attempt (Bug 113).
+        # would otherwise be read and resent at once, every attempt.
         ambiguous = e
         raceBackoff()                             # interrupted: unknown
         fresh = READ()                            # failure: unknown
@@ -864,7 +909,7 @@ function COMMIT(log, base, intention):
     if unresolved:                                # the last append lost a race, which
         fresh = READ()                            # its own landing also reports
         if landed(fresh, unresolved): return fresh          # failure: unknown
-        if not settles(fresh): unknown            # it lags behind where the write would be (Bug 90)
+        if not settles(fresh): unknown            # it lags behind where the write would be
     reject EXHAUSTED
 
 # A LogNotSentException out of the loop: unknown if earlier(), else reject REFUSED
@@ -930,29 +975,30 @@ the runtime observes them (`RuntimeConfig.raceByLatency`, the catalog's
 `fileio.catalog.race.retry.basis` `latency`): the runtime keeps a moving
 average (weight 1/8) of each send's time from request to answer, landed or
 lost its race, and the bound is 4 of it after the commit's first lost race,
-doubled for each later one, up to 64 of it. The writers who lost to one
-winner then spread over a few write slots, then over as many as there are of
-them, whatever the store and wherever the writer runs (errata D14); on S3
-Express as the benchmarks model it (an append ~22 ms) that is ~88 ms first and
-~1.4 s at most. The ablation, basis `fixed`, starts the bound at
-`RuntimeConfig.raceMinWaitMs` (`fileio.catalog.race.retry.min-wait-ms`, default
-100 ms) and doubles it up to the larger of 1 s and that value; 0 waits for
-neither. By latency, a runtime that has timed no write yet waits by the fixed
-bound: a send whose outcome is unknown is not timed, since its error may come
-from the client or after an SDK's own retries. A write whose outcome is
+doubled for each later one, up to 64 of it. The writers who lost to one winner
+then spread over a few write slots, then over as many as there are of them,
+whatever the store and wherever the writer runs (errata D14 (fixed compaction
+knobs)); on S3 Express as the benchmarks model it (an append ~22 ms) that is
+~88 ms first and ~1.4 s at most. The ablation, basis `fixed`, starts the bound
+at `RuntimeConfig.raceMinWaitMs` (`fileio.catalog.race.retry.min-wait-ms`,
+default 100 ms) and doubles it up to the larger of 1 s and that value; 0 waits
+for neither. By latency, a runtime that has timed no write yet waits by the
+fixed bound: a send whose outcome is unknown is not timed, since its error may
+come from the client or after an SDK's own retries. A write whose outcome is
 unknown (an `Ambiguous` one) is followed by the same wait, before the read
-that settles it and the resend, and lost races and ambiguous writes double
-the bound alike: without it an error the log does not classify (a store
-that refuses every append with an error its FileIO does not map, a 5xx past
-the SDK's retries) was read and resent ten times within a few milliseconds,
-then reported unknown (Bug 113 (ambiguous resends never wait)). The writers who lost to one winner would otherwise all read and
-resend at once, and on a log that only replaces itself most of them lose
-again, each loss costing a read of the whole log (the contention benchmark:
-13.7 lost races per committed operation at 32 writers on an S3
-general-purpose bucket). A wait changes when a write is sent, never what
-it says, so the protocol (and its TLA+ models, which have no time) is
-unchanged. `checkpoint(r)` is exactly `r`'s log id, committed set
-and state.
+that settles it and the resend, and lost races and ambiguous writes double the
+bound alike: without it an error the log does not classify (a store that
+refuses every append with an error its FileIO does not map, a 5xx past the
+SDK's retries) would be read and resent ten times within a few milliseconds,
+then reported unknown
+(`TestLogRuntime#anAmbiguousWriteWaitsBeforeItReadsAndResends`). The writers
+who lost to one winner would otherwise all read and resend at once, and on a
+log that only replaces itself most of them lose again, each loss costing a
+read of the whole log (the contention benchmark: 13.7 lost races per committed
+operation at 32 writers on an S3 general-purpose bucket). A wait changes when
+a write is sent, never what it says, so the protocol (and its TLA+ models,
+which have no time) is unchanged. `checkpoint(r)` is exactly `r`'s log id,
+committed set and state.
 
 **What may have landed.** A commit is rejected only before any write, or after
 a read of the log that shows its record rejected or absent with no write of it
@@ -986,9 +1032,8 @@ the record where it landed, so the rule's first step answers for it there too.
 A copy of a record that applied is skipped by its id, or once GC dropped the
 id, by the horizon. A commit is rejected only on a read where its intention
 does not hold, and a copy that lands after that read is rejected too (S2).
-The shared-log model found three rules this path needs, each a bug switch
-there ([spec/tla/README.md](../spec/tla/README.md) §"The
-shared-log model"):
+The path needs three rules, each a bug switch in the shared-log model
+([spec/tla/README.md](../spec/tla/README.md) §"The shared-log model"):
 
 1. **A throttled send is an earlier write** (`dup`, `duplicate` above). A
    throttled send may have landed, and its retry lands beside it. If a
@@ -1004,8 +1049,8 @@ shared-log model"):
    it. On a read that lags behind it, the intention may not hold *yet* while
    its record has applied. So each read must reach the commit's floor (the
    tail it staged on, a later read it adopted, or the view whose page lookup
-   found the page gone, Bug 125); one that lags is read again, and then the
-   log is unreadable (`LogLagException`).
+   found the page gone); one that lags is read again, and then the log is
+   unreadable (`LogLagException`).
 3. **A read back must include the record** (`p3`, `seen` above). A view whose
    checkpoint already holds the record cannot tell an applied record whose id
    GC dropped from one that never applied. Such a view leaves the write
@@ -1019,15 +1064,15 @@ has only a plain read to settle the last loss, and such a read may lag (P1).
 If the append landed, its record follows the tail it named, so a read settles
 the loss only if its view is past the furthest tail a lost send named
 (`lostAt`, `settle`). On a read that lags behind it, the commit's outcome is
-unknown (Bug 90 (lagging read hid the record)). Without the check, a commit
-whose sends had landed with replies saying they lost was rejected
-(`EXHAUSTED`). The rule needs a provider's conflict to mean that the log moved
-past the tail the append named, so that a read that does not lag settles the
-loss: the log v1 on Azure conditioned an append on its position, not its
-segment, for that reason (Bug 89 (moved on, same position)). A read of one object is of the object as
-it is, so there any read settles a loss. `SharedLogCommit.tla` models
-conditional appends too (`Cond`; switch `lagsettle` puts Bug 90 back), and
-void appends and a catalog's reads outside a commit.
+unknown: without the check, a commit whose sends had landed with replies
+saying they lost would be rejected (`EXHAUSTED`)
+(`TestSharedLogRuntime#aCommitOutOfAttemptsWhoseReadLagsBehindItsLostAppendsIsUnknown`).
+The rule needs a provider's conflict to mean that the log moved past the tail
+the append named, so that a read that does not lag settles the loss. A read
+of one object is of the object as it is, so there any read settles a loss.
+`SharedLogCommit.tla` models conditional appends too (`Cond`; switch
+`lagsettle` removes the check), and void appends and a catalog's reads outside
+a commit.
 
 **Restaging is the caller's.** The loop rejects an intention that no longer
 holds on the state it lost to (`CONFLICT`); staging it again on a fresh read
@@ -1043,7 +1088,7 @@ change, and on the state its record lost to where only its writes that read
 nothing failed (drops, renames, namespace drops and property changes, name
 bindings), sent under a new id ([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md)
 "One read"); its deltas are judged where they land, and each table it pins
-conflicts on its whole version ([errata.md](errata.md) §D12).
+conflicts on its whole version (errata D12 (pinned tables conflict whole)).
 
 ### Tracing
 
@@ -1065,8 +1110,7 @@ read found the object extended or replaced is the replay's fold. A client's
 reads (`read`, `read(floor)`: loads and refreshes) report the same steps,
 ending built. So the time a step took is the gap to the next event, and its
 CPU the gap in CPU time: a read's I/O is begun to arrived, its replay arrived
-to replayed. catalog-bench records each job's trace (`trace_commits`), for
-TAIL_READS.md's question of tail reads past the commit knee.
+to replayed. catalog-bench records each job's trace (`trace_commits`).
 
 A compaction after a commit runs inside the commit, on the committing thread,
 so its time is in the commit's latency and its requests among the commit's.
@@ -1083,7 +1127,7 @@ Compaction bounds what a reader replays, and with GC, the committed set.
 
 **On a log that replaces itself** (`fusedReplace`: `AtomicFileLog`), the
 writer of a commit compacts the log after the commit landed
-(`RuntimeConfig.compactAfterCommit`, the default since 2026-11-10;
+(`RuntimeConfig.compactAfterCommit`, the default;
 [TAIL_READS.md](TAIL_READS.md) "Compaction after the commit"), or the commit
 compacts as it lands, fused (for ablation). The compaction policy says when the
 log is due: `CompactionPolicy.limits(maxRecords, maxBytes, basis)` once the log
@@ -1094,7 +1138,8 @@ which a checkpoint past the bound compacts on every commit). The policy sees
 the replica's record count, its checkpoint's size and the log's
 (`CompactionPolicy.Input`); the catalog's knobs are
 `fileio.catalog.max.append.count`, `max.append.size`,
-`max.append.size.basis` and `compact.after.commit`. Both limits are soft. Writers
+`max.append.size.basis` and `compact.after.commit`
+([CONFIGURATION.md](CONFIGURATION.md)). Both limits are soft. Writers
 configured differently disagree on when to compact, but cannot corrupt the log:
 every write is conditional.
 
@@ -1183,10 +1228,15 @@ the last GC record after it (`Replica.recordsSinceGc`, `bytesSinceGc`): a
 writer that reads only what follows its own tail sees another writer's
 checkpoint only once it falls further behind than the policy's records per
 checkpoint ("Catching up"), but replays the GC record its compaction began
-with, and counts again from there. Counting from the checkpoint each writer last read, every
-writer compacted at every threshold (AZURE_LOG.md "When to compact"). A
-background compactor, or a queue's archiver, can call `compact()` (the
-catalog's `CatalogLog.compact()`) as well or instead.
+with, and counts again from there. Were each writer to count from the
+checkpoint it last read, every writer past the limits would compact at every
+threshold. The catalog's policy on the segmented log is
+`CompactionPolicy.share`, which compacts once the records' bytes reach a share
+of the checkpoint's, within a floor and the size and count limits, since no
+store caps the records after the checkpoint there ([AZURE_LOG.md](AZURE_LOG.md)
+"Configuration"); on the stream log, `limits`, as on one object. A background
+compactor, or a queue's archiver, can call `compact()` (the catalog's
+`CatalogLog.compact()`) as well or instead.
 
 How often writers compact, by their drawn points (measured 2026-12-08 at fileio
 aa01948b: the stream log in memory, no latency, 2,001 namespace creates
@@ -1223,8 +1273,8 @@ it does not.
 
 | Provider | append | conditional | fused replace | checkpoints / trim | `readThrough` (P3) | receipt |
 |---|---|---|---|---|---|---|
-| `AtomicFileLog`, store with append (S3 Express, ADLS) | at an offset | yes | `[chk][gc][page-outs][rec]` by CAS | in the object | the object the write left: known from the write, or read | the version written |
-| `AtomicFileLog`, CAS only (GCS, S3 standard) | no | – | the same | in the object | what the replace wrote | the version written |
+| `AtomicFileLog`, store with append (S3 Express, an Azure Append Blob) | at an offset | yes | `[chk][gc][page-outs][rec]` by CAS | in the object | the object the write left: known from the write, or read | the version written |
+| `AtomicFileLog`, CAS only (GCS, S3 standard, an Azure Block Blob) | no | – | the same | in the object | what the replace wrote | the version written |
 | `InMemorySharedLog` | yes | optional | no | a store apart, and a trim point | from a checkpoint before the record | a position |
 | `SegmentedLog` (Azure Append Blobs, in memory) | blind | no | no | in the catalog object, by CAS; the sweep deletes retired segments | from the checkpoint, sealing earlier segments; void past a segment's end (`LogVoidException`) | each copy's segment, offset and index |
 | `StreamLog`: a Kafka topic's partition and a catalog object | blind (the idempotent producer) | no | no | in the catalog object, by CAS; no trim by default, or `deleteRecords` lagging T behind it | fetches through the receipt's offset, by position from the reader's tail | the offset |
@@ -1236,18 +1286,18 @@ the records appended after it ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md)). A
 tail is the object's version (ETag or generation) and length, and continues an
 earlier one if the object did not shrink and, where the log read or wrote the
 bytes at both, is the same incarnation; a tail a probe found is compared by
-length alone (`LogTail.continues`).
-A read through a write returns the object the write left, so P3 holds
-trivially; it reads nothing when the write says what that is (a replace holds
-what it wrote, and an append conditioned on a tail whose bytes the log read or
-wrote holds those bytes and the record: the condition names the version, which
-no later write leaves in place), and reads the version written after an append
-at a tail a probe found. It maps the
+length alone (`LogTail.continues`). A read through a write returns the object
+the write left, so P3 holds trivially; it reads nothing when the write says
+what that is (a replace holds what it wrote, and an append conditioned on a
+tail whose bytes the log read or wrote holds those bytes and the record: the
+condition names the version, which no later write leaves in place), and reads
+the version written after an append at a tail a probe found. It maps the
 fork's exceptions onto the SPI's: `StorageThrottleException` to throttled
 (before `CASException`, its superclass), `SegmentLimitException` to full,
-`CASException` and `AppendException` to conflict, and a failure to prepare a
-write to not sent. Its `maxRecordBytes` is the FileIO's
-`maxAppendBytes(location)` less the record's length prefix: the ADLS FileIO's
+`StorageRefusedException` to refused, `CASException` and `AppendException` to
+conflict, and a failure to prepare a write to not sent. Its `maxRecordBytes`
+is the FileIO's `maxAppendBytes(location)` less the record's length prefix and
+its trailer: the ADLS FileIO's, where it keeps the object as an Append Blob,
 is its client's `AppendBlock` limit (4 MiB before service version 2022-11-02,
 100 MiB since); the others set none.
 
@@ -1304,7 +1354,8 @@ catch-up hint replays the newest checkpoint instead ([KAFKA_LOG.md](KAFKA_LOG.md
   names where the log ends; a read says where its records start, after the
   position its checkpoint covers; records read after a tail say they follow
   it), as far as its capabilities make them testable. `TestAtomicFileLogContract`,
-  `TestInMemorySharedLogContract` and `TestSegmentedLogContract` run it.
+  `TestInMemorySharedLogContract`, `TestSegmentedLogContract`,
+  `TestStreamLogContract` and `StreamLogOnKafkaIT` (on a broker) run it.
 - `CommitProtocol` (intentlog-testkit) fuzzes the commit loop on a
   `LogHarness`, over `EntityVersionsMachine`, with the TLA+ models' schedules:
   writers whose requests meet faults (failures, lost replies, throttles,
@@ -1336,9 +1387,9 @@ catch-up hint replays the newest checkpoint instead ([KAFKA_LOG.md](KAFKA_LOG.md
   since exists and holds its chunk; a sweep deletes exactly the garbage the
   history says (never a chunk at or past those its replica sealed); and at the
   drain, a sweep leaves no page of the history the log does not name.
-  `TestMemoryCommitProtocol`, `TestAtomicFileCommitProtocol` and
-  `TestSegmentedCommitProtocol` run it (`fuzz/mutants/statepages.sh` calibrates
-  the machine's pages there). Each
+  `TestMemoryCommitProtocol`, `TestAtomicFileCommitProtocol`,
+  `TestSegmentedCommitProtocol` and `TestStreamCommitProtocol` run it
+  (`fuzz/mutants/statepages.sh` calibrates the machine's pages there). Each
   of the shared-log model's bug switches, put back in `LogRuntime`, fails it
   on the memory log.
 - `SharedLogCommit.tla` ([spec/tla/README.md](../spec/tla/README.md)) checks

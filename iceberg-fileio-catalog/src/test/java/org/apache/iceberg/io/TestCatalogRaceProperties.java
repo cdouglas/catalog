@@ -247,7 +247,7 @@ class TestCatalogRaceProperties {
         propsA.putAll(props);
       }
     }
-    if (!tailReads) { // every writer reads the log whole (TAIL_READS.md step 5)
+    if (!tailReads) { // every writer reads the log whole (TAIL_READS.md "Tail reads off")
       props.put(LogCatalogProperties.READ_TAIL, "false");
       propsA.put(LogCatalogProperties.READ_TAIL, "false");
     }
@@ -271,7 +271,7 @@ class TestCatalogRaceProperties {
     }
     InMemoryAtomicFileIO io = new InMemoryAtomicFileIO(!blockBlob);
     // Reads bind at the open, or are pinned, live or spliced after a lookup (TAIL_READS.md); and
-    // record the version they find, one GET a read with no lookup, or not (step 7)
+    // record the version they find, one GET a read with no lookup, or not (TAIL_READS.md "Reads")
     io.readMode(reads);
     io.setReadsRecordVersion(recordingReads);
     Statistics.label("reads").collect(reads);
@@ -1265,7 +1265,7 @@ class TestCatalogRaceProperties {
      * {@code y / 4} is even (or, the second, declares a read of it when {@code y / 12 % 4} is 3),
      * appends to the first, stages one more change as {@code x / 12 % 4} picks, and commits;
      * serializable when {@code x / 4} is even, else snapshot isolation. The change (the review's
-     * A6): none, or a view's change (VIEWS.md "Stage 2": a create; a replace of its version with a
+     * A6): none, or a view's change (VIEWS.md: a create; a replace of its version with a
      * property set; a rename to the other view name, or a drop if that is its own); a drop of the
      * second table (purging it or not) or a rename of the first or the second; a create of a
      * table, or a property of the first; a namespace's create, drop (of its tables first, a

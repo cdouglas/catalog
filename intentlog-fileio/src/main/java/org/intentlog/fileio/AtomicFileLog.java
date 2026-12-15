@@ -98,7 +98,7 @@ import org.intentlog.wire.ProtoWire;
  * <p>A read is of one version (SupportsAtomicOperations). On a store whose reads record the version
  * they found ({@link SupportsAtomicOperations#readsRecordVersion()}: S3, ADLS), a read is one GET,
  * with no lookup before it: the GET reports the version it read and the object's length, and the
- * file keeps them, for the reads after it and for a write from it (docs/TAIL_READS.md step 7).
+ * file keeps them, for the reads after it and for a write from it (docs/TAIL_READS.md "Reads").
  * Elsewhere (GCS), or with lookups asked for ({@code lookupFirst}, for ablation), the lookup that
  * binds the version comes first, and the GET asks for it: a HEAD and a GET. Either way, a write that
  * lands between two requests of one read fails the later one as stale ({@link
@@ -390,7 +390,7 @@ public final class AtomicFileLog implements SharedLog {
       try (SeekableInputStream in = file.newStream()) {
         if (!readFirst) {
           // Open, then look up, then read, as a whole read does: the lookup binds the version the
-          // GET asks for (step 0)
+          // GET asks for (TAIL_READS.md "Reads")
           length = file.getLength();
           if (from != null && size == 0 && (length < from.length
               || (length > from.length && !appends))) {
@@ -639,7 +639,7 @@ public final class AtomicFileLog implements SharedLog {
 
   /**
    * The incarnation of the version {@code at} is bound to, from its last frame's trailer: a ranged
-   * read of its last {@link #TRAILER_SIZE} bytes, pinned to that version (step 0), as the append's
+   * read of its last {@link #TRAILER_SIZE} bytes, pinned to that version, as the append's
    * condition is. A read that fails as stale, or that the store serves from another version, finds
    * the version gone, and so would the append: it fails as a lost race, unsent.
    */
@@ -781,7 +781,7 @@ public final class AtomicFileLog implements SharedLog {
   private LogView parse(InputFile file) {
     // The bytes read must be the version the tail binds, as a replace from the view needs. Where
     // reads record their version (S3, ADLS), the read is first: one GET to the end of the version
-    // it finds, which the file keeps (step 7). Elsewhere (GCS) the stream opens lazily, after the
+    // it finds, which the file keeps. Elsewhere (GCS) the stream opens lazily, after the
     // lookup (getLength) binds the version, and asks for it (if-generation-match): a write after
     // the lookup fails the read as stale. So the view an append's receipt holds is the object
     // (D20). (Looking up before opening would make a store that reads by version fail a read a

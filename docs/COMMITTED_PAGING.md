@@ -1,29 +1,29 @@
-# Paging the committed set (design)
+# Paging the committed set
 
-Status: proposed 2026-10-28, revised 2026-11-04 after review; stages 1-4
-built (2026-11-04), measured (i11-paging) and fuzzed and calibrated on havoc
-(2026-11-05). Open: the questions at the end, A's and R's defaults among
-them.
-Errata D16 tracks the problem, and D21 the stamps it leaves unbounded.
+This document describes how the log keeps the committed set's old ids out of
+its checkpoints: in immutable pages that replay never reads, while a writer's
+lookups stay exact for the whole retention.
 
 ## Context
 
 The committed set ([LOG.md](LOG.md) §"The committed set and GC")
-holds every id replay applied within the retention, about 11 B an id, and every
-checkpoint carries all of it. With the retention at 30 minutes (since
-2026-10-28; it was 6 hours), that is 2 MB at 100 commits a second and 20 MB at
-1,000. Replay builds the set in O(added) since 2db98d7, but each compaction
-still writes the whole set and each fresh read still fetches it.
+holds every id replay applied within the retention, about 11 B an id. At a
+retention of 30 minutes that is 2 MB at 100 commits a second and 20 MB at
+1,000. Replay builds the set in O(added), but a checkpoint that carried the
+whole set would make each compaction write all of it and each fresh read fetch
+all of it.
 
 **What the ids are.** A record's id is its commit's id. The runtime mints it
-when a commit starts (`LogRuntime.Commit`), once the writer has staged its
+when a commit starts (`LogRuntime.commit`), once the writer has staged its
 transaction on a read: after the job's work and Iceberg's `apply`, not when
-the job starts. It is a UUIDv7 stamped max(clock, H + 1), so a writer whose
-clock is behind still mints above the horizon it read (Bug 64). Every send of
-the commit carries that id. A commit whose record is rejected ends there, and
-Iceberg's retry is a new commit with a new id. The id is internal to the log;
-Iceberg never sees it. An id therefore lands at most one commit's duration
-after its stamp, usually seconds.
+the job starts. It is a UUIDv7 stamped max(clock, F + 1), F the floor of the
+read it stages on (below), so a writer whose clock is behind still mints above
+the floor it read. Every send of the commit carries that id. A commit whose
+record is rejected ends there, and Iceberg's retry is a new commit with a new
+id; a record whose id the floor passed before any copy of it applied is sent
+again by the catalog under a new id ([Late ids](#blocks-the-index)). The id is
+internal to the log; Iceberg never sees it. An id therefore lands at most one
+commit's duration after its stamp, usually seconds.
 
 The set does two jobs with these ids:
 
@@ -38,35 +38,37 @@ The set does two jobs with these ids:
 Most of the set is never consulted. Replay asks about a record's id, which is
 almost always a few seconds old. A writer asks about its own id while it
 commits. The old ids are kept only for a copy of an old record that arrives
-late, and for a writer that asks long after its commit. This design moves the
-old ids out of the checkpoint into immutable objects, called pages, which the
+late, and for a writer that asks long after its commit. Paging moves the old
+ids out of the checkpoint into immutable objects, called pages, which the
 checkpoint names by node and digest. Replay never reads a page, and lookups
 stay exact for the whole retention.
 
 ## Two horizons
 
-Today one horizon H (`highest_dropped_timestamp_ms`) does two jobs:
+A set with one horizon H (`highest_dropped_timestamp_ms`) would use it for two
+jobs:
 
 - **Admission.** Replay applies a record only if its id is above H and the set
   does not hold it (`mayApply`).
 - **Knowledge.** `contains(q)` is exact above H and UNKNOWN at or below it.
 
-**How H moves.** Only a GC record moves H (LOG.md). Every replace
-(`[checkpoint][gc][record]`) and every `compact()` writes `AdvanceHorizon(w)`,
-w being its writer's clock less the retention, capped below its own id's
-stamp (Bug 64). Replay drops the ids at or below w and raises H to the newest
-stamp it dropped. So H is always a stamp some writer minted, never a clock
-reading, but how far it moves follows the compactor's clock:
+**How H moves.** Only a GC record moves H (LOG.md). Every replace and every
+`compact()` writes `AdvanceHorizon(w)` (unless GC is off), w being its
+writer's clock less the retention, capped below the stamp of its own record
+where one follows it. Replay drops the ids at or below w and raises H to the
+newest stamp it dropped. So H is always a stamp some writer minted, never a
+clock reading, but how far it moves follows the compactor's clock:
 
 - A compactor whose clock is ahead by more than the retention drops the ids
   of commits still in flight. They are rejected, or unknown if a write may
   have landed.
 - Nothing bounds a stamp from above. A record stamped far ahead stays in the
-  set until the clocks reach it, and can carry H along (errata D21).
+  set until the clocks reach it, and can carry H along (errata D21 (commit
+  stamps unbounded)).
 
 Neither breaks exactly-once; both cost retention and liveness.
 
-Paging splits them into two values, with H ≤ F:
+Paging splits the two jobs between two marks, with H ≤ F:
 
 | | Range | Where the ids are | Replay (`mayApply`) | Lookup (`contains`) |
 |---|---|---|---|---|
@@ -80,43 +82,47 @@ at or below F is one of two things:
 - a copy of a record that already applied, which rejecting is right for;
 - a commit that took longer than the admission window to land.
 
-The rules the horizon has today cover both, applied to F instead of H.
+The rules for a record at or below the horizon cover both, applied to F.
 
 A writer that asks about an id in (H, F] gets an exact answer from the page:
 - If its record applied before the floor passed it, the page holds the id: COMMITTED.
 - If not, its record can never apply again: ABSENT, which is final.
 
-With pages, then, a commit loop past the floor learns COMMITTED or REJECTED. Today, past the horizon, it learns BEYOND_HORIZON or unknown.
+So a commit loop whose id the floor passed learns COMMITTED or REJECTED
+(`BEYOND_FLOOR`); one whose id the horizon passed learns `BEYOND_HORIZON` or
+unknown.
 
 Two windows follow:
 
 - **The admission window A = now − F.** It sizes the checkpoint: about rate × A
-  ids inline. A commit slower than A has its record rejected and retries with
-  a new id: a spurious failure, never a wrong answer. The commit loop bounds a
-  commit's sends: 10 attempts, each with at most 8 throttled sends backing off
-  up to 5 s, and a race backoff up to 64 write latencies (~1.4 s on S3 Express). A therefore needs to cover realistic commits,
-  not the pathological worst case. Proposed default: 5 minutes (provisional).
-  Since overrunning it costs only a retry, A may also follow the commit
-  durations the runtime observes (errata D14).
+  ids inline. A commit slower than A has its record rejected and sent again
+  with a new id: a spurious resend, never a wrong answer. The commit loop
+  bounds a commit's sends: 10 attempts, each with at most 8 throttled sends
+  backing off up to 5 s, and a race backoff up to 64 write latencies (~1.4 s
+  on S3 Express). A therefore needs to cover realistic commits, not the
+  pathological worst case. Default: 5 minutes (provisional; errata D16
+  (retention, admission not derived)). Since overrunning it costs only a
+  resend, A may also follow the commit durations the runtime observes.
 - **The retention R = now − H.** It is how long a writer can learn its outcome
-  exactly. Default: 30 minutes, the retention today
-  (`fileio.catalog.committed.retention.ms`). Pages live in storage, not in
-  checkpoints, so R can grow cheaply: at 1,000 commits a second, 6 hours of
-  pages is 238 MB of objects but only 330-660 references (13-26 KB) in the
-  checkpoint.
+  exactly. Default: 30 minutes (`fileio.catalog.committed.retention.ms`).
+  Pages live in storage, not in checkpoints, so R can grow cheaply: at 1,000
+  commits a second, 6 hours of pages is 238 MB of objects but only 330-660
+  references (13-26 KB) in the checkpoint.
 
-The experiments sweep both (the ingest benchmark, [Testing](#testing)).
+[CONFIGURATION.md](CONFIGURATION.md) lists the three settings (A, T below, and
+R); the ingest benchmark measures what they keep
+([Measurements](#measurements)).
 
 **Closed or open admission.** The alternative keeps pages open to admission:
-replay fetches the page when a record's id falls in it. That keeps today's
+replay fetches the page when a record's id falls in it. That keeps an
 admission window of R, but it puts storage reads inside replay:
 - every replayer of the log fetches the page;
 - a read can fail on a page;
 - replay's determinism comes to rest on the store.
 
 The records it would serve are copies, which are rejected either way, and
-commits slower than A, which only retry. Closed admission costs those slow commits a retry
-and keeps replay a pure function of the log.
+commits slower than A, which only resend. Closed admission costs those slow
+commits a resend and keeps replay a pure function of the log.
 
 ## Blocks: the index
 
@@ -127,8 +133,9 @@ blocks are the unit of paging.
 [a·2^k, (a+1)·2^k) at level k, as in a binary trie over the timestamps.
 
 **The rule.** The blocks are the maximal nodes that hold at most N of the
-inline ids, among the nodes that hold any. A block holds only the ids above F,
-and its node may reach below F.
+inline ids, among the nodes that hold any; a millisecond (level 0) is a block
+however many ids it holds. A block holds only the ids above F, and its node
+may reach below F.
 
 The blocks are a function of the inline ids alone, not of the order in which
 replay added them or of where its builds fell. That matters: a replica that
@@ -147,19 +154,20 @@ against the rule. Maintaining it:
   end, so a merge can only join the oldest blocks with their newer neighbors,
   once their common ancestor holds N or fewer. The merged block's bytes are the
   newer block's and then the older's, with two gaps re-encoded: the first, from
-  the new node's top, and the one where the two join. At a steady rate, two blocks of N/2 to N ids rarely fit
-  together. Merges follow the sparse blocks a GC leaves.
+  the new node's top, and the one where the two join. At a steady rate, two
+  blocks of N/2 to N ids rarely fit together. Merges follow the sparse blocks
+  a GC leaves.
 
 **The encoding.** Each block lists its entries newest first. Each entry is its
-gap in ms from the one before and its 10 random bytes, as today; the first gap
-is from the node's top, (a+1)·2^k − 1. A block's bytes therefore depend on
-nothing but its node and its ids:
+gap in ms from the one before and its 10 random bytes; the first gap is from
+the node's top, (a+1)·2^k − 1. A block's bytes therefore depend on nothing but
+its node and its ids:
 - a change to one block leaves the others' bytes as they were;
 - a checkpoint encodes the set by copying each block's cached bytes;
 - a page's body is the block's bytes, verbatim.
 
-In memory, a block keeps its entries as runs (today's `CommittedSet.Run`), so
-the newest block takes replay's adds in O(added), as the set does now.
+In memory, a block keeps its entries as runs (`CommittedSet.Run`), so the
+newest block takes replay's adds in O(added).
 
 **Why this rule.**
 
@@ -169,10 +177,10 @@ the newest block takes replay's adds in O(added), as the set does now.
   at the same name.
 - *Density-adaptive by count.* N bounds a block's ids, so blocks are narrow
   where ids are dense and wide where they are sparse. No rate is estimated, and
-  so there is no window for two estimators to disagree over. The rule reacts within one block: a burst splits
-  the block it lands in, and a lull leaves a wide one. At a steady rate r, a
-  block spans the largest power of two at most N/r and holds N/2 to N ids.
-  With N = 2^16:
+  so there is no window for two estimators to disagree over. The rule reacts
+  within one block: a burst splits the block it lands in, and a lull leaves a
+  wide one. At a steady rate r, a block spans the largest power of two at most
+  N/r and holds N/2 to N ids. With N = 2^16:
 
   | Rate | Block span |
   |---|---|
@@ -199,13 +207,15 @@ commit's duration late; a job that runs for hours stamps its commit when it
 commits, not when it starts. A late id lands in the block whose node holds it,
 above F. A sealed block never gains an id: replay rejects every id at or below
 F without looking, so the late commit is rejected (`BEYOND_FLOOR`) and the
-catalog sends its record again under a new id, in the newest block (Bug 176
-(txn id minted at first read); LOG.md "The commit loop"). A compactor seals a
-block only once its top is A old ([Compaction](#compaction-when-and-how-to-page)),
-so only a commit slower than A meets a sealed block.
+catalog sends its record again under a new id, in the newest block
+(`TestCatalogRegressions$ARecordWhoseIdTheFloorPassed`; LOG.md "The commit
+loop"). A compactor seals a block only once its top is A old
+([Compaction](#compaction-when-and-how-to-page)), so only a commit slower than
+A meets a sealed block.
 
 **N = 2^16 ids** (about 720 KB) is a constant of the envelope format; changing it
-changes the reader version.
+changes the reader version. The test suites set a smaller N
+(`intentlog.committed.block.ids`, [Testing](#testing)).
 - A block holds between about N/2 and N ids once it splits, so a page is
   360-720 KB. An object-store GET of that size is dominated by latency (tens of
   ms).
@@ -235,6 +245,7 @@ message LogRecord {
     bytes          intention       = 2;
     AdvanceHorizon advance_horizon = 3;
     PageOut        page_out        = 4;   // no id, like a GC record
+    // 5-9: providers' records (LOG.md "The envelope")
   }
 }
 
@@ -246,17 +257,17 @@ message PageOut {
   uint32  level  = 1;   // the block's node
   uint64  index  = 2;
   uint32  count  = 3;   // its ids
-  bytes   digest = 4;   // SHA-256 of the block's bytes (node and entries), 16 bytes
+  bytes   digest = 4;   // the first 16 bytes of the SHA-256 of its CommittedBlock message
 }
 ```
 
-Replay of `PageOut(k, a, count, digest)`:
+Replay of `PageOut(k, a, count, digest)` (`CommittedSet.pagedOut`):
 
 ```
 function pageOut(set, p):
+    if len(set.blocks) < 2: return                             # never the newest block
     b = set.oldestBlock()
-    if b is None or b.node != (p.level, p.index): return        # paged since, split, or gone
-    if b.top >= set.newestTimestamp(): return                  # never the newest block
+    if b.node != (p.level, p.index): return                    # paged since, split, or gone
     if b.count != p.count or digest(b.bytes) != p.digest: return   # a late id or a GC since
     set.blocks.remove(b)                                       # then merges, as the rule says
     set.pages.append(Page(node = b.node, count = b.count, maxTs = b.maxTs,
@@ -291,26 +302,30 @@ and q:
 - Ids in newer blocks are not affected.
 
 A copy of a record can also land after its id was paged, on one object too. A
-writer whose append lost a race probes the object, and a replace that made it
-longer reads as an append (`AtomicFileLog`: a tail continues another if the
-object did not shrink). The writer then resends the same record without
-reading. If that replace paged the record's id, the copy lands below the
-floor, where replay rejects it without looking, and the writer's lookup finds
-the original in the page. Only the floor keeps replay from judging the copy:
-the TLA+ switch `floorgap` (admission above H) reports such a commit failed
-although its first copy applied.
+writer whose append lost a race probes the object (with tail reads off), and a
+replace that made it longer reads as an append (`AtomicFileLog`: a tail a
+probe found continues another if the object did not shrink). The writer then
+resends the same record without reading. If that replace paged the record's
+id, the copy lands below the floor, where replay rejects it without looking,
+and the writer's lookup finds the original in the page. Only the floor keeps
+replay from judging the copy: the TLA+ switch `floorgap` (admission above H)
+reports such a commit failed although its first copy applied.
 
 So a page holds every id that applied in its range, and none that did not.
 
-The pages tile (H, F] in the order their records landed: page i holds the ids in (F_{i−1}, F_i].
+The pages tile (H, F] in the order their records landed: page i holds the ids
+in (F_{i−1}, F_i]. A page's node may reach below the floor it was sealed at,
+into the nodes of the pages before it (after a PageOut the remaining blocks
+merge into a parent), so a page holds the ids above the page before it, not
+every id of its node.
 
 ## GC with pages
 
 `AdvanceHorizon(w)`:
 1. drops every page whose top is at or below w, raising H to each one's `maxTs`;
-2. drops or cuts the inline blocks at w, as today, then merges as the rule
-   says. This is only reached when w ≥ F, for example with a retention below A,
-   as the fuzzers' retention-0 writers have;
+2. drops or cuts the inline blocks at w, then merges as the rule says. This is
+   only reached when w ≥ F, for example with a retention below A, as the
+   fuzzers' retention-0 writers have;
 3. sets F = max(F, H).
 
 A page that straddles w is kept whole, so the ids it holds below w stay known.
@@ -323,7 +338,7 @@ there, and nothing can (below).
 ## Lookups and the commit loop
 
 ```
-contains(q):                         # tri-state, as today
+contains(q):                         # tri-state
     if q > F:           return inline.holds(q)
     if q > H:
         p = the oldest page whose top is at or above q
@@ -336,35 +351,38 @@ mayApply(q) = q > F and not inline.holds(q)               # replay never fetches
 
 An id in (H, F] above every page lies above the newest id of a page GC
 dropped, at or below its top. No record with such an id applied, and none can,
-so the set answers absent without a page (found by the TLA+ model,
-spec/tla/README.md "Paging the committed set"). The same holds for an id above
-the newest id of the page whose range holds it, which the reference carries
-(`max_timestamp_ms`): the set answers absent without fetching it. So a page
-that is missing when a lookup fetches it was dropped by a GC that raised H
-past the id, and reading again finds the id unknown.
+so the set answers absent without a page (the TLA+ model's `absentpage`
+switch, spec/tla/README.md "Paging the committed set"). The same holds for an
+id above the newest id of the page whose range holds it, which the reference
+carries (`max_timestamp_ms`): the set answers absent without fetching it. So a
+page that is missing when a lookup fetches it was dropped by a GC that raised
+H past the id, and reading again finds the id unknown.
 
-- **Minting**, after the horizon a writer read (LOG.md), mints after F: `newUuidV7After(max(H, F))`.
-  A writer whose clock is behind still commits.
-- **A replace's write**, whose GC record stays below its own id (LOG.md), keeps its PageOuts below its own id, as its
-  GC record is.
-- **`landed`** (Rule 4) catches `PagedOut`, fetches the page through the
-  provider's page store, and answers from it. The runtime caches pages by name,
-  since they never change. A get that fails fails the lookup; it is never read
-  as "absent". The lookup then falls under the failure rules as any read does
-  (LOG.md §"Failures"): unknown if a write may have landed, else rethrown. A
-  page that does not exist is another case: GC dropped it and its compactor
-  deleted it, so the replica is stale, and the runtime reads again
+- **Minting** is after the floor the writer read (LOG.md): `newUuidV7After(F)`,
+  F ≥ H. A writer whose clock is behind still commits.
+- **A replace with a record**, whose GC record stays below its own id (LOG.md),
+  keeps its PageOuts below its own id the same way: it seals only blocks whose
+  top is below its id's stamp.
+- **`landed`**, the commit loop's judgment of its record (LOG.md "The commit
+  loop"), catches `PagedOutException`, fetches the page through the provider's
+  page store, and answers from it. The runtime caches the last pages it read
+  by name, since they never change. A get that fails fails the lookup; it is never
+  read as "absent". The lookup then falls under the failure rules as any read
+  does (LOG.md §"Failures"): unknown if a write may have landed, else
+  rethrown. A page that does not exist is another case: GC dropped it and its
+  compactor deleted it, so the replica is stale, and the runtime reads again
   (Deletion, below).
 - **Callers outside the commit loop** (the tri-state lookup, LOG.md) ask the
-  runtime, which resolves pages the same way. `CommittedSet.contains` alone
-  throws `PagedOut`, since the set holds references, not pages.
+  runtime (`LogRuntime.committed(replica, id)`), which resolves pages the same
+  way. `CommittedSet.contains` alone throws `PagedOutException`, since the set
+  holds references, not pages.
 - **Exceeding A.** An id at or below F whose record is not in its page, or
-  that no page holds, is REJECTED (`BEYOND_FLOOR`), since replay rejects that record from then
-  on; the catalog sends the record again under a new id, minted above the floor of the read that
-  rejection carries.
+  that no page holds, is REJECTED (`BEYOND_FLOOR`), since replay rejects that
+  record from then on; the catalog sends the record again under a new id,
+  minted above the floor of the read that rejection carries.
 - **P3's caveat goes away within R.** P3 notes that a view whose checkpoint
   already holds the record cannot say whether it applied once GC drops the id.
-  Within R, the page now says.
+  Within R, the page says.
 
 **Readers that never look.** A reader that does not look ids up, such as a
 query engine loading tables, holds the inline blocks (replay needs them) and
@@ -386,28 +404,34 @@ PageOut that passes its checks. Before it writes, a compactor:
 1. applies its own GC to its view, so it does not page ids about to be dropped.
    It therefore pages only ids above now − R, and pages nothing unless the
    retention exceeds the admission window (R > A);
-2. while the inline set exceeds T (1 MiB), takes the oldest block whose top is
-   at or below its ceiling, min(now − A, timestamp(own id) − 1);
-3. for each block taken, writes the page (below), then adds the
-   `PageOut(node, count, digest)` to its write.
+2. while the inline set exceeds T (1 MiB), takes the oldest block if it is not
+   the newest and its top is at or below its ceiling, min(now − A,
+   timestamp(own id) − 1) (now − A for a compaction with no record of its own);
+3. for each block taken, puts the page (below), then adds the
+   `PageOut(node, count, digest)` to its write. A put that fails stops it: that
+   block's PageOut is not sent, nor any after it.
 
 The PageOuts go into the write as follows:
 
-- **One object** (`AtomicFileLog`): the write is `[checkpoint][gc][page-outs][record]`.
+- **One object** (`AtomicFileLog`): the write is `[checkpoint][gc][page-outs][record]`,
+  or `[checkpoint][gc][page-outs]` for a compaction after the commit.
   - The checkpoint is the replay of the version it replaces, still holding the
     blocks, as I11 and `CheckpointRoundTrip` require.
-  - The next compaction's checkpoint omits them, one compaction later (100
+  - The next compaction's checkpoint omits them, one compaction later (1,000
     records at the default count).
   - On CAS-only stores, every commit is such a write.
-- **Checkpoints apart** (`compact()`): the steps become
-  1. append the GC record;
-  2. append the PageOuts;
-  3. `readThrough` and replay;
-  4. `putCheckpoint`, which omits the paged blocks;
-  5. `trim`.
+- **Checkpoints apart** (`compact()`, LOG.md "Compaction"):
+  1. append the GC record and read through it;
+  2. replay, and seal on the result: put each page, append its PageOut, and
+     read through the last;
+  3. `putCheckpoint`, which omits the paged blocks;
+  4. `trim`;
+  5. delete the pages the GC records of its replays dropped, and sweep.
 
-  Each step is safe to repeat or abandon, as now. A PageOut that lands twice
-  changes nothing the second time.
+  Each step is safe to repeat or abandon. A PageOut that lands twice changes
+  nothing the second time. On the segmented log the PageOuts are blind
+  appends, and one before the last may land void, past its segment's end
+  (LOG.md §"Failures"): it seals nothing, and its page is an orphan.
 
 **Page objects.**
 
@@ -422,7 +446,7 @@ The PageOuts go into the write as follows:
     block can be sealed from two floors (a PageOut of the block before it
     raises F to that block's top, a GC that drops the block before it raises F
     only to its newest id), so a body that recorded the floor below it would
-    differ under one name (found by `TestCommittedSetBlocks` in stage 3).
+    differ under one name (`TestCommittedSetBlocks` checks the bytes).
   - Different contents never share a name, so a page cannot be overwritten
     with bytes its record does not describe.
   - A put is atomic: a reader finds a name's whole bytes or no page, while
@@ -430,7 +454,7 @@ The PageOuts go into the write as follows:
     (`PageStore.put`). `AtomicFileLog` creates a page only if it is absent,
     in one conditional write (a CREATE, which on Azure is one Put Blob of a
     Block Blob), and a put that finds it there succeeds; it never writes a
-    page in place (Bug 116 (zonal page re-put not atomic)).
+    page in place ([ATOMIC_FILE_LOG.md](ATOMIC_FILE_LOG.md) "Pages").
 - **Body.**
   `CommittedPage { min_reader_version, log_id, level, index, packed_entries }`.
   - A reader checks the log id, the node and the digest, and fails the lookup
@@ -444,22 +468,27 @@ The PageOuts go into the write as follows:
     every page (absent, as in Lookups). On a log whose reads may lag, that
     read may not fall behind the view the lookup was for: a commit's floor
     moves to it first. An older view could predate the paging and the record
-    alike, and the commit would look unapplied (Bug 125 (missing-page reread
-    went backwards): a conflict reported for a commit beyond the floor, or
-    one that applied). In a correct log only a stale replica
-    names a missing page. Giving up instead would report UNKNOWN; that is not
-    wrong, but it is less than reading again finds for an id above the page's
-    newest (the TLA+ switch `missingfail` breaks only `UnknownExplained`).
+    alike, and the commit would look unapplied: a conflict reported for a
+    commit beyond the floor, or one that applied
+    (`TestSharedLogPaging#aReadAfterAMissingPageDoesNotLagBehindTheViewItsLookupWasFor`).
+    In a correct log only a stale replica names a missing page. Giving up
+    instead would report UNKNOWN; that is not wrong, but it is less than
+    reading again finds for an id above the page's newest (the TLA+ switch
+    `missingfail` breaks only `UnknownExplained`).
   - The compactor whose write drops a page deletes it, best effort, after its
-    write lands.
-- **Orphans.** These are pages whose PageOut was refused, never sent, or lost
-  in a crash. They are swept by one rule: an unreferenced page whose node ends
-  at or below the current floor can never become referenced, since a PageOut
-  must name the oldest block above the floor. A sweep lists the prefix and
-  deletes those: the runtime's, after each write that sealed or dropped a
-  page, and the maintenance call `LogCatalog.deleteOrphanPages`, which also
-  deletes the catalog's orphaned snapshot pages (SNAPSHOT_PAGING.md, "Page
-  GC").
+    write lands: every page the GC records it replayed dropped, whether the
+    checkpoint named the page or a PageOut after it did
+    (`CommittedSet.Builder.droppedPages`;
+    `TestSharedLogPaging#aCompactionDeletesAPageItsGcDropsThoughOnlyARecordNamesIt`).
+- **Orphans.** These are pages whose PageOut was refused, never sent, landed
+  void, or lost in a crash. They are swept by one rule: an unreferenced page
+  whose node ends at or below the current floor can never become referenced,
+  since a PageOut must name the oldest block above the floor. A sweep lists the
+  prefix and deletes those: the runtime's, after each write that sealed or
+  dropped a page; `LogRuntime.sweep(replica)`, from any replica however stale;
+  and the maintenance call `LogCatalog.deleteOrphanPages`, which also deletes
+  the catalog's orphaned snapshot pages ([SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md)
+  "Page GC"). A store that cannot list is not swept.
   - It never deletes a page whose record may still land, because such a page
     is above the floor.
 
@@ -467,18 +496,23 @@ The PageOuts go into the write as follows:
 and in key. Ids live the retention, catalog-wide, ordered by time. Snapshots
 live until expiry, or as long as a tag holds them, per table, ordered by
 sequence number. A page of both would be held by its longest-lived entry, so
-they page into separate objects, and snapshots get a design of their own
-(errata D18; CHECKPOINT_PLAN.md R2). Ids are not grouped by table: the log
-does not know what a record touched, since intentlog-core holds nothing of
-Iceberg. The table's history serves that purpose instead. A data commit's
-snapshot id found in any table it touched proves the whole transaction applied
-(LOG.md, the writer's second oracle), for as long as the table keeps the
-snapshot.
+they page into separate objects: snapshots page by
+[SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md), under the same rule that replay
+never reads a page. Snapshot paging needs no PageOut: a table's blocks seal by
+its sequence numbers, which are state, not by a clock, and the root keeps each
+sealed block's live ids, so expiry's holes need no rewrite. Ids are not
+grouped by table: the log does not know what a record touched, since
+intentlog-core holds nothing of Iceberg. The table's history serves that
+purpose instead. A data commit's snapshot id found in any table it touched
+proves the whole transaction applied (LOG.md, the writer's second oracle), for
+as long as the table keeps the snapshot.
 
-**The SPI.** `SharedLog` gains `default PageStore pages()`, null when the
+**The SPI.** `SharedLog.pages()` is the log's `PageStore`, or null where the
 provider stores no pages; the runtime then never pages. `PageStore` has
 `put(name, bytes)`, `get(name)`, `delete(name)` and `list()`, by name.
-- `AtomicFileLog` implements it on its FileIO.
+- `AtomicFileLog` implements it on its FileIO, beside its object; listing, for
+  the sweep, needs `SupportsPrefixOperations`.
+- `SegmentedLog` and `StreamLog` use their catalog object's (`AtomicFileLog`'s).
 - `InMemorySharedLog` implements it on a map, with hooks for the fuzzers: a
   page missing, a get that fails, a put that lands but whose reply is lost.
 
@@ -502,7 +536,7 @@ provider stores no pages; the runtime then never pages. `PageStore` has
 
 ```protobuf
 message CommittedTransactions {
-  fixed64 highest_dropped_timestamp_ms = 3;    // H, as now
+  fixed64 highest_dropped_timestamp_ms = 3;    // H
   fixed64 floor_ms                     = 4;    // F; absent: H
   repeated CommittedPageRef pages      = 5;    // (H, F], oldest first
   repeated CommittedBlock blocks       = 6;    // above F, oldest first
@@ -531,8 +565,8 @@ message CommittedPage {           // a function of the log and the block alone
 }
 ```
 
-The envelope's reader version becomes 2. There are no readers of version 1 to
-keep (no active users). The format explorer decodes the new messages.
+These are the envelope at reader version 2 (`LogEnvelope.SUPPORTED_READER_VERSION`;
+log.proto is the schema of record). The format explorer decodes them.
 
 ## Sizes
 
@@ -540,7 +574,7 @@ At a retention of 30 minutes and 11 B an id. The paged inline figures are what
 the policy keeps: ids within A, up to one block more (≤ 720 KB) where the line
 at A falls inside a block, and no paging below T = 1 MiB.
 
-| Commits/s | Set | Checkpoint today | Inline, A = 5 min | Inline, A = 1 min | Pages |
+| Commits/s | Set | Checkpoint, unpaged | Inline, A = 5 min | Inline, A = 1 min | Pages |
 |---|---|---|---|---|---|
 | 1 | 1,800 ids | 20 KB | 20 KB (never pages) | 20 KB | none |
 | 10 | 18,000 | 200 KB | 200 KB (never pages) | 200 KB | none |
@@ -552,30 +586,17 @@ At 1,000 a second, about one page is written every 33-65 s. A compaction copies
 the inline blocks' cached bytes and the references. A fresh read fetches the
 checkpoint without the pages.
 
-## What changes in the code
+## Code
 
-- **`CommittedSet`** (intentlog-core):
-  - blocks on the grid, each of runs, with cached bytes and digest;
-  - pages (references only), F and H;
-  - `pageOut` and the new `dropThrough`;
-  - `contains` throws `PagedOut`, and `mayApply` uses F.
-- **`Replay`**: applies `PageOut` as it applies `AdvanceHorizon`: wherever it
-  lands, with no id, not counted as an intention record.
-- **`LogEnvelope`**: the record and the set's new fields, at reader version 2.
-- **`LogRuntime`**:
-  - minting after F, from `RuntimeConfig`'s clock (today it mints from the
-    system clock, which a test cannot set: [Testing](#testing) draws stamps);
-  - `landed` resolving `PagedOut` through `pages()`, with a cache;
-  - the paging policy in both compactions;
-  - deletion after GC, and the sweep;
-  - in `RuntimeConfig`, `admissionWindowMs` (A) and `pageThresholdBytes` (T),
-    which become `fileio.catalog.committed.admission.ms` and
-    `fileio.catalog.committed.page.threshold` in `LogCatalogProperties`.
-- **Providers**: `PageStore` for `AtomicFileLog` (FileIO) and
-  `InMemorySharedLog` (a map with fault hooks).
-- **The testkit** (`LogHarness`, `CommitProtocol`): page-store faults, a
-  compaction split around its PageOut, drawn stamps, and the page oracles
-  ([Testing](#testing)).
+| Where | What |
+|---|---|
+| `CommittedSet` (intentlog-core) | Blocks on the grid, each of runs with its cached bytes and digest; the page references, F and H. `pagedOut` (replay of a PageOut), `sealable` (the page a compactor would write of the oldest block), `contains` (throws `PagedOutException`), `mayApply` (above F); its builder lists the pages the GC records it applies drop (`droppedPages`) |
+| `Replay` | Applies a `PageOut` as it applies an `AdvanceHorizon`: wherever it lands, with no id, not counted as an intention record |
+| `org.intentlog.wire` | `LogEnvelope` (the records and the set at reader version 2), `CommittedSetCodec` (the whole set from scratch: the reference the incremental set must match byte for byte; page names and digests), `PageOut`, `PageRef` |
+| `LogRuntime` | Mints after F on `RuntimeConfig`'s clock; the paging policy in both compactions (`page`); `landed` and `committed(replica, id)` resolve a `PagedOutException` through `pages()`, keeping the last 4 pages read and the last 64 names put; deletion after GC and the sweep (`sweep(replica)`) |
+| `RuntimeConfig` | `admissionWindowMs` (A), `pageThresholdBytes` (T), `committedRetentionMs` (R): the catalog's `fileio.catalog.committed.admission.ms`, `.page.threshold` and `.retention.ms` (`LogCatalogProperties`) |
+| `PageStore`, `SharedLog.pages()` | The SPI: `AtomicFileLog`'s on its FileIO, `InMemorySharedLog`'s on a map with fault hooks (`PageFault`) |
+| `LogCatalog.deleteOrphanPages` | The maintenance sweep of the catalog's committed-set and snapshot pages |
 
 ## Testing
 
@@ -599,325 +620,207 @@ computes:
 | at F, or in (H, F] | rejected | ABSENT, from the page, final |
 | at H, or below it | rejected | REJECTED if no write of it may have landed, else UNKNOWN |
 | a copy of an id that applied, in any region | rejected | COMMITTED, the original |
-| far ahead of every clock (errata D21) | applies | COMMITTED |
+| far ahead of every clock | applies | COMMITTED |
 
 A writer mints from the drawn stamp: the runtime mints from `RuntimeConfig`'s
-clock, and the test sets it just before the writer stages. The generator is
-there to drive the paging code through its edges, and is built with it; it
-runs against today's horizon too. It does not address D21: the last row checks
-only that a stamp ahead breaks no oracle.
+clock, and the test sets it just before the writer stages. The last row checks
+only that a stamp far ahead breaks no oracle; nothing bounds stamps (errata D21
+(commit stamps unbounded)).
 
-**The set against a reference.** A walk of adds, builds, GCs, PageOuts and
-decodes against a sorted set with pages, as `TestCommittedSetRuns` does for
-runs. Adds draw their stamps by region, and a PageOut is computed on an
-earlier version of the set than the one it is applied to, so stale PageOuts
-are the norm. It checks:
+**The set against a reference.** `TestCommittedSetBlocks` walks adds, builds,
+GCs, PageOuts and decodes at block sizes N from 1 to 2^16, against a reference
+that encodes the whole set from scratch (`CommittedSetCodec`), with the pages
+the walk wrote as its page store. Adds draw their stamps by region, and a
+PageOut is computed on an earlier version of the set than the one it is
+applied to, so stale PageOuts are the norm. It checks:
 - the blocks are the rule's: the maximal nodes holding at most N of the ids
   above F;
 - the same bytes from any history: decoded, folded, replayed, or built after
   every record or after batches;
 - a PageOut applies exactly when the reference's block is still the one its
   page holds (node, count, digest), and otherwise changes nothing;
-- admission and lookups (tri-state, with pages) agree with the reference.
+- admission and lookups (tri-state, with pages) agree with the reference, and
+  every page a set references holds exactly the ids that applied in its range.
 
-**The commit-protocol fuzzers** (`TestMemoryCommitProtocol`,
-`TestAtomicFileCommitProtocol`) gain compactors that page with A = 0 and a
-retention above it (a compactor at retention 0 pages nothing: its own GC drops
-what it would page; GC writers at retention 0 still cut blocks), writers whose stamps are drawn as above, and a
-compaction split around its PageOut. The compactor reads at a position p and
-puts its pages. The schedule then runs other steps before the PageOut lands
-at a later position q: commits with stamps drawn into the paged block, GC
-records that cut it, another compactor's PageOut of the same block (the same
-page, put again), and duplicates. Or the PageOut never lands: the compactor
-crashes after the put. In half the runs the writers, a writer that preempts
-another and the compactor are processes configured apart, each with its own
-retention, A, T, reads and compaction rule, so one may seal what another's A
-keeps (the oracles bound the floor by the clocks that compacted less each one's
-own A). They also inject:
-- copies of records whose ids are paged;
-- pages that are missing, whose get fails, whose put lands with its reply
-  lost, or that are deleted while a writer looks;
-- sweeps at any step.
+Every suite runs with N = 16 (surefire's `intentlog.committed.block.ids`; 4 in
+the catalog module, whose catalogs hold a few dozen ids), so blocks split and
+merge throughout. `TestReplay`, `TestSharedLogPaging` and
+`TestAtomicFileLogPaging` hold the runtime and each provider to the cases
+above one at a time: a compaction pages the blocks older than A and keeps its
+PageOuts below its own record, a lookup reads its page, a copy of a paged
+record is rejected unjudged, a page deleted since the read sends a lookup to a
+fresh read, a GC record keeps a page that straddles its watermark, a sweep
+deletes only unreferenced pages below the floor. `SharedLogContract` holds
+each provider's page store, and the format explorer has a scenario of a write
+that pages.
 
-The oracles, beside today's (no copy applies, and no outcome is
+**The commit-protocol fuzzers** (`CommitProtocol`, run by
+`TestMemoryCommitProtocol` and `TestAtomicFileCommitProtocol`). Time is the
+schedule's: each step advances a clock by an amount drawn, and each commit's
+stamp is drawn by region against the marks of the log as it starts (the table
+above, and just above the floor). A log may be prefilled with 24 or 48 records
+stamped over the recent past, so that its set spans blocks. Runs that page do
+so at A of 0 or 100 ms (at 0 no ceiling binds: every block but the newest ends
+below the newest id) and T of 0 or 256 bytes, with compactors whose retention
+is above A (a compactor at retention 0 pages nothing: its own GC drops what it
+would page; GC writers at retention 0 still cut blocks). A compaction may be
+split around its PageOuts: `SPLIT` reads at a position p and puts the pages it
+would seal, and `LAND` lands its PageOuts at a later position q, or crashes
+after some or none of them. Between p and q the schedule runs other steps:
+commits with stamps drawn into the paged block, GC records that cut it,
+another compactor's PageOut of the same block (the same page, put again), and
+copies of records and PageOuts. `SWEEP` runs `LogRuntime.sweep` from a
+writer's replica, however stale, or a fresh one; `LOOKUP` runs
+`LogRuntime.committed` for any id that landed, through such a replica. A
+commit's, compaction's, split's and lookup's page requests meet faults: a put
+fails or lands with its reply lost, a get fails or finds no page once or
+always, deletes and listings fail (`LogHarness.PageFault`; on one object,
+`InMemoryAtomicFileIO`'s plain-request faults on `.committed/`). In runs that
+page, a quarter of the commits have their read back preempted by a whole
+compaction (on one object, by the next writer's commit), their stamp in the
+oldest block and its page reads faulted more often, so that a commit's id is
+paged after it applied and before it learns so. In half the runs the writers,
+a writer that preempts another and the compactor are processes configured
+apart, each with its own retention, A, T, reads and compaction rule, so one
+may seal what another's A keeps.
+
+The oracles, beside the protocol's own (no copy applies, and no outcome is
 misreported):
 1. **A PageOut whose block changed between p and q changes nothing.** The
    state, the set, F and H are equal before and after it, as for a duplicate.
+   One whose block is still the oldest and not the newest seals it and changes
+   nothing else.
 2. **A landed PageOut's page exists**, with its digest, until a GC record
    drops it, whatever sweeps ran before or after it landed, and it holds
    exactly the ids that applied in its range. A sweep cannot break this: a
    PageOut can only apply while its block is above the floor, and the sweep
-   deletes nothing above it.
+   deletes nothing above it. After every step the set is the history's: the
+   inline ids exactly those applied above F; the pages in order in (H, F], each
+   existing and holding the block its reference names; every id applied in
+   (H, F] in a page; and the set's bytes those `CommittedSetCodec` encodes of
+   its ids, marks and pages.
 3. **A sweep finds every orphan it may delete, and only those.** Against the
    view it acted on, it deletes every unreferenced page whose node ends at or
    below the floor, and no other page. An orphan above the floor (a refused
-   PageOut's, whose block is still inline) stays until the floor passes it.
+   PageOut's, whose block is still inline) stays until the floor passes it. A
+   compaction deletes the pages its GC record dropped.
 4. **Orphans are collected.** At the drain, once every delayed append and
    PageOut has landed, a final GC at the newest stamp (retention 0) raises H
    and F past every page, and a sweep leaves the page store empty. Every
    orphan, from a refused PageOut, a split block, a GC cut or a crash after
    the put, is gone.
 
-**TLA+** (done, stage 2). `SharedLogCommit.tla` and `CatalogCommit.tla` carry
-the floor, written before the Java, as the shared log was. The floor is
-admission and the horizon is knowledge. PageOut is an action, and so are the
-page's put, which comes first, and the sweep. Two properties are new:
+Beside these: a lookup finds an id only if it applied, misses it only if the
+replica had not applied it (nor ever will, at or below its floor), and fails
+only after a page fault; a commit nothing raced, on a log that did not fail,
+commits (the solo rule); a commit is rejected `BEYOND_FLOOR` only if its stamp
+is A older than some clock that compacted, and a floor above the horizon is at
+most the latest clock that compacted less its own A; and a whole compaction
+with no fault seals exactly what the paging rule, run by the fuzzer on the set
+after its GC, seals (a prefix of it on the segmented log, whose blind PageOuts
+before the last may land void).
+
+`fuzz/mutants/paging.sh` calibrates the fuzzers: the TLA+ switches below, and
+mistakes the Java could make that the model has no switch for (no merge after
+a PageOut, GC keeping pages, a paged id read as absent, no deletion after GC,
+a ceiling without A, paging past the threshold or once, a compaction that
+deletes only the dropped pages its first view's checkpoint named). Every
+mutant the fuzzers can reach fails one of them. Two cannot be reached: no
+compactor proposes the newest block, so only a forged PageOut reaches that
+check (`TestCommittedSetBlocks#theNewestBlockIsNeverSealed` forges one), and
+replay admits through the set's builder, whose admission test is the one the
+fuzzers reach, not the built set's.
+
+**TLA+.** `SharedLogCommit.tla` and `CatalogCommit.tla` carry the floor:
+admission, where the horizon is knowledge. PageOut is an action, and so are
+the page's put, which comes first, and the sweep. Paging's properties are
 `PagesExist` (oracle 2's first half) and `PagesExact` (every page holds
 exactly the ids that applied in its range). Each bug switch breaks a property
 (spec/tla/README.md, "Paging the committed set"):
-- replay admits ids at or below F: on a shared log, a late id applies below
-  the floor and its page lacks it (`PagesExact`), and a copy of a blind append
-  applies twice (`ExactlyOnce`); on one object, a copy is judged instead of
-  being found in its page (`HonestFailed`);
-- a missing page reads as absent: a misreport (`HonestFailed`);
-- PageOut without the digest check: a page that lacks an id its record sealed
-  (`PagesExact`). On one object it cannot happen, since a CAS lands only on the
-  version its PageOuts were computed on;
-- the sweep deletes an unreferenced page whose node ends above the floor: a
-  PageOut in flight then names a missing page (`PagesExist`);
-- minting below F: spurious rejections (`SoloCommits`; on one object, a CAS
-  whose own record is rejected);
-- on one object, a CAS's PageOuts not kept below its own record: the CAS
-  rejects its own record (`CasAppliesItsRecord`).
+- replay admits ids at or below F (`floorgap`): on a shared log, a late id
+  applies below the floor and its page lacks it (`PagesExact`), and a copy of
+  a blind append applies twice (`ExactlyOnce`); on one object, a copy is
+  judged instead of being found in its page (`HonestFailed`);
+- a missing page reads as absent (`absentpage`): a misreport (`HonestFailed`);
+- PageOut without the digest check (`nodigest`): a page that lacks an id its
+  record sealed (`PagesExact`). On one object it cannot happen, since a CAS
+  lands only on the version its PageOuts were computed on;
+- the sweep deletes an unreferenced page whose node ends above the floor
+  (`sweepabove`): a PageOut in flight then names a missing page (`PagesExist`);
+- minting below F (`mintH`): spurious rejections (`SoloCommits`; on one
+  object, a CAS whose own record is rejected);
+- on one object, a CAS's PageOuts not kept below its own record (`pageown`):
+  the CAS rejects its own record (`CasAppliesItsRecord`);
+- a lookup that finds its page missing gives up rather than read again
+  (`missingfail`): an unknown outcome a fresh read would have settled
+  (`UnknownExplained`).
 
 The model's oracle matrix (spec/tla/README.md, "The oracles, with paging")
-asks four things of the fuzzers in stage 4:
+says which Java check catches each switch:
 - `CheckpointRoundTrip` checks on every write that each page the catalog
-  references exists and holds exactly the ids that applied in its range. Replay
-  never reads a page, so without it the catalog fuzzers miss a sweep that
-  deletes a page in use;
+  references exists, belongs to the log, holds the block its reference names,
+  and has its ids in order in (H, F] (`assertPagesExist`, `pagesProblem`).
+  Replay never reads a page, so without it the catalog fuzzers would miss a
+  sweep that deletes a page in use;
 - its rule that a compacting commit's own record applies if it holds also
-  covers writes that carry PageOuts. The catalog fuzzers' oracles miss a CAS
-  whose PageOuts pass its own record: the commit was raced, so no solo rule
-  applies;
-- the shared log's fuzzers assert that a commit nothing raced, on a log that
-  did not fail, commits. Without it, minting below the floor, which costs only
-  spurious rejections, passes them;
-- the race property gets schedules that page: with one operation per writer,
-  nothing pages.
+  covers writes that carry PageOuts, which the catalog fuzzers' other oracles
+  miss when the commit was raced;
+- the commit-protocol fuzzers' solo rule catches minting below the floor,
+  which costs only spurious rejections;
+- the race property's schedules page: with one operation per writer, nothing
+  would.
 
-**The catalog fuzzers** run writers with a small A and a retention above it, as they run some with
-retention 0, and writers whose clocks are offset by amounts drawn from the
-same regions. `CheckpointRoundTrip` already checks that a checkpoint is the
-replay.
+**The catalog fuzzers.** `TestCatalogFaultProperties` draws writers that page
+(A = 0, T = 0) and writers' clocks off by a few ms or a few hundred either
+way, or 100 s ahead (`LogCatalog.clock`), and its read faults reach page
+reads. `TestCatalogRaceProperties` draws paging (with GC: the racers page and
+A drops their pages) and clock offsets; its setup's clock is a minute behind,
+with filler commits, so a racer seals the setup's blocks before A writes. With
+`-Dintentlog.test.paging=true`, every `LocalCatalogMode` catalog pages at
+A = 0 and T = 0. A catalog pages only when a writer that pages, keeps ids and
+compacts commits, so the catalog fuzzers reach fewer of the paging mistakes
+than the commit-protocol fuzzers: those that need two writers that page
+racing, or a commit's lookup through a page, the commit-protocol fuzzers
+catch.
 
-- **The ingest benchmark.**
-  - First, a mode that models paging (ids within A inline, the rest discarded
-    and counted as pages) measures the gain before the store side is built, as
-    `committed = discard` did for the set.
-  - Then a campaign with paging on, at 1,000 a second's steady state.
+## Measurements
 
-## Order of work
+**The set in blocks.** `CommittedSetBench` on the dev box (2026-11-04: sets of
+180,000 and 1.8 million ids over 30 minutes; the one-blob set, then the set in
+blocks): a lookup of an old id 345 µs and 5.3 ms, then 76 and 7 µs (its block,
+not the whole set, is scanned); of an absent id 232 µs and 2.2 ms, then 6 and
+62 µs; a GC and the checkpoint after it 1.2 and 12.4 ms, then 0.9 and 4.7 ms;
+a fold of 64 ids 6.6 and 6.4 µs, then 7.4 and 9.4 µs; the checkpoint after a
+fold 0.28 and 4.3 ms, then 0.30 and 4.7 ms (within the run-to-run error); a
+decode 0.3 and 2.3 µs, then 0.6 and 4.5 µs. The folds are with a block's
+count bounded by its bytes (every entry takes 11 bytes or more); counting the
+newest block by scanning it cost 88-112 µs a fold. `IngestFoldBench` (the i1
+capture at 1,000 records a second, the set at its steady state) showed no
+difference beyond the dev box's run-to-run spread, which reached 2x between
+runs of one build.
 
-Each stage keeps every suite and fuzzer green, and lands on the branch
-`committed-paging`:
+**Paging.** The ingest benchmark's `committed` = `page` pages as the runtime
+does after each compaction's GC (`admission_s`, `page_threshold_bytes`);
+campaign `i11-paging` compares keep, page and discard (no set at all) at
+1,000 a second's steady state. Measured 2026-11-05 (the `cap-i1` capture's
+139,135 records at 1,000 a second, the set prefilled to its 30-minute steady
+state of 1.8 million ids, a compaction every 100 records; one run each on the
+dev box, lab `compactions` and `windows`): at A = 5 min and T = 1 MiB, paging
+holds the inline set at the ids inside A, 3.4 MB at the median compaction
+(keep: 19.8 MB), and the checkpoint at 4.1 MB (keep 20.4 MB; discard 0.65 MB).
+A compaction encodes in 16 ms (keep 21.6, discard 14.4; p99 30, 32 and 25) and
+its checkpoint decodes in 4.4 ms (6.6, 3.8). The first compaction sealed the
+prefill's 35 pages in 80 ms, the run's slowest; then one page every 33,000
+records or so (a block at this rate spans 33-65 s), 37 referenced at the end.
+Ingest with its compactions ran at 5,331 records a second (keep 4,158,
+discard 5,971); folding alone at 44k (keep 49k, discard 50k; one run each,
+within the dev box's spread). Every run reached the state of the log as
+captured: the floor rejected nothing a 5-minute window admits.
 
-1. **The set in blocks** (reader version 2; F is written but equals H, so
-   nothing pages yet): `CommittedSet` in blocks of runs, `CommittedSetCodec`
-   as the whole-set reference, minting after F from the runtime's clock, and
-   `TestCommittedSetBlocks` (walks at N from 1 to 2^16 with stamps drawn by
-   region, against the reference and the block rule, calibrated by mutants).
-   Every suite runs with N = 16 (surefire's `intentlog.committed.block.ids`),
-   so the catalog's fuzzers split and merge blocks throughout. The format
-   explorer decodes blocks. `CommittedSetBench` (JMH) compares decode, fold,
-   encode, GC and lookups with the one-blob set, as does `IngestFoldBench`.
-   No behaviour changes.
-
-   Measured on the dev box (2026-11-04, `CommittedSetBench`, sets of 180,000
-   and 1.8 million ids over 30 minutes, the one-blob set first): a lookup of an
-   old id 345 µs and 5.3 ms before, 76 and 7 µs after (its block, not the
-   whole set, is scanned); of an absent id 232 µs and 2.2 ms before, 6 and
-   62 µs after; a GC and the checkpoint after it 1.2 and 12.4 ms before, 0.9
-   and 4.7 ms after; a fold of 64 ids 6.6 and 6.4 µs before, 7.4 and 9.4 µs
-   after; the checkpoint after a fold 0.28 and 4.3 ms before, 0.30 and 4.7
-   ms after (within the run-to-run error); a decode 0.3 and 2.3 µs before,
-   0.6 and 4.5 µs after. A fold first scanned the decoded newest block to
-   count it (88-112 µs) until a block's bytes bounded its count (every entry
-   takes 11 bytes or more). `IngestFoldBench` (the i1 capture at 1,000
-   records a second, the set at its steady state) showed no difference
-   beyond the dev box's run-to-run spread, which reached 2x between runs of
-   one build.
-2. **TLA+.** The floor, PageOut, the page put and the sweep in
-   `SharedLogCommit.tla` and `CatalogCommit.tla`, with the bug switches
-   above. Done 2026-11-04. The model refined the design in four places, now in
-   the text: a lookup above a dropped page's newest id finds no page and is
-   absent; a page that does not exist means the replica is stale, so the
-   runtime reads again; a compactor pages nothing unless R > A, since it
-   applies its own GC first; and on one object a copy can land below the
-   floor, where only the floor rejects it.
-3. **Paging.** The PageOut record and its replay, page references, the
-   `PageStore` SPI and its providers, the runtime's policy (A, T), lookups
-   through pages, deletion after GC, and the sweep. Done 2026-11-04:
-   - `CommittedSet` holds the references, F and H; `pagedOut` (replay of a
-     PageOut) and `sealable` (the page a compactor would write of the oldest
-     block); `contains` throws `PagedOutException`.
-   - `PageStore` (`SharedLog.pages()`): `AtomicFileLog` on its FileIO beside
-     the object (listing needs `SupportsPrefixOperations`; the contention
-     benchmark's `LatencyFileIO` lists nothing yet, so its sweeps do nothing),
-     `InMemorySharedLog` on a map with page-fault hooks (`PageFault`).
-   - `LogRuntime`: the policy in both compactions; a replace computes its
-     payload and puts its pages before the write, whose failures are
-     ambiguous; `landed` reads pages (`BEYOND_FLOOR` for an id its page lacks,
-     a failed get unknown or a failed read, a missing page a fresh read);
-     `committed(replica, id)` for lookups outside the commit loop. The writer
-     whose GC record dropped pages deletes them once it lands, and sweeps the
-     orphans whenever its write dropped or sealed a page: so a sweep follows
-     every page written or dropped, at most one a minute at 1,000 commits a
-     second. Pages read are cached by name (4), and pages put are remembered
-     (64), since a name's bytes never change.
-   - `RuntimeConfig.admissionWindowMs`, `pageThresholdBytes`; the catalog's
-     `fileio.catalog.committed.admission.ms`, `.page.threshold`.
-   - Tests: `TestCommittedSetBlocks` (walks with stale PageOuts against a
-     reference with pages; every page referenced exists and holds exactly the
-     ids that applied in its range), `TestReplay`, `TestSharedLogPaging`,
-     `TestAtomicFileLogPaging`, the page store in `SharedLogContract`, and a
-     format explorer scenario. Calibrated by 14 mutants, each caught: the
-     TLA+ switches (`floorgap` in the set and in its builder, `absentpage`,
-     `nodigest`, `sweepabove`, `mintH`, `pageown`, `missingfail`), and
-     sealing the newest block, no merge after a PageOut, GC keeping pages, a
-     paged id read as absent, no deletion after GC, and a ceiling without A.
-     Sealing the newest block was missed until `theNewestBlockIsNeverSealed`
-     (no compactor proposes it, so only a forged PageOut reaches the check).
-   - The catalog suites run paged with `-Dintentlog.test.paging=true` (A = 0,
-     T = 0, in `LocalCatalogMode`): `TestLocalCatalog*` and the fault and race
-     fuzzers pass, but page little (15 and 44 writes carried PageOuts), since
-     most of their catalogs hold fewer than two blocks of ids. Stage 4 makes
-     them page.
-   - Found: the page body's `floor_below` made it depend on the floor it was
-     sealed from, not only on its block (Page objects, above); it is gone.
-4. **The fuzzers and the measurements.** The commit-protocol fuzzers' split
-   compaction, page faults and oracles; the catalog fuzzers with a small A;
-   the ingest benchmark's paging mode, then a campaign; a havoc fuzz round and
-   a calibration. The fuzzers were built 2026-11-04:
-   - `CommitProtocol` (`TestMemoryCommitProtocol`,
-     `TestAtomicFileCommitProtocol`, 5,000 tries each, about 6 s): time is the
-     schedule's, each step advancing a clock by an amount drawn, and each
-     commit's stamp is drawn by region against the marks of the log as it
-     starts (the table above, plus `OLDEST`: just above the floor). A log may
-     be prefilled with 24 or 48 records stamped over the 100-200 ms before, so
-     its set spans blocks of 16. Runs that page do so at A of 0 or 100 ms (100
-     in two of three: at 0 no ceiling binds, a block that is not the newest
-     ending below the newest id) and T of 0 or 256 bytes. New steps: `SPLIT` (a compactor reads, puts the pages it would
-     seal) and `LAND` (its PageOuts land later, or it crashes after some or
-     none of them); `SWEEP` (`LogRuntime.sweep`, from a writer's replica,
-     however stale, or a fresh one); `LOOKUP` (`LogRuntime.committed` of any
-     id that landed, through such a replica). A commit's, compaction's, split's
-     and lookup's page requests meet faults: a put fails or lands with its
-     reply lost, a get fails or finds no page once or always, deletes and
-     listings fail (`LogHarness.PageFault`; on `AtomicFileLog`,
-     `InMemoryAtomicFileIO`'s new plain-request faults on `.committed/`). In
-     runs that page, a quarter of the commits have their read back preempted
-     by a whole compaction (on one object, by the next writer's commit), their
-     stamp in the oldest block and its page reads faulted more often (a quarter
-     fail, a quarter find no page), so a commit's id is paged after it applied
-     and before it learns so, and its lookup may not read the page.
-   - Its oracles, beside today's: a PageOut (a split's, or a copy) seals its
-     block if the block is still the oldest and not the newest, and changes
-     nothing else, else nothing at all (1); after every step the set is the
-     history's (2): the inline ids exactly those applied above F, the pages in
-     order in (H, F], each existing, holding the block its reference names and
-     exactly the ids applied above the floor it was sealed at (the page before
-     it's top, or H) through its top, every id applied in (H, F] in a page, and
-     the set's bytes those `CommittedSetCodec` encodes of its ids, marks and
-     pages; a sweep deletes exactly the unreferenced pages at or below the
-     floor of the replica it acted on (3), and a compaction the pages its GC
-     record dropped; at the drain a GC at the newest id applied and a sweep
-     leave no page (4); a lookup finds an id only if it applied, misses it
-     only if the replica had not applied it (nor ever will, at or below its
-     floor), and fails only after a page fault; the solo rule, already there;
-     and a commit is rejected `BEYOND_FLOOR` only if its stamp is A older than
-     some clock that compacted; after every step a floor above the horizon is
-     at most the latest clock that compacted less A; and a whole compaction
-     with no fault seals exactly what the paging rule, run by the fuzzer on
-     the set after its GC, seals (while the inline set is over T, the oldest
-     block if not the newest and its top at or below the clock less A), a
-     prefix of it on the segmented log, whose blind PageOuts before the last
-     may land void (calibration `paging.sh`'s `ignorethreshold`, `pageonce`).
-   - Found: a page's node may reach below the floor it was sealed at, into
-     the nodes of the pages before it (after a PageOut the remaining blocks
-     merge into a parent): a page holds the ids above the page before it, not
-     every id in its node, as TLA+'s `(lo, top]` says. And `compact()` deleted
-     only the dropped pages that its first view's checkpoint named: a page a
-     PageOut after the checkpoint referenced, which the compaction's own GC
-     record dropped, stayed, an orphan below the floor until some later write
-     sealed or dropped a page and swept. The set's builder now lists the pages
-     the GC records it applies drop (`droppedPages`), and `compact()` deletes
-     those of both its replays (`TestSharedLogPaging`'s
-     `aCompactionDeletesAPageItsGcDropsThoughOnlyARecordNamesIt`).
-   - Calibrated by the stage-3 mutants and one more (`compact()` deleting only
-     the checkpoint's dropped pages): 13 of 15 caught. `newest` is unreachable
-     (no compactor proposes the newest block; `TestCommittedSetBlocks` forges
-     one), as is `floorgap` in the built set (replay admits through the set's
-     builder, where `floorgapB` is caught). `mintH` is caught by the solo rule
-     the TLA+ matrix asked of the shared log's fuzzers, `absentpage` only once
-     read backs were preempted and their page reads faulted as above, and
-     `noadmission` only at A = 100 ms with the `BEYOND_FLOOR` rule (at 30 ms no
-     block but the newest has its top within A). `nodigest` is caught on one
-     object too, as the fuzzer lands PageOuts as records there (a split's, or a
-     copy), which the protocol does not.
-   - The catalog fuzzers: blocks hold at most 4 ids in the catalog module
-     (surefire; 16 elsewhere), since a catalog in a test holds a few dozen.
-     `CheckpointRoundTrip` checks the newest version of each catalog file and
-     every shared log for the pages its set references (`assertPagesExist`,
-     `pagesProblem`: each exists, belongs to the log, holds the block its
-     reference names, its ids in order in (H, F]). `TestCatalogFaultProperties`
-     draws writers that page (A = 0, T = 0) and writers' clocks off by -300 to
-     +300 ms or 100 s ahead (`LogCatalog.clock`, package-private), and its read
-     faults reach page reads; `TestCatalogRaceProperties` draws paging (with GC:
-     the racers page and A drops their pages) and clock offsets, its setup's
-     clock a minute behind and filler commits, so a racer seals the setup's
-     blocks before A writes. Runs that wrote a PageOut: 14-22% of the fault
-     fuzzer's (1% at blocks of 16, 19-29% at blocks of 2, which slows it by half:
-     a run pages only when a writer that pages, keeps ids and compacts commits)
-     and 12% of the race's (2.5% before the setup's clock and filler). At the
-     suite's tries (100 per fault property, 1,000 races) the catalog fuzzers
-     catch `mintH` (`CheckpointRoundTrip`: a CAS by a writer whose clock is
-     behind, its own record minted at or below the floor of the version it read,
-     holds on its checkpoint and is rejected, Bug 64's check), and miss
-     `sweepabove`,
-     `pageown`, `absentpage`, `missingfail`, `nodelete`, `nodroppedreplay` and
-     `nodigest`, which need two writers that page racing, or a commit's lookup
-     through a page; the commit-protocol fuzzers catch each. The havoc round
-     runs them far longer.
-   - `LatencyFileIO` lists (a LIST at a read's latency, counted as catalog-bench
-     bench-core's `Requests.lists`), so the contention benchmark sweeps.
-     catalog-bench's `TieredFileIO` classifies pages (class `page`, at the
-     store tier, catalog-bench ce484bc) and lists their directory to sweep, so
-     a FileIOCatalog there pages; before, it failed each page put, logged it,
-     and never paged.
-   - The ingest benchmark's `committed` = `page` pages as the runtime does after
-     each compaction's GC (`admission_s`, `page_threshold_bytes`); campaign
-     `i11-paging` (keep, page, discard at 1,000 a second's steady state).
-     Measured 2026-11-05 (the `cap-i1` capture's 139,135 records at 1,000 a
-     second, the set prefilled to its 30-minute steady state of 1.8 million
-     ids, a compaction every 100 records; one run each on the dev box, lab
-     `compactions` and `windows`): at A = 5 min and T = 1 MiB, paging holds the
-     inline set at the ids inside A, 3.4 MB at the median compaction (keep:
-     19.8 MB), and the checkpoint at 4.1 MB (keep 20.4 MB; discard, no set at
-     all, 0.65 MB). A compaction encodes in 16 ms (keep 21.6, discard 14.4; p99
-     30, 32 and 25) and its checkpoint decodes in 4.4 ms (6.6, 3.8). The first
-     compaction sealed the prefill's 35 pages in 80 ms, the run's slowest; then
-     one page every 33,000 records or so (a block at this rate spans 33-65 s),
-     37 referenced at the end. Ingest with its compactions ran at 5,331
-     records a second (keep 4,158, discard 5,971); folding alone at 44k (keep
-     49k, discard 50k; one run each, within the dev box's spread). Every run
-     reached the state of the log as captured: the floor rejected nothing a
-     5-minute window admits.
-   - On havoc (2026-11-05, fork build p4f, at d15036e): round `cp4-r0`'s ten
-     jobs passed, but its race job tested nothing. jqwik (1.9) multiplies its
-     parameters' exhaustive counts unchecked; the race property's new
-     parameters (clock offsets, paging, filler) took the product to 3e20,
-     which wraps negative, below the round's 200,000 tries, so jqwik
-     enumerated the first combinations in order: every try one failing
-     namespace create, in 174 s. The property now always generates randomly,
-     as every fuzz job does (`ce-fuzz`), and the rerun (`cp4-race`, 200,000
-     tries in 2,862 s, 13% writing a PageOut) passed. Calibration `cp4-calib`
-     (`fuzz/mutants/paging.sh`; both commit-protocol fuzzers at 300,000 tries
-     each): the unmutated run clean, and all 13 reachable mutants caught,
-     12 by the shared log's fuzzer within seconds (`gckeepspages` by the set's
-     decoder: its pages outside (H, F]) and `pageown` by the file log's alone,
-     which the shared log's passes at 300,000 tries. `newest` and `floorgap`
-     are not run (unreachable, above).
+The contention benchmark's `LatencyFileIO` lists at a read's latency (counted
+as catalog-bench bench-core's `Requests.lists`), so its catalogs page and
+sweep; catalog-bench's `TieredFileIO` counts page requests as their own class
+(`page`).
 
 ## Alternatives considered
 
@@ -945,28 +848,25 @@ Each stage keeps every suite and fuzzer green, and lands on the branch
   few). One level suffices. A page holds N/2 to N ids, so at 1,000 a second
   the references number 23-46 for 30 minutes (A = 5 minutes) and 330-660 for
   6 hours (13-26 KB). Pages never overlap, since no id lands at or below F,
-  so a page never needs an overlay. Snapshot pages may: expiry removes snapshots from sealed history,
-  and tags keep old ones (errata D18). A reader version costs nothing while
-  there are no users, so a level is added when one is needed.
+  so a page never needs an overlay. (Snapshot pages face holes instead: expiry
+  removes snapshots from sealed history and tags keep old ones, which
+  SNAPSHOT_PAGING.md answers with the live ids its root keeps.) A level would
+  come with a new reader version, when one is needed.
 - **A lossy set** (a filter, truncated ids). It could report a record applied
-  that was not, and drop it (errata D16).
+  that was not, and drop it.
 
 ## Open questions
 
-- **A's and R's defaults** (5 minutes, provisional, and 30 minutes, as now),
-  which the experiments sweep, and whether the runtime should derive A from the
-  commit durations it observes (errata D14).
-- **Where pages live per provider.** Beside the catalog object for
-  `AtomicFileLog`; for Kafka, SQS or a ledger, in the archiver's object store
-  (LOG.md §"Providers").
-- **The sweep's cadence.** Stage 3 sweeps after every compaction that
-  writes or drops a page. Whether a page store should list by prefix or the
-  runtime should track the orphans it made is open.
-- **How snapshots page** (errata D18): a design of its own,
-  [SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md), under the same rule that replay
-  never reads a page. It needs no PageOut: a table's blocks seal by its
-  sequence numbers, which are state, not by a clock, and the root keeps each
-  sealed block's live ids, so expiry's holes need no rewrite.
-- **A bound on stamps** (errata D21). The floor follows the oldest block, not a
-  clock, but a compactor's ceiling, now − A, does: one whose clock is far
-  ahead can seal every block but the newest.
+- **A's and R's defaults** (5 minutes, provisional, and 30 minutes), which the
+  experiments sweep, and whether the runtime should derive A from the commit
+  durations it observes (errata D16 (retention, admission not derived)).
+- **Pages for logs without an object store.** The one-object, segmented and
+  stream logs keep pages beside their catalog object. SQS or a ledger would
+  keep them in its archiver's object store (LOG.md §"Providers").
+- **The sweep's cadence.** A compactor sweeps after each write that seals or
+  drops a page, by listing the pages' prefix, and an operator runs
+  `LogCatalog.deleteOrphanPages`. Whether the runtime should track the orphans
+  it made, for stores that cannot list, is open.
+- **A bound on stamps** (errata D21 (commit stamps unbounded)). The floor
+  follows the oldest block, not a clock, but a compactor's ceiling, now − A,
+  does: one whose clock is far ahead can seal every block but the newest.

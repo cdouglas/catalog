@@ -1338,11 +1338,10 @@ public class TestInlineManifestEndToEnd {
     }
 
     /**
-     * Errata D9 (phase 0 — paradox check): a single {@code createTransaction}
-     * that runs {@code newFastAppend} BEFORE {@code commitTransaction} fires
-     * the inline-ML create-with-snapshots path. This is the path COMPAT.md
-     * claims is OK* but no local test today exercises (the existing
-     * tmMlCreateAndAppendRoundTrips uses a separate create() then
+     * A single {@code createTransaction} that runs {@code newFastAppend}
+     * BEFORE {@code commitTransaction} fires the inline-ML create-with-snapshots
+     * path (SPEC_ML.md "Create-with-snapshots"), which
+     * tmMlCreateAndAppendRoundTrips does not (it uses a separate create() then
      * fastAppend(), which goes through the update path).
      *
      * <p>The test mirrors {@code testCompleteCreateTransaction} (single-spec)

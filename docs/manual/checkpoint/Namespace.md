@@ -128,7 +128,7 @@ namespace by id, and their rows come after the namespaces'.
 
 A property is a row of its namespace's id, its key and its value, in the order of id, then key.
 A namespace's drop removes its properties with it. Properties carry no version
-([SetNamespaceProperty](../records/SetNamespaceProperty.md#a-property-change-merges-by-key)).
+([SetNamespaceProperty](../records/SetNamespaceProperty.md#by-key-judged-by-the-namespaces-existence)).
 
 [proto]: ../../../iceberg-fileio-catalog/src/main/proto/catalog.proto
 [ProtoCodec]: ../../../iceberg-fileio-catalog/src/main/java/org/apache/iceberg/io/ProtoCodec.java

@@ -1,6 +1,6 @@
 # Calibration of catalog transactions beyond appends (the 2026-11-17 review's A6, and C3's catalog
 # half; the gap plan's item 1.4; anchors as of its commit, renamebeforeuuid's as of Bug 124's, which
-# stages renames after the loop, and of views' stage 2, whose view loop stages its renames alike): each mutant must fail an oracle. It runs at
+# stages renames after the loop, and of views in txns, whose view loop stages its renames alike): each mutant must fail an oracle. It runs at
 # SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 unless its launch sets a block. Before the item no fuzzer staged a drop, rename, create or
 # namespace change in a catalog transaction: each mutant passed 300 tries of each fault property
 # and 300/100 of the race fuzzer's. Tries below are the fault fuzzer's,

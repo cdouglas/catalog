@@ -649,9 +649,9 @@ class TestConflictAttribution {
    * limit) does not apply, under any encoding: an eviction is a record, which changes the whole
    * table (every concern), and no record merges onto a pointer table. Replay decides it from the
    * log alone and never reads the metadata file the table now names (this test's replay has no
-   * FileIO). Iceberg's retry then commits on the pointer table. docs/CHECKPOINT_PLAN.md keeps this
-   * for pages: what moves a table out of the root is a record, and a record whose base predates it
-   * conflicts.
+   * FileIO). Iceberg's retry then commits on the pointer table. Paging keeps this (replay never
+   * reads a page, docs/SNAPSHOT_PAGING.md): what moves a table out of the root is a record, and a
+   * record whose base predates it conflicts.
    */
   @ParameterizedTest
   @ValueSource(strings = {LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME,

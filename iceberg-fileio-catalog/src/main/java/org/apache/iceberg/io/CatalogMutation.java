@@ -738,7 +738,8 @@ public class CatalogMutation {
   /**
    * Makes the full update of {@code table}, an inline table ({@link #updateTableInline}), one whose
    * metadata holds only the snapshots the version this transaction read lacks, and its refs'
-   * targets, dropping {@code removed} of that version's snapshots (SNAPSHOT_PAGING.md step 1).
+   * targets, dropping {@code removed} of that version's snapshots (SNAPSHOT_PAGING.md,
+   * "Native replay").
    */
   public CatalogMutation removingSnapshots(TableIdentifier table, long[] removed) {
     // Replay fails the read on a head-only update of a pointer table: no writer sends one

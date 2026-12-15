@@ -47,7 +47,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
-/** A catalog that pages its inline tables' old snapshots (docs/SNAPSHOT_PAGING.md, step 4). */
+/** A catalog that pages its inline tables' old snapshots (docs/SNAPSHOT_PAGING.md). */
 class TestSnapshotPaging {
   private static final String WAREHOUSE = "mem:///wh";
   private static final TableIdentifier TABLE = TableIdentifier.of("ns", "t");
@@ -1107,7 +1107,7 @@ class TestSnapshotPaging {
   }
 
   /**
-   * A pointer table 40 snapshots deep comes back inline at B = 4, W = 8 (step 5, "Re-inlining"):
+   * A pointer table 40 snapshots deep comes back inline at B = 4, W = 8 ("Re-inlining"):
    * its history behind the sealing line goes to import pages, stored before the record, which
    * holds the head with the rest. A fresh catalog reads every snapshot with its list file, plans
    * the files and time-travels into an imported block; a rollback brings an imported snapshot

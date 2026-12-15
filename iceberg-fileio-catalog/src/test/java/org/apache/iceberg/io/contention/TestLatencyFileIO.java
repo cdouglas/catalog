@@ -119,7 +119,7 @@ class TestLatencyFileIO {
 
   /**
    * Where the store's reads record their version, a GET binds its file: a lookup after it sends
-   * nothing (TAIL_READS.md step 7). Where they do not (GCS), the lookup is a HEAD.
+   * nothing (TAIL_READS.md "Reads"). Where they do not (GCS), the lookup is a HEAD.
    */
   @Test
   void aGetBindsItsFileWhereTheStoresReadsRecordTheirVersion() throws IOException {

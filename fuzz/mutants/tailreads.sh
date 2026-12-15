@@ -1,5 +1,5 @@
-# Calibration of the trailers, positions and tail reads (docs/TAIL_READS.md steps 2, 3 and 5;
-# anchors as of the step 5 commit): each mutant must fail a commit-protocol fuzzer. The TLA+
+# Calibration of the trailers, positions and tail reads (docs/TAIL_READS.md "Testing"; anchors
+# as of the tail reads' commit): each mutant must fail a commit-protocol fuzzer. The TLA+
 # switches are lengthonly, notrailer and probeinc (CatalogCommit) and nojoint (SharedLogCommit);
 # nochecksum is a mistake the model has no switch for, since its records have no bytes. A splice
 # only the checksum sees is inside the checkpoint's frame, of a replace whose checkpoint is as long:

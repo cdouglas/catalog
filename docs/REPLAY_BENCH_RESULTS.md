@@ -2,14 +2,16 @@
 
 JMH results for replay alone: how fast a catalog reader tests and applies records, and what a
 read and a table load cost. Measured on the dev box (AMD Ryzen 7 PRO 8840HS, 16 threads, WSL2,
-JDK 17), 2026-10-26/27, while building the native replay state (`InlineTable`, `TableFields`,
-`NativeDelta`). The "after" figures were taken while other work shared the machine; the
-per-encoding ones on a quiet machine.
+JDK 17), 2026-10-26 to 2026-11-07, as the native replay state (`InlineTable`, `TableFields`,
+`NativeDelta`) and snapshot paging ([SNAPSHOT_PAGING.md](SNAPSHOT_PAGING.md)) were built; each
+section gives its date and the code it measured. The "after" figures were taken while other work
+shared the machine; the per-encoding ones on a quiet machine.
 
 Source: `iceberg-fileio-catalog/src/test/java/org/apache/iceberg/io/ReplayBench.java`. One writer
-commits fast appends (one file each, round robin over 32 partitions of one table) to a catalog
-that replaces its object on every commit, and the record each commit wrote is kept, cached under
-`target/replay-bench`. Then:
+commits appends (one file each, round robin over 32 partitions of one table) and the record each
+commit wrote is kept, cached under `target/replay-bench`. The captures of the first three
+sections replaced the catalog's object on every commit; from "Snapshots, and folding a read onto
+a replica" on, the capture appends to its object and never compacts it. Then:
 
 - `replay` decodes, tests and applies the records onto the checkpoint the log started from;
   `records` is records per second;
@@ -26,6 +28,10 @@ Run via (after `mvn test-compile`; async-profiler from a JetBrains IDE's `lib/as
 
     java -Xmx1g -cp <test classpath> org.openjdk.jmh.Main ReplayBench -p mode=ml,tm -prof gc
     java ... org.openjdk.jmh.Main 'ReplayBench.replay$' -prof "async:libPath=<lib>;output=collapsed"
+
+ReplayBench also replays a log the contention driver captured (`-p log=...`) and times a
+record's stages (`stage*`: decode, witness, check, apply); paper u1 runs those, each run recorded
+in the lab by `lab run`, so their results are not here (ReplayBench's javadoc).
 
 ## Before: replay decoded and re-encoded the whole table per record
 
@@ -56,13 +62,15 @@ Profile of a record's replay into a 300-snapshot table (about 5 ms):
 
 The log runtime and the record format were not the cost: pointer tables replay at 2M records/s.
 
-## After
+## After: native replay state
 
 Replay keeps each inline table as `TableFields` (an `InlineTable` holds the bytes and the fields,
-each made from the other when asked for). `NativeDelta` applies a record's snapshots, refs and
-properties to the fields directly, reproducing `TableMetadata.Builder` exactly (checked against
-the builder on every apply in the test suites); other updates take the builder's path. A table's
-manifest lists are shared between states, and a load wraps each manifest once.
+each made from the other when asked for). In the code measured here, `NativeDelta` applied a
+record's snapshots, refs and properties to the fields directly, reproducing
+`TableMetadata.Builder` exactly (checked against the builder on every apply in the test suites);
+other updates still took the builder's path on the whole table ("Records that built the whole
+table", below). A table's manifest lists are shared between states, and a load wraps each
+manifest once.
 
 Replay, records/s:
 
@@ -106,9 +114,10 @@ snapshot kept (2026-10-27; intentlog's test suites shared the machine for part o
 is how the writer appends: `fast` (`newFastAppend`) never merges manifests, so a snapshot's list
 holds every manifest before it and the lists hold about snapshots²/2 entries; `merge`
 (`newAppend`, Iceberg's default) merges them once a list reaches 100, as Iceberg's defaults say.
-The capture now appends to its object instead of replacing it on every commit, so 3,000 commits
+The capture appends to its object rather than replacing it on every commit, so 3,000 commits
 take minutes. The reader read a checkpoint and the 100 records after it; `fresh` records landed
-since.
+since. Each list was written whole, as indices into the pool sorted by path ("Lists by ordinal
+and as changes", below, measures the encoding that replaced it).
 
 The object (records are about 470 B each under `fast`, 550 B under `merge`):
 
@@ -131,30 +140,33 @@ ms per operation, one fresh record (allocation per operation in parentheses):
 - A reader that reads afresh pays for the checkpoint whatever landed: a reread of 1 or 16 new
   records costs what the read did.
 - Folding them onto the replica it holds costs about 1/40 of a reread at 300 snapshots, and at
-  3,000 about 1/20 (merge appends) to 1/120 (fast appends). A fold still grows with the table (84 µs to 1.16 ms for one record from 300 to 3,000
-  snapshots): building on a replica copies the touched table's manifest pool, its map of
-  snapshots to manifest lists and its encoding's state (copy-on-write per table), and building
-  the state copies them again. Persistent maps would leave a fold the cost of its records.
+  3,000 about 1/20 (merge appends) to 1/120 (fast appends). A fold still grew with the table (84
+  µs to 1.16 ms for one record from 300 to 3,000 snapshots): building on a replica copied the
+  touched table's manifest pool, its map of snapshots to manifest lists and its encoding's state
+  (copy-on-write per table), and building the state copied them again. The state now keeps a
+  table's pool and lists in persistent maps (`PersistentMap`, design.md "Replay State"), which a
+  fold changes by copying a few nodes; these figures predate that, and are not remeasured.
 - Under fast appends the checkpoint grows with the square of the snapshots (12.8 MB at 3,000)
   and a read with it (5.7 times from 300 to 1,000 snapshots, 7.8 times from 1,000 to 3,000);
   under merge appends both grow about linearly (927 KB and 24 ms at 3,000).
 - A load at 3,000 fast-append snapshots takes 0.66 s and allocates 533 MB: making the table's
-  metadata makes every snapshot's manifest list (4.5 million entries). It is now the larger
-  cost for a client that loads a table its replica already holds.
+  metadata made every snapshot's manifest list (4.5 million entries), the larger cost for a
+  client that loads a table its replica already holds. Lazy loads (below) take it on.
 
 3,000 snapshots bracket the costs: fast appends without merging are past where inline manifest
-lists pay (the lists are quadratic, which Iceberg's merging appends avoid), and merge appends
-and the fold grow linearly, so the slope extrapolates (errata D18, which retired U2's request for
-10,000; a capture of that many commits takes about half an hour under merge appends).
+lists written whole pay (the lists are quadratic, which Iceberg's merging appends avoid, and lists
+as changes, below, are not), and merge appends and the fold grow linearly, so the slope
+extrapolates (errata D18 (inline-ML root grows); a capture of 10,000 commits takes about half an
+hour under merge appends).
 
-## Records that built the whole table (SNAPSHOT_PAGING.md step 1)
+## Records that built the whole table
 
-Until step 1 (2026-11-05, 7d3d0da), replay applied a delta of snapshots, refs and properties to
-the table's fields, but any other record through Iceberg's builder on the whole table: an expiry,
-a schema, spec, sort order or location change, and a full update, whose record held the whole
-table. Now every delta applies to the fields (the head updates through the builder on the table
-without its snapshots), and a full update of an inline table carries its head and only the
-snapshots its base lacks.
+Before 7d3d0da (2026-11-05), replay applied a delta of snapshots, refs and properties to the
+table's fields, but any other record through Iceberg's builder on the whole table: an expiry, a
+schema, spec, sort order or location change, and a full update, whose record held the whole
+table. From 7d3d0da on, every delta applies to the fields (the head updates through the builder
+on the table without its snapshots), and a full update of an inline table carries its head and
+only the snapshots its base lacks (SNAPSHOT_PAGING.md, "Native replay").
 
 `fold` of one such record (`last`: an expiry of the oldest snapshot, a column added, a statistics
 file set, which takes full mode), at 300 snapshots (fast appends, inline TM) and 3,000 (merge
@@ -175,7 +187,7 @@ box; the size of the record in parentheses where it changed:
 - A full update's record is a third of what it was at 3,000 snapshots, and replays 2.6 times
   (TM) to 5.3 times (TM+ML, which decoded the whole record to reconcile the lists) faster. What
   remains of it is the head, chiefly the whole snapshot log (3,000 entries), which stays inline
-  (SNAPSHOT_PAGING.md, "The root").
+  (SNAPSHOT_PAGING.md, "The root and the pages").
 - An expiry costs about what it did, 4-14% less throughput: it removes snapshots from the
   fields in O(snapshots) (a new indexed `Chain`), as the builder did. The "before" figures
   flatter the builder: `fold` folds onto the same replica each time, so the whole table's
@@ -184,14 +196,14 @@ box; the size of the record in parentheses where it changed:
 - The TM fast-append capture of 3,000 snapshots does not fit in 6 GB (each snapshot's manifest
   list is a file in the in-memory store, holding every manifest), so 3,000 is merge appends.
 
-## Lists by ordinal and as changes (SNAPSHOT_PAGING.md step 2)
+## Lists by ordinal and as changes
 
-Until step 2 (2026-11-05, b892245 and 0f5105e), a checkpoint wrote each snapshot's inline
-manifest list whole, as indices into the pool sorted by path. Under fast appends each list holds
-every manifest the table had when it was made, so the lists grew with snapshots x manifests
-(errata D18). Now a pooled manifest keeps the ordinal it was given when first pooled, and a list
-goes as a change of its parent's list (or whole, every 64 along a chain, or where that is
-smaller).
+Before b892245 and 0f5105e (2026-11-05), a checkpoint wrote each snapshot's inline manifest list
+whole, as indices into the pool sorted by path. Under fast appends each list holds every manifest
+the table had when it was made, so the lists grew with snapshots x manifests. From 0f5105e on, a
+pooled manifest keeps the ordinal it was given when first pooled, and a list goes as a change of
+its parent's list (or whole, every 64 along a chain, or where that is smaller;
+SNAPSHOT_PAGING.md, "Lists: stable ordinals and deltas").
 
 Inline TM+ML, fast appends (each list holds every manifest), a 100-record tail; on 7d3d0da
 (before) and 0f5105e (after), ops/s, one fork each, the dev box:
@@ -210,21 +222,21 @@ Inline TM+ML, fast appends (each list holds every manifest), a 100-record tail; 
 - Encoding first ran 2.4 times slower (69 a second at 1,000 snapshots): diffing each list against
   its parent's hashed every path into a new map per snapshot. Diffing ordinals through a scratch
   array, and recognizing a fast append's list by its suffix, made it faster than before.
-- A read at 1,000 snapshots takes 6.1 ms (9.4 before), a load 21 ms (26). A load's cost is now
-  chiefly building the table's metadata and an `InlineSnapshot` per snapshot, which step 3 (lazy
-  loads) takes on.
+- A read at 1,000 snapshots takes 6.1 ms (9.4 before), a load 21 ms (26). A load's cost is then
+  chiefly building the table's metadata and an `InlineSnapshot` per snapshot, which lazy loads
+  (below) take on.
 
-## Lazy loads (SNAPSHOT_PAGING.md step 3)
+## Lazy loads
 
-Step 3 (2026-11-05, e7a9a23 to c5f0ee5) makes what a read and a load hold only as it is used: a
-checkpoint's lists stay changes of their parents' until read; the structural codec makes each
-snapshot from its decoded columns when first read; and a load (`fileio.catalog.load.lazy`, the
-default) holds the snapshots its refs target and a supplier of the rest, each `InlineSnapshot`
-making its list on first use. Replay's lazy decode is not behind the switch, so a read gains with
-either setting; `lazy=false` makes everything at the load, as before.
+Lazy loads (SNAPSHOT_PAGING.md, "Loads"; e7a9a23 to c5f0ee5, 2026-11-05) make what a read and a
+load hold only as it is used: a checkpoint's lists stay changes of their parents' until read; the
+structural codec makes each snapshot from its decoded columns when first read; and a load
+(`fileio.catalog.load.lazy`, the default) holds the snapshots its refs target and a supplier of
+the rest, each `InlineSnapshot` making its list on first use. Replay's lazy decode is not behind
+the switch, so a read gains with either setting; `lazy=false` makes everything at the load.
 
-Fast appends, 952119c (step 2, before) and c5f0ee5 (after), ops/s, one fork each, the dev box
-(another session's tests ran at times: the intervals are wide):
+Fast appends, 952119c (lists as changes, before lazy loads) and c5f0ee5 (after), ops/s, one fork
+each, the dev box (another session's tests ran at times: the intervals are wide):
 
 | | before | after | after, `lazy=false` |
 |---|---|---|---|
@@ -250,13 +262,14 @@ Fast appends, 952119c (step 2, before) and c5f0ee5 (after), ops/s, one fork each
   inline lists, is copying the parent's list (every manifest, under fast appends) into each new
   snapshot's.
 
-## Sealing and pages (SNAPSHOT_PAGING.md step 4)
+## Sealing and pages
 
-Step 4 (2026-11-05/06, 28f8248 to d567855) seals a table's old snapshot blocks into pages: with
-B = 256 and W = 1,024, a table of 3,000 snapshots keeps its newest 1,024 to 1,280 inline and the
-rest in sealed blocks, whose entries in the root hold only their live ids, digests and Merkle
-roots. Merge appends (a list stays small), lazy loads, d567855 with paging off (block 0) and on
-(256, 1,024), ops/s, one fork each, the dev box; the checkpoint's size where it changed:
+Sealing (SNAPSHOT_PAGING.md, "Blocks" and "The root and the pages"; 28f8248 to d567855,
+2026-11-05/06) puts a table's old snapshot blocks into pages: with B = 256 and W = 1,024, a table
+of 3,000 snapshots keeps its newest 1,024 to 1,280 inline and the rest in sealed blocks, whose
+entries in the root hold only their live ids, digests and Merkle roots. Merge appends (a list
+stays small), lazy loads, d567855 with paging off (block 0) and on (256, 1,024), ops/s, one fork
+each, the dev box; the checkpoint's size where it changed:
 
 | | TM, off | TM, on | TM+ML, off | TM+ML, on |
 |---|---|---|---|---|
@@ -272,15 +285,17 @@ roots. Merge appends (a list stays small), lazy loads, d567855 with paging off (
   the whole snapshot log (about 10 B per snapshot main ever pointed to), which Iceberg cannot
   load lazily.
 - Reading and loading such a table is 1.3 to 1.9 times as fast; a load that asks for history
-  reads the pages (cached by name in the catalog), from the store, or from the bytes the
-  replica sealed them with until a compactor stores them.
+  reads the pages, from the store, or from the bytes the replica sealed them with until a
+  compactor stores them, and keeps them with the table's decoded forms, within the catalog's
+  budget (CLIENT_MEMORY.md).
 - Decoding a TM root first ran at half the speed with paging (the sealed blocks' live ids were
   boxed one by one); decoded into arrays, it runs as fast as without.
 
-## Re-inlining (SNAPSHOT_PAGING.md step 5)
+## Re-inlining
 
-Step 5 (2026-11-06, d9fa251 and the commit after it) brings a pointer table back inline with
-its history behind the sealing line in import pages. `ReplayBench` with `last=reinline`: a
+Re-inlining (SNAPSHOT_PAGING.md, "Re-inlining"; d9fa251 and the commit after it, 2026-11-06)
+brings a pointer table back inline with its history behind the sealing line in import pages.
+`ReplayBench` with `last=reinline`: a
 pointer catalog commits merge appends to t0 (its tables delete old metadata files), then an
 inline catalog's `LogCatalog.reinline(t0)` writes the last record, which `fold` replays onto the
 reader's replica; paging off (block 0: the whole table in the record) and on (256, 1,024),
@@ -309,11 +324,14 @@ ops/s and bytes allocated per record (`-prof gc`), one fork each, the dev box:
 
 ## What remains
 
-A read's cost is now its checkpoint's columns and the tail's replay: since step 3 a read makes
-only the snapshots and lists replay reads, and a load only its refs' targets. What still makes
-every snapshot: an expiry, a full update, a checkpoint's encode, a copy for workers
-(`SerializableTable`, until pages), and a commit's delta (`computeDelta` compares the two
-versions' snapshots). Replay's per-record cost grows with depth only by a new snapshot's list,
-copied whole from its parent's (`fold`, above). Replay now folds a read onto the replica
-it continues, which removes the checkpoint from a reader's refresh between compactions, but the
-read still transfers the whole object (errata D15), and a fold copies the touched table's maps.
+A read's cost is its checkpoint's columns and the tail's replay: a read makes only the snapshots
+and lists replay reads, and a load only its refs' targets and the snapshots its own commit added.
+A reader that holds a replica folds the records that follow it onto it rather than decoding the
+checkpoint again (LOG.md "Replay"), and reads only those records where the store lets it
+(TAIL_READS.md); a fold copies only the parts of the maps it changes (`SharedMap` for the
+catalog's, `PersistentMap` for a table's pool and lists). What still makes every snapshot of a
+table: an expiry, a full update, a checkpoint's encode of a table changed since the last, and
+Iceberg's own transactions (SNAPSHOT_PAGING.md, "Open questions"). A commit's delta reads only the
+snapshots it adds, and a copy for workers ships the inline snapshots and where the pages are
+(SNAPSHOT_PAGING.md, "Loads"). Replay's per-record cost grows with depth only by a new snapshot's
+list, copied whole from its parent's (`fold`, above).

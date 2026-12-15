@@ -9,7 +9,7 @@
 # update on a version other than the one it read (V6); viewdeletefirst deletes a pointer view's
 # metadata file before its drop lands, so a drop whose outcome is unknown, or that does not land,
 # leaves a view whose metadata is gone (V9); txnviewstale stages a catalog transaction's view
-# change on the version its commit reads, not the one the transaction loaded (VIEWS.md "Stage 2");
+# change on the version its commit reads, not the one the transaction loaded (VIEWS.md);
 # txnkeptview drops a kept inline view in a catalog transaction without writing it to a file. The
 # oracles: N1 (TestVerifyStabilityProperties: a
 # rejected action stays rejected, every state well-formed, design.md I13 among it), the multi-writer
