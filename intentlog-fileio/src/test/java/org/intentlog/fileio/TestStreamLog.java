@@ -83,6 +83,28 @@ class TestStreamLog {
    * A creator that loses the catalog object to another log, after it created its stream, deletes
    * the stream, which no catalog object names; the winner's stream stays.
    */
+  /**
+   * K8: a log's records are bounded by its stream's limit, as the stream describes it, where that
+   * is lower than the one this client creates streams with: another client created it with a
+   * setting of its own, or it was altered since. A larger record is then refused before it is sent,
+   * as too large, not sent and refused by the store.
+   */
+  @Test
+  void aLogBoundsItsRecordsByItsStreamsLimit() {
+    StreamLog creator = log();
+    create(creator, UuidV7.newUuidV7());
+    assertThat(creator.capabilities().maxRecordBytes()).isEqualTo(streams.maxRecordBytes());
+    streams.limit(creator.stream().name(), 1L << 10);
+    StreamLog log = log();
+    log.read();
+    assertThat(log.capabilities().maxRecordBytes()).isEqualTo(1L << 10);
+    // a stream that takes larger records than this client sends: still the client's limit
+    streams.limit(creator.stream().name(), 1L << 30);
+    StreamLog another = log();
+    another.read();
+    assertThat(another.capabilities().maxRecordBytes()).isEqualTo(streams.maxRecordBytes());
+  }
+
   @Test
   void aCreatorThatLosesDeletesItsStream() {
     StreamLog winner = log();

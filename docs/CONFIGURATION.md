@@ -162,7 +162,7 @@ must not create topics automatically.
 | `fileio.catalog.log.kafka.topic` | | A topic, never written to, to create the log in instead of one named after it |
 | `fileio.catalog.log.kafka.topic.replication.factor` | `3` | The replication factor of a topic this catalog creates |
 | `fileio.catalog.log.kafka.topic.min.insync.replicas` | `2` | `min.insync.replicas` of a topic this catalog creates |
-| `fileio.catalog.log.kafka.topic.max.message.bytes` | `4194304` (4 MiB) | `max.message.bytes` of a topic this catalog creates |
+| `fileio.catalog.log.kafka.topic.max.message.bytes` | `4194304` (4 MiB) | `max.message.bytes` of a topic this catalog creates, and the largest record its producer sends; a topic that takes less bounds its records lower |
 | `fileio.catalog.log.kafka.trim.lag.ms` | none: no trim | How far the topic's trim lags behind the newest checkpoint; unset, the log deletes no records ([KAFKA_LOG.md](KAFKA_LOG.md) K7) |
 
 ## Operations

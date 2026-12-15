@@ -91,9 +91,12 @@ public final class InMemoryRecordStreams implements RecordStreams {
     final List<Record> records = new ArrayList<>();
     long start = 0L;
     long end = 0L;
+    // the largest record it takes: the store's, unless set apart (limit)
+    long maxRecordBytes;
 
-    Stream(byte[] id) {
+    Stream(byte[] id, long maxRecordBytes) {
       this.id = id;
+      this.maxRecordBytes = maxRecordBytes;
     }
   }
 
@@ -147,7 +150,7 @@ public final class InMemoryRecordStreams implements RecordStreams {
     }
     byte[] id = new byte[16];
     ids.nextBytes(id);
-    streams.put(name, new Stream(id));
+    streams.put(name, new Stream(id, maxRecordBytes));
     after(fault, Op.CREATE, name);
     return true;
   }
@@ -156,7 +159,20 @@ public final class InMemoryRecordStreams implements RecordStreams {
   public synchronized Description describe(String name) {
     before(Op.DESCRIBE, name);
     Stream s = streams.get(name);
-    return s == null ? null : new Description(s.id, maxRecordBytes);
+    return s == null ? null : new Description(s.id, s.maxRecordBytes);
+  }
+
+  /**
+   * Has the stream {@code name} take records of up to {@code bytes}, whatever this store creates
+   * streams with: as a stream another client created with a setting of its own, or one altered
+   * since (Kafka's {@code max.message.bytes}).
+   */
+  public synchronized void limit(String name, long bytes) {
+    Stream s = streams.get(name);
+    if (s == null) {
+      throw new IllegalArgumentException("No stream " + name);
+    }
+    s.maxRecordBytes = bytes;
   }
 
   @Override
@@ -166,7 +182,8 @@ public final class InMemoryRecordStreams implements RecordStreams {
       throw new Refused("The store refused an append to " + name, null);
     }
     Stream s = existing(name);
-    if (record.length > maxRecordBytes) {
+    // the stream's limit, and the store's own (a Kafka producer's max.request.size)
+    if (record.length > Math.min(maxRecordBytes, s.maxRecordBytes)) {
       throw new Refused("A record of " + record.length + " bytes is larger than " + name
           + " takes", null);
     }

@@ -21,7 +21,7 @@ and the client and topic settings.
 | `conditionalAppend` | no | Kafka has no produce conditioned on the end offset |
 | `fusedReplace` | no | records and checkpoint live in different systems |
 | `separateCheckpoints` | yes | the catalog object |
-| `maxRecordBytes` | the `max.message.bytes` the client creates topics with, less a batch's overhead (512 B) | records are never fragmented (K8) |
+| `maxRecordBytes` | the topic's `max.message.bytes`, as described when the log reads or creates it, at most the one the client creates topics with (its producer's `max.request.size`), less a batch's overhead (512 B) | records are never fragmented (K8) |
 | `positionalReads` | yes | a fetch from an offset returns the records after it |
 
 ## Objects
@@ -283,8 +283,8 @@ and `max.message.bytes` from its properties ("Configuration").
 **Producer:** `acks=all`, `enable.idempotence=true`, `max.in.flight.requests.per.connection` 5,
 `linger.ms` 0, `retries` unbounded within `delivery.timeout.ms` (30 s, provisional),
 `request.timeout.ms` 10 s, `max.block.ms` 10 s (how long a send waits for a topic's metadata),
-`max.request.size` the topic's `max.message.bytes` and a batch's overhead. One producer per log,
-shared by its commits.
+`max.request.size` the `max.message.bytes` the client creates topics with and a batch's overhead.
+One producer per log, shared by its commits.
 
 **Consumer:** no `group.id`, `enable.auto.commit` false, `auto.offset.reset` `none`,
 `isolation.level` `read_uncommitted`, `fetch.min.bytes` 1, `fetch.max.wait.ms` 0,

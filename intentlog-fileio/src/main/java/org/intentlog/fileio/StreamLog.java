@@ -126,6 +126,9 @@ public final class StreamLog implements SharedLog {
   private volatile Cat cached = null;
   // whether this log checked the stream's id against the one the catalog object records (K10)
   private volatile boolean streamChecked = false;
+  // the largest record the log's stream takes, as the store described it when this log checked
+  // or created the stream (0: not yet described)
+  private volatile long streamLimit = 0L;
   // the high watermark from which a reader far behind looks for a checkpoint past it: one that
   // looked at a lower one found none, so the next is not due until the stream grows further
   private volatile long lookAgainAt = 0L;
@@ -138,9 +141,19 @@ public final class StreamLog implements SharedLog {
     this.options = options;
   }
 
+  /**
+   * Records as large as the stream takes, as the store described it once this log checked or
+   * created it, and as this client sends (its producer's request size): the smaller. Before (Bug
+   * 195), the client's alone: on a stream created with a lower limit (by another client, or one
+   * named by the catalog's properties) or altered since, a record past the stream's limit was
+   * sent, refused, and failed its commit, where the runtime refuses it as too large before it is
+   * sent, and the catalog falls back from a record that large.
+   */
   @Override
   public Capabilities capabilities() {
-    return new Capabilities(true, false, false, true, store.maxRecordBytes(), true);
+    long limit = streamLimit;
+    long max = limit > 0 ? Math.min(limit, store.maxRecordBytes()) : store.maxRecordBytes();
+    return new Capabilities(true, false, false, true, max, true);
   }
 
   @Override
@@ -338,6 +351,7 @@ public final class StreamLog implements SharedLog {
       throw new IllegalStateException("The stream " + c.stream() + " of " + this + " was created"
           + " again: its id is now " + java.util.HexFormat.of().formatHex(d.id()));
     }
+    streamLimit = d.maxRecordBytes();
     streamChecked = true;
   }
 
@@ -728,6 +742,7 @@ public final class StreamLog implements SharedLog {
       throw new IllegalStateException("The stream " + name + " of " + this + " was deleted as it"
           + " was created");
     }
+    streamLimit = d.maxRecordBytes();
     if (store.endOffset(name) != 0L) {
       throw new IllegalStateException("The stream " + name + " has records: a log is created in a"
           + " stream no one has written to");
