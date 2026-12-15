@@ -4849,8 +4849,8 @@ public class LogCatalog extends BaseMetastoreViewCatalog
    * checked as N1), and so does a copy
    * of it landing late; the record staged again has an id of its own. What the rejected record
    * wrote ahead (the version of an inline table dropped keeping its files, the metadata files of
-   * its updates) is deleted once the outcome of the record staged again is known, landed or not;
-   * not while it may have landed.
+   * its updates) is deleted once the record staged again has been sent, whatever its outcome,
+   * since the rejected record never applies, and the one staged again wrote files of its own.
    */
   private void commitTransactionOn(
       CatalogCommit commit, Replica<CatalogState> current, boolean restages) {
@@ -4889,9 +4889,9 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       }
     } catch (RuntimeException e) {
       cleanup.delete(staged.mutation.abandonedFiles());
-      if (CommitCleanup.definitelyFailed(e)) {
-        cleanup.delete(superseded);
-      }
+      // the rejected record's, whatever became of the one staged again (before, Bug 200: kept
+      // where its outcome was unknown)
+      cleanup.delete(superseded);
       throw e;
     }
     cleanup.delete(superseded);

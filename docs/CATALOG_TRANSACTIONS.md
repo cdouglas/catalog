@@ -259,9 +259,10 @@ refusal), or rejected again, fails as a conflict, as does one that fails a table
 read's condition, which no newer read changes (`CommitCounts.restaged` counts each staging again:
 `restagedOnRefusal` after a refusal or a table whose metadata file or snapshot page is gone,
 `restagedOnRejection` after a rejection). A non-purge drop of an inline table staged again writes
-the version it was staged on to its metadata directory, and the version the rejected record wrote
-is deleted once the record staged again landed or definitely failed (not while it may have
-landed); a purge staged again purges the version it was staged on, with its history. A commit with
+the version it was staged on to its metadata directory, and what the rejected record wrote ahead
+(that version, its updates' metadata files) is deleted once the record staged again has been sent,
+whatever its outcome: the rejected record never applies, and the one staged again wrote files of
+its own; a purge staged again purges the version it was staged on, with its history. A commit with
 no changes, only reads (a read-only serializable transaction), still checks them on a fresh read,
 with nothing written: they must hold where it commits, not only where it read.
 

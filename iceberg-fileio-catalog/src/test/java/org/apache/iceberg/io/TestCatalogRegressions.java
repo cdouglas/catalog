@@ -12919,6 +12919,58 @@ public class TestCatalogRegressions {
     }
 
     /**
+     * Bug 200 (restaged txn files kept): what a transaction's rejected record wrote ahead (here
+     * the metadata file of a pointer table's update), staged again on the read it was rejected on,
+     * is deleted once the record staged again has been sent, whatever its outcome: the rejected
+     * record never applies (S2). Before, it was deleted only where the outcome was known, and kept
+     * where the record staged again ended unknown.
+     */
+    @Test
+    void aTransactionStagedAgainWhoseOutcomeIsUnknownDeletesWhatItsRejectedRecordWrote()
+        throws InterruptedException {
+      LogCatalog w0 = writer(LocalCatalogMode.APPEND);
+      LogCatalog w1 = writer(LocalCatalogMode.APPEND);
+      w0.createNamespace(ns, Map.of("fz.k1", "v0"));
+      TableIdentifier t1 = TableIdentifier.of(ns, "t1");
+      Table table = w0.createTable(t1, SCHEMA);
+      Set<String> before = metadataDirectory(io, table.location());
+      CatalogTransaction txn = w0.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      txn.asCatalog().loadTable(t1).updateProperties().set("k", "v").commit();
+      namespaces(txn).removeProperties(ns, Set.of("fz.k1"));
+      w1.setProperties(ns, Map.of("fz.k2", "v1"));
+
+      // the first record is rejected; the one staged again lands, but its writer cannot read the
+      // catalog back to learn so
+      String catalog = "mem:///warehouse/catalog-c";
+      boolean[] lost = {false};
+      io.injectFaults((location, strategy) -> {
+        if (!location.equals(catalog) || lost[0] || w0.log().counts().restaged() < 1) {
+          return InMemoryAtomicFileIO.Fault.NONE;
+        }
+        lost[0] = true;
+        return InMemoryAtomicFileIO.Fault.LANDED_AS_CONFLICT;
+      });
+      io.injectReadFaults(location -> lost[0] && location.equals(catalog)
+          ? InMemoryAtomicFileIO.ReadFault.FAIL : InMemoryAtomicFileIO.ReadFault.NONE);
+      try {
+        assertThatThrownBy(txn::commitTransaction).isInstanceOf(CommitStateUnknownException.class);
+      } finally {
+        io.injectFaults((location, strategy) -> InMemoryAtomicFileIO.Fault.NONE);
+        io.injectReadFaults(location -> InMemoryAtomicFileIO.ReadFault.NONE);
+      }
+      assertThat(w0.awaitCleanup(30_000)).isTrue();
+
+      assertThat(w0.log().counts().restaged()).isEqualTo(1);
+      Table read = writer(LocalCatalogMode.APPEND).loadTable(t1);
+      assertThat(read.properties()).containsEntry("k", "v");
+      Set<String> left = new HashSet<>(metadataDirectory(io, table.location()));
+      left.removeAll(before);
+      assertThat(left).as("the metadata file the record staged again wrote, which landed")
+          .containsExactly(((org.apache.iceberg.HasTableOperations) read).operations().current()
+              .metadataFileLocation());
+    }
+
+    /**
      * A property change another writer made since the read, of another key, leaves the
      * transaction's record by key alone: it lands, staged once, where it was staged (docs/SPEC.md
      * "Property Changes").
