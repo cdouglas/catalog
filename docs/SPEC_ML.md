@@ -210,7 +210,12 @@ inline list (empty for none). On apply:
   version, where a merge would need that list anyway
   (`TestCatalogRegressions$ParentListEvicted`), it refuses the merge; on its
   base, where its writer read the list, it is one no writer sends, and fails
-  the read, as do indices past the list's end.
+  the read, as do indices past the list's end. A writer names each
+  manifest it removes, by a suffix that is never empty (no manifest's path
+  is its table's prefix) or by an index: a removal that names none (no
+  index, and no suffix or an empty one, which every path ends with) fails
+  the read
+  (`TestCatalogRegressions$AManifestRemovalThatNamesNoManifest`).
 - A manifest one of the delta's snapshots wrote takes, where a conflict
   encoding admits the delta on a later version of the table, the sequence
   numbers and (v3) first row id that snapshot gets there, as does a

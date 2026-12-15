@@ -15618,4 +15618,98 @@ public class TestCatalogRegressions {
       assertThat(state.tableId(TableIdentifier.of("db", "t"))).isEqualTo(2);
     }
   }
+
+  /**
+   * Bug 199 (empty manifest removal applied): a RemoveManifest that names no manifest (an empty
+   * list of indices, an empty path suffix, or neither a suffix nor an index) was decoded and
+   * applied. Since a record's removals are matched in one pass (ManifestSuffixes), one of no
+   * indices set its snapshot's list to the list so far, which, for a snapshot that holds none, is
+   * its parent's: a snapshot whose list is a file came to hold its parent's inline list, which a
+   * child of it then builds on. One of an empty suffix, or of neither form (read as the suffix
+   * ""), matched every path and emptied the snapshot's list. No writer sends one
+   * (attachManifestDelta names each removed manifest, by a path suffix or by an index), so replay
+   * now fails the read on one, naming the record.
+   */
+  @Nested
+  class AManifestRemovalThatNamesNoManifest {
+    private static final long NEW = 35L;
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    private final TableIdentifier id = TableIdentifier.of("ns", "t");
+    private int tblId;
+    private int version;
+    private long parent;
+    private org.apache.iceberg.TableMetadata base;
+
+    @Test
+    void ofNoIndices() {
+      byte[] file = tableWithAnInlineList();
+
+      unreadable(file, intentionOf(update(
+          new InlineDeltaCodec.RemoveManifestUpdate(NEW, new int[0]))));
+    }
+
+    @Test
+    void ofAnEmptyPathSuffix() {
+      byte[] file = tableWithAnInlineList();
+
+      unreadable(file, intentionOf(update(new InlineDeltaCodec.RemoveManifestUpdate(NEW, ""))));
+    }
+
+    @Test
+    void ofNeitherForm() {
+      byte[] file = tableWithAnInlineList();
+
+      unreadable(file, intentionOf(update(
+          new InlineDeltaCodec.RemoveManifestUpdate(NEW, (String) null))));
+    }
+
+    /** Without it, the snapshot, whose list is a file, holds no inline list. */
+    @Test
+    void withoutItTheSnapshotHoldsNoInlineList() {
+      byte[] file = tableWithAnInlineList();
+      ProtoCodec.Transaction txn = TestProtoActions.txn(update(null));
+
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+
+      assertThat(after.committed().contains(txn.id())).as("landed").isTrue();
+      assertThat(after.state().snapshotManifests(tblId)).doesNotContainKey(NEW)
+          .containsKey(parent);
+    }
+
+    /** Table t, its lists inline, after an append: its catalog object. */
+    private byte[] tableWithAnInlineList() {
+      LogCatalog lists = catalog(io, LocalCatalogMode.APPEND_ML);
+      lists.createNamespace(Namespace.of("ns"));
+      Table table = lists.buildTable(id, SCHEMA).create();
+      table.newFastAppend().appendFile(dataFile("e0")).commit();
+      parent = table.currentSnapshot().snapshotId();
+      base = ((org.apache.iceberg.HasTableOperations) table).operations().current();
+      CatalogState state = CatalogTestSupport.log(io, CATALOG).read().state();
+      tblId = state.tableId(id);
+      version = state.tableVersion(tblId);
+      assertThat(state.snapshotManifests(tblId).get(parent)).hasSize(1);
+      try (InputStream in = io.newInputFile(CATALOG).newStream()) {
+        return in.readAllBytes();
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+    }
+
+    /**
+     * An update on the table's version adding {@link #NEW}, main's head on its parent, whose list
+     * is a file, as an inline-TM writer sends one; then {@code remove}, if not null.
+     */
+    private ProtoCodec.UpdateTableInlineAction update(InlineDeltaCodec.RemoveManifestUpdate remove) {
+      List<InlineDeltaCodec.DeltaUpdate> updates = new ArrayList<>();
+      updates.add(new InlineDeltaCodec.AddSnapshotUpdate(
+          NEW, "snap-" + NEW + "-1-list.avro", Map.of("operation", "append"), 0L, null, 1L,
+          parent, null, null, Footprint.BLIND));
+      updates.add(new InlineDeltaCodec.SetSnapshotRefUpdate("main", NEW, "branch", 0, 0L, 0L));
+      if (remove != null) {
+        updates.add(remove);
+      }
+      return ProtoCodec.UpdateTableInlineAction.delta(tblId, version,
+          InlineDeltaCodec.encodeDelta(updates, base.lastUpdatedMillis() + 1, base));
+    }
+  }
 }

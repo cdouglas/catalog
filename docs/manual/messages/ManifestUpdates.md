@@ -18,7 +18,7 @@ nothing, so an append's list costs one entry however many manifests the table ha
 | Written by | [`InlineDeltaCodec#computeDelta`][InlineDeltaCodec], after the table updates, for each inline-ML snapshot the commit adds; also in `UpdateTableInline.ml_delta` and `CreateTableInline.delta`, beside metadata sent whole |
 | Applies | a new snapshot's list starts as its parent's inline list (empty for none); each `AddManifestDelta` pools its manifest and inserts it in the list; each `RemoveManifestDelta` takes manifests out; each `ExportManifests`, after the delta's other updates, drops the content of the pooled manifests it names, which stay pooled as files |
 | Its record's rejections | `pool: restates a pooled manifest`; past its base, `merge: …` (its prefix, or the parent list it removes by index, is not the table's, among others) |
-| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode, or whose `inline_manifest` no writer sends (see its fields); an export naming no manifest, one twice, or one by a name in neither form or in both, or by a UUID not of 16 bytes; on the version its writer read, names under a prefix not the table's, or a removal by index from a parent list the table lacks or past its end |
+| Fails the read | an update for a snapshot neither the table nor an earlier update of the delta holds; an entry that does not decode, or whose `inline_manifest` no writer sends (see its fields); a removal naming no manifest (no index, and no path suffix or an empty one); an export naming no manifest, one twice, or one by a name in neither form or in both, or by a UUID not of 16 bytes; on the version its writer read, names under a prefix not the table's, or a removal by index from a parent list the table lacks or past its end |
 
 ### Fields
 
@@ -145,6 +145,8 @@ add(m, d, t)                          m: an AddManifestDelta of delta d, t: the 
   insert e.path in s's list at m.position, or at its end if absent
 
 remove(r, d, t)                       r: a RemoveManifestDelta of delta d
+  if r.manifest_path_suffix is empty, or absent with no r.parent_indices:
+                                      fail the read                 no writer sends one
   s := r.snapshot_id, or d's only new snapshot if absent
   remove from s's list the manifest whose path ends with r.manifest_path_suffix,
     and those at r.parent_indices in the list of s's parent, as the writer read it

@@ -3030,8 +3030,17 @@ public class InlineDeltaCodec {
           skipField(in, tag & 0x7);
       }
     }
+    // A writer names each manifest it removes, by its path suffix, never empty (no manifest's path
+    // is its table's prefix), or by its index (attachManifestDelta). A removal naming none applied:
+    // one of no indices set its snapshot's list to the list so far, its parent's for a snapshot
+    // whose list is a file; one of an empty suffix, or of neither, matched every path (Bug 199
+    // (empty manifest removal applied))
+    if (pathSuffix != null ? pathSuffix.isEmpty() : indices == null || indices.isEmpty()) {
+      throw new ProtoCodec.UndefinedValueException(
+          "delta: a manifest removal that names no manifest, which no writer sends");
+    }
     if (indices == null) {
-      return new RemoveManifestUpdate(snapshotId, pathSuffix != null ? pathSuffix : "");
+      return new RemoveManifestUpdate(snapshotId, pathSuffix);
     }
     return new RemoveManifestUpdate(
         snapshotId, pathSuffix, indices.stream().mapToInt(Integer::intValue).toArray());
