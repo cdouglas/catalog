@@ -1105,6 +1105,66 @@ paper's results are done.
 
 **Trigger to revisit:** the paper's results done; INLINE_MANIFESTS.md's measurement first.
 
+### D61. A merged expiry can leave a statistics file set since its read
+
+An expiry merges onto a table that changed since its read where nothing it reads changed
+(`ConcernVectorEncoding.reads`), and no witness reads statistics (D59). So a statistics file set
+since the expiry's read on a snapshot the expiry removes lands first, and the expiry then merges:
+replay removes the snapshot and its statistics, but the expiry's writer cleans up from the table
+it read, which named no such file, and the file stays, unreferenced. Iceberg's retry would read
+the table again and delete it. One file per such race, and only for statistics computed on a
+snapshot being expired. Suspected by a review (2026-12-15); no test shows it yet.
+
+Fixes: the expiry reads a `statistics` stamp (one more stamp a table keeps, a few bytes in a
+checkpoint), or the catalog tells the expiry's writer the statistics files its record's removal
+dropped where it landed, for its cleanup.
+
+**Trigger to revisit:** a test that shows the file left; or statistics computed under concurrent
+expiries in a measured workload.
+
+### D62. A branch moved onto an existing snapshot and committed to in one record reads as an advance
+
+`TableChange` takes a ref moved to a snapshot the record adds as an advance. A record that creates
+a branch on an existing snapshot X and appends to it (one transaction), or moves a branch back to
+X and appends, adds the new head Y alone, with X its parent, and reads as an advance: it stamps no
+reset. An expiry that read before it, and chose X, then merges and removes X, the head's parent.
+Iceberg's retry would choose again on the table with the branch, and keep X only where the
+branch's retention keeps more than its head (`min-snapshots-to-keep` of 2 or more): by default it
+removes X as well. No file is lost: the cleanup reads the table the expiry landed in. Whether a
+branch reset and committed to in one record also defeats the rule that a commit to a branch the
+table lacks reads main's resets (`ConcernVectorEncoding.mainResets`) is open. Found by a review
+(2026-12-15); no test shows either yet.
+
+A fix would take a chain whose parent is not the ref's head at the record's base (or any existing
+snapshot, for a ref the table lacks) as a reset as well as an advance.
+
+**Trigger to revisit:** a test that shows the expiry or the stale commit merging where Iceberg's
+retry would not; retention that keeps several snapshots per branch in a measured workload.
+
+### D63. Inline manifest content: what a transaction's expiry, the paged index and the budget keep
+
+Three gaps in the inline manifest content (`fileio.catalog.inline.manifest.content`, off; the work
+is deferred), found by a review (2026-12-15) and not tested:
+- `InlineMetadataFileIO.files()` returns early without consulting `deleted()`, so the drops a
+  catalog transaction's expiry cleanup records (`ownDrops`, kept by `keepOwnDrops`) are never
+  cleared, and an older handle can serve content of manifests the cleanup deleted.
+- `PagedManifests.retired`, the content of sealed snapshots' manifests that expiries retired, has
+  no bound, is shipped with every copy of the table's handle, and is kept after the table's drop.
+- `budgetExport` does not count the content a record brings back, so a table's held content can
+  pass its budget.
+
+**Trigger to revisit:** resuming the inline manifest work.
+
+### D64. A catalog transaction's drop does not name the version it keeps
+
+A drop that keeps an inline table's files writes the table to its metadata directory, and the
+catalog's `dropTable` logs the metadata file to register (`dropView` likewise for an inline view
+it writes out). A catalog transaction's drop (`stageTransaction`) writes the same file but neither
+logs it nor returns it, so its caller must list the metadata directory to bring the table or view
+back. Found by a review (2026-12-15).
+
+**Trigger to revisit:** an operator who needs to bring back a table a transaction dropped.
+
 ## Test Coverage Gaps
 
 ### T3. Cloud integration tests rely on emulators for some behaviour
