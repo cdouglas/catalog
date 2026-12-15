@@ -120,6 +120,12 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   // replayed that GC record (checkpointBytes). Guarded by `this`.
   private long newestGcMs = 0L;
   private long newestCheckpointBytes = 0L;
+  // On a log that replaces itself: the tail of the version this runtime's last compaction after a
+  // commit replaced, and the replica of the version it left (compactAfter), as it wrote it. A
+  // commit or read from a replica at that tail starts from it (afterOwnCompaction). Guarded by
+  // `this`.
+  private LogTail replacedTail = null;
+  private Replica<S> replacement = null;
   // Told of each compaction after a commit, on the committing thread (observeCompactions)
   private final List<CompactionObserver> compactionObservers = new CopyOnWriteArrayList<>();
 
@@ -174,6 +180,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * SharedLog#readAfter}), when the log still continues it.
    */
   public Replica<S> read(Replica<S> floor) {
+    floor = afterOwnCompaction(floor);
     long start = System.nanoTime();
     boolean after = floor != null && config.tailReads();
     CommitTrace.event(CommitTrace.Kind.READ, after ? 1 : 0, 0);
@@ -268,6 +275,18 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     }
   }
 
+  /**
+   * {@code replica}, or, if this runtime's compaction after a commit replaced the version replica
+   * is of, the replica of the version it left, which its writer knows as it wrote it ({@link
+   * #compactAfter}). Before (Bug 194), the writer's next commit appended at the version replaced,
+   * lost its race to its own compaction, waited and read the log whole, and its next read read
+   * the log whole.
+   */
+  private synchronized Replica<S> afterOwnCompaction(Replica<S> replica) {
+    return replica != null && replacement != null && replica.tail() == replacedTail
+        ? replacement : replica;
+  }
+
   /** {@code view}, a read after {@code prior}'s tail, replayed onto prior (as {@link #readAfter}). */
   private Replayed replayAfter(LogView view, Replica<S> prior, UUID watch, UUID logId) {
     Replayed folded = foldAfter(view, prior, watch, logId, 0);
@@ -357,6 +376,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
    * lag could be.
    */
   public Replica<S> refresh(Replica<S> prior) {
+    prior = afterOwnCompaction(prior);
     LogView view;
     try {
       view = log.readAfter(prior.tail(), catchUp(prior));
@@ -1141,8 +1161,9 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
         List<byte[]> records = copied.isEmpty() ? replace.records : concat(copied, replace.records);
         CommitTrace.event(CommitTrace.Kind.SEND, 2, resends);
         long sent = System.nanoTime();
+        Receipt receipt;
         try {
-          sendThrottled(() -> log.replace(target.tail(), replace.checkpoint, records));
+          receipt = sendThrottled(() -> log.replace(target.tail(), replace.checkpoint, records));
         } catch (LogConflictException e) {
           CommitTrace.event(CommitTrace.Kind.LOST, 0, 0);
           if (resends >= MAX_COMPACTION_RESENDS) {
@@ -1166,6 +1187,9 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
         // it copied
         Replay.Result<B> after = Replay.replayOnto(machine, machine.toBuilder(target.state()),
             target.committed().toBuilder(), target.logId(), 0, replace.records, null);
+        if (copied.isEmpty()) {
+          replaced(landed, receipt, after);
+        }
         tidyPages(replace.dropped, replace.sealed, after.committed().build());
         @SuppressWarnings("unchecked")
         S checkpointed = (S) replace.state;
@@ -1181,6 +1205,30 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     } finally {
       tried(progress, lands, policy);
       compactionEnded(lands, begun);
+    }
+  }
+
+  /**
+   * Keeps the replica of the version a compaction after a commit wrote in place of {@code
+   * landed}'s, with no record copied: landed's checkpoint and {@code after}, the replay of its GC
+   * record and PageOuts on landed. The view is the one a read through the replace returns, which
+   * the log keeps as it was written (one object: no request). A read through it that fails leaves
+   * the next commit to find the version, as any writer's.
+   */
+  private void replaced(Replica<S> landed, Receipt receipt, Replay.Result<B> after) {
+    LogView view;
+    try {
+      view = log.readThrough(receipt, java.time.Duration.ZERO);
+    } catch (RuntimeException e) {
+      return;
+    }
+    Replayed left = new Replayed(view, after, landed.logId(), after.ids(), 0, 0L);
+    if (CHECK) {
+      check(left, replayWhole(view, null, landed.logId()));
+    }
+    synchronized (this) {
+      replacedTail = landed.tail();
+      replacement = left.replica();
     }
   }
 
@@ -1666,15 +1714,17 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
     Commit(Replica<S> base, I intention) {
       this.base = base;
       this.intention = intention;
+      // The version base is of, or the one this writer's compaction replaced it with
+      Replica<S> read = afterOwnCompaction(base);
       // After the floor of the log this writer read, at or below which replay rejects a record
       // (Bug 64), on the runtime's clock (a test sets it to draw stamps).
-      this.id = UuidV7.newUuidV7After(base.committed().floor(), config.clockMs().getAsLong());
+      this.id = UuidV7.newUuidV7After(read.committed().floor(), config.clockMs().getAsLong());
       this.record = LogEnvelope.encodeRecord(id, machine.encodeIntention(intention));
       this.oversized = caps.maxRecordBytes() > 0 && record.length > caps.maxRecordBytes();
-      this.current = base;
-      this.tail = base.tail();
+      this.current = read;
+      this.tail = read.tail();
       this.floor = !caps.fusedReplace() && tail.exists() ? tail : null;
-      this.clean = base.intentionIds() != null ? base.intentionIds().size() : 0L;
+      this.clean = read.intentionIds() != null ? read.intentionIds().size() : 0L;
     }
 
     Replica<S> run() {

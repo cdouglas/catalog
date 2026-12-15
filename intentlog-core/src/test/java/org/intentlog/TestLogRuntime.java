@@ -769,7 +769,9 @@ class TestLogRuntime {
     Replica<Map<String, Integer>> r = bump(base, "a");
     // the replica the commit landed in, which the compaction replaced with a checkpoint of it
     assertThat(r.intentionRecords()).isEqualTo(2);
-    assertThat(log.calls).containsExactly("append", "readThrough", "replace");
+    // and a read through the replace, of the version it left (on one object, as written: no
+    // request)
+    assertThat(log.calls).containsExactly("append", "readThrough", "replace", "readThrough");
     Replica<Map<String, Integer>> live = runtime.read();
     assertThat(live.state()).isEqualTo(r.state());
     assertThat(live.intentionRecords()).isZero();
@@ -888,6 +890,42 @@ class TestLogRuntime {
     assertThat(runtime.read().state()).containsKeys("a", "c", "h", "m", "other");
   }
 
+  /**
+   * The writer whose compaction after a commit replaced the log knows the version it left, as it
+   * wrote it: its next commit appends there at once, and a read folds only what followed it.
+   */
+  @Test
+  void aWriterCommitsAndReadsOnTheVersionItsCompactionLeft() {
+    compactingAt(4, true, 0.0);
+    Replica<Map<String, Integer>> r = created();
+    for (String key : List.of("a", "b", "c")) { // 4 records: it compacts after the last
+      r = bump(r, key);
+    }
+    assertThat(log.calls).containsSubsequence("append", "readThrough", "replace");
+    log.calls.clear();
+    r = bump(r, "d");
+    assertThat(log.calls).as("a commit after the compaction").containsExactly("append",
+        "readThrough");
+    assertThat(r.intentionRecords()).isEqualTo(1);
+    assertThat(r.state()).containsKeys("init", "a", "b", "c", "d");
+    log.calls.clear();
+    compactingAt(4, true, 0.0);
+    for (String key : List.of("e", "f", "g")) { // 4 again: it compacts after the last
+      r = bump(r, key);
+    }
+    log.calls.clear();
+    CommitTrace.open();
+    try {
+      CommitTrace.drain();
+      Replica<Map<String, Integer>> read = runtime.read(r);
+      assertThat(CommitTrace.drain()).as("a read after the compaction decodes no checkpoint")
+          .noneMatch(e -> e.kind() == CommitTrace.Kind.REPLAYED && e.a() == 0);
+      assertThat(read.state()).isEqualTo(runtime.read().state());
+    } finally {
+      CommitTrace.close();
+    }
+  }
+
   @Test
   void fusedPastTheLimitsACommitReplacesTheLogWithItsRecord() { // [Write(CAS)]
     compactingAt(2, false);
@@ -942,11 +980,12 @@ class TestLogRuntime {
     log.calls.clear();
     bump(base, "a");
     assertThat(observed.told).containsExactly("begun", "landed");
-    // the commit's own requests before it began, the compaction's replace between
+    // the commit's own requests before it began, the compaction's replace between, and its read
+    // through the replace (on one object, as written: no request)
     assertThat(log.calls.subList(0, observed.callsAtBegun)).containsExactly("append",
         "readThrough");
     assertThat(log.calls.subList(observed.callsAtBegun, observed.callsAtEnd))
-        .containsExactly("replace");
+        .containsExactly("replace", "readThrough");
     assertThat(observed.callsAtEnd).isEqualTo(log.calls.size());
   }
 
