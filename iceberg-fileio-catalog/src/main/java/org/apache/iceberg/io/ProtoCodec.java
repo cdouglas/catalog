@@ -3216,9 +3216,10 @@ public class ProtoCodec {
     /**
      * Checks the record against itself, as no state could change: each create names a late-bound
      * id, once, and each late-bound reference follows the create that defines it, so apply can bind
-     * it ({@link IdBinding}); and no action depends on what another drops ({@link
-     * #selfConsistent}). A writer sends no record that fails one (CatalogMutation numbers its
-     * creates and refuses an action on what it drops), and a later writer could give one a meaning
+     * it ({@link IdBinding}); no action depends on what another drops ({@link #selfConsistent});
+     * and no two bind one name ({@link #nameBoundTwice}). A writer sends no record that fails one
+     * (CatalogMutation numbers its creates, refuses an action on what it drops, and binds a name
+     * once), and a later writer could give one a meaning
      * (a create that restores an id, say), so a reader that rejected it would part from one that
      * applied it (Bug 148 (malformed intention rejected)).
      *
@@ -3233,6 +3234,62 @@ public class ProtoCodec {
       if (!selfConsistent(bound)) {
         throw new UndefinedValueException("intention: an action on what another of its actions drops");
       }
+      String twice = nameBoundTwice(bound);
+      if (twice != null) {
+        throw new UndefinedValueException("intention: two of its actions bind " + twice);
+      }
+    }
+
+    /** A name an action binds: a namespace's under {@code parent}, or a table's or a view's. */
+    private record BoundName(boolean namespace, int parent, String name) {
+      @Override
+      public String toString() {
+        return (namespace ? "namespace name " : "table or view name ") + name + " in namespace "
+            + parent;
+      }
+    }
+
+    /**
+     * The name two of {@code actions} (bound) bind, or null if none does: two creates of one name,
+     * or a create and a rename onto it, or two renames onto it, of tables and views in one
+     * namespace (which share one set of names, docs/VIEWS.md V7), or of namespaces under one
+     * parent. Every action verifies against the state before the record, where the name is as its
+     * writer read it, so each found it free there and the record bound it twice: a lookup found
+     * one of the two, and the next checkpoint, which refuses two of one name, failed to decode,
+     * leaving no record to skip (Bug 198 (name bound twice applied)). A writer binds a name once in
+     * a record (CatalogMutation refuses a create or a rename onto a name it creates or renames
+     * into), a name it frees too, after the drop or rename out that frees it.
+     */
+    private static String nameBoundTwice(List<Action> actions) {
+      Set<BoundName> bound = new HashSet<>();
+      for (Action action : actions) {
+        BoundName name;
+        if (action instanceof CreateNamespaceAction) {
+          CreateNamespaceAction create = (CreateNamespaceAction) action;
+          name = new BoundName(true, create.parentId, create.name);
+        } else if (action instanceof CreateTableAction) {
+          CreateTableAction create = (CreateTableAction) action;
+          name = new BoundName(false, create.namespaceId, create.name);
+        } else if (action instanceof CreateTableInlineAction) {
+          CreateTableInlineAction create = (CreateTableInlineAction) action;
+          name = new BoundName(false, create.namespaceId, create.name);
+        } else if (action instanceof CreateViewAction) {
+          CreateViewAction create = (CreateViewAction) action;
+          name = new BoundName(false, create.namespaceId, create.name);
+        } else if (action instanceof RenameTableAction) {
+          RenameTableAction rename = (RenameTableAction) action;
+          name = new BoundName(false, rename.newNamespaceId, rename.newName);
+        } else if (action instanceof RenameViewAction) {
+          RenameViewAction rename = (RenameViewAction) action;
+          name = new BoundName(false, rename.newNamespaceId, rename.newName);
+        } else {
+          continue;
+        }
+        if (!bound.add(name)) {
+          return name.toString();
+        }
+      }
+      return null;
     }
 
     /**

@@ -15539,4 +15539,83 @@ public class TestCatalogRegressions {
       assertThat(rejected.values().iterator().next().reasons()).containsExactly(reason);
     }
   }
+
+  /**
+   * Bug 198 (name bound twice applied): replay verifies each action of a record on the state before
+   * the record, so two actions of one record that bind one name (two creates of it, a create and a
+   * rename onto it, a table's and a view's create, two creates of one namespace) each found it as
+   * the state held it, and the record applied, binding the name twice: the name found one of the
+   * two, and the next checkpoint, which refuses two of one name (Bug 156 (malformed checkpoint
+   * accepted)), failed to decode, with no record left to skip. No writer sends one (CatalogMutation
+   * refuses a create or rename onto a name it creates or renames into), so it fails the read at the
+   * record, naming it. A record that frees a name and takes it, as writers send one, applies.
+   */
+  @Nested
+  class ARecordThatBindsANameTwice {
+    // db (namespace 1) at version 2, holding table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .tbl(1, 1, "t", 3, "s3://bucket/db/t/v3.metadata.json")
+        .build();
+
+    private byte[] record(ProtoCodec.Action... actions) {
+      return ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(actions)));
+    }
+
+    @Test
+    void twoCreatesOfATable() {
+      unreadable(file, record(
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "u", "s3://b/u1"),
+          new ProtoCodec.CreateTableAction(-2, 1, true, 0, "u", "s3://b/u2")));
+      unreadable(file, record(
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "u", "s3://b/u1"),
+          TestProtoActions.createTblInline(-2, 1, "u", 2,
+              CatalogTestSupport.newInlineTable("s3://b/u2"), CatalogTestSupport.inlineTableCodec())));
+    }
+
+    @Test
+    void aRenameOntoANameTheRecordCreates() {
+      unreadable(file, record(
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "u", "s3://b/u"),
+          TestProtoActions.renameTbl(1, 3, 1, 2, "u")));
+      unreadable(file, record(
+          TestProtoActions.renameTbl(1, 3, 1, 2, "u"),
+          new ProtoCodec.CreateViewAction(-1, 1, false, 2, "u",
+              TestViewActions.pointer("s3://b/u/m1.json"))));
+    }
+
+    @Test
+    void aTableAndAView() {
+      unreadable(file, record(
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "u", "s3://b/u"),
+          new ProtoCodec.CreateViewAction(-1, 1, false, 2, "u",
+              TestViewActions.pointer("s3://b/u/m1.json"))));
+    }
+
+    @Test
+    void twoNamespaces() {
+      unreadable(file, record(
+          new ProtoCodec.CreateNamespaceAction(-1, 1, 2, "x"),
+          new ProtoCodec.CreateNamespaceAction(-2, 1, 2, "x")));
+      // under a namespace the record creates
+      unreadable(file, record(
+          new ProtoCodec.CreateNamespaceAction(-1, 1, 2, "x"),
+          new ProtoCodec.CreateNamespaceAction(-2, -1, -1, "y"),
+          new ProtoCodec.CreateNamespaceAction(-3, -1, -1, "y")));
+    }
+
+    /** A rename out of a name before a create of it, as a writer sends one, applies. */
+    @Test
+    void aRecordThatFreesANameAndTakesItApplies() {
+      ProtoCodec.Transaction txn = new ProtoCodec.Transaction(UuidV7.newUuidV7(), List.of(
+          TestProtoActions.renameTbl(1, 3, 1, 2, "w"),
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "t", "s3://b/t2")));
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+
+      assertThat(after.committed().contains(txn.id())).as("landed").isTrue();
+      CatalogState state = CatalogTestSupport.replay(TestProtoActions.toFileBytes(after)).state();
+      assertThat(state.tableId(TableIdentifier.of("db", "w"))).isEqualTo(1);
+      assertThat(state.tableId(TableIdentifier.of("db", "t"))).isEqualTo(2);
+    }
+  }
 }

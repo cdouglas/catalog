@@ -14,7 +14,7 @@ version as read (`parent_version`), or its removals as read and the name free (`
 | Written by | `createNamespace`, and a catalog transaction's ([`CatalogMutation#createNamespace`][CatalogMutation]); the writer chooses the condition by `fileio.catalog.create.condition`: `name` (the default) or `namespace` |
 | Applies where | by name: the parent exists, has freed no name since the read, and has no child of that name; by version: the parent is at the version read |
 | Changes | adds the namespace at version 1; bumps the parent's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A version or removals past the parent's, a concrete id (the root's included), a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A version or removals past the parent's, a concrete id (the root's included), a -1 that does not go with a late-bound id, a late-bound id without -1, or a name another action of the record binds too, fails the read |
 
 ### Fields
 

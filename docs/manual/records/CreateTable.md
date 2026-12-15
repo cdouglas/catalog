@@ -16,7 +16,7 @@ and views alike.
 | Written by | a table's create where the catalog keeps it in a file: `createTable`, a create transaction, `registerTable` and a catalog transaction's create, in a catalog that does not inline, or for metadata larger than `fileio.catalog.inline.max.update.size` ([`CatalogMutation#createTable`][CatalogMutation]); the condition by `fileio.catalog.create.condition` |
 | Applies where | by name: the namespace exists, has freed no name since the read, and no table or view there has the name; by version: the namespace is at the version read |
 | Changes | adds the table at version 1, at `metadata_location`; bumps the namespace's version (not its removals) |
-| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A version or removals past the namespace's, a -1 that does not go with a late-bound id, or a late-bound id without -1, fails the read |
+| Rejections | by name: `name: namespace gone`, `name: a name freed since`, `name: taken`; by version: `namespace: version`, `namespace: gone`. A version or removals past the namespace's, a -1 that does not go with a late-bound id, a late-bound id without -1, or a name another action of the record binds too, fails the read |
 
 ### Fields
 

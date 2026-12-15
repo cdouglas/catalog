@@ -976,9 +976,10 @@ late-bound ID, and replay binds it to a real ID:
   reader replays the log in the same order, so every reader assigns the
   same IDs.
 - A record that references a late-bound ID before (or without) the
-  create that defines it, whose create names a concrete ID, or one of
-  whose actions references what another of its actions drops, fails the
-  read (`CatalogIntention`'s well-formedness check, `selfConsistent`;
+  create that defines it, whose create names a concrete ID, one of
+  whose actions references what another of its actions drops, or two of
+  whose actions bind one name, fails the read (`CatalogIntention`'s
+  well-formedness check, `selfConsistent`, `nameBoundTwice`;
   `ProtoCodec.UndefinedValueException`): no writer sends one
   ([SPEC.md](SPEC.md) §"Late-Binding").
 
@@ -1044,7 +1045,9 @@ against the log it landed in, and compacts after the commit.
    `CatalogIntention`'s well-formedness check, which fails the read on a
    record whose reference precedes its create when `bind` throws, would
    not see them. Add it to `CatalogIntention.selfConsistent` too, so a
-   record that also drops what it references fails the read.
+   record that also drops what it references fails the read, and, if it
+   binds a name, to `CatalogIntention.nameBoundTwice`, so a record that
+   binds the name twice does.
 4. `apply` must bump the version of every entity whose state it mutates,
    including the parent namespace if it changes the namespace's
    children set (I2), and the namespace's removals if it frees a name

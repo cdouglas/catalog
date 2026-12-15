@@ -1463,7 +1463,14 @@ values no writer sends, checked against the record alone:
 - an action on a namespace, table or view that another of its actions
   drops (`CatalogIntention.selfConsistent`): every action verifies
   against the state before the transaction, so such a record would pass
-  and apply to a state no read could build.
+  and apply to a state no read could build;
+- two actions that bind one name: creates of it, or renames onto it, of
+  tables and views in one namespace, whose names are one set, or of
+  namespaces under one parent (`CatalogIntention.nameBoundTwice`). Each
+  verifies against the state before the transaction, where the name is
+  as its writer read it, so the record would bind the name twice, which
+  no checkpoint holds. A writer binds a name once in a record, one it
+  frees too, after the drop or rename out that frees it.
 
 And checked against the state where the record lands: a version a record
 read of a namespace, table or view, or a namespace's removals it read for a
