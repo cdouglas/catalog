@@ -3242,11 +3242,40 @@ public class ProtoCodec {
 
     /** A name an action binds: a namespace's under {@code parent}, or a table's or a view's. */
     private record BoundName(boolean namespace, int parent, String name) {
+      /** Whether {@code builder} holds this name: a namespace's, or a table's or a view's. */
+      boolean taken(CatalogState.Builder builder) {
+        return nameTaken(builder, parent, namespace ? Binds.NAMESPACE : Binds.TABLE, name);
+      }
+
       @Override
       public String toString() {
         return (namespace ? "namespace name " : "table or view name ") + name + " in namespace "
             + parent;
       }
+    }
+
+    /** The name {@code action} binds, or null if it binds none. */
+    private static BoundName boundName(Action action) {
+      if (action instanceof CreateNamespaceAction) {
+        CreateNamespaceAction create = (CreateNamespaceAction) action;
+        return new BoundName(true, create.parentId, create.name);
+      } else if (action instanceof CreateTableAction) {
+        CreateTableAction create = (CreateTableAction) action;
+        return new BoundName(false, create.namespaceId, create.name);
+      } else if (action instanceof CreateTableInlineAction) {
+        CreateTableInlineAction create = (CreateTableInlineAction) action;
+        return new BoundName(false, create.namespaceId, create.name);
+      } else if (action instanceof CreateViewAction) {
+        CreateViewAction create = (CreateViewAction) action;
+        return new BoundName(false, create.namespaceId, create.name);
+      } else if (action instanceof RenameTableAction) {
+        RenameTableAction rename = (RenameTableAction) action;
+        return new BoundName(false, rename.newNamespaceId, rename.newName);
+      } else if (action instanceof RenameViewAction) {
+        RenameViewAction rename = (RenameViewAction) action;
+        return new BoundName(false, rename.newNamespaceId, rename.newName);
+      }
+      return null;
     }
 
     /**
@@ -3263,26 +3292,8 @@ public class ProtoCodec {
     private static String nameBoundTwice(List<Action> actions) {
       Set<BoundName> bound = new HashSet<>();
       for (Action action : actions) {
-        BoundName name;
-        if (action instanceof CreateNamespaceAction) {
-          CreateNamespaceAction create = (CreateNamespaceAction) action;
-          name = new BoundName(true, create.parentId, create.name);
-        } else if (action instanceof CreateTableAction) {
-          CreateTableAction create = (CreateTableAction) action;
-          name = new BoundName(false, create.namespaceId, create.name);
-        } else if (action instanceof CreateTableInlineAction) {
-          CreateTableInlineAction create = (CreateTableInlineAction) action;
-          name = new BoundName(false, create.namespaceId, create.name);
-        } else if (action instanceof CreateViewAction) {
-          CreateViewAction create = (CreateViewAction) action;
-          name = new BoundName(false, create.namespaceId, create.name);
-        } else if (action instanceof RenameTableAction) {
-          RenameTableAction rename = (RenameTableAction) action;
-          name = new BoundName(false, rename.newNamespaceId, rename.newName);
-        } else if (action instanceof RenameViewAction) {
-          RenameViewAction rename = (RenameViewAction) action;
-          name = new BoundName(false, rename.newNamespaceId, rename.newName);
-        } else {
+        BoundName name = boundName(action);
+        if (name == null) {
           continue;
         }
         if (!bound.add(name)) {
@@ -3376,7 +3387,17 @@ public class ProtoCodec {
     public void apply(CatalogState.Builder builder) {
       IdBinding ids = new IdBinding(builder);
       for (Action action : actions) {
-        action.bind(ids).apply(builder);
+        Action bound = action.bind(ids);
+        BoundName name = boundName(bound);
+        if (name != null && name.taken(builder)) {
+          // Verify judged it on the state before the record: by its namespace's version, which
+          // holds only where the name is as its writer read it, and a writer that read it taken
+          // sends no such action; one that read it freed by the record's own drop or rename out
+          // sends that first (Bug 201 (version-bound create onto taken name))
+          throw new UndefinedValueException("intention: it binds " + name
+              + ", which is taken where it applies");
+        }
+        bound.apply(builder);
       }
     }
   }

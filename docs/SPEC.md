@@ -1477,7 +1477,13 @@ read of a namespace, table or view, or a namespace's removals it read for a
 create by name, past the entry's there (`ProtoCodec.checkNotAhead`). Both
 only rise, and a writer reads them from a state the log held before its
 record; a rejected record is not committed, so a later copy of one ahead
-could otherwise apply once the entry caught up.
+could otherwise apply once the entry caught up. And, as each action applies,
+after the record's actions before it, a name it binds that is taken there
+(`CatalogIntention.apply`): a create or rename bound by its namespace's
+version reads that version alone, which every create, drop and rename in the
+namespace moves, so where it holds the name is as the writer read it; a
+writer that read the name taken sends no such action, and one that read it
+freed by the record's own drop or rename out sends that action first.
 
 `CatalogIntention.verify` rejects a record whose:
 

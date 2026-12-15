@@ -15672,6 +15672,75 @@ public class TestCatalogRegressions {
   }
 
   /**
+   * Bug 201 (version-bound create onto taken name): a create or a rename bound by its namespace's
+   * version reads that version alone, since every create, drop and rename in the namespace moves
+   * it: where it holds, the name is as the record's writer read it, free. So a record bound by the
+   * version it found onto a name the namespace held there, which no writer sends, verified, and
+   * applied: the name came to find the new table or view, the one that held it stayed with no name
+   * that finds it, and the replay check, which compares the names with the entries, failed where
+   * production went on. Replay now fails the read where an action binds a name taken as it applies,
+   * after the record's own actions before it: a record frees a name before it takes it, as writers
+   * send one.
+   */
+  @Nested
+  class ARecordBoundByVersionOntoATakenName {
+    // db (namespace 1) at version 2, holding table t (1) at version 3
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .tbl(1, 1, "t", 3, "s3://bucket/db/t/v3.metadata.json")
+        .build();
+
+    private byte[] record(ProtoCodec.Action... actions) {
+      return ProtoCodec.encodeIntention(new ProtoCodec.CatalogIntention(List.of(actions)));
+    }
+
+    @Test
+    void aCreateOfATable() {
+      unreadable(file, record(new ProtoCodec.CreateTableAction(-1, 1, 2, "t", "s3://b/t2")));
+      unreadable(file, record(TestProtoActions.createTblInline(-1, 1, "t", 2,
+          CatalogTestSupport.newInlineTable("s3://b/t2"), CatalogTestSupport.inlineTableCodec())));
+    }
+
+    @Test
+    void aCreateOfAView() {
+      unreadable(file, record(new ProtoCodec.CreateViewAction(-1, 1, false, 2, "t",
+          TestViewActions.pointer("s3://b/t/m1.json"))));
+    }
+
+    @Test
+    void aRenameOntoIt() {
+      byte[] two = TestProtoActions.catalog()
+          .ns(1, 0, "db", 2)
+          .tbl(1, 1, "t", 3, "s3://bucket/db/t/v3.metadata.json")
+          .tbl(2, 1, "u", 1, "s3://bucket/db/u/v1.metadata.json")
+          .build();
+      unreadable(two, record(TestProtoActions.renameTbl(2, 1, 1, 2, "t")));
+    }
+
+    @Test
+    void aCreateOfANamespace() {
+      byte[] nested = TestProtoActions.catalog()
+          .ns(1, 0, "db", 2)
+          .ns(2, 1, "x", 0)
+          .build();
+      unreadable(nested, record(new ProtoCodec.CreateNamespaceAction(-1, 1, 2, "x")));
+    }
+
+    /** A drop of the table before a create of its name, as a writer sends one, applies. */
+    @Test
+    void aRecordThatDropsTheNameFirstApplies() {
+      ProtoCodec.Transaction txn = new ProtoCodec.Transaction(UuidV7.newUuidV7(), List.of(
+          new ProtoCodec.DropTableAction(1, 3),
+          new ProtoCodec.CreateTableAction(-1, 1, 2, "t", "s3://b/t2")));
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+
+      assertThat(after.committed().contains(txn.id())).as("landed").isTrue();
+      CatalogState state = CatalogTestSupport.replay(TestProtoActions.toFileBytes(after)).state();
+      assertThat(state.tableId(TableIdentifier.of("db", "t"))).isEqualTo(2);
+    }
+  }
+
+  /**
    * Bug 199 (empty manifest removal applied): a RemoveManifest that names no manifest (an empty
    * list of indices, an empty path suffix, or neither a suffix nor an index) was decoded and
    * applied. Since a record's removals are matched in one pass (ManifestSuffixes), one of no
