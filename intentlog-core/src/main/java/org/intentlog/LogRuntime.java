@@ -121,11 +121,12 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   private long newestGcMs = 0L;
   private long newestCheckpointBytes = 0L;
   // On a log that replaces itself: the tail of the version this runtime's last compaction after a
-  // commit replaced, and the replica of the version it left (compactAfter), as it wrote it. A
-  // commit or read from a replica at that tail starts from it (afterOwnCompaction). Guarded by
-  // `this`.
+  // commit replaced, and the view of the version it left (compactAfter), as it wrote it, with the
+  // log's id. The first commit or read from a replica at that tail starts from its replay
+  // (afterOwnCompaction). Guarded by `this`.
   private LogTail replacedTail = null;
-  private Replica<S> replacement = null;
+  private LogView replacement = null;
+  private UUID replacementLogId = null;
   // Told of each compaction after a commit, on the committing thread (observeCompactions)
   private final List<CompactionObserver> compactionObservers = new CopyOnWriteArrayList<>();
 
@@ -277,14 +278,27 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
 
   /**
    * {@code replica}, or, if this runtime's compaction after a commit replaced the version replica
-   * is of, the replica of the version it left, which its writer knows as it wrote it ({@link
-   * #compactAfter}). Before (Bug 194), the writer's next commit appended at the version replaced,
-   * lost its race to its own compaction, waited and read the log whole, and its next read read
-   * the log whole.
+   * is of, the replay of the version it left, which its writer knows as it wrote it ({@link
+   * #compactAfter}): its checkpoint decoded, as a read of it decodes it, so the tables it holds
+   * are its encodings, not the forms the writer's own state had made of them. The first commit or
+   * read from the version replaced takes it; a later one reads the log, as any writer's. Before
+   * (Bug 194), the writer's next commit appended at the version replaced, lost its race to its own
+   * compaction, waited and read the log whole, and its next read read the log whole.
    */
-  private synchronized Replica<S> afterOwnCompaction(Replica<S> replica) {
-    return replica != null && replacement != null && replica.tail() == replacedTail
-        ? replacement : replica;
+  private Replica<S> afterOwnCompaction(Replica<S> replica) {
+    LogView view;
+    UUID logId;
+    synchronized (this) {
+      if (replica == null || replacement == null || replica.tail() != replacedTail) {
+        return replica;
+      }
+      view = replacement;
+      logId = replacementLogId;
+      replacedTail = null;
+      replacement = null;
+      replacementLogId = null;
+    }
+    return replay(view, null, logId).replica();
   }
 
   /** {@code view}, a read after {@code prior}'s tail, replayed onto prior (as {@link #readAfter}). */
@@ -1188,7 +1202,7 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
         Replay.Result<B> after = Replay.replayOnto(machine, machine.toBuilder(target.state()),
             target.committed().toBuilder(), target.logId(), 0, replace.records, null);
         if (copied.isEmpty()) {
-          replaced(landed, receipt, after);
+          replaced(landed, receipt);
         }
         tidyPages(replace.dropped, replace.sealed, after.committed().build());
         @SuppressWarnings("unchecked")
@@ -1209,26 +1223,22 @@ public final class LogRuntime<S, B extends StateMachine.Builder<S>, I extends In
   }
 
   /**
-   * Keeps the replica of the version a compaction after a commit wrote in place of {@code
-   * landed}'s, with no record copied: landed's checkpoint and {@code after}, the replay of its GC
-   * record and PageOuts on landed. The view is the one a read through the replace returns, which
-   * the log keeps as it was written (one object: no request). A read through it that fails leaves
-   * the next commit to find the version, as any writer's.
+   * Keeps the view of the version a compaction after a commit wrote in place of {@code landed}'s,
+   * with no record copied (landed's checkpoint, its GC record and PageOuts): the one a read through
+   * the replace returns, which the log keeps as it was written (one object: no request). A read
+   * through it that fails leaves the next commit to find the version, as any writer's.
    */
-  private void replaced(Replica<S> landed, Receipt receipt, Replay.Result<B> after) {
+  private void replaced(Replica<S> landed, Receipt receipt) {
     LogView view;
     try {
       view = log.readThrough(receipt, java.time.Duration.ZERO);
     } catch (RuntimeException e) {
       return;
     }
-    Replayed left = new Replayed(view, after, landed.logId(), after.ids(), 0, 0L);
-    if (CHECK) {
-      check(left, replayWhole(view, null, landed.logId()));
-    }
     synchronized (this) {
       replacedTail = landed.tail();
-      replacement = left.replica();
+      replacement = view;
+      replacementLogId = landed.logId();
     }
   }
 

@@ -892,7 +892,8 @@ class TestLogRuntime {
 
   /**
    * The writer whose compaction after a commit replaced the log knows the version it left, as it
-   * wrote it: its next commit appends there at once, and a read folds only what followed it.
+   * wrote it: its next commit appends there at once, and a read from the version replaced holds
+   * the version it left.
    */
   @Test
   void aWriterCommitsAndReadsOnTheVersionItsCompactionLeft() {
@@ -913,17 +914,9 @@ class TestLogRuntime {
     for (String key : List.of("e", "f", "g")) { // 4 again: it compacts after the last
       r = bump(r, key);
     }
-    log.calls.clear();
-    CommitTrace.open();
-    try {
-      CommitTrace.drain();
-      Replica<Map<String, Integer>> read = runtime.read(r);
-      assertThat(CommitTrace.drain()).as("a read after the compaction decodes no checkpoint")
-          .noneMatch(e -> e.kind() == CommitTrace.Kind.REPLAYED && e.a() == 0);
-      assertThat(read.state()).isEqualTo(runtime.read().state());
-    } finally {
-      CommitTrace.close();
-    }
+    Replica<Map<String, Integer>> read = runtime.read(r);
+    assertThat(read.state()).as("a read after the compaction").isEqualTo(runtime.read().state());
+    assertThat(read.intentionRecords()).isZero();
   }
 
   @Test

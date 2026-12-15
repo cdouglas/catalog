@@ -1170,10 +1170,11 @@ were replayed on `R`. One that loses to a replace, fails or stays throttled is
 dropped (one that lands late lands on the version it was conditioned on), and
 the commit stands whatever becomes of it. After it lands,
 the pages its GC record dropped are deleted and the orphans swept, and a
-replace that copied no record leaves its writer the replica of the version it
-wrote (the view a read through the replace returns, which the one object keeps
-as written: no request): its next commit, or read, from `R` starts there, so
-the commit appends at once and the read folds only what followed. Each writer
+replace that copied no record leaves its writer the version it wrote (the view
+a read through the replace returns, which the one object keeps as written: no
+request): its first commit, or read, from `R` starts from its replay, which
+decodes the checkpoint as a read of it would, so the commit appends at once and
+the read folds only what followed. Each writer
 (each runtime) draws its point: in [1, 2) of the limits after the log was last
 compacted (a progress below the last one it saw says so), and after each
 compaction it tried, the progress then plus a draw in [0, 1), doubled for each
