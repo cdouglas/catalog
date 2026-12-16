@@ -592,7 +592,11 @@ changes set or removed and its metadata lacks (a transaction that set a
 snapshot's file and then removed it removes it where it lands, as Iceberg's
 retry and a REST server would), unless the delta removes the snapshot,
 which takes its statistics with it
-(`TableMetadata.Builder.removeSnapshots`). Replay applies them as
+(`TableMetadata.Builder.removeSnapshots`). Those of the commit's own
+changes ride only on a delta that changes the table otherwise: a commit
+that changes nothing else goes whole, as Iceberg commits a new version for
+it, where replay of a removal of a file the table lacks changes nothing.
+Replay applies them as
 the builder's `setStatistics` (replacing the snapshot's file),
 `removeStatistics` (nothing if the snapshot has none) and their partition
 counterparts, natively on the table's fields (`NativeDelta`). A conflict

@@ -16164,6 +16164,35 @@ public class TestCatalogRegressions {
           .extracting(f -> f.location()).containsExactly("mem:///data/b.parquet");
     }
 
+    /**
+     * A transaction that only set a file and removed it changes nothing a delta could carry: it
+     * goes whole, as the new version Iceberg commits for it, and Iceberg's retry removes the file
+     * set since.
+     */
+    @ParameterizedTest
+    @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
+    void aTransactionThatOnlySetAndRemovedAStatisticsFileGoesWhole(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = mode.catalog(io, "mem:///warehouse", "c", props(false));
+      catalog.createNamespace(Namespace.of("ns"));
+      catalog.buildTable(t, schema).withProperty("format-version", "2").create()
+          .newFastAppend().appendFile(file("a")).commit();
+      org.apache.iceberg.Snapshot measured = catalog.loadTable(t).currentSnapshot();
+      for (boolean race : new boolean[] {false, true}) {
+        org.apache.iceberg.Transaction txn = catalog.loadTable(t).newTransaction();
+        txn.updateStatistics().setStatistics(statistics(measured, "r")).commit();
+        txn.updateStatistics().removeStatistics(measured.snapshotId()).commit();
+        if (race) {
+          LogCatalog other = mode.catalog(io, "mem:///warehouse", "c", props(false));
+          racing(io, txn, () -> other.loadTable(t).updateStatistics()
+              .setStatistics(statistics(measured, "w")).commit());
+        } else {
+          txn.commitTransaction();
+        }
+        assertThat(catalog.loadTable(t).statisticsFiles()).as("raced: %s", race).isEmpty();
+      }
+    }
+
     @ParameterizedTest
     @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
     void aPropertySetThenRemovedStaysRemoved(LocalCatalogMode mode) {

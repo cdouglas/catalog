@@ -314,6 +314,27 @@ class TestRebaseProperties {
   }
 
   /**
+   * The catalog module suite's shrunk sample after Bug 205's fix (seed 2211963002949764031): a
+   * prefix transaction whose position delete does not apply sets a snapshot's statistics file and
+   * removes it. Its delta was the removal alone, which replay applies as nothing, so the version
+   * it landed as was its base, where the writer adopted the new version Iceberg commits for it
+   * (the replay check). A commit of its own writes alone goes whole.
+   */
+  @Example
+  void aTransactionThatOnlySetAndRemovedAStatisticsFileGoesWhole() {
+    aMergedExpiryRemovesWhatItChoseOnItsBase("lamport", 2, true, LocalCatalogMode.APPEND_TM, true,
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.TRANSACTION, 2, 3, 3),
+            cmd(TableScript.Kind.POSITION_DELETE, 3, 6, 3),
+            cmd(TableScript.Kind.STATISTICS, 8, 3, 1),
+            cmd(TableScript.Kind.STATISTICS, 10, 0, 9)),
+        List.of(cmd(TableScript.Kind.LONG_OVERWRITE, 9, 8, 0),
+            cmd(TableScript.Kind.INSERT_ROW_DELTA, 7, 5, 0),
+            cmd(TableScript.Kind.FAST_FORWARD, 1, 7, 8)),
+        cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 9, 1, 5), true, 0);
+  }
+
+  /**
    * What a validated commit's checks read of the files commits since removed, and what its retry
    * drops: data in one partition; then commits that remove its files (an overwrite, a delete) or
    * add delete files in another partition (an equality delete, alone or with a whole file's

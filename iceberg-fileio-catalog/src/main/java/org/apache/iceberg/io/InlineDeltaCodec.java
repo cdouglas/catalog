@@ -1302,6 +1302,12 @@ public class InlineDeltaCodec {
       updates.add(new SetDefaultSortOrderUpdate(newMeta.defaultSortOrderId()));
     }
 
+    // Whether the delta changes the base: the commit's own writes below (own) ride along only
+    // where it does. A commit that changes nothing else (a transaction that set a snapshot's
+    // statistics file and removed it) goes whole, as Iceberg commits a new version for it, where
+    // replay of a removal the base has nothing for would change nothing
+    boolean differs = !updates.isEmpty();
+
     // Property changes: the keys whose values differ, and those the commit's own changes set or
     // remove, at their new values (a transaction that set a key and then removed it removes it,
     // as Iceberg's retry and a REST server do)
@@ -1319,13 +1325,16 @@ public class InlineDeltaCodec {
     Set<String> removed = new HashSet<>();
     for (Map.Entry<String, String> e : newMeta.properties().entrySet()) {
       String oldVal = oldMeta.properties().get(e.getKey());
-      if (!e.getValue().equals(oldVal) || written.contains(e.getKey())) {
+      boolean changed = !e.getValue().equals(oldVal);
+      differs |= changed;
+      if (changed || written.contains(e.getKey())) {
         addedOrChanged.put(e.getKey(), e.getValue());
       }
     }
     for (String key : oldMeta.properties().keySet()) {
       if (!newMeta.properties().containsKey(key)) {
         removed.add(key);
+        differs = true;
       }
     }
     for (String key : written) {
@@ -1340,12 +1349,13 @@ public class InlineDeltaCodec {
     // Location change
     if (!newMeta.location().equals(oldMeta.location())) {
       updates.add(new SetLocationUpdate(newMeta.location()));
+      differs = true;
     }
 
     // Statistics files, last: replay removes a snapshot's with the snapshot
-    statisticsUpdates(oldMeta, newMeta, own, change.removed, updates);
+    differs |= statisticsUpdates(oldMeta, newMeta, own, change.removed, updates);
 
-    return updates.isEmpty() ? null : updates;
+    return differs ? updates : null;
   }
 
   /**
@@ -1661,9 +1671,9 @@ public class InlineDeltaCodec {
    * changes set or remove and it lacks (a transaction that set a snapshot's and then removed them
    * removes them, as Iceberg's retry and a REST server do): a snapshot the delta removes ({@code
    * removed}) takes its statistics with it, as {@code TableMetadata.Builder.removeSnapshots} drops
-   * them.
+   * them. Returns whether {@code newMeta}'s files differ from {@code oldMeta}'s.
    */
-  private static void statisticsUpdates(
+  private static boolean statisticsUpdates(
       TableMetadata oldMeta,
       TableMetadata newMeta,
       List<org.apache.iceberg.MetadataUpdate> own,
@@ -1688,10 +1698,13 @@ public class InlineDeltaCodec {
     for (org.apache.iceberg.StatisticsFile file : oldMeta.statisticsFiles()) {
       was.put(file.snapshotId(), file);
     }
+    boolean differs = false;
     Set<Long> kept = new HashSet<>();
     for (org.apache.iceberg.StatisticsFile file : newMeta.statisticsFiles()) {
       kept.add(file.snapshotId());
-      if (!file.equals(was.get(file.snapshotId())) || written.contains(file.snapshotId())) {
+      boolean changed = !file.equals(was.get(file.snapshotId()));
+      differs |= changed;
+      if (changed || written.contains(file.snapshotId())) {
         updates.add(new SetStatisticsUpdate(file));
       }
     }
@@ -1702,8 +1715,9 @@ public class InlineDeltaCodec {
     Set<Long> keptPartition = new HashSet<>();
     for (org.apache.iceberg.PartitionStatisticsFile file : newMeta.partitionStatisticsFiles()) {
       keptPartition.add(file.snapshotId());
-      if (!file.equals(wasPartition.get(file.snapshotId()))
-          || writtenPartition.contains(file.snapshotId())) {
+      boolean changed = !file.equals(wasPartition.get(file.snapshotId()));
+      differs |= changed;
+      if (changed || writtenPartition.contains(file.snapshotId())) {
         updates.add(new SetPartitionStatisticsUpdate(file));
       }
     }
@@ -1713,6 +1727,7 @@ public class InlineDeltaCodec {
     for (Long snapshotId : dropped) {
       if (!kept.contains(snapshotId) && !gone.contains(snapshotId)) {
         updates.add(new RemoveStatisticsUpdate(snapshotId));
+        differs |= was.containsKey(snapshotId);
       }
     }
     Set<Long> droppedPartition = new java.util.LinkedHashSet<>(wasPartition.keySet());
@@ -1720,8 +1735,10 @@ public class InlineDeltaCodec {
     for (Long snapshotId : droppedPartition) {
       if (!keptPartition.contains(snapshotId) && !gone.contains(snapshotId)) {
         updates.add(new RemovePartitionStatisticsUpdate(snapshotId));
+        differs |= wasPartition.containsKey(snapshotId);
       }
     }
+    return differs;
   }
 
   /**
