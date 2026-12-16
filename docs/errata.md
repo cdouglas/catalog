@@ -1165,6 +1165,50 @@ back. Found by a review (2026-12-15).
 
 **Trigger to revisit:** an operator who needs to bring back a table a transaction dropped.
 
+### D66. Properties that decide what an operation does are outside the conflict witness
+
+The conflict encodings judge a table's properties as one concern, a map of strings whose keys mean
+nothing to replay: a change of properties alone by key commutes with every change but the table's
+own, and a record that touches no property ignores changes of them. Some keys, though, decide what
+an operation does, or must agree with other state, and Iceberg's retry reads them again where the
+record lands. Each such dependency is handled where it was found, by a rule of its own:
+
+- **Expiry and GC settings** (`gc.enabled`, `history.expire.max-snapshot-age-ms`,
+  `history.expire.min-snapshots-to-keep`, `history.expire.max-ref-age-ms`): an expiry's witness
+  reads no property, so it merges after a change that turned GC off or raised the retention, and
+  its writer's cleanup deletes the files of what it chose. Iceberg's retry would read the settings
+  again (C12 (expiry ignores newer settings)) and fail, or keep more. Judged on 2026-12-15 an
+  order Iceberg allows, the expiry first, since the two overlap; `TestConflictMatrix` asserts the
+  merge.
+- **Metrics modes and the schema** (`write.metadata.metrics.column.<name>`): a change of properties
+  by key reads the schema only if it sets a mode (`TableChange.setsMetricsModes`), which holds
+  while no table's metrics config names a column the table lacks. A replace broke that until the
+  fork's C46 (replace keeps dropped columns' properties); a table registered from a metadata file
+  another catalog wrote may still hold such a key, and a property change by key then merges where
+  Iceberg's retry fails.
+- **Drops** (`gc.enabled`: whether a purge may delete the files, whether a dropped inline view
+  keeps a metadata file for `registerView`): decided by the writer on the version it read, which
+  the drop's condition, the version, holds it to.
+- **Replay's own reads** (`write.metadata.previous-versions-max`, how many earlier metadata files a
+  table lists; a view's `version.history.num-entries`, how many versions it keeps): read from the
+  state each record lands on, as Iceberg's retry reads them.
+- **A data commit's manifests** (`commit.manifest-merge.enabled`,
+  `commit.manifest.min-count-to-merge`, `commit.manifest.target-size-bytes`): a merged record
+  carries the manifests its writer built under the settings it read, where Iceberg's retry would
+  build them under the settings where it lands; logically the same table, which is all I12 asks.
+
+A general fix would name the keys that govern the catalog's or Iceberg's behaviour, a closed set
+kept in step with the fork's `TableProperties`, and track them apart from the map: as one concern
+that changes whenever any of them does (versioned together), which an expiry, a drop and a change
+of metrics modes read; or as a stamp per key or per group (versioned individually), which costs
+checkpoint state per table and witness bits per record. A change of a governing key might also go
+versioned only, never by key, so that no writer that decided by one races a blind change of it. A
+check that fails when Iceberg's `TableProperties` gains a key outside the set would keep the set
+current.
+
+**Trigger to revisit:** another dependency of this kind (from the fuzzers or a review); a release
+of Iceberg that adds keys with such semantics; or work on the catalog after the paper.
+
 ## Test Coverage Gaps
 
 ### T3. Cloud integration tests rely on emulators for some behaviour
