@@ -419,6 +419,37 @@ class TestRebaseProperties {
   }
 
   /**
+   * Round main7im-s-2's rebase.10, as printed (Bug 205): R, a table transaction, sets a snapshot's
+   * statistics file, appends, and removes the file again; the window sets that snapshot's file.
+   * R's delta carried neither its set nor its removal, so its append merged over the window's file,
+   * which stayed, where Iceberg's retry applies R's updates again and ends with none.
+   */
+  @Example
+  void aTransactionThatSetAndRemovedAStatisticsFileRemovesTheWindows() {
+    anAdmittedTransactionIsWhatItsRetryWouldCommit("concern-vector", 3, true,
+        LocalCatalogMode.APPEND_TM, true,
+        List.of(cmd(TableScript.Kind.DELETE_FILE, 3, 4, 2),
+            cmd(TableScript.Kind.DELETE_BY_NAME, 4, 9, 6),
+            cmd(TableScript.Kind.REPLACE, 9, 8, 1),
+            cmd(TableScript.Kind.ADD_PARTITION_FIELD, 5, 3, 4),
+            cmd(TableScript.Kind.REMOVE_REF, 4, 10, 7),
+            cmd(TableScript.Kind.REMOVE_REF, 10, 5, 4),
+            cmd(TableScript.Kind.BRANCH_APPEND, 6, 0, 11),
+            cmd(TableScript.Kind.CATALOG_TXN, 3, 5, 6),
+            cmd(TableScript.Kind.REMOVE_ROW_DELTA, 6, 6, 11),
+            cmd(TableScript.Kind.REMOVE_PARTITION_FIELD, 4, 9, 3),
+            cmd(TableScript.Kind.TRANSACTION, 6, 11, 3),
+            cmd(TableScript.Kind.REWRITE_FILES, 3, 10, 3)),
+        List.of(cmd(TableScript.Kind.STATISTICS, 8, 2, 8)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 2, 10, 0),
+            cmd(TableScript.Kind.STATISTICS, 9, 4, 1),
+            cmd(TableScript.Kind.MERGE_APPEND, 6, 11, 10),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 0, 0, 2),
+            cmd(TableScript.Kind.STATISTICS, 3, 8, 1)),
+        true, 1, false);
+  }
+
+  /**
    * C3's other half (gap plan 2.6): R landing after a record that itself landed on a table changed
    * since its writer read it. The window's last step is raced by an inner window of data commits,
    * through a writer of its own, just before that step's first write: the step's record merges

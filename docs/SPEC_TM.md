@@ -583,11 +583,16 @@ Statistics and partition statistics files go as Iceberg's JSON of each
 (`StatisticsFileParser`, `PartitionStatisticsFileParser`: what a metadata
 file holds, naming its snapshot), gzipped as schemas are. `computeDelta`
 sends each file the commit's metadata has that its base lacks or has
-otherwise, in the order the commit's metadata lists them (the order its
-builder's map gave them, which replay's builder gives them by setting them
-in that order), then a removal for each snapshot whose file the commit
-dropped, unless the delta removes the snapshot, which takes its statistics
-with it (`TableMetadata.Builder.removeSnapshots`). Replay applies them as
+otherwise, or that the commit's own changes set (`TableMetadata.changes()`
+after its base's, as a REST client sends a transaction's), in the order the
+commit's metadata lists them (the order its builder's map gave them, which
+replay's builder gives them by setting them in that order), then a removal
+for each snapshot whose file the commit dropped, or whose file its own
+changes set or removed and its metadata lacks (a transaction that set a
+snapshot's file and then removed it removes it where it lands, as Iceberg's
+retry and a REST server would), unless the delta removes the snapshot,
+which takes its statistics with it
+(`TableMetadata.Builder.removeSnapshots`). Replay applies them as
 the builder's `setStatistics` (replacing the snapshot's file),
 `removeStatistics` (nothing if the snapshot has none) and their partition
 counterparts, natively on the table's fields (`NativeDelta`). A conflict

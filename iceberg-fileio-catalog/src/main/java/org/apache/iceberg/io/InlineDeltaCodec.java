@@ -1302,16 +1302,33 @@ public class InlineDeltaCodec {
       updates.add(new SetDefaultSortOrderUpdate(newMeta.defaultSortOrderId()));
     }
 
-    // Property changes
+    // Property changes: the keys whose values differ, and those the commit's own changes set or
+    // remove, at their new values (a transaction that set a key and then removed it removes it,
+    // as Iceberg's retry and a REST server do)
+    List<org.apache.iceberg.MetadataUpdate> own = ownChanges(oldMeta, newMeta);
+    Set<String> written = new HashSet<>();
+    for (org.apache.iceberg.MetadataUpdate update : own) {
+      if (update instanceof org.apache.iceberg.MetadataUpdate.SetProperties) {
+        written.addAll(((org.apache.iceberg.MetadataUpdate.SetProperties) update).updated()
+            .keySet());
+      } else if (update instanceof org.apache.iceberg.MetadataUpdate.RemoveProperties) {
+        written.addAll(((org.apache.iceberg.MetadataUpdate.RemoveProperties) update).removed());
+      }
+    }
     Map<String, String> addedOrChanged = new HashMap<>();
     Set<String> removed = new HashSet<>();
     for (Map.Entry<String, String> e : newMeta.properties().entrySet()) {
       String oldVal = oldMeta.properties().get(e.getKey());
-      if (!e.getValue().equals(oldVal)) {
+      if (!e.getValue().equals(oldVal) || written.contains(e.getKey())) {
         addedOrChanged.put(e.getKey(), e.getValue());
       }
     }
     for (String key : oldMeta.properties().keySet()) {
+      if (!newMeta.properties().containsKey(key)) {
+        removed.add(key);
+      }
+    }
+    for (String key : written) {
       if (!newMeta.properties().containsKey(key)) {
         removed.add(key);
       }
@@ -1326,7 +1343,7 @@ public class InlineDeltaCodec {
     }
 
     // Statistics files, last: replay removes a snapshot's with the snapshot
-    statisticsUpdates(oldMeta, newMeta, change.removed, updates);
+    statisticsUpdates(oldMeta, newMeta, own, change.removed, updates);
 
     return updates.isEmpty() ? null : updates;
   }
@@ -1638,16 +1655,35 @@ public class InlineDeltaCodec {
 
   /**
    * Adds to {@code updates} the statistics and partition statistics files {@code newMeta} sets
-   * that {@code oldMeta} lacks or has otherwise, in {@code newMeta}'s order (the order its builder
-   * gave them, which replay's builder gives them by setting them in it), then those it removes of
-   * snapshots it keeps: a snapshot the delta removes ({@code removed}) takes its statistics with
-   * it, as {@code TableMetadata.Builder.removeSnapshots} drops them.
+   * that {@code oldMeta} lacks or has otherwise, or that the commit's own changes ({@code own})
+   * set, in {@code newMeta}'s order (the order its builder gave them, which replay's builder gives
+   * them by setting them in it), then those it removes of snapshots it keeps, or that its own
+   * changes set or remove and it lacks (a transaction that set a snapshot's and then removed them
+   * removes them, as Iceberg's retry and a REST server do): a snapshot the delta removes ({@code
+   * removed}) takes its statistics with it, as {@code TableMetadata.Builder.removeSnapshots} drops
+   * them.
    */
   private static void statisticsUpdates(
       TableMetadata oldMeta,
       TableMetadata newMeta,
+      List<org.apache.iceberg.MetadataUpdate> own,
       java.util.Collection<Long> removed,
       List<DeltaUpdate> updates) {
+    Set<Long> written = new java.util.LinkedHashSet<>();
+    Set<Long> writtenPartition = new java.util.LinkedHashSet<>();
+    for (org.apache.iceberg.MetadataUpdate update : own) {
+      if (update instanceof org.apache.iceberg.MetadataUpdate.SetStatistics) {
+        written.add(((org.apache.iceberg.MetadataUpdate.SetStatistics) update).snapshotId());
+      } else if (update instanceof org.apache.iceberg.MetadataUpdate.RemoveStatistics) {
+        written.add(((org.apache.iceberg.MetadataUpdate.RemoveStatistics) update).snapshotId());
+      } else if (update instanceof org.apache.iceberg.MetadataUpdate.SetPartitionStatistics) {
+        writtenPartition.add(
+            ((org.apache.iceberg.MetadataUpdate.SetPartitionStatistics) update).snapshotId());
+      } else if (update instanceof org.apache.iceberg.MetadataUpdate.RemovePartitionStatistics) {
+        writtenPartition.add(
+            ((org.apache.iceberg.MetadataUpdate.RemovePartitionStatistics) update).snapshotId());
+      }
+    }
     Map<Long, org.apache.iceberg.StatisticsFile> was = new HashMap<>();
     for (org.apache.iceberg.StatisticsFile file : oldMeta.statisticsFiles()) {
       was.put(file.snapshotId(), file);
@@ -1655,7 +1691,7 @@ public class InlineDeltaCodec {
     Set<Long> kept = new HashSet<>();
     for (org.apache.iceberg.StatisticsFile file : newMeta.statisticsFiles()) {
       kept.add(file.snapshotId());
-      if (!file.equals(was.get(file.snapshotId()))) {
+      if (!file.equals(was.get(file.snapshotId())) || written.contains(file.snapshotId())) {
         updates.add(new SetStatisticsUpdate(file));
       }
     }
@@ -1666,21 +1702,47 @@ public class InlineDeltaCodec {
     Set<Long> keptPartition = new HashSet<>();
     for (org.apache.iceberg.PartitionStatisticsFile file : newMeta.partitionStatisticsFiles()) {
       keptPartition.add(file.snapshotId());
-      if (!file.equals(wasPartition.get(file.snapshotId()))) {
+      if (!file.equals(wasPartition.get(file.snapshotId()))
+          || writtenPartition.contains(file.snapshotId())) {
         updates.add(new SetPartitionStatisticsUpdate(file));
       }
     }
     Set<Long> gone = new HashSet<>(removed);
-    for (Long snapshotId : was.keySet()) {
+    Set<Long> dropped = new java.util.LinkedHashSet<>(was.keySet());
+    dropped.addAll(written);
+    for (Long snapshotId : dropped) {
       if (!kept.contains(snapshotId) && !gone.contains(snapshotId)) {
         updates.add(new RemoveStatisticsUpdate(snapshotId));
       }
     }
-    for (Long snapshotId : wasPartition.keySet()) {
+    Set<Long> droppedPartition = new java.util.LinkedHashSet<>(wasPartition.keySet());
+    droppedPartition.addAll(writtenPartition);
+    for (Long snapshotId : droppedPartition) {
       if (!keptPartition.contains(snapshotId) && !gone.contains(snapshotId)) {
         updates.add(new RemovePartitionStatisticsUpdate(snapshotId));
       }
     }
+  }
+
+  /**
+   * The changes the commit itself made to {@code oldMeta}: those {@code newMeta}'s builders
+   * recorded after {@code oldMeta}'s, as Iceberg's builder starts from its base's (a transaction's
+   * updates, in order, as a REST client sends them); none if {@code newMeta} was not built from
+   * {@code oldMeta}.
+   */
+  private static List<org.apache.iceberg.MetadataUpdate> ownChanges(
+      TableMetadata oldMeta, TableMetadata newMeta) {
+    List<org.apache.iceberg.MetadataUpdate> was = oldMeta.changes();
+    List<org.apache.iceberg.MetadataUpdate> now = newMeta.changes();
+    if (now.size() < was.size()) {
+      return List.of();
+    }
+    for (int i = 0; i < was.size(); i++) {
+      if (now.get(i) != was.get(i)) {
+        return List.of();
+      }
+    }
+    return now.subList(was.size(), now.size());
   }
 
   /**

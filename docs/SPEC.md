@@ -1010,14 +1010,16 @@ The same in both forms:
   new metadata. An update that changes no key goes whole, and applies only
   at the version read.
 - **A table's:** the delta's keys whose values differ between the version
-  read and the new metadata. Iceberg's `replaceProperties` records no others
-  (`TableMetadata.changes()`, which a REST client sends, holds the same). So
-  a key that an update of several keys sets to the value it had at the read,
-  or removes where it was absent, is in no record: by key, a merge leaves
-  another writer's change of that key since, where Iceberg's client retry
-  would apply the update's value again, and a REST server would not. An
-  update of one key that changes nothing commits nothing, in Iceberg and
-  here.
+  read and the new metadata, and the keys the commit's own changes set or
+  remove (`TableMetadata.changes()` after the version read's, which a REST
+  client sends), at their values in the new metadata: a transaction that
+  sets a key and then removes it, or sets it back, carries it. Iceberg's
+  `replaceProperties` records no others. So a key that one update of
+  several keys sets to the value it had at the read, or removes where it
+  was absent, is in no record: by key, a merge leaves another writer's
+  change of that key since, where Iceberg's client retry would apply the
+  update's value again, and a REST server would not. An update of one key
+  that changes nothing commits nothing, in Iceberg and here.
 
 ### Namespaces
 

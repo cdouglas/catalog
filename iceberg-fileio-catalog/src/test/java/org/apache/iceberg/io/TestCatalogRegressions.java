@@ -16080,4 +16080,112 @@ public class TestCatalogRegressions {
       assertThat(after.state().isInlineTable(1)).isFalse();
     }
   }
+
+  /**
+   * Bug 205 (transaction's undone writes dropped): an inline delta carried the statistics and
+   * properties whose values differ between the version its writer read and the new metadata. A
+   * table transaction that set a snapshot's statistics and then removed them (or set a property
+   * and then removed it) carried neither, so its append, which reads neither, merged over another
+   * writer's statistics (or property) set since, which stayed. Iceberg's retry applies the
+   * transaction's updates again, as a REST server applies the changes its client sends, and ends
+   * with none. The delta carries what the commit's own changes write, at their new values.
+   */
+  @Nested
+  class ATransactionsUndoneWrites {
+    private final TableIdentifier t = TableIdentifier.of("ns", "t");
+    private final Schema schema = new Schema(
+        Types.NestedField.required(1, "id", Types.IntegerType.get()));
+
+    private org.apache.iceberg.DataFile file(String name) {
+      return org.apache.iceberg.DataFiles.builder(org.apache.iceberg.PartitionSpec.unpartitioned())
+          .withPath("mem:///data/" + name + ".parquet")
+          .withFileSizeInBytes(10)
+          .withRecordCount(1)
+          .build();
+    }
+
+    private org.apache.iceberg.StatisticsFile statistics(
+        org.apache.iceberg.Snapshot measured, String name) {
+      return new org.apache.iceberg.GenericStatisticsFile(
+          measured.snapshotId(), "mem:///data/" + name + ".puffin", 100, 10,
+          List.of(new org.apache.iceberg.GenericBlobMetadata(
+              "apache-datasketches-theta-v1", measured.snapshotId(),
+              measured.sequenceNumber(), List.of(1), Map.of("ndv", "3"))));
+    }
+
+    private Map<String, String> props(boolean byKey) {
+      return Map.of(LogCatalogProperties.CONFLICT_ENCODING, "concern-vector",
+          LogCatalogProperties.PROPERTY_MERGE, String.valueOf(byKey));
+    }
+
+    /** {@code txn}'s commit, with {@code window} run through another writer just before it. */
+    private void racing(InMemoryAtomicFileIO io, org.apache.iceberg.Transaction txn,
+        Runnable window) {
+      InMemorySharedLog log = LocalCatalogMode.sharedLog(io, "mem:///warehouse/catalog-c");
+      boolean[] raced = {false};
+      log.intercept(new InMemorySharedLog.Interceptor() {
+        @Override
+        public InMemorySharedLog.WriteFault beforeWrite(
+            InMemorySharedLog.Request request, byte[] payload) {
+          if (request == InMemorySharedLog.Request.APPEND && !raced[0]) {
+            raced[0] = true;
+            window.run();
+          }
+          return InMemorySharedLog.WriteFault.NONE;
+        }
+      });
+      try {
+        txn.commitTransaction();
+      } finally {
+        log.intercept(null);
+      }
+      assertThat(raced[0]).isTrue();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
+    void aStatisticsFileSetThenRemovedStaysRemoved(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = mode.catalog(io, "mem:///warehouse", "c", props(false));
+      catalog.createNamespace(Namespace.of("ns"));
+      catalog.buildTable(t, schema).withProperty("format-version", "2").create()
+          .newFastAppend().appendFile(file("a")).commit();
+      org.apache.iceberg.Snapshot measured = catalog.loadTable(t).currentSnapshot();
+      org.apache.iceberg.Transaction txn = catalog.loadTable(t).newTransaction();
+      txn.updateStatistics().setStatistics(statistics(measured, "r")).commit();
+      txn.updateStatistics().removeStatistics(measured.snapshotId()).commit();
+      txn.newFastAppend().appendFile(file("b")).commit();
+      LogCatalog other = mode.catalog(io, "mem:///warehouse", "c", props(false));
+      racing(io, txn, () -> other.loadTable(t).updateStatistics()
+          .setStatistics(statistics(measured, "w")).commit());
+      Table table = catalog.loadTable(t);
+      assertThat(table.statisticsFiles()).isEmpty();
+      assertThat(table.currentSnapshot().addedDataFiles(table.io()))
+          .extracting(f -> f.location()).containsExactly("mem:///data/b.parquet");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
+    void aPropertySetThenRemovedStaysRemoved(LocalCatalogMode mode) {
+      for (boolean byKey : new boolean[] {false, true}) {
+        InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+        LogCatalog catalog = mode.catalog(io, "mem:///warehouse", "c", props(byKey));
+        catalog.createNamespace(Namespace.of("ns"));
+        catalog.buildTable(t, schema).withProperty("format-version", "2").withProperty("k", "v0")
+            .create().newFastAppend().appendFile(file("a")).commit();
+        org.apache.iceberg.Transaction txn = catalog.loadTable(t).newTransaction();
+        txn.updateProperties().set("j", "r").commit();
+        txn.updateProperties().remove("j").commit();
+        txn.updateProperties().set("k", "r").commit();
+        txn.updateProperties().set("k", "v0").commit();
+        txn.newFastAppend().appendFile(file("b")).commit();
+        LogCatalog other = mode.catalog(io, "mem:///warehouse", "c", props(byKey));
+        racing(io, txn, () -> other.loadTable(t).updateProperties()
+            .set("j", "w").set("k", "w").commit());
+        Map<String, String> properties = catalog.loadTable(t).properties();
+        assertThat(properties).as("by key: %s", byKey).doesNotContainKey("j");
+        assertThat(properties).as("by key: %s", byKey).containsEntry("k", "v0");
+      }
+    }
+  }
 }
