@@ -481,6 +481,14 @@ final class TableScript {
       // steps alike in every catalog that rejected it (round p27-s, diff.4)
       int start = nextFile;
       RuntimeException rejected = runStep(step);
+      // A step rejected as a stale read was rejected before its commit refreshed the handle, where a
+      // catalog that served the read rejected it after (a validation): the handle then moved in one
+      // catalog and not in the other, and the next step built its files on another spec (round
+      // main8im-s-1, diff.5). It refreshes, as the reader of a manifest that is gone does, so a
+      // rejected step leaves the handle alike in every catalog that rejected it
+      if (rejected != null && rejected == staleRejection) {
+        table.refresh();
+      }
       holdCurrentList();
       if (rejected != null) {
         if (nextFile - start >= REJECTED_STEP_NAMES) {

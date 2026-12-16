@@ -68,7 +68,8 @@ import org.apache.iceberg.catalog.Namespace;
  * nothing else reads through its catalog. A handle reads its current snapshot's manifest list as
  * it loads (a stale step's handle) and at the end of each step (the runner's handle): an inline-ML
  * catalog's handle holds its lists, and a pointer catalog's holds a list once it has read it, as a
- * handle that scanned does.
+ * handle that scanned does. After a step rejected as a stale read, the runner's handle refreshes
+ * first, as the step's commit would have before a rejection in the other catalog.
  *
  * <p>A paged catalog reads like one that never pages, the same way ({@link
  * #aPagedCatalogReadsLikeOneThatNeverPages}).
@@ -87,7 +88,19 @@ class TestInlineDifferentialProperties {
       @ForAll("otherModes") LocalCatalogMode otherMode,
       @ForAll boolean otherGzip,
       @ForAll("schedules") List<TableScript.Cmd> schedule) {
-    Map<String, String> inlineProperties = properties(maxUpdateSize, gzip);
+    readsLikeAPointerCatalog(formatVersion, partitioned, mode, maxUpdateSize, gzip, otherMode,
+        otherGzip, schedule, Map.of());
+  }
+
+  /**
+   * {@link #inlineCatalogReadsLikeAPointerCatalog}, with {@code extra} properties for the inline
+   * arm's catalogs (an example's manifest content, which a round turns on for every catalog).
+   */
+  private void readsLikeAPointerCatalog(
+      int formatVersion, boolean partitioned, LocalCatalogMode mode, int maxUpdateSize,
+      boolean gzip, LocalCatalogMode otherMode, boolean otherGzip,
+      List<TableScript.Cmd> schedule, Map<String, String> extra) {
+    Map<String, String> inlineProperties = with(properties(maxUpdateSize, gzip), extra);
     ClockSteps clock = new ClockSteps();
     InMemoryAtomicFileIO pointerIo = new InMemoryAtomicFileIO();
     InMemoryAtomicFileIO inlineIo = new InMemoryAtomicFileIO();
@@ -105,7 +118,8 @@ class TestInlineDifferentialProperties {
             LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", REFRESHING),
             formatVersion, partitioned, new StringBuilder());
     LogCatalog inlineOther =
-        otherMode.catalog(inlineIo, WAREHOUSE, "c", properties(maxUpdateSize, otherGzip));
+        otherMode.catalog(
+            inlineIo, WAREHOUSE, "c", with(properties(maxUpdateSize, otherGzip), extra));
     TableScript.Runner i =
         new TableScript.Runner(inline, inlineOther, formatVersion, partitioned, trace);
     compare(pointerIo, inlineIo, POINTER, trace, clockStepped(clock, trace), rejected(p, i));
@@ -459,6 +473,30 @@ class TestInlineDifferentialProperties {
             + " EXPIRE_SNAPSHOTS(0,0,2) DELETE_BY_NAME(0,0,0)"));
   }
 
+  /**
+   * A replace moved the table to a partitioned spec, a stale handle's expiry removed the snapshots
+   * before it, and the runner's handle, loaded before the replace, read for a row delta a manifest
+   * the expiry removed: in the pointer catalog, whose expiry kept the file, its commit refreshed
+   * and its validation rejected it; in the inline catalog holding content, whose content went with
+   * the snapshots, it was a stale read before the refresh. The runner's next append then built its
+   * file on the partitioned spec in one catalog and the unpartitioned one in the other, though the
+   * catalogs held the same table (round main8im-s-1's diff.5, which ran with manifest content):
+   * the runner refreshes its handle after a stale read.
+   */
+  @Example
+  void aStepRejectedAsAStaleReadLeavesTheHandleRefreshed() {
+    readsLikeAPointerCatalog(
+        3, false, LocalCatalogMode.COMPACT_ML, 2048, false, LocalCatalogMode.CAS_ML, false,
+        schedule("CREATE_TAG(0,10,2) FAST_APPEND(11,0,10) LONG_OVERWRITE(4,6,7) SORT_ORDER(8,11,5)"
+            + " REPLACE(8,11,11) STALE(2,0,2) EXPIRE_SNAPSHOTS(2,6,9) MERGE_ROW_DELTA(0,4,0)"
+            + " FAST_APPEND(11,2,2) CREATE_BRANCH(4,10,11) REMOVE_PROPERTY(4,3,5) STALE(0,0,1)"
+            + " OVERWRITE_PARTITION(5,9,7) REPLACE(10,3,0) CREATE_BRANCH(5,9,6)"
+            + " EQUALITY_DELETE(5,10,11) STATISTICS(11,2,4) DELETE_FILE(2,5,3) ROLLBACK(7,5,5)"
+            + " REMOVE_ROW_DELTA(10,10,11) ADD_COLUMN(5,9,11) SET_LOCATION(9,0,10)"
+            + " UPDATE_COLUMN(7,11,3)"),
+        Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true"));
+  }
+
   /** A schedule as a trace prints it: {@code KIND(a,b,c)} for each command. */
   private static List<TableScript.Cmd> schedule(String trace) {
     List<TableScript.Cmd> schedule = new ArrayList<>();
@@ -506,6 +544,12 @@ class TestInlineDifferentialProperties {
   /** A commit's first attempt refreshes, as Iceberg's do: see the class's comment. */
   private static final Map<String, String> REFRESHING =
       Map.of(LogCatalogProperties.COMMIT_REFRESH, "always");
+
+  private static Map<String, String> with(Map<String, String> base, Map<String, String> extra) {
+    Map<String, String> merged = new java.util.HashMap<>(base);
+    merged.putAll(extra);
+    return merged;
+  }
 
   private static Map<String, String> properties(int maxUpdateSize, boolean gzip) {
     return Map.of(
