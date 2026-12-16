@@ -1070,7 +1070,12 @@ The cleanup never deletes a page.
 An inline writer's next update to a pointer table is full mode if the
 full metadata (with any manifest updates) fits; otherwise the table
 stays a pointer table and the update writes another metadata file. The
-snapshots that have manifest list files keep them. Compaction does not
+snapshots that have manifest list files keep them. A delta never updates
+a pointer table: an eviction moves the table's version, so on the version
+its writer read the table is the pointer table it read, and a delta there
+fails the read; on an earlier version, which its writer read inline, it
+is a race the eviction won, rejected
+(`TestCatalogRegressions$ADeltaOnAPointerTable`). Compaction does not
 re-inline tables; `LogCatalog.reinline` does, without a data commit (the
 table's current metadata, unchanged).
 

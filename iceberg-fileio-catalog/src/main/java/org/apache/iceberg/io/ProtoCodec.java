@@ -4473,6 +4473,24 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks that a delta's table held inline metadata on the version its writer read. A pointer
+     * table holds none for a delta to change, and an eviction moves the table's version, so the
+     * table there is as its writer read it: a pointer table, which a writer brings back inline with
+     * full metadata (LogCatalog), never a delta. Replay admitted one and applied it as nothing
+     * (Bug 204 (delta on pointer table admitted)).
+     *
+     * @throws UndefinedValueException for a delta on the version it read of a pointer table
+     */
+    private void checkDeltaOnInline(CatalogState.Builder builder) {
+      if (deltaBytes != null && builder.tableEntry(id) != null
+          && builder.tableVersion(id) == version && !builder.isInlineTable(id)) {
+        throw new UndefinedValueException(
+            "delta: on version " + version + " of table " + id + ", which it read, a table whose"
+                + " metadata is in a file");
+      }
+    }
+
+    /**
      * Checks that the update carries a delta or full metadata. No writer sends neither, and a newer
      * writer's payload in a field this reader does not know would decode as neither, where a reader
      * knowing the field would apply it (Bug 147 (empty update rejected)).
@@ -4604,6 +4622,7 @@ public class ProtoCodec {
       if (current >= 0) {
         checkNotAhead("table", "version", current, version);
       }
+      checkDeltaOnInline(builder);
       String needed = sealedSnapshotNeeded(builder);
       if (needed != null) {
         return needed;

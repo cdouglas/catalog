@@ -16042,4 +16042,42 @@ public class TestCatalogRegressions {
       assertThat(state.snapshotManifests(t.tblId).get(t.parent)).containsExactly(t.manifest);
     }
   }
+
+  /**
+   * Bug 204 (delta on pointer table admitted): a table whose metadata is in a file holds no inline
+   * metadata for a delta to change, and an eviction moves its version, so its writer read the
+   * version as a pointer table and sends a full update to bring it back inline (LogCatalog). Replay
+   * admitted a delta on that version and applied it as nothing, adding the record to the committed
+   * set: it now fails the read. On an earlier version, which its writer read inline, a delta is a
+   * race the eviction won, rejected.
+   */
+  @Nested
+  class ADeltaOnAPointerTable {
+    // db (namespace 1) at version 2, holding table t (1) at version 3, its metadata in a file
+    private final byte[] file = TestProtoActions.catalog()
+        .ns(1, 0, "db", 2)
+        .tbl(1, 1, "t", 3, "s3://bucket/db/t/v3.metadata.json")
+        .build();
+
+    private ProtoCodec.UpdateTableInlineAction delta(int version) {
+      org.apache.iceberg.TableMetadata base = org.apache.iceberg.TableMetadata.newTableMetadata(
+          SCHEMA, org.apache.iceberg.PartitionSpec.unpartitioned(), "s3://bucket/db/t", Map.of());
+      return ProtoCodec.UpdateTableInlineAction.delta(1, version, InlineDeltaCodec.encodeDelta(
+          List.of(new InlineDeltaCodec.SetPropertiesUpdate(Map.of("k", "v"), Set.of())),
+          base.lastUpdatedMillis() + 1, base));
+    }
+
+    @Test
+    void onTheVersionItReadFailsTheRead() {
+      unreadable(file, intentionOf(delta(3)));
+    }
+
+    @Test
+    void onAnEarlierVersionIsRejected() {
+      ProtoCodec.Transaction txn = TestProtoActions.txn(delta(2));
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+      assertThat(after.committed().contains(txn.id())).isFalse();
+      assertThat(after.state().isInlineTable(1)).isFalse();
+    }
+  }
 }
