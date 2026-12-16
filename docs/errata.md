@@ -1165,6 +1165,35 @@ back. Found by a review (2026-12-15).
 
 **Trigger to revisit:** an operator who needs to bring back a table a transaction dropped.
 
+### D65. After a replace that drops a column with a metrics mode, replay admits a property change Iceberg refuses
+
+Iceberg's replace (`TableMetadata.buildReplacement`) keeps the table's properties, among them
+`write.metadata.metrics.column.<name>` for a column its new schema lacks, and checks no metrics
+mode. Iceberg checks the modes against the schema on a create and on every property update
+(`MetricsConfig.validate`, from `PropertiesUpdate`), and a schema update renames and drops the
+keys with their columns (`SchemaUpdate`). So after such a replace every property update, of any
+key, fails (`ValidationException: Invalid metrics config, could not find column ...`) until the
+key is removed. A change of properties by key that read the table before the replace reads the
+schema only if it sets a metrics mode itself (SPEC.md "Property Changes"), so replay admits it
+where Iceberg's retry fails, which design.md I12 forbids. The replace alone, on Iceberg's own
+`InMemoryCatalog`, leaves the key and refuses the next property update. Soak main6-s-1 (job
+rebase.8, seed 8621258008858047618, `blind-append`): the window sets c0's metrics mode and
+replaces the table with a schema without c0, and R, a property set by key, merges.
+`TestRebaseProperties#aPropertyChangeAfterAReplaceThatDroppedAColumnsMetricsMode`, disabled,
+replays it.
+
+Fixes, one or both:
+- In Iceberg, as a C-issue on `core-fixes`: the replace drops the column-keyed properties of
+  columns its new schema lacks, as a schema update does (`PropertyUtil.applySchemaChanges`), or
+  refuses the replace. No table then holds such a key, and the rule for changes by key stands.
+  This changes upstream's behaviour, and no prior report turned up in upstream's record.
+- In replay: a change of properties by key is rejected where the properties it leaves fail
+  `MetricsConfig.validate` against the schema where it lands, which is what Iceberg's retry
+  checks. That holds whatever the fork does, at the cost of a metrics check on each merged
+  property change, a check of state outside the encodings' witnesses.
+
+**Trigger to revisit:** a choice between the fixes.
+
 ## Test Coverage Gaps
 
 ### T3. Cloud integration tests rely on emulators for some behaviour

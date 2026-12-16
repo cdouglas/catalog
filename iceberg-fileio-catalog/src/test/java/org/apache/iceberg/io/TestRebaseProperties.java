@@ -25,6 +25,7 @@ import java.util.Set;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
+import net.jqwik.api.Disabled;
 import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
@@ -549,6 +550,30 @@ class TestRebaseProperties {
             cmd(TableScript.Kind.CREATE_TAG, 10, 2, 5)),
         cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 11, 3, 0),
         true, 1, true);
+  }
+
+  /**
+   * Soak main6-s-1's rebase job (seed 8621258008858047618), errata D65 (replace leaves dangling
+   * metrics mode): the window sets the metrics mode of an added column, c0, then replaces the table
+   * with a schema without it, which keeps the key; R, a property set by key, merges, where
+   * Iceberg's retry fails on the key ({@code MetricsConfig.validate}).
+   */
+  @Disabled("errata D65 (replace leaves dangling metrics mode)")
+  @Example
+  void aPropertyChangeAfterAReplaceThatDroppedAColumnsMetricsMode() {
+    anAdmittedCommitIsWhatItsRetryWouldCommit("blind-append", 3, false,
+        LocalCatalogMode.COMPACT_ML, false,
+        List.of(cmd(TableScript.Kind.REPLACE, 5, 4, 11),
+            cmd(TableScript.Kind.PARTITION_STATISTICS, 4, 9, 0),
+            cmd(TableScript.Kind.INSERT_ROW_DELTA, 2, 10, 10),
+            cmd(TableScript.Kind.ADD_COLUMN, 0, 4, 8),
+            cmd(TableScript.Kind.DELETE_FILE, 10, 5, 4),
+            cmd(TableScript.Kind.FAST_APPEND, 3, 4, 10)),
+        List.of(cmd(TableScript.Kind.SET_PROPERTY, 9, 10, 10),
+            cmd(TableScript.Kind.REPLACE, 6, 11, 0),
+            cmd(TableScript.Kind.SORT_ORDER, 10, 0, 8)),
+        cmd(TableScript.Kind.BIG_PROPERTY, 7, 4, 8),
+        true, 0, true);
   }
 
   /**
