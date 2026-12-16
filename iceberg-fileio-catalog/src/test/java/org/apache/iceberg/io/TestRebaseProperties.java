@@ -523,6 +523,35 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak main6-s-1's rebase job (seed 3319864448160498606): R, an expiry, read version 9; the
+   * window's staged append moved the subject's table to a metadata file, which stamps every
+   * concern, ref and partition ({@code ConcernEncoding.observe}), and its delete brought it back
+   * inline. R met the schema's stamp first ("concern: schema"). The twin, paged at block 1 and
+   * window 0, kept the table inline, so the window's records stamped what they changed, and R met
+   * its tag's creation ("ref: reset (any ref)"). Each rejected R once and committed its retry.
+   */
+  @Example
+  void aTwinKeptInlineMayRejectForARefWhereTheSubjectRejectsForAConcern() {
+    anAdmittedCommitIsWhatItsRetryWouldCommit("concern-vector", 2, false,
+        LocalCatalogMode.COMPACT_ML, true,
+        List.of(cmd(TableScript.Kind.CREATE_TAG, 11, 3, 11),
+            cmd(TableScript.Kind.DELETE_PARTITION, 9, 1, 2),
+            cmd(TableScript.Kind.REMOVE_PARTITION_FIELD, 0, 1, 8),
+            cmd(TableScript.Kind.OVERWRITE, 2, 2, 5),
+            cmd(TableScript.Kind.UPGRADE, 4, 0, 9),
+            cmd(TableScript.Kind.BRANCH_APPEND, 6, 7, 7),
+            cmd(TableScript.Kind.FAST_APPEND, 2, 8, 11),
+            cmd(TableScript.Kind.CHERRY_PICK, 4, 0, 5),
+            cmd(TableScript.Kind.RENAME_COLUMN, 10, 1, 5),
+            cmd(TableScript.Kind.EQUALITY_DELETE, 10, 9, 4)),
+        List.of(cmd(TableScript.Kind.STAGED_APPEND, 3, 7, 8),
+            cmd(TableScript.Kind.DELETE_FILE, 0, 1, 1),
+            cmd(TableScript.Kind.CREATE_TAG, 10, 2, 5)),
+        cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 11, 3, 0),
+        true, 1, true);
+  }
+
+  /**
    * A soak round's failure (p46b-s-3, seed 4693771576957757802): the window's replace drops the
    * source column of the spec R's merge append writes in, so the manifest Iceberg's retry writes
    * there carries a schema its own spec does not bind to. Read with the table's specs, R's retry
@@ -1298,9 +1327,9 @@ class TestRebaseProperties {
    * <p>A merge's refusals compare as one: which one a record meets first depends on its kind, and
    * paging may change that (its full updates are smaller, so a table may stay inline where the
    * subject's moved to a metadata file and went back whole: "merge: pinned" there, a delta's
-   * refusal here; round p22-r0), and so do an encoding's concerns ({@link #byClass}). For the same
-   * reason the subject may reject for the kind of its record ({@link #byKind}) where the twin
-   * admits, and each such rejection stands for one of the twin's of any class: the subject's
+   * refusal here; round p22-r0), and so does a concern encoding's witness ({@link #byClass}). For
+   * the same reason the subject may reject for the kind of its record ({@link #byKind}) where the
+   * twin admits, and each such rejection stands for one of the twin's of any class: the subject's
    * encoding never judged a delta there, the twin's may have, on a table paging kept inline (soak
    * p33-s: "merge: a pointer table" there, "whole" here for an append that starts main afresh,
    * which only its base admits; round p42b-r1p: under concern-vector, "whole: a metadata
@@ -1346,19 +1375,28 @@ class TestRebaseProperties {
   }
 
   /**
-   * Rejections counted by class: a merge's refusals as one, and an encoding's concerns as one
-   * ({@link #admission}). Which concern a rejection names first depends on the kinds of the
-   * records that landed since its base as much as merges do: a full update changes every concern,
-   * a delta only its own, and paging may keep a table inline whose records the subject sent whole
-   * (round p27-s: "concern: schema" unpaged, "concern: snapshot removal" paged, for one expiry).
+   * Rejections counted by class: a merge's refusals as one, and the reasons of a concern
+   * encoding's witness as one ({@link #admission}). Which of them a rejection names first depends
+   * on the kinds of the records that landed since its base as much as merges do: a full update or
+   * a record on a metadata file stamps every concern, ref and partition, a delta only what it
+   * changed, and the witness names the first stamp it reads that moved, concerns before refs,
+   * partitions and the window ({@code ConcernEncoding.rejection}). Paging may keep a table inline
+   * whose records the subject sent whole (round p27-s: "concern: schema" unpaged, "concern:
+   * snapshot removal" paged, for one expiry; soak main6-s-1: "concern: schema" unpaged, "ref:
+   * reset (any ref)" paged, for an expiry after a tag's creation).
    */
   private static Map<String, Long> byClass(Map<String, Long> reasons) {
     Map<String, Long> classes = new java.util.TreeMap<>();
     reasons.forEach((reason, count) -> classes.merge(
-        reason.startsWith("merge:") ? "merge" : reason.startsWith("concern:") ? "concern" : reason,
+        reason.startsWith("merge:") ? "merge" : WITNESS.stream().anyMatch(reason::startsWith)
+            ? "concern" : reason,
         count, Long::sum));
     return classes;
   }
+
+  /** The reasons a concern encoding's witness gives ({@code ConcernEncoding.rejection}). */
+  private static final List<String> WITNESS =
+      List.of("concern:", "removal:", "ref:", "partition:", "window:");
 
   /**
    * Whether {@code reason} rejects a record for its kind or the table's storage, not for what the
