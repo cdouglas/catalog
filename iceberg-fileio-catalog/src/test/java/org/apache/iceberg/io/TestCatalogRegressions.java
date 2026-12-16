@@ -15982,4 +15982,64 @@ public class TestCatalogRegressions {
           .snapshotManifests(t.tblId).get(NEW)).isEmpty();
     }
   }
+
+  /**
+   * Bug 203 (manifest update off a new inline list): a delta's manifest updates build the inline
+   * lists of the snapshots it adds, but replay applied one naming a snapshot whose list is a file,
+   * one placed before its snapshot's AddSnapshot, and one naming a snapshot the table already held:
+   * each gave its snapshot an inline list, its parent's changed, which a snapshot whose list is a
+   * file does not have and a snapshot already in the table never changes. A writer sends a delta's
+   * manifest updates only for the inline-ML snapshots the delta adds, after each one's AddSnapshot
+   * (LogCatalog's sendsList, attachManifestDelta), so replay now fails the read on any other.
+   */
+  @Nested
+  class AManifestUpdateOfNoSnapshotTheDeltaAddsInline {
+    private static final long NEW = 36L;
+
+    @Test
+    void aRemovalFromASnapshotWhoseListIsAFile() {
+      InlineListTable t = new InlineListTable();
+      unreadable(t.file, intentionOf(t.update(t.snapshot(NEW, false), t.main(NEW),
+          new InlineDeltaCodec.RemoveManifestUpdate(NEW, t.suffix()))));
+    }
+
+    @Test
+    void anAddToASnapshotWhoseListIsAFile() {
+      InlineListTable t = new InlineListTable();
+      unreadable(t.file, intentionOf(t.update(t.snapshot(NEW, false), t.main(NEW),
+          new InlineDeltaCodec.AddManifestUpdate(NEW, t.entry, "", null))));
+    }
+
+    @Test
+    void aRemovalBeforeItsSnapshotsAdd() {
+      InlineListTable t = new InlineListTable();
+      unreadable(t.file, intentionOf(t.update(
+          new InlineDeltaCodec.RemoveManifestUpdate(NEW, t.suffix()),
+          t.snapshot(NEW, true), t.main(NEW))));
+    }
+
+    @Test
+    void aRemovalFromASnapshotTheTableHeld() {
+      InlineListTable t = new InlineListTable();
+      unreadable(t.file, intentionOf(t.update(t.snapshot(NEW, true), t.main(NEW),
+          new InlineDeltaCodec.RemoveManifestUpdate(t.parent, t.suffix()))));
+    }
+
+    /** A create's lists (full metadata's) for a snapshot its metadata lacks. */
+    @Test
+    void aCreatesListOfASnapshotItsMetadataLacks() {
+      InlineListTable t = new InlineListTable();
+      unreadable(t.file, intentionOf(t.create(InlineDeltaCodec.encodeDelta(List.of(
+          new InlineDeltaCodec.AddManifestUpdate(t.parent + 1, t.entry, "", 0)), 0L))));
+    }
+
+    /** Without them, the snapshot whose list is a file holds no inline list, and its parent's stays. */
+    @Test
+    void withoutThemTheListsStay() {
+      InlineListTable t = new InlineListTable();
+      CatalogState state = t.landed(t.update(t.snapshot(NEW, false), t.main(NEW)));
+      assertThat(state.snapshotManifests(t.tblId)).doesNotContainKey(NEW);
+      assertThat(state.snapshotManifests(t.tblId).get(t.parent)).containsExactly(t.manifest);
+    }
+  }
 }

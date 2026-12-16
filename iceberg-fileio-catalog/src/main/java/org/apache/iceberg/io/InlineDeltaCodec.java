@@ -588,6 +588,26 @@ public class InlineDeltaCodec {
       builder.setSnapshotManifests(tableId, snapshotId, base);
     }
 
+    /**
+     * Checks that full metadata's manifest updates (a create's, or a full update's) name an
+     * inline-ML snapshot of it: a writer sends lists for those alone (LogCatalog's sendsList).
+     * One naming a snapshot the metadata lacks, or one whose list is a file, gave it an inline
+     * list (Bug 203 (manifest update off a new inline list); a delta's are judged with its record,
+     * UpdateTableInlineAction.checkManifestUpdates).
+     *
+     * @throws ProtoCodec.UndefinedValueException for any other
+     */
+    static void checkListed(MetadataView current, long snapshotId) {
+      Snapshot snap = current.snapshot(snapshotId);
+      String location = snap != null ? snap.manifestListLocation() : null;
+      if (location == null || !location.startsWith("inline://")) {
+        throw new ProtoCodec.UndefinedValueException(
+            "manifest updates: a list of snapshot " + snapshotId
+                + (snap == null ? ", which the metadata lacks" : ", whose list is a file")
+                + ", which no writer sends");
+      }
+    }
+
     void addManifest(MetadataView current, long snapshotId, String path, Integer position) {
       if (parents.containsKey(snapshotId)) {
         added.computeIfAbsent(snapshotId, k -> new ArrayList<>()).add(path);
@@ -769,11 +789,13 @@ public class InlineDeltaCodec {
         }
       } else if (update instanceof AddManifestUpdate) {
         AddManifestUpdate add = (AddManifestUpdate) update;
+        NewSnapshotManifests.checkListed(current, add.snapshotId);
         ManifestFile resolved = resolve(add.manifest, prefix);
         catalogBuilder.addManifestToPool(tableId, resolved);
         newSnapshots.addManifest(
             current, add.snapshotId, resolved.path(), add.position);
       } else if (update instanceof RemoveManifestUpdate) {
+        NewSnapshotManifests.checkListed(current, ((RemoveManifestUpdate) update).snapshotId);
         newSnapshots.removeManifest(current, (RemoveManifestUpdate) update);
       } else if (update instanceof RemoveSnapshotsUpdate) {
         removedSnapshots.addAll(((RemoveSnapshotsUpdate) update).snapshotIds);

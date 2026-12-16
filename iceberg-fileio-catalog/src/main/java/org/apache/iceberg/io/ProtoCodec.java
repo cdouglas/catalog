@@ -4429,6 +4429,50 @@ public class ProtoCodec {
     }
 
     /**
+     * Checks that a delta's manifest updates name only the inline-ML snapshots it adds, each after
+     * its AddSnapshot: a writer sends a delta's lists for those alone (LogCatalog's sendsList,
+     * attachManifestDelta). Replay applied one naming a snapshot whose list is a file, one before
+     * its snapshot's AddSnapshot, and one naming a snapshot the table held: each gave that snapshot
+     * an inline list, its parent's changed, which a snapshot whose list is a file has none of and a
+     * snapshot's list never changes (Bug 203 (manifest update off a new inline list)). The record
+     * alone decides it, so the read fails on any state.
+     *
+     * @throws UndefinedValueException for any other
+     */
+    private void checkManifestUpdates() {
+      if (deltaBytes == null) {
+        return;
+      }
+      Set<Long> added = new HashSet<>();
+      Set<Long> inline = new HashSet<>();
+      for (InlineDeltaCodec.DeltaUpdate update : table().delta().updates) {
+        long snapshotId;
+        if (update instanceof InlineDeltaCodec.AddSnapshotUpdate) {
+          InlineDeltaCodec.AddSnapshotUpdate add = (InlineDeltaCodec.AddSnapshotUpdate) update;
+          added.add(add.snapshotId);
+          if (add.manifestListSuffix.isEmpty()) {
+            inline.add(add.snapshotId);
+          }
+          continue;
+        } else if (update instanceof InlineDeltaCodec.AddManifestUpdate) {
+          snapshotId = ((InlineDeltaCodec.AddManifestUpdate) update).snapshotId;
+        } else if (update instanceof InlineDeltaCodec.RemoveManifestUpdate) {
+          snapshotId = ((InlineDeltaCodec.RemoveManifestUpdate) update).snapshotId;
+        } else {
+          continue;
+        }
+        if (!inline.contains(snapshotId)) {
+          throw new UndefinedValueException(
+              "delta: a manifest update of snapshot " + snapshotId
+                  + (added.contains(snapshotId)
+                      ? ", whose list is a file"
+                      : ", which no AddSnapshot before it adds")
+                  + ", which no writer sends");
+        }
+      }
+    }
+
+    /**
      * Checks that the update carries a delta or full metadata. No writer sends neither, and a newer
      * writer's payload in a field this reader does not know would decode as neither, where a reader
      * knowing the field would apply it (Bug 147 (empty update rejected)).
@@ -4553,6 +4597,7 @@ public class ProtoCodec {
     public String explain(CatalogState.Builder builder) {
       checkPayload();
       checkMergedProperties();
+      checkManifestUpdates();
       // A version no writer reads fails the read before any check of the state rejects it
       checkRead("table", version);
       int current = builder.tableVersion(id);

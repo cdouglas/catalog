@@ -347,6 +347,11 @@ table inline can hold one whose list another writer has since written
 to a file and dropped, by evicting the table (a replace transaction
 commits the snapshots it loaded). A committed snapshot's list never
 changes (design.md I3a): one sent again is the list the snapshot has.
+A delta's manifest update for any snapshot but an inline-ML one that an
+earlier `AddSnapshot` of the delta adds, and full metadata's for a
+snapshot the metadata lacks or whose list is a file, fail the read: each
+would give its snapshot an inline list, or change one that never changes
+(`TestCatalogRegressions$AManifestUpdateOfNoSnapshotTheDeltaAddsInline`).
 A new snapshot's list is sent as a delta against its parent's
 list, and the replay builds it on the parent's *inline* list
 (`NewSnapshotManifests`). A parent whose list is an Avro file has no
