@@ -215,7 +215,9 @@ inline list (empty for none). On apply:
   is its table's prefix) or by an index: a removal that names none (no
   index, and no suffix or an empty one, which every path ends with) fails
   the read
-  (`TestCatalogRegressions$AManifestRemovalThatNamesNoManifest`).
+  (`TestCatalogRegressions$AManifestRemovalThatNamesNoManifest`), and so
+  does one that names manifests both ways, by suffix and by index
+  (`TestCatalogRegressions$ARemovalNamingItsManifestsTwoWays`).
 - A manifest one of the delta's snapshots wrote takes, where a conflict
   encoding admits the delta on a later version of the table, the sequence
   numbers and (v3) first row id that snapshot gets there, as does a

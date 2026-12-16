@@ -15952,4 +15952,34 @@ public class TestCatalogRegressions {
           .hasStackTraceContaining("under another prefix");
     }
   }
+
+  /**
+   * Bug 202 (removal named two ways applied): a RemoveManifest carrying both a path suffix and
+   * parent indices was decoded and applied, removing the manifests either names. A writer names a
+   * snapshot's removals one way (attachManifestDelta: by index where replay holds the parent's
+   * list, else by suffix), so replay now fails the read on one that names them both ways.
+   */
+  @Nested
+  class ARemovalNamingItsManifestsTwoWays {
+    private static final long NEW = 35L;
+
+    @Test
+    void failsTheRead() {
+      InlineListTable t = new InlineListTable();
+      unreadable(t.file, intentionOf(t.update(t.snapshot(NEW, true), t.main(NEW),
+          new InlineDeltaCodec.RemoveManifestUpdate(NEW, t.suffix(), new int[] {0}))));
+    }
+
+    /** Named one way, by its suffix or by its index, the removal applies. */
+    @Test
+    void namedOneWayItApplies() {
+      InlineListTable t = new InlineListTable();
+      assertThat(t.landed(t.update(t.snapshot(NEW, true), t.main(NEW),
+              new InlineDeltaCodec.RemoveManifestUpdate(NEW, t.suffix())))
+          .snapshotManifests(t.tblId).get(NEW)).isEmpty();
+      assertThat(t.landed(t.update(t.snapshot(NEW, true), t.main(NEW),
+              new InlineDeltaCodec.RemoveManifestUpdate(NEW, new int[] {0})))
+          .snapshotManifests(t.tblId).get(NEW)).isEmpty();
+    }
+  }
 }

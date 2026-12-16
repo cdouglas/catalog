@@ -2404,7 +2404,8 @@ public class InlineDeltaCodec {
       this(snapshotId, null, parentIndices);
     }
 
-    private RemoveManifestUpdate(long snapshotId, String manifestPathSuffix, int[] parentIndices) {
+    /** A removal of both forms: no writer sends one, and replay fails the read on it (tests). */
+    RemoveManifestUpdate(long snapshotId, String manifestPathSuffix, int[] parentIndices) {
       this.snapshotId = snapshotId;
       this.manifestPathSuffix = manifestPathSuffix;
       this.parentIndices = parentIndices;
@@ -3032,6 +3033,14 @@ public class InlineDeltaCodec {
           skipField(in, tag & 0x7);
       }
     }
+    if (pathSuffix != null && indices != null) {
+      // A writer names a snapshot's removals one way: by index where replay holds the parent's
+      // list, else by path suffix (attachManifestDelta). One of both removed what either named
+      // (Bug 202 (removal named two ways applied))
+      throw new ProtoCodec.UndefinedValueException(
+          "delta: a manifest removal that names manifests both by path suffix and by index, which"
+              + " no writer sends");
+    }
     // A writer names each manifest it removes, by its path suffix, never empty (no manifest's path
     // is its table's prefix), or by its index (attachManifestDelta). A removal naming none applied:
     // one of no indices set its snapshot's list to the list so far, its parent's for a snapshot
@@ -3045,7 +3054,7 @@ public class InlineDeltaCodec {
       return new RemoveManifestUpdate(snapshotId, pathSuffix);
     }
     return new RemoveManifestUpdate(
-        snapshotId, pathSuffix, indices.stream().mapToInt(Integer::intValue).toArray());
+        snapshotId, indices.stream().mapToInt(Integer::intValue).toArray());
   }
 
   private static SetPropertiesUpdate decodeSetProperties(byte[] bytes, boolean merge)
