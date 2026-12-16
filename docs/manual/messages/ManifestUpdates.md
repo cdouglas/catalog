@@ -266,10 +266,12 @@ its entry without. An export changes no table metadata, and no conflict encoding
 A removal names a manifest by its path, or by its index in the parent's list: the list of the
 snapshot the new one's `AddSnapshot` names as parent, which the writer read inline. A snapshot's
 list never changes, so the paths there are the writer's wherever the parent is. On a later
-version an expiry may have dropped the parent's list: the record does not merge there (`merge:
-the parent's list whose manifests it removes by index is gone`), and its writer's retry reads
-again. On the version its writer read, the list is there: a record whose indices name one it
-lacks, or an index past its end, fails the read.
+version an expiry may have dropped the parent's list (`merge: the parent's list whose manifests
+it removes by index is gone`), or a move of the table to a metadata file and back to inline
+storage, which keeps the parent with its list in a file (`merge: its parent has no inline manifest
+list where it lands`): the record does not merge there, and its writer's retry reads again. On
+the version its writer read, the list is there: a record whose indices name one it lacks, or an
+index past its end, fails the read.
 
 ### Past its base
 

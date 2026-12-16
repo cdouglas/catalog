@@ -283,6 +283,15 @@ final class Landing {
       if (update instanceof RemoveManifestUpdate
           && ((RemoveManifestUpdate) update).parentIndices != null
           && removed((RemoveManifestUpdate) update, adds, builder, tableId, back) == null) {
+        // a parent the table keeps without its inline list: a move of the table to a metadata
+        // file since its writer's read wrote the list to a file, which a return to inline storage
+        // does not bring back (Bug 79's path), as the finalization's check says it
+        AddSnapshotUpdate add = adds.get(((RemoveManifestUpdate) update).snapshotId);
+        Long parent = add != null ? add.parentSnapshotId : null;
+        if (parent != null && !adds.containsKey(parent) && table.snapshot(parent) != null
+            && !builder.hasSnapshotManifests(tableId, parent) && !broughtBack.contains(parent)) {
+          return "its parent has no inline manifest list where it lands";
+        }
         return "the parent's list whose manifests it removes by index is gone";
       }
     }

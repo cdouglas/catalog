@@ -495,6 +495,31 @@ class TestRebaseProperties {
   }
 
   /**
+   * Round main8-s-1's rebase.10, as printed: the window's branch append moves the subject's table
+   * to a metadata file and its property change brings it back inline, without the inline list of
+   * R's parent; R, a merge append that removes its parent's manifests by index, met that first as
+   * "the parent's list whose manifests it removes by index is gone", which is no reason of the
+   * table's storage, where the paged twin's smaller update stayed inline and admitted R. A parent
+   * the table keeps without its inline list is refused as the finalization's check refuses it
+   * (soak main2im-s-3, {@link #byKind}).
+   */
+  @Example
+  void aRemovalByIndexAfterAMoveDroppedItsParentsListIsRefusedForTheStorage() {
+    aMergedAppendAfterAnUpgradeIsWhatItsRetryWouldCommit(true, LocalCatalogMode.APPEND_ML,
+        List.of(cmd(TableScript.Kind.BRANCH_APPEND, 1, 4, 11),
+            cmd(TableScript.Kind.FAST_APPEND, 1, 11, 8),
+            cmd(TableScript.Kind.BRANCH_APPEND, 2, 7, 2),
+            cmd(TableScript.Kind.UPGRADE, 0, 0, 0),
+            cmd(TableScript.Kind.STAGED_APPEND, 1, 4, 8),
+            cmd(TableScript.Kind.POSITION_DELETE, 0, 10, 3),
+            cmd(TableScript.Kind.STAGED_APPEND, 4, 2, 6),
+            cmd(TableScript.Kind.LONG_OVERWRITE, 3, 0, 10)),
+        List.of(cmd(TableScript.Kind.BRANCH_APPEND, 8, 5, 10),
+            cmd(TableScript.Kind.SET_PROPERTY, 0, 8, 1)),
+        cmd(TableScript.Kind.MERGE_APPEND, 10, 8, 0), true, 2);
+  }
+
+  /**
    * Round p42-r0p's rebase.8, shrunk (seed 8411631105837026194): the window's last step, a
    * column update Iceberg refuses as it stages, writes nothing, so the inner racer, which runs at
    * that step's first write, never runs; R, a transaction that comes to an expiry, merges onto the
