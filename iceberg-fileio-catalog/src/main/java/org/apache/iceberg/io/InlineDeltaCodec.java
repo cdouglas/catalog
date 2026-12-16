@@ -742,8 +742,10 @@ public class InlineDeltaCodec {
     // Full metadata applies only on the version its writer read, so its names are under the
     // table's prefix, and a create's payload names none: the check is the format's, not a race's
     String unresolved = decoded.unresolvedNames(prefix);
-    Preconditions.checkState(unresolved == null, "Manifest updates of table %s: %s", tableId,
-        unresolved);
+    if (unresolved != null) {
+      throw new ProtoCodec.UndefinedValueException(
+          "manifest updates of table " + tableId + ": " + unresolved + ", which no writer sends");
+    }
     NewSnapshotManifests newSnapshots = new NewSnapshotManifests(catalogBuilder, tableId);
     List<Long> removedSnapshots = new ArrayList<>();
     // Register the new TM's inline snapshots that have no list yet (the ones this update adds),

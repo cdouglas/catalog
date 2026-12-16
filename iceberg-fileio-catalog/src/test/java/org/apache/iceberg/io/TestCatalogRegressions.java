@@ -15833,4 +15833,123 @@ public class TestCatalogRegressions {
           InlineDeltaCodec.encodeDelta(updates, base.lastUpdatedMillis() + 1, base));
     }
   }
+
+  /**
+   * Table ns.t, its lists inline, after one append: snapshot {@code parent}, whose list names one
+   * manifest. Updates on its version are made by hand, as records no writer sends.
+   */
+  static final class InlineListTable {
+    final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+    final int tblId;
+    final int version;
+    final long parent;
+    /** The parent's manifest, its path and its pool entry. */
+    final String manifest;
+    final ManifestFile entry;
+    final org.apache.iceberg.TableMetadata base;
+    /** The table's manifest prefix, and its inline metadata as the catalog holds it. */
+    final String prefix;
+    final byte[] metadata;
+    final byte codec;
+    final int nsId;
+    final int nsVersion;
+    /** The catalog object. */
+    final byte[] file;
+
+    InlineListTable() {
+      TableIdentifier id = TableIdentifier.of("ns", "t");
+      LogCatalog writer = catalog(io, LocalCatalogMode.APPEND_ML);
+      writer.createNamespace(Namespace.of("ns"));
+      Table table = writer.buildTable(id, SCHEMA).create();
+      table.newFastAppend().appendFile(dataFile("e0")).commit();
+      parent = table.currentSnapshot().snapshotId();
+      base = ((org.apache.iceberg.HasTableOperations) table).operations().current();
+      CatalogState state = CatalogTestSupport.log(io, CATALOG).read().state();
+      tblId = state.tableId(id);
+      version = state.tableVersion(tblId);
+      List<String> list = state.snapshotManifests(tblId).get(parent);
+      assertThat(list).hasSize(1);
+      manifest = list.get(0);
+      entry = state.manifestPool(tblId).get(manifest);
+      prefix = state.manifestListPrefix(tblId);
+      metadata = state.inlineMetadata(tblId);
+      codec = state.inlineMetadataCodec(tblId);
+      nsId = state.namespaceId(Namespace.of("ns"));
+      nsVersion = state.namespaceVersion(nsId);
+      file = io.bytes(CATALOG);
+    }
+
+    /** A create of ns.u from t's metadata, which gives u t's prefix, with {@code lists}. */
+    ProtoCodec.CreateTableInlineAction create(byte[] lists) {
+      return new ProtoCodec.CreateTableInlineAction(
+          -1, nsId, nsVersion, "u", metadata, codec, lists);
+    }
+
+    /** The path suffix that names the parent's manifest: its file name. */
+    String suffix() {
+      return manifest.substring(manifest.lastIndexOf('/') + 1);
+    }
+
+    /** New snapshot {@code snapshotId}, a child of the parent, its list inline or a file. */
+    InlineDeltaCodec.AddSnapshotUpdate snapshot(long snapshotId, boolean inline) {
+      return new InlineDeltaCodec.AddSnapshotUpdate(
+          snapshotId, inline ? "" : "snap-" + snapshotId + "-1-list.avro",
+          Map.of("operation", "append"), 0L, null, 1L, parent, null, null, Footprint.BLIND);
+    }
+
+    /** main moved to {@code snapshotId}. */
+    InlineDeltaCodec.SetSnapshotRefUpdate main(long snapshotId) {
+      return new InlineDeltaCodec.SetSnapshotRefUpdate("main", snapshotId, "branch", 0, 0L, 0L);
+    }
+
+    /** An update of the table on its version, of {@code updates}, encoded as a writer's delta. */
+    ProtoCodec.UpdateTableInlineAction update(InlineDeltaCodec.DeltaUpdate... updates) {
+      return ProtoCodec.UpdateTableInlineAction.delta(tblId, version,
+          InlineDeltaCodec.encodeDelta(List.of(updates), base.lastUpdatedMillis() + 1, base));
+    }
+
+    /** The state after a record of {@code update}, which lands. */
+    CatalogState landed(ProtoCodec.UpdateTableInlineAction update) {
+      ProtoCodec.Transaction txn = TestProtoActions.txn(update);
+      Replica<CatalogState> after = TestProtoActions.apply(file, txn);
+      assertThat(after.committed().contains(txn.id())).as("landed").isTrue();
+      return after.state();
+    }
+  }
+
+  /**
+   * A create's manifest lists (CreateTableInline's delta) that name their manifests under another
+   * prefix than the one the table takes failed the read as a broken invariant
+   * (Preconditions.checkState in InlineDeltaCodec.applyManifestsOnly), not as a value no writer
+   * sends: a create's writer names them under the prefix its metadata gives the table.
+   */
+  @Nested
+  class ACreatesListsUnderAnotherPrefix {
+    @Test
+    void failTheReadAsAValueNoWriterSends() {
+      InlineListTable t = new InlineListTable();
+      byte[] lists = InlineDeltaCodec.encodeDelta(List.of(
+          new InlineDeltaCodec.AddManifestUpdate(t.parent, t.entry, t.prefix, 0)), 0L);
+      // manifest_prefix_digest, field 5, fixed32: the delta's last field
+      assertThat(lists[lists.length - 5]).isEqualTo((byte) 0x2d);
+      byte[] file = t.file;
+      java.util.function.Function<byte[], ProtoCodec.Action> create = t::create;
+
+      ProtoCodec.Transaction txn = TestProtoActions.txn(create.apply(lists));
+      assertThat(TestProtoActions.apply(file, txn).committed().contains(txn.id()))
+          .as("under the table's prefix, it lands").isTrue();
+
+      byte[] elsewhere = lists.clone();
+      elsewhere[elsewhere.length - 4] ^= 1;
+      byte[] intention = intentionOf(create.apply(elsewhere));
+      unreadable(file, intention);
+      org.intentlog.LogView view = AtomicFileLog.decode(file);
+      List<byte[]> records = new ArrayList<>(view.records());
+      records.add(org.intentlog.wire.LogEnvelope.encodeRecord(UuidV7.newUuidV7(), intention));
+      byte[] read = AtomicFileLog.encode(view.checkpoint().orElseThrow(), records);
+      assertThatThrownBy(() -> CatalogTestSupport.replay(read))
+          .hasRootCauseInstanceOf(ProtoCodec.UndefinedValueException.class)
+          .hasStackTraceContaining("under another prefix");
+    }
+  }
 }
