@@ -139,7 +139,7 @@ The catalog runs on a fork of Iceberg 1.12.0,
 [github.com/cdouglas/iceberg](https://github.com/cdouglas/iceberg), branch `atomicio`, published as
 `1.12.0-atomicio-SNAPSHOT`. It is three branches, each on the one before:
 
-- `core-fixes`: fixes for the Iceberg bugs this project's fuzzers and reviews found, C2-C45, one
+- `core-fixes`: fixes for the Iceberg bugs this project's fuzzers and reviews found, C2-C46, one
   upstreamable commit each ([ICEBERG_ISSUES.md](docs/ICEBERG_ISSUES.md); `TestIcebergCoreIssues`
   holds a canary for each).
 - `core-perf`: performance fixes, and the catalog-transaction API with JDBC's and REST's

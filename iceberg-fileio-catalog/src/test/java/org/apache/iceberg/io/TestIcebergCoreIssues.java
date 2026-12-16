@@ -70,9 +70,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Canaries for the Iceberg core bugs this project's fuzzers and reviews found, C1 to C34 in
+ * Canaries for the Iceberg core bugs this project's fuzzers and reviews found, the C-issues of
  * docs/ICEBERG_ISSUES.md: one test each, on Iceberg's own InMemoryCatalog, that asserts the bug is
- * absent. Upstream fixed C1, and the fork's core-fixes branch fixes the others, so every test
+ * absent (those in Iceberg's Flink module have theirs in the Flink integration tests). Upstream fixed C1, and the fork's core-fixes branch fixes the others, so every test
  * passes against the fork. A test that fails means its bug is back: a rebase dropped the fork's
  * fix, or a release changed the behavior. Before dropping a core-fixes commit that upstream seems
  * to have merged, check that its test here still passes. Each test asserts only that the bug is
@@ -1598,6 +1598,33 @@ class TestIcebergCoreIssues {
         .as(BACK, "C45")
         .isInstanceOf(NoSuchTableException.class);
     assertThat(beforeListRead.get()).isNull();
+  }
+
+  /**
+   * C46: a replace kept the properties of columns its new schema lacks, among them a column's
+   * metrics mode ({@code write.metadata.metrics.column.<name>}), which Iceberg checks against the
+   * schema on every property update: after a replace that dropped a column with a metrics mode,
+   * every property update of the table, of any key, failed until the key was removed.
+   */
+  @Test
+  void aReplaceDropsTheMetricsModeOfAColumnItDrops() {
+    InMemoryCatalog catalog = catalog();
+    Table table =
+        catalog.createTable(
+            ID,
+            new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "c0", Types.IntegerType.get())));
+    String mode = TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "c0";
+    table.updateProperties().set(mode, "full").commit();
+
+    catalog.newReplaceTableTransaction(ID, SCHEMA, false).commitTransaction();
+
+    Table replaced = catalog.loadTable(ID);
+    assertThat(replaced.properties()).as(BACK, "C46").doesNotContainKey(mode);
+    assertThatCode(() -> replaced.updateProperties().set("k", "v").commit())
+        .as(BACK, "C46")
+        .doesNotThrowAnyException();
   }
 
   private static org.apache.iceberg.view.View createView(

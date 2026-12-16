@@ -14,7 +14,7 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C45 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C46 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
@@ -23,7 +23,7 @@ asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
 `DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's, C42's,
-C43's, C44's and C45's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
+C43's, C44's, C45's and C46's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -137,7 +137,13 @@ list), which fileio-catalog's fault fuzzer found in soak main2-s-3 on
 2026-12-14, is C29's race one read later, in core's commit path:
 it reproduces on 1.12.0 through `JdbcCatalog`, the code is the same on main
 at `e70a2efcd0`, upstream has no report of it, and the fork fixed it the
-same day. The Fork column is
+same day. C46 (a replace keeping the properties of columns its new schema
+lacks), which fileio-catalog's rebase oracle found in soak main6-s-1 on
+2026-12-16, has been in Iceberg since 0.11.0 (#2048), and
+`TableMetadata.buildReplacement` is the same on main at `e70a2efcd0`;
+upstream has no report of it, though a maintainer asked Spark's
+`CREATE TABLE ... LIKE` to follow the same rule (#17954, merged
+2026-10-14), and the fork fixed it the same day. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -187,6 +193,7 @@ same day. The Fork column is
 | C43. A new schema or partition spec takes the id of one an expiry removed | fixed, `core-fixes` 69ecc4a (counters `last-schema-id`, `last-spec-id`; spec change) | yes (specs since 1.8.0, schemas since 1.9.0) | yes | not reported (2026-12-08); [#18677](https://github.com/apache/iceberg/issues/18677) (open) reports reuse within one REST commit, and its fixes (PR #18678, stale-closed; PR [#19389](https://github.com/apache/iceberg/pull/19389), open) keep the reuse; #2096 (2021) declined a `last-assigned-schema-id`, ids being "local to a metadata file", before removal existed |
 | C44. A new view version takes the id of one the view's expiry dropped | fixed, `core-fixes` 22183ce (counter `last-version-id`; spec change) | yes (since 1.7.2 and 1.8.0) | yes | not reported (2026-12-08); [#12067](https://github.com/apache/iceberg/pull/12067) (1.7.2, 1.8.0) kept the current version by keeping one fewer of the highest; [#8147](https://github.com/apache/iceberg/pull/8147) (2023) left views without REST requirements on the premise that a new version takes a new id; the open materialized view spec ([#11041](https://github.com/apache/iceberg/pull/11041)) and implementation ([#9830](https://github.com/apache/iceberg/pull/9830)) judge freshness by version id |
 | C45. A commit racing a drop with purge reports a missing manifest list | fixed, `core-fixes` e2996b2 | yes | yes | not reported (2026-12-14); reports of a manifest list missing for other causes ([#14195](https://github.com/apache/iceberg/issues/14195), [#1398](https://github.com/apache/iceberg/issues/1398), both closed by the stale bot); C29's sibling |
+| C46. A replace keeps the properties of columns its new schema lacks | fixed, `core-fixes` 0a2a163 | yes (since 0.11.0) | yes | not reported (2026-12-16); a maintainer asked `CREATE TABLE ... LIKE` to drop the column properties of columns its schema lacks ([#17954](https://github.com/apache/iceberg/pull/17954), merged 2026-10-14) |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1456,6 +1463,39 @@ there. A table transaction's retry alike (`BaseTransaction.applyUpdates`).
 - **No workaround** to remove.
 - **Canary:** `aCommitRacingADropWithPurgeFindsTheTableDropped`, on the
   table operations of C27's canary.
+
+### C46. A replace keeps the properties of columns its new schema lacks
+
+Details: [iceberg-issues/C46.md](iceberg-issues/C46.md).
+
+A replace (`TableMetadata.buildReplacement`) keeps the table's
+properties, among them those keyed by a column's name
+(`write.metadata.metrics.column.<name>`, and the Parquet Bloom filter and
+statistics switches) for columns its new schema lacks, and checks
+nothing. Iceberg checks the metrics config against the schema on a create
+and on every property update, and a schema update renames and drops the
+keys with their columns. So after a replace that drops a column with a
+metrics mode, every property update of the table, of any key, fails until
+the key is removed.
+
+- **Cause:** the replace maps no column property to its new schema, as a
+  schema update does, and validates nothing, as a create does.
+- **Found by:** `TestRebaseProperties` (soak main6-s-1, job rebase.8,
+  2026-12-16): a change of properties by key, which reads the schema only
+  if it sets a metrics mode (SPEC.md "Property Changes"), merged after a
+  replace that dropped a column with one, where Iceberg's retry of it
+  failed on the key (design.md I12). The replace alone on
+  `InMemoryCatalog` leaves the key and refuses the next property update.
+- **Fork:** fixed on `core-fixes` by 0a2a163, "Core: Drop the properties
+  of columns a replace drops": the replace drops the column properties of
+  columns its new schema lacks and validates its metrics config as a
+  create's. Its tests are two in `TestReplaceTransaction`. Published
+  2026-12-16 (`atomicio` 993b024f9c).
+- **No workaround** to remove: with the fix, no table's metrics config
+  names a column the table lacks, and the rule for changes by key stands.
+- **Canary:** `aReplaceDropsTheMetricsModeOfAColumnItDrops`; the soak's
+  sample is
+  `TestRebaseProperties#aPropertyChangeAfterAReplaceThatDroppedAColumnsMetricsMode`.
 
 ## Backports
 

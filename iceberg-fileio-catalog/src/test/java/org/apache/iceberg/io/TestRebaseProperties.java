@@ -25,7 +25,6 @@ import java.util.Set;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
-import net.jqwik.api.Disabled;
 import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
@@ -553,12 +552,12 @@ class TestRebaseProperties {
   }
 
   /**
-   * Soak main6-s-1's rebase job (seed 8621258008858047618), errata D65 (replace leaves dangling
-   * metrics mode): the window sets the metrics mode of an added column, c0, then replaces the table
-   * with a schema without it, which keeps the key; R, a property set by key, merges, where
-   * Iceberg's retry fails on the key ({@code MetricsConfig.validate}).
+   * Soak main6-s-1's rebase job (seed 8621258008858047618), C46 (replace keeps dropped columns'
+   * properties): the window sets the metrics mode of an added column, c0, then replaces the table
+   * with a schema without it. On 1.12.0 the replace kept the key, so R, a property set by key,
+   * merged where Iceberg's retry failed on it ({@code MetricsConfig.validate}); the replace drops
+   * it, and both commit R.
    */
-  @Disabled("errata D65 (replace leaves dangling metrics mode)")
   @Example
   void aPropertyChangeAfterAReplaceThatDroppedAColumnsMetricsMode() {
     anAdmittedCommitIsWhatItsRetryWouldCommit("blind-append", 3, false,

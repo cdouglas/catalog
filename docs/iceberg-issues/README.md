@@ -63,7 +63,11 @@ tests and needs moving there, and
 `main` runs `TestRemoveSnapshots`' tests as `@Test`, not `@TestTemplate`,
 so its two there need porting. C44, added the same day, was written on
 1.12.0 (`core-fixes`, after C43), and applies on `main` at `233fd163b3`
-on its own.
+on its own. C45, added 2026-12-14, was written on 1.12.0 (`core-fixes`);
+on `main` at `e70a2efcd0` its change merges on its own, and its
+`TestJdbcCatalog` tests need a merge. C46, added 2026-12-16, was written
+on 1.12.0 (`core-fixes`), and applies on `main` at `e70a2efcd0` on its
+own.
 
 | Issue | Fix | Before a PR |
 |---|---|---|
@@ -111,3 +115,5 @@ on its own.
 | [C42. A commit retried after a conflict counts the manifests an earlier attempt replaced](C42.md) | [`72c5271`](https://github.com/cdouglas/iceberg/commit/72c5271fbb) | don't file alone: offer PR #19187, which carries the same count, the reproductions without a transaction and the filter manager's case (C42.md "Before a PR") |
 | [C43. A new schema or partition spec takes the id of one an expiry removed](C43.md) | [`69ecc4a`](https://github.com/cdouglas/iceberg/commit/69ecc4a045) | a spec change (`last-schema-id`, `last-spec-id`): discuss on dev@ first and expect a vote; it revisits #2096's answer on schema ids; update the REST OpenAPI schema, and comment on #18677 and #19389 (C43.md "Before a PR") |
 | [C44. A new view version takes the id of one the view's expiry dropped](C44.md) | [`22183ce`](https://github.com/cdouglas/iceberg/commit/22183ce66a) | a spec change (`last-version-id`), proposed with C43's; present the REST revert with the materialized view specs' freshness by id, revisit #8147's view requirements, and comment on #11041, #9830 and #19370 (C44.md "Before a PR") |
+| [C45. A commit racing a drop with purge reports a missing manifest list](C45.md) | [`e2996b2`](https://github.com/cdouglas/iceberg/commit/e2996b22b9) | frame it as C29's sibling, the same race one read later; run the Hive and Glue suites; a reviewer may prefer a retry on the next attempt (C45.md "Before a PR") |
+| [C46. A replace keeps the properties of columns its new schema lacks](C46.md) | [`0a2a163`](https://github.com/cdouglas/iceberg/commit/0a2a163000) | two halves, which can go as two PRs: dropping the dropped columns' keys (a schema update's rule, and #17954's), and validating the replacement (a create's rule), which changes what a replace accepts (C46.md "Before a PR") |
