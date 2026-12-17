@@ -23,6 +23,7 @@ import static org.apache.iceberg.types.Types.NestedField.required;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
+import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
@@ -215,7 +217,9 @@ import org.intentlog.wire.UuidV7;
  *       again on the read it was rejected on (LogCatalog.commitTransactionOn); nor, before it
  *       sends its record, one of a writer that inlines that only appends to tables inline then
  *       and now, whose updates the conflict encoding judges where the record lands (errata D12),
- *       not the client; unless a read its commit staged on holds such a table as a pointer table
+ *       not the client; unless an append's list would restate an entry of the table's pool of
+ *       inline manifests (row ids: Bug 137 (writer compared only row ids)), which sends it as a
+ *       metadata file, or a read its commit staged on holds such a table as a pointer table
  *       after the load: a delta from before that is rejected wherever it lands.
  *   <li>Attribution: a catalog transaction's record rejected and staged again on the read it was
  *       rejected on, with a namespace's counter named as the reason, conditions on that counter
@@ -308,6 +312,60 @@ class TestCatalogFaultProperties {
           Fault.NONE, Fault.NONE, Fault.NONE,
           Fault.FAIL_BEFORE, Fault.LOST_REPLY, Fault.LOST_REPLY_RUNTIME, Fault.LANDED_AS_CONFLICT,
           Fault.LANDED_THROTTLED);
+
+  /**
+   * A writer that inlines manifest lists appends in a catalog transaction to a table whose main
+   * head another writer, keeping lists in files, committed as the first snapshot after an upgrade
+   * to v3: that list gave row ids to manifests an inline list from before the upgrade names
+   * without them, so the append's list would restate pooled entries, and it goes as a metadata
+   * file, checked by its requirements, not as a delta (round main12im-s-4, faultA1.2, shrunk).
+   */
+  @Example
+  void aTransactionsAppendRestatingAPooledManifestIsCheckedByItsRequirements() {
+    catalogMatchesModel(LocalCatalogMode.Log.OBJECT, true,
+        List.of(LocalCatalogMode.APPEND_TM, LocalCatalogMode.APPEND_ML, LocalCatalogMode.APPEND_TM),
+        2, 4190208, true, InMemoryAtomicFileIO.ReadMode.OPEN, true, 0, 0, 0, 0, 0, 0, 0, 65536,
+        List.of(0L, 0L, 0L), 0, 2048, "lamport", Collections.nCopies(3, WriterKnobs.DEFAULTS),
+        schedule("w0:DROP_TABLE(0,0,0,fresh), w0:CREATE_TABLE(2,0,0,fresh),"
+            + " w0:RENAME_TABLE(0,0,0,fresh), w1:FAST_APPEND(0,0,0,fresh),"
+            + " w0:RENAME_TABLE(0,0,0,fresh), w0:CREATE_TABLE(2,0,0,fresh),"
+            + " w1:TXN_BEGIN(0,0,0,fresh), w0:UPGRADE_TABLE(0,0,0,fresh),"
+            + " w0:RENAME_TABLE(0,0,0,fresh)@1!13/3/10/7, w0:TABLE_TXN(1,2,2,fresh)!11/6/11/5,"
+            + " w2:ADD_COLUMN(8,6,5)!20/8/0/5, w2:ROLLBACK(0,5,2)!11/5/5/5,"
+            + " w1:TXN_APPEND(1,9,9,fresh)@0!62/0/11/3, w0:REPLACE_TABLE(0,7,11)@2!96/0/17/4,"
+            + " w1:CREATE_TAG(8,11,2)!7/4/0/7, w2:ROW_DELTA(3,4,3)!101/3/18/3,"
+            + " w1:TXN_COMMIT(1,9,9)!81/7/17/2"));
+  }
+
+  private static final java.util.regex.Pattern PRINTED_CMD = java.util.regex.Pattern.compile(
+      "w(\\d+):(\\w+)\\((\\d+),(\\d+),(\\d+)(,fresh)?\\)(@late(\\d+)|@write|@(\\d+))?"
+          + "(!(\\d+)/(\\d+)/(\\d+)/(\\d+))?(~(\\w+))?");
+
+  /** A schedule as a failing sample prints it ({@link Cmd#toString}, comma-separated). */
+  static List<Cmd> schedule(String printed) {
+    List<Cmd> schedule = new ArrayList<>();
+    for (String part : printed.split(",\\s*(?=w\\d+:)")) {
+      java.util.regex.Matcher m = PRINTED_CMD.matcher(part.trim());
+      if (!m.matches()) {
+        throw new IllegalArgumentException("Not a printed command: " + part);
+      }
+      int preempt = m.group(8) != null ? LATE + Integer.parseInt(m.group(8))
+          : "@write".equals(m.group(7)) ? FIRST_WRITE
+          : m.group(9) != null ? Integer.parseInt(m.group(9)) : -1;
+      boolean planned = m.group(10) != null;
+      Cmd cmd = new Cmd(Kind.valueOf(m.group(2)), Integer.parseInt(m.group(1)),
+          Integer.parseInt(m.group(3)), Integer.parseInt(m.group(4)), Integer.parseInt(m.group(5)),
+          m.group(6) != null, preempt,
+          planned ? Integer.parseInt(m.group(11)) : 0, planned ? Integer.parseInt(m.group(12)) : 0,
+          planned ? Integer.parseInt(m.group(13)) : 0, planned ? Integer.parseInt(m.group(14)) : 0,
+          m.group(16) != null ? Aim.valueOf(m.group(16)) : Aim.NONE);
+      if (!cmd.toString().equals(part.trim())) {
+        throw new IllegalArgumentException(part + " reads as " + cmd);
+      }
+      schedule.add(cmd);
+    }
+    return schedule;
+  }
 
   @Property(tries = 100)
   void catalogMatchesModel(
@@ -5227,12 +5285,14 @@ class TestCatalogFaultProperties {
           // list may have pooled since with them, and a writer that inlines manifest lists then
           // writes a metadata file for it too (the pool rule: Bug 137). Sent, replay would refuse
           // it as well: the upgrade is a concern, and Landing merges no snapshot built without
-          // row lineage onto a v3 table
+          // row lineage onto a v3 table. Nor if main's head has a list in a file, which gave a
+          // manifest an inline list of the table names another entry (restatesAPooledManifest)
           int[] then = LogCatalog.inlineVersion(at.metadataLocation);
           int[] since = LogCatalog.inlineVersion(now.metadataLocation);
           boolean upgradedSince = at.metadata.formatVersion() < 3 && now.formatVersion >= 3;
           judged &= !at.updated || then != null && since != null && then[0] == since[0]
-              && !(w.inlineLists && (givesRowIds(at.metadata) || upgradedSince));
+              && !(w.inlineLists && (givesRowIds(at.metadata) || upgradedSince
+                  || restatesAPooledManifest(at.metadata)));
           // Nor if a read the commit staged on holds it as a pointer table at a version after the
           // one the transaction loaded: the table left inline storage since (another writer's
           // metadata file), however it is stored now (an inline writer may have brought it back),
@@ -5331,6 +5391,44 @@ class TestCatalogFaultProperties {
     private boolean givesRowIds(TableMetadata metadata) {
       Snapshot head = metadata.currentSnapshot();
       return metadata.formatVersion() >= 3 && head != null && head.firstRowId() == null;
+    }
+
+    /**
+     * Whether a snapshot added to main of {@code metadata} names a manifest with another entry
+     * than an inline list of the table names it with. Main's head has its list in a file (a writer
+     * that keeps lists in files wrote it), and that list gave a manifest fields an inline list
+     * lacks: the first snapshot after an upgrade to v3 gives row ids to the data manifests it
+     * keeps, which an inline list from before the upgrade names without them. A table's inline
+     * lists share one entry per path (the pool), so a writer that inlines manifest lists writes a
+     * metadata file for the snapshot (LogCatalog.restatesAManifest, Bug 137 (writer compared
+     * only row ids)), which applies only on the version it read. Read on the version the
+     * transaction loaded, where the commit reads the table as it is: true says only that the
+     * commit may go as a file.
+     */
+    private boolean restatesAPooledManifest(TableMetadata metadata) {
+      Snapshot head = metadata.currentSnapshot();
+      if (head == null || head instanceof org.apache.iceberg.InlineSnapshot) {
+        return false; // an inline list's entries are the pool's
+      }
+      try {
+        Map<String, ManifestFile> kept = new HashMap<>();
+        head.allManifests(io).forEach(m -> kept.put(m.path(), m));
+        for (Snapshot snapshot : metadata.snapshots()) {
+          if (snapshot instanceof org.apache.iceberg.InlineSnapshot) {
+            for (ManifestFile pooled : snapshot.allManifests(io)) {
+              ManifestFile m = kept.get(pooled.path());
+              if (m != null && !CatalogState.Builder.samePoolEntry(pooled, m)) {
+                Statistics.label("a transaction's append restating a pooled manifest")
+                    .collect(true);
+                return true;
+              }
+            }
+          }
+        }
+        return false;
+      } catch (RuntimeException e) {
+        return true; // a list read no more: it may
+      }
     }
 
     /**
