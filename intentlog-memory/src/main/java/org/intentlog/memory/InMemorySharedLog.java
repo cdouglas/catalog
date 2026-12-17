@@ -168,8 +168,11 @@ public final class InMemorySharedLog implements SharedLog {
   }
 
   /**
-   * Test hooks, called on the thread making the request, before the log serves it. A hook may
-   * make requests of its own, as another writer would (they are served first).
+   * Test hooks, called on the thread making the request, before the log serves it, and outside
+   * the log's lock. A hook may make requests of its own, as another writer would (they are served
+   * first), and may wait on requests other threads make: a hook that runs another writer's commit
+   * waits on the threads its Iceberg operation reads manifests with, each of which may get a page.
+   * Hooks that other threads' requests reach guard their own state.
    */
   public interface Interceptor {
     /** The fault the write meets. {@code payload} is the record or checkpoint (null for a trim). */
@@ -238,7 +241,7 @@ public final class InMemorySharedLog implements SharedLog {
   private final List<String> violations = new ArrayList<>();
   private long trimmed = 0;
   private volatile long recordLimit = 0;
-  private Interceptor interceptor = new Interceptor() {};
+  private volatile Interceptor interceptor = new Interceptor() {};
   private final NavigableMap<String, byte[]> pageObjects = new TreeMap<>();
   private final PageStore pageStore = new MemoryPages();
   private volatile boolean storesPages = true;
@@ -274,7 +277,7 @@ public final class InMemorySharedLog implements SharedLog {
   }
 
   /** Replaces the test hooks. */
-  public synchronized InMemorySharedLog intercept(Interceptor hooks) {
+  public InMemorySharedLog intercept(Interceptor hooks) {
     this.interceptor = hooks != null ? hooks : new Interceptor() {};
     return this;
   }
@@ -294,27 +297,30 @@ public final class InMemorySharedLog implements SharedLog {
   // ============================================================
 
   @Override
-  public synchronized Receipt append(byte[] record, LogTail expected) {
+  public Receipt append(byte[] record, LogTail expected) {
     if (expected != null && !conditionalAppend) {
       throw new IllegalArgumentException(name + " appends unconditionally");
     }
     WriteFault fault = interceptor.beforeWrite(Request.APPEND, record);
-    checkExists();
-    if (recordLimit > 0 && record.length > recordLimit) {
-      throw new LogNotSentException(
-          "A record of " + record.length + " bytes is larger than " + name + " stores", null);
+    long position;
+    synchronized (this) {
+      checkExists();
+      if (recordLimit > 0 && record.length > recordLimit) {
+        throw new LogNotSentException(
+            "A record of " + record.length + " bytes is larger than " + name + " stores", null);
+      }
+      failBefore(fault, Request.APPEND);
+      if (fault == WriteFault.DELAYED) {
+        delayed.add(record);
+        throw new UncheckedIOException(new IOException("An append to " + name + " timed out"));
+      }
+      if (expected != null && position(expected) != records.size()) {
+        throw new LogConflictException(
+            "An append to " + name + " expected position " + position(expected) + ", found "
+                + records.size(), null);
+      }
+      position = land(record);
     }
-    failBefore(fault, Request.APPEND);
-    if (fault == WriteFault.DELAYED) {
-      delayed.add(record);
-      throw new UncheckedIOException(new IOException("An append to " + name + " timed out"));
-    }
-    if (expected != null && position(expected) != records.size()) {
-      throw new LogConflictException(
-          "An append to " + name + " expected position " + position(expected) + ", found "
-              + records.size(), null);
-    }
-    long position = land(record);
     interceptor.afterLanding(Request.APPEND);
     failAfter(expected == null && fault == WriteFault.LANDED_AS_CONFLICT
         ? WriteFault.LOST_REPLY : fault, Request.APPEND);
@@ -348,31 +354,33 @@ public final class InMemorySharedLog implements SharedLog {
   }
 
   @Override
-  public synchronized void putCheckpoint(LogTail through, byte[] checkpoint) {
+  public void putCheckpoint(LogTail through, byte[] checkpoint) {
     WriteFault fault = interceptor.beforeWrite(Request.PUT_CHECKPOINT, checkpoint);
-    failBefore(fault, Request.PUT_CHECKPOINT);
-    if (!through.exists()) {
-      byte[] first = checkpoints.get(0L);
-      if (first == null) {
-        checkpoints.put(0L, checkpoint);
-        history.add(new Write(Request.PUT_CHECKPOINT, 0L, checkpoint));
-      } else if (!Arrays.equals(first, checkpoint)) {
-        throw new LogConflictException(name + " was created by another writer", null);
-      }
-    } else {
-      long position = position(through);
-      if (position > records.size()) {
-        throw new IllegalArgumentException(
-            "No position " + position + " in " + name + " of " + records.size() + " records");
-      }
-      byte[] existing = checkpoints.get(position);
-      if (existing == null) {
-        checkpoints.put(position, checkpoint);
-        history.add(new Write(Request.PUT_CHECKPOINT, position, checkpoint));
-      } else if (!Arrays.equals(existing, checkpoint)) {
-        String violation = "two checkpoints at position " + position + " of " + name + " differ";
-        violations.add(violation);
-        throw new IllegalStateException("I11: " + violation);
+    synchronized (this) {
+      failBefore(fault, Request.PUT_CHECKPOINT);
+      if (!through.exists()) {
+        byte[] first = checkpoints.get(0L);
+        if (first == null) {
+          checkpoints.put(0L, checkpoint);
+          history.add(new Write(Request.PUT_CHECKPOINT, 0L, checkpoint));
+        } else if (!Arrays.equals(first, checkpoint)) {
+          throw new LogConflictException(name + " was created by another writer", null);
+        }
+      } else {
+        long position = position(through);
+        if (position > records.size()) {
+          throw new IllegalArgumentException(
+              "No position " + position + " in " + name + " of " + records.size() + " records");
+        }
+        byte[] existing = checkpoints.get(position);
+        if (existing == null) {
+          checkpoints.put(position, checkpoint);
+          history.add(new Write(Request.PUT_CHECKPOINT, position, checkpoint));
+        } else if (!Arrays.equals(existing, checkpoint)) {
+          String violation = "two checkpoints at position " + position + " of " + name + " differ";
+          violations.add(violation);
+          throw new IllegalStateException("I11: " + violation);
+        }
       }
     }
     interceptor.afterLanding(Request.PUT_CHECKPOINT);
@@ -380,18 +388,20 @@ public final class InMemorySharedLog implements SharedLog {
   }
 
   @Override
-  public synchronized void trim(LogTail through) {
+  public void trim(LogTail through) {
     WriteFault fault = interceptor.beforeWrite(Request.TRIM, null);
-    checkExists();
-    failBefore(fault, Request.TRIM);
-    long position = position(through);
-    if (checkpoints.ceilingKey(position) == null) {
-      throw new IllegalStateException(
-          "P5: no checkpoint of " + name + " covers position " + position);
-    }
-    if (position > trimmed) {
-      trimmed = position;
-      history.add(new Write(Request.TRIM, position, null));
+    synchronized (this) {
+      checkExists();
+      failBefore(fault, Request.TRIM);
+      long position = position(through);
+      if (checkpoints.ceilingKey(position) == null) {
+        throw new IllegalStateException(
+            "P5: no checkpoint of " + name + " covers position " + position);
+      }
+      if (position > trimmed) {
+        trimmed = position;
+        history.add(new Write(Request.TRIM, position, null));
+      }
     }
     interceptor.afterLanding(Request.TRIM);
     failAfter(fault, Request.TRIM);
@@ -436,53 +446,63 @@ public final class InMemorySharedLog implements SharedLog {
   // ============================================================
 
   @Override
-  public synchronized LogView read() {
+  public LogView read() {
     ReadShape shape = beforeRead(Request.READ);
-    checkExists();
-    long checkpoint = choose(usable(records.size()), shape);
-    return view(checkpoint, Math.max(checkpoint, records.size() - shape.lag), true, shape.gap);
+    synchronized (this) {
+      checkExists();
+      long checkpoint = choose(usable(records.size()), shape);
+      return view(checkpoint, Math.max(checkpoint, records.size() - shape.lag), true, shape.gap);
+    }
   }
 
   @Override
-  public synchronized LogView readThrough(Receipt receipt, Duration wait) {
+  public LogView readThrough(Receipt receipt, Duration wait) {
     ReadShape shape = interceptor.beforeRead(Request.READ_THROUGH);
     if (shape.fail) {
       throw new LogLagException("A read through a write to " + name + " timed out");
     }
     long position = ((Position) receipt).position;
-    List<Long> before = usable(shape.pastRecord ? records.size() : position - 1);
-    if (before.isEmpty()) {
-      throw new TrimmedException(name + " trimmed the record at position " + position);
+    synchronized (this) {
+      List<Long> before = usable(shape.pastRecord ? records.size() : position - 1);
+      if (before.isEmpty()) {
+        throw new TrimmedException(name + " trimmed the record at position " + position);
+      }
+      long checkpoint = choose(before, shape);
+      return view(checkpoint, Math.max(position, records.size() - shape.lag), true, shape.gap);
     }
-    long checkpoint = choose(before, shape);
-    return view(checkpoint, Math.max(position, records.size() - shape.lag), true, shape.gap);
   }
 
   @Override
-  public synchronized LogView readAfter(LogTail since) {
+  public LogView readAfter(LogTail since) {
     ReadShape shape = beforeRead(Request.READ_AFTER);
-    checkExists();
-    long position = position(since);
-    if (position < trimmed) {
-      throw new TrimmedException(name + " trimmed the records after position " + position);
+    synchronized (this) {
+      checkExists();
+      long position = position(since);
+      if (position < trimmed) {
+        throw new TrimmedException(name + " trimmed the records after position " + position);
+      }
+      return view(position, Math.max(position, records.size() - shape.lag), false, shape.gap);
     }
-    return view(position, Math.max(position, records.size() - shape.lag), false, shape.gap);
   }
 
   @Override
-  public synchronized LogTail probe() {
+  public LogTail probe() {
     beforeRead(Request.PROBE);
-    return checkpoints.isEmpty()
-        ? new Tail(0, false, 0)
-        : new Tail(records.size(), true, bytes(checkpoints.lastKey(), records.size()));
+    synchronized (this) {
+      return checkpoints.isEmpty()
+          ? new Tail(0, false, 0)
+          : new Tail(records.size(), true, bytes(checkpoints.lastKey(), records.size()));
+    }
   }
 
   /** The newest checkpoint's size, by a probe. */
   @Override
-  public synchronized OptionalLong newestCheckpointBytes() {
+  public OptionalLong newestCheckpointBytes() {
     beforeRead(Request.PROBE);
-    return checkpoints.isEmpty()
-        ? OptionalLong.empty() : OptionalLong.of(checkpoints.lastEntry().getValue().length);
+    synchronized (this) {
+      return checkpoints.isEmpty()
+          ? OptionalLong.empty() : OptionalLong.of(checkpoints.lastEntry().getValue().length);
+    }
   }
 
   private ReadShape beforeRead(Request request) {
@@ -578,9 +598,9 @@ public final class InMemorySharedLog implements SharedLog {
   private final class MemoryPages implements PageStore {
     @Override
     public void put(String name, byte[] page) {
+      PageFault fault = interceptor.beforePage(Request.PUT_PAGE, name);
+      failPage(fault, Request.PUT_PAGE, name, false);
       synchronized (InMemorySharedLog.this) {
-        PageFault fault = interceptor.beforePage(Request.PUT_PAGE, name);
-        failPage(fault, Request.PUT_PAGE, name, false);
         byte[] existing = pageObjects.get(name);
         if (existing != null && !Arrays.equals(existing, page)) {
           String violation = "two puts of page " + name + " of " + InMemorySharedLog.this.name
@@ -590,19 +610,19 @@ public final class InMemorySharedLog implements SharedLog {
         }
         pageObjects.put(name, page.clone());
         history.add(new Write(Request.PUT_PAGE, records.size(), page.clone()));
-        failPage(fault, Request.PUT_PAGE, name, true);
       }
+      failPage(fault, Request.PUT_PAGE, name, true);
     }
 
     @Override
     public Optional<byte[]> get(String name) {
+      PageFault fault = interceptor.beforePage(Request.GET_PAGE, name);
+      if (fault == PageFault.MISSING) {
+        return Optional.empty();
+      }
+      failPage(fault == PageFault.LOST_REPLY ? PageFault.FAIL : fault, Request.GET_PAGE, name,
+          false);
       synchronized (InMemorySharedLog.this) {
-        PageFault fault = interceptor.beforePage(Request.GET_PAGE, name);
-        if (fault == PageFault.MISSING) {
-          return Optional.empty();
-        }
-        failPage(fault == PageFault.LOST_REPLY ? PageFault.FAIL : fault, Request.GET_PAGE, name,
-            false);
         byte[] page = pageObjects.get(name);
         return page == null ? Optional.empty() : Optional.of(page.clone());
       }
@@ -610,23 +630,22 @@ public final class InMemorySharedLog implements SharedLog {
 
     @Override
     public void delete(String name) {
+      PageFault fault = interceptor.beforePage(Request.DELETE_PAGE, name);
+      failPage(fault, Request.DELETE_PAGE, name, false);
       synchronized (InMemorySharedLog.this) {
-        PageFault fault = interceptor.beforePage(Request.DELETE_PAGE, name);
-        failPage(fault, Request.DELETE_PAGE, name, false);
         if (pageObjects.remove(name) != null) {
           history.add(new Write(Request.DELETE_PAGE, records.size(),
               name.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         }
-        failPage(fault, Request.DELETE_PAGE, name, true);
       }
+      failPage(fault, Request.DELETE_PAGE, name, true);
     }
 
     @Override
     public List<String> list() {
+      PageFault fault = interceptor.beforePage(Request.LIST_PAGES, null);
+      failPage(fault == PageFault.NONE ? fault : PageFault.FAIL, Request.LIST_PAGES, null, false);
       synchronized (InMemorySharedLog.this) {
-        PageFault fault = interceptor.beforePage(Request.LIST_PAGES, null);
-        failPage(fault == PageFault.NONE ? fault : PageFault.FAIL, Request.LIST_PAGES, null,
-            false);
         return new ArrayList<>(pageObjects.keySet());
       }
     }

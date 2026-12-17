@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -377,7 +378,8 @@ class TestSnapshotPaging {
     InMemorySharedLog log = LocalCatalogMode.sharedLog(io, WAREHOUSE + "/catalog-follow");
     boolean[] armed = {true};
     boolean[] following = {false};
-    List<String> pageReads = new ArrayList<>();
+    // the log's hooks run on the threads Iceberg reads manifests with too
+    List<String> pageReads = Collections.synchronizedList(new ArrayList<>());
     log.intercept(new InMemorySharedLog.Interceptor() {
       @Override
       public void afterLanding(InMemorySharedLog.Request request) {
