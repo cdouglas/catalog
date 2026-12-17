@@ -1164,6 +1164,84 @@ from a REST server), where a create that finds the namespace gets
   `JdbcCatalog`s on one SQLite database, the second creating the
   namespace between the first's check and its INSERT.
 
+### C35. A transaction retried after a conflict counts its delete files twice in the snapshot summary
+
+Details: [iceberg-issues/C35.md](iceberg-issues/C35.md).
+
+A commit that adds delete files counts each one in its summary as it
+writes its delete manifests, and keeps those manifests for its next
+attempt. A commit into a transaction cleans up the manifests its snapshot
+does not keep, and on a table that merges manifests the new delete
+manifest is one of them: it was merged into another. When the
+transaction's commit then conflicts, its retry applies each update again,
+writes the delete manifests again, and counts every delete file a second
+time. The snapshot says it added twice the delete files, bytes and records
+it did, and its totals carry the excess to every later snapshot; the
+manifests are right. A row delta retried on its own cleans up only once
+it has committed, so it counts once.
+
+- **Cause:** `MergingSnapshotProducer.newDeleteFilesAsManifests` clears
+  the count only when it invalidates its cache of delete manifests itself,
+  not when a cleanup (`cleanUncommitted`) emptied the cache.
+- **Found by:** fileio-catalog's rebase oracle, calibration
+  p22-cal-unmergeable (2026-11-20): a table transaction (an overwrite,
+  then an equality delete) raced by a branch's create. Iceberg's retry of
+  it summarized the delete snapshot with two added delete files, the
+  catalog's merge of its record with one.
+- **Fork:** fixed, `core-fixes` 25bebf2, which takes open PR #17986's
+  change: the count is cleared where the delete manifests are written,
+  whatever emptied the cache. Its test is
+  `TestTransaction.testTransactionRetryCountsItsDeleteFilesOnce`.
+- **In fileio-catalog:** nothing to work around. A record the catalog
+  merges keeps its writer's summary of one attempt, and the rebase oracle
+  compares summaries with Iceberg's retry.
+- **Canary:** `aRetriedTransactionCountsItsDeleteFilesOnce`: a
+  transaction's equality delete on a table that merges at two manifests,
+  raced by a branch's create.
+
+### C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers
+
+Details: [iceberg-issues/C36.md](iceberg-issues/C36.md).
+
+A transaction's retry applies each of its updates again on the table as it
+is, at sequence numbers above the other writers' commits, so an append's
+new manifest comes back under the same path with higher sequence numbers.
+A later update of the transaction that keeps that manifest unchanged (a
+`replacePartitions`, an overwrite, a delete) took it from its filter's
+cache with the first attempt's sequence numbers, so the transaction's two
+snapshots list one manifest at two sequence numbers. On a v2 table the
+appended files inherit the manifest's, and read through the later snapshot
+below their own snapshot's: an equality delete another writer committed
+between the attempts applies to rows the transaction added after it. On v3
+and later the fork's fix of C2 (second row-id range on retry) already
+filters the manifest again, since the retry gives it another first row id.
+
+- **Cause:** `ManifestFilterManager.filterManifest` returns its cached
+  result for an input manifest equal by path alone, whatever sequence
+  numbers the input has now.
+- **Found by:** fileio-catalog's rebase oracle, round p26-r0 (2026-11-20):
+  a table transaction (an append, then a partition replace) raced by a
+  replace and a rewrite. Its retried record named the append's manifest at
+  sequence number 4 in the append's snapshot and 2 in the replace's, and
+  the catalog's replay check refused it (`ReplayCheckError`).
+- **Fork:** fixed, `core-fixes` 1c38c22: the cache keeps, with each
+  manifest, what a commit assigned the input (its first row id, sequence
+  number and minimum sequence number), and filters it again when they
+  changed, widening C2's check of first row ids. `ManifestMergeManager`'s
+  cache has the same rule, but a retry that merges the same bin passed
+  before the fix, so it is unchanged. Its tests are two in
+  `TestTransaction`: the replace's list names the append's manifest at the
+  append's sequence number, and a scan reads the appended file without the
+  other writer's equality delete.
+- **In fileio-catalog:** nothing to work around. A commit whose lists give
+  a manifest another entry than the pool's, or than another list of the
+  commit, as such a retry's do, evicts the table to a metadata file, and
+  an update that would add one does not apply (`pool: restates a pooled
+  manifest`; SPEC_ML.md "Delta Updates").
+- **Canary:** `aRetriedTransactionKeepsTheSequenceNumbersOfItsManifests`:
+  a delete of another file keeps the append's manifest, which its list
+  must name at the append's sequence number.
+
 ### C37. Flink's orphan-file job warns of each snapshot without a manifest list
 
 Details: [iceberg-issues/C37.md](iceberg-issues/C37.md).
