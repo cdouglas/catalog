@@ -92,7 +92,11 @@ update's manifest with its first attempt's sequence numbers), which the same
 oracle found that day through the catalog's replay check, reproduces on the
 fork on v2, where an equality delete another writer committed between the
 attempts then applies to rows the transaction added; 1.12.0 has the same
-cache without the fork's C2 check. C37 (Flink's orphan-file job warning
+cache without the fork's C2 check. Upstream had it reported on 2026-11-29
+(#19186), with a fix in open PR #19187; a check of that PR's cases against
+the fork, on 2026-12-17, found the same staleness in `ManifestMergeManager`'s
+cache, which reproduces on the fork on v2 and on main on v2 and v3, and the
+fork fixed it that day. C37 (Flink's orphan-file job warning
 of each snapshot without a manifest list), which fileio-catalog's Flink
 integration tests found on 2026-12-01, is in Iceberg's Flink module, not
 its core; its file is unchanged on main at `e70a2efcd0`, upstream has no
@@ -183,7 +187,7 @@ upstream has no report of it, though a maintainer asked Spark's
 | C33. A JDBC namespace property set fails when another writer sets or removes one of its keys | fixed, `core-fixes` d4cc466 | yes | yes | not reported (2026-11-19); [#4220](https://github.com/apache/iceberg/pull/4220)'s review noted it isn't atomic, and rdblue answered that generic SQL has no upsert |
 | C34. A JDBC namespace create that loses to a concurrent create fails with UncheckedSQLException | fixed, `core-fixes` 584bcfd | yes | yes | [#18759](https://github.com/apache/iceberg/issues/18759), open; PR [#18760](https://github.com/apache/iceberg/pull/18760), open and approved, which the fork takes and narrows to an INSERT that failed on the key |
 | C35. A transaction retried after a conflict counts its delete files twice in the snapshot summary | fixed, `core-fixes` 25bebf2 | yes | yes | not reported as such (2026-11-20); the fix is in PR [#17986](https://github.com/apache/iceberg/pull/17986), open, which met it after a failed manifest write |
-| C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers | fixed, `core-fixes` 1c38c22 | yes | yes | not reported (2026-11-20); open PR [#18074](https://github.com/apache/iceberg/pull/18074) keys a related cache by location, not this one |
+| C36. A transaction retried after a conflict lists an earlier update's manifest with its first attempt's sequence numbers | fixed, `core-fixes` 1c38c22 (filter) and 1675774 (merge) | yes | yes | reported as [#19186](https://github.com/apache/iceberg/issues/19186) (2026-11-29), which also names `SnapshotProducer`'s cache and v3's first row ids (C2's retry case); open PR [#19187](https://github.com/apache/iceberg/pull/19187) fixes all three caches and C42's count, reviewed and not yet approved (2026-12-17) |
 | C37. Flink's orphan-file job warns of each snapshot without a manifest list | fixed, `core-fixes` 31a0a67 | yes | yes | not reported (2026-12-02); #15568, #16324 and #17523 change `ListMetadataFiles` for other reasons |
 | C38. A metadata-table task rebuilt from JSON leaves the FileIO it loads open | fixed, `core-fixes` 867bb74 and 47c9fb2 | yes | yes | not reported (2026-12-02); reports of other unclosed `S3FileIO`s: #7841, #10144, #10145, #11364, #12539 (fixed by #12540), #15898 |
 | C39. Flink's operators leave the catalogs they load open | fixed, `core-fixes` e6411ed | yes | yes | not reported as an issue (2026-12-02); PRs #15275 and #16044 (unmerged) closed the dynamic sink's; #18496 (merged after 1.12.0, backported) the Sink V2 aggregator's; #17437 keeps the serializer cache's open by design |
@@ -1206,41 +1210,58 @@ Details: [iceberg-issues/C36.md](iceberg-issues/C36.md).
 A transaction's retry applies each of its updates again on the table as it
 is, at sequence numbers above the other writers' commits, so an append's
 new manifest comes back under the same path with higher sequence numbers.
-A later update of the transaction that keeps that manifest unchanged (a
-`replacePartitions`, an overwrite, a delete) took it from its filter's
-cache with the first attempt's sequence numbers, so the transaction's two
-snapshots list one manifest at two sequence numbers. On a v2 table the
-appended files inherit the manifest's, and read through the later snapshot
-below their own snapshot's: an equality delete another writer committed
-between the attempts applies to rows the transaction added after it. On v3
-and later the fork's fix of C2 (second row-id range on retry) already
-filters the manifest again, since the retry gives it another first row id.
+A later update of the transaction took its result for that manifest from a
+cache keyed by path, with the first attempt's sequence numbers. One that
+keeps the manifest unchanged (a `replacePartitions`, an overwrite, a
+delete) took it from its filter's cache, so the transaction's two
+snapshots list one manifest at two sequence numbers. One that merges it
+with others (on a table that merges manifests) took the first attempt's
+merged manifest from its merge cache, whenever the commits that caused the
+retry left the branch's data manifests as they were (a commit to another
+branch, a row delta that only adds delete files), so the merged entries
+carry the first attempt's data sequence numbers. On a v2 table the
+appended files then read below their own snapshot's sequence number: an
+equality delete another writer committed between the attempts applies to
+rows the transaction added after it. On v3 and later the fork's fix of C2
+(second row-id range on retry) already skips both cached results, since
+the retry gives the manifest another first row id.
 
 - **Cause:** `ManifestFilterManager.filterManifest` returns its cached
-  result for an input manifest equal by path alone, whatever sequence
-  numbers the input has now.
-- **Found by:** fileio-catalog's rebase oracle, round p26-r0 (2026-11-20):
-  a table transaction (an append, then a partition replace) raced by a
-  replace and a rewrite. Its retried record named the append's manifest at
-  sequence number 4 in the append's snapshot and 2 in the replace's, and
-  the catalog's replay check refused it (`ReplayCheckError`).
-- **Fork:** fixed, `core-fixes` 1c38c22: the cache keeps, with each
-  manifest, what a commit assigned the input (its first row id, sequence
-  number and minimum sequence number), and filters it again when they
-  changed, widening C2's check of first row ids. `ManifestMergeManager`'s
-  cache has the same rule, but a retry that merges the same bin passed
-  before the fix, so it is unchanged. Its tests are two in
-  `TestTransaction`: the replace's list names the append's manifest at the
-  append's sequence number, and a scan reads the appended file without the
-  other writer's equality delete.
+  result for an input manifest equal by path alone, and
+  `ManifestMergeManager.createManifest` its cached merge for a bin of
+  manifests equal by path alone, whatever sequence numbers the inputs
+  have now.
+- **Found by:** the filter's case, fileio-catalog's rebase oracle, round
+  p26-r0 (2026-11-20): a table transaction (an append, then a partition
+  replace) raced by a replace and a rewrite. Its retried record named the
+  append's manifest at sequence number 4 in the append's snapshot and 2 in
+  the replace's, and the catalog's replay check refused it
+  (`ReplayCheckError`). The merge's case, a check of upstream's #19186 and
+  #19187 against the fork (2026-12-17); no fuzz round or soak had reached
+  it.
+- **Fork:** fixed, `core-fixes` 1c38c22 (filter) and 1675774 (merge): each
+  cache keeps, with its result, what a commit assigned the inputs (their
+  first row ids, sequence numbers and minimum sequence numbers), and
+  filters or merges again when they changed, widening C2's check of first
+  row ids. Their tests are four in `TestTransaction`: the replace's list
+  names the append's manifest at the append's sequence number, the merged
+  manifest's entries carry their snapshots' sequence numbers, and, for
+  each, a scan reads the appended file without the other writer's
+  equality delete.
 - **In fileio-catalog:** nothing to work around. A commit whose lists give
   a manifest another entry than the pool's, or than another list of the
-  commit, as such a retry's do, evicts the table to a metadata file, and
-  an update that would add one does not apply (`pool: restates a pooled
-  manifest`; SPEC_ML.md "Delta Updates").
-- **Canary:** `aRetriedTransactionKeepsTheSequenceNumbersOfItsManifests`:
-  a delete of another file keeps the append's manifest, which its list
-  must name at the append's sequence number.
+  commit, as the filter's case does, evicts the table to a metadata file,
+  and an update that would add one does not apply (`pool: restates a
+  pooled manifest`; SPEC_ML.md "Delta Updates"). The merge's case keeps
+  the lists consistent (only the merged manifest's entries are stale), so
+  neither rule sees it.
+- **Canaries:** `aRetriedTransactionKeepsTheSequenceNumbersOfItsManifests`
+  (a delete of another file keeps the append's manifest, which its list
+  must name at the append's sequence number) and
+  `aRetriedTransactionMergesItsManifestsAtTheirSequenceNumbers` (a delete
+  that matches nothing merges the append's manifest, raced by a commit to
+  another branch; a scan must read the appended file at the append's
+  sequence number).
 
 ### C37. Flink's orphan-file job warns of each snapshot without a manifest list
 

@@ -1266,6 +1266,44 @@ class TestIcebergCoreIssues {
   }
 
   /**
+   * C36, through the merge: a later update of a retried transaction that merged an earlier one's
+   * manifest (here a delete that matches nothing, on a table that merges at two manifests) reused
+   * the first attempt's merged manifest, from ManifestMergeManager's cache, when the commits that
+   * caused the retry left main's manifests as they were (here a commit to another branch): its
+   * entries carried the first attempt's sequence numbers, so on a v2 table the transaction's files
+   * read below their snapshot's, and an equality delete committed between the attempts applied to
+   * them.
+   */
+  @Test
+  void aRetriedTransactionMergesItsManifestsAtTheirSequenceNumbers() {
+    InMemoryCatalog catalog = catalog();
+    Table table = catalog.buildTable(ID, SCHEMA)
+        .withProperty(TableProperties.FORMAT_VERSION, "2")
+        .withProperty(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2")
+        .create();
+    table.newFastAppend().appendFile(file("f0")).commit();
+    long base = table.currentSnapshot().snapshotId();
+
+    org.apache.iceberg.Transaction txn = table.newTransaction();
+    txn.newFastAppend().appendFile(file("f1")).commit();
+    txn.newDelete().deleteFile(path("absent")).commit(); // merges the table's manifest and f1's
+    Table other = catalog.loadTable(ID);
+    other.manageSnapshots().createBranch("b", base).commit();
+    other.newFastAppend().appendFile(file("f2")).toBranch("b").commit();
+    txn.commitTransaction(); // retries once, a sequence number higher, on the same manifests
+
+    Table now = catalog.loadTable(ID);
+    org.apache.iceberg.Snapshot delete = now.currentSnapshot();
+    org.apache.iceberg.Snapshot append = now.snapshot(delete.parentId());
+    assertThat(now.newScan().planFiles())
+        .as(BACK, "C36")
+        .filteredOn(task -> task.file().location().equals(path("f1")))
+        .singleElement()
+        .extracting(task -> task.file().dataSequenceNumber())
+        .isEqualTo(append.sequenceNumber());
+  }
+
+  /**
    * C38: a metadata-table task rebuilt from JSON, as Flink ships each split of a files,
    * all-manifests or entries table, loads a FileIO of its own by name (FileIOParser), and nothing
    * closed it, so a reader left one FileIO open for every split it read (on S3, a client and its
