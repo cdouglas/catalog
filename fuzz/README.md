@@ -87,8 +87,9 @@ demand grew), the newest soak round is stopped and none starts for `SOAK_BACKOFF
 1800). A stopped round keeps its logs, but its unfinished shards' seeds are lost. `soak off`
 stops it starting more. An unattended soak runs beside `soak-guard.sh <file> <deadline> [low]
 [high]`, which pauses it (`soak off`) while `/data` has under 40 GiB free and appends its soak
-line again once it has 60, so soaking resumes; at the deadline it ends it. A round's logs take
-about 0.7 GB.
+line again once it has 60, so soaking resumes; at the deadline it ends it. A soak line sets
+`JOB_TIMEOUT` (`9h`, three times a round's longest job, azure's 3 h): a job that hangs otherwise
+holds its round, and every round after it, until someone looks. A round's logs take about 0.7 GB.
 A round's faultA2 and faultB2 page snapshots at blocks of 2 and a window of 1, and fail if too
 few of their tries seal a block; the other jobs run at the catalog's default, which seals nothing
 in their short schedules. `SNAPSHOT_BLOCK` (and `SNAPSHOT_WINDOW`) sets paging for every job of a
@@ -119,7 +120,8 @@ shrinking for `SHRINK_SECONDS` (default 1800), with a timeout of twice that and 
 is `out/<name>/<Class>.<method>.log.gz`; `summary.txt` gives each one's exit and its shrunk sample's
 steps. Use the commit the job ran at. A round with `SHRINKING=BOUNDED` shrinks in place, for
 `SHRINK_SECONDS` each, in its jobs' heaps; `JOB_TIMEOUT` (as `timeout` takes it, `12h`) bounds any
-job.
+job: at it, the job's JVMs print their threads, the test JVM's into `out/<name>/<job>.threads.gz`,
+they are killed two minutes later, and its exit line ends `timed out`.
 
 On rootful Docker the results are root's. Rootless Docker: the daemon is a user service, which stops at logout unless the user lingers
 (`loginctl enable-linger`); `run.sh` warns. Containers are kept after they exit (`run.sh stop

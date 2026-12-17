@@ -24,8 +24,10 @@
 # calibrations and test jobs (default OFF: a failure reports its sample and seed at once, and
 # shrink shrinks it); SHRINK_HEAP (default 16g) and SHRINK_SECONDS (default 1800), a shrink's heap
 # and how long jqwik shrinks; JOB_TIMEOUT, a limit on each job's time (as timeout(1) takes it;
-# default none, a shrink's twice SHRINK_SECONDS and an hour); SMOKE=1 sets every property's
-# tries to 3 (to check the image, not the code); ROUND_JOBS, a round's jobs (default all twelve);
+# default none, a shrink's twice SHRINK_SECONDS and an hour): at it, the job's JVMs print their
+# threads (SIGQUIT: the test JVM's go to <job>.threads.gz) and are killed two minutes later, and
+# its exit line says it timed out; SMOKE=1 sets every property's tries to 3 (to check the image,
+# not the code); ROUND_JOBS, a round's jobs (default all twelve);
 # SNAPSHOT_BLOCK and SNAPSHOT_WINDOW, the snapshot paging every catalog the tests make is created
 # with (docs/SNAPSHOT_PAGING.md; LocalCatalogMode; unset, the catalog's default, which seals
 # nothing in the fuzzers' short schedules, except in a round's faultA2 and faultB2, which page at
@@ -146,6 +148,8 @@ PY
 # start and exit lines go to <log>, and everything, those lines among it, to <log>.gz: gzip
 # makes a log about 40 times smaller (round p9-r0's race log, Iceberg's INFO lines mostly, is
 # 12 GB as text: havoc's disk compresses it 12 times, gzip's level 6 40 times).
+# A job that times out keeps its threads (a hang's cause: the test JVM's dump, which surefire
+# writes to a .dumpstream file in the worktree a run deletes) in <log minus .log>.threads.gz.
 # Generation is random unless a property asks otherwise: jqwik (1.9) multiplies its parameters'
 # exhaustive counts unchecked, so at a job's tries a large space whose product wraps negative is
 # enumerated in order, only its last parameters varying (round cp4-r0's race job).
@@ -162,18 +166,29 @@ job() {
     {
       echo "$head"
       # shellcheck disable=SC2046
-      MAVEN_OPTS=-Xmx512m ${JOB_TIMEOUT:+timeout -k 120 $JOB_TIMEOUT} mvn -o -B $(repo $FORK) test -DskipEngineIT \
+      MAVEN_OPTS=-Xmx512m ${JOB_TIMEOUT:+timeout -s QUIT -k 120 $JOB_TIMEOUT} mvn -o -B $(repo $FORK) test -DskipEngineIT \
         "-DargLine=-Xmx$HEAP -Djqwik.shrinking.default=$SHRINKING -Djqwik.generation.default=RANDOMIZED
           -Djqwik.shrinking.bounded.seconds=${SHRINK_SECONDS:-1800}
           ${MANIFEST_CONTENT:+-Dfileio.catalog.test.manifest.content=$MANIFEST_CONTENT}
           ${SNAPSHOT_BLOCK:+-Dfileio.catalog.test.snapshot.block=$SNAPSHOT_BLOCK
             -Dfileio.catalog.test.snapshot.window=${SNAPSHOT_WINDOW:-8}}" \
         -Dsurefire.failIfNoSpecifiedTests=false -Dtest="$3" 2>&1
-      end="exit=$? elapsed=$(( $(date +%s) - start ))s"
+      rc=$?; elapsed=$(( $(date +%s) - start ))
+      end="exit=$rc elapsed=${elapsed}s"
+      if [ -n "${JOB_TIMEOUT:-}" ] && [ $rc -ge 124 ] && [ $elapsed -ge "$(seconds $JOB_TIMEOUT)" ]; then
+        end+=" timed out"
+        find . -name '*.dumpstream' -newer "$2" -exec cat {} + | gzip > "${2%.log}.threads.gz"
+      fi
       echo "$end"
       echo "$end" >> "$2"
     } | gzip > "$2.gz"
   ) &
+}
+
+# seconds <duration>: a duration as timeout(1) takes it (a number, then s, m, h or d), in seconds
+seconds() {
+  awk -v d="$1" 'BEGIN { u = substr(d, length(d))
+    printf "%d\n", (d + 0) * (u == "m" ? 60 : u == "h" ? 3600 : u == "d" ? 86400 : 1) }'
 }
 
 # joblog <log>: the whole log of the job whose start and exit lines are in <log>: <log>.gz, or
