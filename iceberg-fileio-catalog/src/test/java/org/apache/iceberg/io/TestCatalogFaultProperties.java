@@ -281,6 +281,9 @@ class TestCatalogFaultProperties {
    */
   private static final int FIRST_WRITE = LATE - 1;
 
+  /** A data file no table has, which a merging {@link Kind#TABLE_TXN} deletes. */
+  private static final String ABSENT = "mem:///data/absent.parquet";
+
   // Retry commits, throttled writes and lost races without sleeping; merge manifests early, so
   // merge appends read them; keep two previous metadata files, so pointer-mode commits delete
   // older ones.
@@ -335,6 +338,53 @@ class TestCatalogFaultProperties {
             + " w1:TXN_APPEND(1,9,9,fresh)@0!62/0/11/3, w0:REPLACE_TABLE(0,7,11)@2!96/0/17/4,"
             + " w1:CREATE_TAG(8,11,2)!7/4/0/7, w2:ROW_DELTA(3,4,3)!101/3/18/3,"
             + " w1:TXN_COMMIT(1,9,9)!81/7/17/2"));
+  }
+
+  /**
+   * The fault fuzzer's first failure on the 2026-12-16 fork once its check held each snapshot to
+   * the sequence numbers its parent gave its files (C36, retry keeps stale manifest seqs, through
+   * the merge), as printed (the knobs a trace omits, decoded budget and property merge, at their
+   * defaults): a table transaction on the v2 table appends and merges the append's manifest with
+   * a delete of a file the table lacks; the catalog refuses its record, Iceberg's retry merges the
+   * same bin again, and its cache gave the appended file its first attempt's numbers.
+   */
+  @Example
+  void aRetriedTableTransactionKeepsTheSequenceNumbersOfItsFiles() {
+    faultyStorageNeverMisreportsACommit(LocalCatalogMode.Log.OBJECT, true,
+        List.of(LocalCatalogMode.COMPACT, LocalCatalogMode.COMPACT, LocalCatalogMode.COMPACT),
+        2, 4190208, false, InMemoryAtomicFileIO.ReadMode.PINNED, true, 6, 5, 0, 1, 7, 6, 3, 65536,
+        List.of(300L, 3L, -3L), 0, 512, "concern-vector",
+        List.of(new WriterKnobs(0, 0, false, true, true, false, true, false,
+                new WriterKnobs.Paging(0, 128), 7, true, false, 0, false, 0, "", false),
+            new WriterKnobs(4190208, 0, true, false, false, true, false, true,
+                new WriterKnobs.Paging(50, 512), 1, false, true, 0, false, 0, "", false),
+            new WriterKnobs(0, 0, true, false, true, false, true, true,
+                new WriterKnobs.Paging(5, 0), 7, false, false, 64, false, 0, "", false)),
+        schedule("w2:EXPIRE_SNAPSHOTS(6,2,11)!36/4/10/6, w0:LATE_COPY(5,6,6)!5/5/19/5,"
+            + " w2:TXN_DROP_VIEW(7,7,11,fresh)!27/3/49/2, w2:TABLE_TXN(5,5,7)@0!42/3/34/2,"
+            + " w1:BRANCH_APPEND(9,8,5)@4!36/11/5/5, w2:TXN_READ(10,10,5,fresh)!2/0/5/0,"
+            + " w0:SWEEP(1,6,4,fresh)!40/1/59/4, w0:CREATE_NAMESPACE(10,11,8,fresh)@1!41/11/41/6,"
+            + " w1:TXN_APPEND(11,6,10,fresh)@4!89/8/54/4,"
+            + " w2:UPGRADE_TABLE(4,4,7,fresh)@0!107/6/25/3,"
+            + " w0:VIEW_PROPERTIES(9,3,9)!14/7/41/0, w0:ADD_COLUMN(8,3,7,fresh)!125/2/14/3,"
+            + " w1:REMOVE_PARTITION_FIELD(3,2,1)@late3!15/10/31/3,"
+            + " w2:SET_NAMESPACE_PROPERTY(3,2,4,fresh)!4/7/54/0, w2:TXN_RENAME(0,6,10)!133/2/10/3,"
+            + " w1:TABLE_TXN(11,10,2)@1!127/8/26/4, w0:RENAME_VIEW(11,1,3)!125/3/35/1,"
+            + " w1:FAST_APPEND(7,0,5)!44/9/28/6, w1:ADD_COLUMN(7,0,5)@late1!113/2/19/7,"
+            + " w1:FAST_APPEND(7,0,5)!102/0/4/6, w1:DELETE_FILE(7,0,5,fresh)!35/4/20/0,"
+            + " w1:REWRITE_MANIFESTS(7,0,5)@4!39/8/60/2, w1:EXPIRE_SNAPSHOTS(7,3,0)@late3!1/0/0/0,"
+            + " w1:ADD_COLUMN(11,8,11,fresh)@0!73/0/10/0, w2:TXN_COMMIT(11,1,11)@late3!143/0/0/0,"
+            + " w2:TXN_BEGIN(2,2,3)@1!11/9/27/5, w0:ADD_PARTITION_FIELD(0,5,3,fresh)!134/7/0/6,"
+            + " w2:UPGRADE_TABLE(1,8,1)!13/10/53/2,"
+            + " w0:REMOVE_PARTITION_FIELD(4,4,3,fresh)!55/8/14/2,"
+            + " w0:UPGRADE_TABLE(1,10,8)!90/1/2/4, w2:LATE_COPY(6,7,2,fresh)!1/8/49/5,"
+            + " w0:CREATE_TABLE(11,2,2,fresh)@late3,"
+            + " w0:SET_NAMESPACE_PROPERTY(7,5,7,fresh)!35/9/9/1,"
+            + " w1:BRANCH_APPEND(8,5,5)!2/3/54/5, w2:TXN_DROP_VIEW(3,1,3)!29/5/1/7,"
+            + " w1:STAGE_APPEND(5,0,5)!27/0/6/2, w2:TXN_CREATE_NAMESPACE(4,0,6)!1/3/38/7,"
+            + " w2:REMOVE_NAMESPACE_PROPERTY(0,10,11,fresh)@3!93/4/0/2,"
+            + " w2:SWEEP(11,0,6,fresh)@4!71/9/1/4, w2:REWRITE_MANIFESTS(5,7,9)!8/7/7/1,"
+            + " w2:FAST_APPEND(6,10,5,fresh)@2!133/6/48/2, w2:TXN_COMMIT(9,5,3,fresh)@2!0/4/15/7"));
   }
 
   private static final java.util.regex.Pattern PRINTED_CMD = java.util.regex.Pattern.compile(
@@ -978,6 +1028,10 @@ class TestCatalogFaultProperties {
     STAGE_APPEND,
     /** Publishes a staged append to main (a cherry-pick). */
     CHERRY_PICK,
+    /**
+     * A table transaction: an append and a property change, and when {@code c} is odd a delete of
+     * a file no table has between them, which merges the append's manifest.
+     */
     TABLE_TXN,
     /**
      * Expires snapshots as {@code c} picks (see {@link Expiry}); {@code b} picks whether it also
@@ -1963,6 +2017,9 @@ class TestCatalogFaultProperties {
     // committed snapshot never changes, whether its list is inline or a file, and whichever writer
     // reads it.
     private final Map<String, Map<Long, List<String>>> manifestLists = new HashMap<>();
+    // the live files of each manifest a check read, for the numbers its list entry gives it
+    private final Map<String, List<org.apache.iceberg.ContentFile<?>>> manifestEntries =
+        new HashMap<>();
     // the data and delete files each manifest reaches (liveFiles), by its path
     private final Map<String, List<String>> manifestFiles = new HashMap<>();
     // Each table's storage at the last check, by UUID: inline or a metadata file.
@@ -3604,12 +3661,21 @@ class TestCatalogFaultProperties {
           DataFile txnFile = newFile();
           String txnKey = KEYS.get(cmd.b % KEYS.size());
           String txnValue = "v" + nextValue++;
+          // c odd: a second update merges the append's manifest, a delete of a file no table has
+          // (the tables merge at two manifests), so the record has two snapshots and the second's
+          // merged manifest holds the first's file with its sequence numbers written out: Iceberg's
+          // retry of it on a table whose data manifests are as it read them (C36), or a merge of
+          // it where it lands
+          boolean txnMerges = cmd.c % 2 == 1;
           return new Op(
-              String.format(
-                  "tableTxn(%s, %s, %s=%s)", id, txnFile.location(), txnKey, txnValue),
+              String.format("tableTxn(%s, %s, %s=%s%s)", id, txnFile.location(), txnKey, txnValue,
+                  txnMerges ? ", merged" : ""),
               () -> {
                 Transaction txn = handle(w, id, cmd.fresh).newTransaction();
                 txn.newFastAppend().appendFile(inSpec(txn.table(), txnFile)).commit();
+                if (txnMerges) {
+                  txn.newDelete().deleteFile(ABSENT).commit();
+                }
                 txn.updateProperties().set(txnKey, txnValue).commit();
                 txn.commitTransaction();
               },
@@ -6023,6 +6089,11 @@ class TestCatalogFaultProperties {
                 "%s: the manifest list of snapshot %d changed from %s to %s",
                 id, snapshot.snapshotId(), first, manifests);
           }
+          // Each snapshot keeps the sequence numbers its parent gave the files it carries, which a
+          // merged or rewritten manifest writes out (Iceberg issue C36, a retried transaction's
+          // merge): checkNumbering sees the lists, this their entries
+          String carried = TableViews.sequenceNumbers(table, metadata, manifestEntries);
+          check(carried.equals("ok") || carried.equals("none"), "%s: %s", id, carried);
           List<DataFile> live = new ArrayList<>();
           try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
             for (FileScanTask task : tasks) {

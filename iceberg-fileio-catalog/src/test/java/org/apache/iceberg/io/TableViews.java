@@ -691,10 +691,20 @@ final class TableViews {
    * it: Iceberg's own retry is held to it too (C36, retry keeps stale manifest seqs).
    */
   private static String sequenceNumbers(Table table, TableMetadata metadata) {
+    return sequenceNumbers(table, metadata, new HashMap<>());
+  }
+
+  /**
+   * As {@link #sequenceNumbers(Table, TableMetadata)}, reading each manifest once across calls:
+   * {@code read} holds the live files of the manifests read so far, by path and the numbers their
+   * list entry gives them (a manifest file never changes, so a caller that checks a table again
+   * and again, as the fault fuzzer does, keeps one).
+   */
+  static String sequenceNumbers(Table table, TableMetadata metadata,
+      Map<String, List<ContentFile<?>>> read) {
     if (metadata.formatVersion() < 2) {
       return "none";
     }
-    Map<String, List<ContentFile<?>>> read = new HashMap<>(); // by manifest and its numbers
     Map<Long, Map<String, java.util.Set<String>>> numbers = new HashMap<>(); // by snapshot id
     List<Snapshot> snapshots = metadata.snapshots();
     try {

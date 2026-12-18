@@ -363,7 +363,9 @@ Deferred:
   (`anAdmittedTransactionIsWhatItsRetryWouldCommit`) and catalog transactions'
   scan reads after a window of commits they did not see; a catalog
   transaction's deltas are checked only by the race fuzzer's serial run and
-  the fault fuzzer's model, both of whose transactions append.
+  the fault fuzzer's model, both of whose transactions append, and by the
+  fault fuzzer's check that each snapshot keeps the sequence numbers its
+  parent gave its files, which needs no reference.
 
 **Trigger to revisit:** a workload whose transactions change refs, schemas or
 partition specs while other commits race them. For scan reads judged by their
