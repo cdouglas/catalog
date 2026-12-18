@@ -316,10 +316,12 @@ final class TableScript {
         || e instanceof NotApplicable;
   }
 
-  /** Runs commands on table {@link #ID} of a catalog. */
+  /** Runs commands on a table of a catalog: {@link #ID}, unless it was made for another. */
   static final class Runner {
     private final Catalog catalog;
     private final Catalog other;
+    /** The table its commands run on, and its stale handles load. */
+    private final TableIdentifier id;
     final StringBuilder trace;
     Table table;
     private Table stale;
@@ -339,6 +341,10 @@ final class TableScript {
     private boolean severalFiles = false;
     // Whether a transaction with a member that changed nothing is not applicable (noOpMembers)
     private boolean refuseNoOpMembers = false;
+    // Whether a transaction with a member skipped is not applicable (refusingSkippedMembers)
+    private boolean refuseSkippedMembers = false;
+    // Whether a CATALOG_TXN runs as a table transaction of each table (asTableTransactions)
+    private boolean asTableTransactions = false;
     // The names other writers give their files, which a delete by name may name (DELETE_BY_NAME)
     private List<String> othersNames = List.of("mem:///data/nowhere/f0.parquet");
 
@@ -354,6 +360,7 @@ final class TableScript {
         StringBuilder trace) {
       this.catalog = catalog;
       this.other = other;
+      this.id = ID;
       this.trace = trace;
       this.names = "mem:///data/";
       PartitionSpec spec =
@@ -384,7 +391,7 @@ final class TableScript {
      * manifests it reads as the table has them.
      */
     private Table loadStale() {
-      Table handle = other.loadTable(ID);
+      Table handle = other.loadTable(id);
       Snapshot current = handle.currentSnapshot();
       if (current != null) {
         current.allManifests(handle.io());
@@ -423,11 +430,17 @@ final class TableScript {
      * adds under {@code mem:///data/<names>/}, apart from that runner's.
      */
     Runner(Catalog catalog, String names, StringBuilder trace) {
+      this(catalog, names, trace, ID);
+    }
+
+    /** Like the other, its commands on table {@code id}: {@link #ID} or {@link #OTHER}. */
+    Runner(Catalog catalog, String names, StringBuilder trace, TableIdentifier id) {
       this.catalog = catalog;
       this.other = catalog;
+      this.id = id;
       this.trace = trace;
       this.names = "mem:///data/" + names + "/";
-      this.table = catalog.loadTable(ID);
+      this.table = catalog.loadTable(id);
       this.stale = table;
       holdCurrentList();
     }
@@ -447,6 +460,32 @@ final class TableScript {
      */
     Runner refusingNoOpMembers(boolean refuse) {
       this.refuseNoOpMembers = refuse;
+      return this;
+    }
+
+    /**
+     * Has a transaction with a member skipped (one that did not apply, or that Iceberg refused as
+     * it staged) not apply ({@link NotApplicable}), if {@code refuse}: a catalog transaction and
+     * the table transactions of its tables ({@link #asTableTransactions}) refuse the members after
+     * a skipped one differently, so the two would stage different members.
+     */
+    Runner refusingSkippedMembers(boolean refuse) {
+      this.refuseSkippedMembers = refuse;
+      return this;
+    }
+
+    /**
+     * Has a {@link Kind#CATALOG_TXN} step run, if {@code tables}, as one Iceberg table transaction
+     * for each table its members change, each loaded fresh from the catalog as the catalog
+     * transaction loads it, its members staged in the same order on the same tables, and
+     * committed in turn, this runner's table first: what the catalog transaction's members,
+     * committed table by table, commit. A conflict is Iceberg's {@code BaseTransaction} retry's,
+     * which applies the table's members again on the table as it is (the rebase oracle's
+     * reference for a catalog transaction, errata D12). The step fails at the first commit that
+     * fails, after any before it committed.
+     */
+    Runner asTableTransactions(boolean tables) {
+      this.asTableTransactions = tables;
       return this;
     }
 
@@ -521,9 +560,9 @@ final class TableScript {
     }
 
     /** The ids of the snapshots the table has as {@code through} loads it now. */
-    private static Set<Long> stillHas(Catalog through) {
+    private Set<Long> stillHas(Catalog through) {
       Set<Long> still = new HashSet<>();
-      through.loadTable(ID).snapshots().forEach(s -> still.add(s.snapshotId()));
+      through.loadTable(id).snapshots().forEach(s -> still.add(s.snapshotId()));
       return still;
     }
 
@@ -556,8 +595,10 @@ final class TableScript {
       }
       if (first.kind == Kind.TRANSACTION || first.kind == Kind.CATALOG_TXN) {
         List<Cmd> group = step.subList(1, step.size());
+        // a catalog transaction run as its tables' table transactions (asTableTransactions)
+        boolean tables = first.kind == Kind.CATALOG_TXN && asTableTransactions;
         org.apache.iceberg.catalog.CatalogTransaction catalogTxn =
-            first.kind == Kind.CATALOG_TXN
+            first.kind == Kind.CATALOG_TXN && !tables
                 && catalog instanceof org.apache.iceberg.catalog.SupportsCatalogTransactions
                 ? ((org.apache.iceberg.catalog.SupportsCatalogTransactions) catalog)
                     .createTransaction(first.b % 2 == 0
@@ -565,15 +606,22 @@ final class TableScript {
                         : org.apache.iceberg.catalog.CatalogTransaction.IsolationLevel.SNAPSHOT)
                 : null;
         trace.append(catalogTxn != null ? "catalog transaction (" + catalogTxn.isolationLevel()
-            + ") " : "transaction ").append(group).append('\n');
+            + ") " : tables ? "a table transaction a table " : "transaction ").append(group)
+            .append('\n');
         // Once a member fails part way, Iceberg's BaseTransaction refuses every later operation
         // and the commit ("last operation has not committed"): an IllegalStateException then is
         // the skipped member's, not a bug
         boolean[] memberSkipped = {false};
+        String[] firstSkip = {null}; // the first member skipped, and why
         try {
-          Transaction txn = catalogTxn == null ? table.newTransaction() : null;
-          Table target = txn != null ? txn.table() : catalogTxn.asCatalog().loadTable(ID);
-          Table second = txn != null ? target : catalogTxn.asCatalog().loadTable(OTHER);
+          TableIdentifier otherId = id.equals(ID) ? OTHER : ID;
+          Transaction txn = catalogTxn != null ? null
+              : tables ? catalog.loadTable(id).newTransaction() : table.newTransaction();
+          Transaction otherTxn = tables ? catalog.loadTable(otherId).newTransaction() : null;
+          Table target = txn != null ? txn.table() : catalogTxn.asCatalog().loadTable(id);
+          Table second = otherTxn != null ? otherTxn.table()
+              : txn != null ? target : catalogTxn.asCatalog().loadTable(otherId);
+          boolean[] stagedOn = {false, false}; // whether a member staged on target, on second
           int staged = 0;
           Cmd noOp = null;
           long tried = commitsTried();
@@ -590,6 +638,7 @@ final class TableScript {
               try {
                 run(member, onto);
                 staged += 1;
+                stagedOn[i % 2] = true;
                 if (was != null && was == metadataOf(onto)) {
                   noOp = member;
                 }
@@ -601,6 +650,9 @@ final class TableScript {
                   throw unexpected(e);
                 }
                 memberSkipped[0] = true;
+                if (firstSkip[0] == null) {
+                  firstSkip[0] = member.kind + ": " + e.getClass().getSimpleName();
+                }
                 trace.append("  member skipped: ").append(e).append('\n');
               }
             }
@@ -619,7 +671,18 @@ final class TableScript {
             throw new NotApplicable(
                 noOp + " changed nothing in the transaction (refusingNoOpMembers)");
           }
-          if (txn != null) {
+          if (memberSkipped[0] && refuseSkippedMembers) {
+            throw new NotApplicable(
+                "a member skipped (refusingSkippedMembers), first " + firstSkip[0]);
+          }
+          if (otherTxn != null) {
+            if (stagedOn[0]) {
+              txn.commitTransaction();
+            }
+            if (stagedOn[1]) {
+              otherTxn.commitTransaction();
+            }
+          } else if (txn != null) {
             txn.commitTransaction();
           } else {
             catalogTxn.commitTransaction();
@@ -1229,7 +1292,7 @@ final class TableScript {
                   ? PartitionSpec.builderFor(schema).identity("cat").build()
                   : PartitionSpec.builderFor(schema).bucket("id", 4).build();
       Catalog.TableBuilder builder =
-          catalog.buildTable(ID, schema).withPartitionSpec(spec)
+          catalog.buildTable(id, schema).withPartitionSpec(spec)
               .withSortOrder(cmd.a % 3 == 0 ? SortOrder.unsorted()
                   : SortOrder.builderFor(schema).asc("id").build());
       Transaction replace = builder.replaceTransaction();

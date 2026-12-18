@@ -121,6 +121,13 @@ import org.apache.iceberg.io.InMemoryAtomicFileIO.Fault;
  * refs; the statistics count, per encoding and table storage, the reads rejected whose rows had
  * not changed (false positives), with their reasons.
  *
+ * <p>{@link #anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable} is the oracle of a
+ * catalog transaction's writes (errata D12): R is a catalog transaction over two tables, windows
+ * commit to both, and its reference commits R's members table by table, staged on the same read,
+ * as Iceberg's table transactions, whose retries apply them again on the tables as they are. A
+ * record admitted must leave both tables as the reference does; one rejected, both as the windows
+ * left them.
+ *
  * <p>Each was calibrated against mutants of what it guards (fuzz/mutants; the reads oracle,
  * fuzz/mutants/reads.sh).
  */
@@ -147,6 +154,10 @@ class TestRebaseProperties {
    */
   static final List<String> WINDOW_NAMES = List.of(
       "mem:///data/w/f0.parquet", "mem:///data/w/f1.parquet", "mem:///data/w/f2.parquet");
+
+  /** The names of the files the window of a catalog transaction's second table adds, as above. */
+  static final List<String> OTHER_WINDOW_NAMES = List.of(
+      "mem:///data/wo/f0.parquet", "mem:///data/wo/f1.parquet", "mem:///data/wo/f2.parquet");
 
   /** R's writer's form of property changes ({@code propertyMerge}: by key) is drawn. */
   @Property(tries = 300)
@@ -903,6 +914,202 @@ class TestRebaseProperties {
     verifyRead(LamportEncoding.NAME, 2, true, LocalCatalogMode.APPEND, true, false, prefix,
         new Reader(1, Expressions.alwaysTrue(), true, Writes.OTHER_TABLE, 1), window,
         Placement.BEFORE_THE_COMMIT);
+  }
+
+  /**
+   * The oracle of a catalog transaction's writes (errata D12): its record is what its members,
+   * committed table by table, commit. R is a catalog transaction of two to four table commands,
+   * alternating over the prefix's table and a second table another prefix built ({@link
+   * TableScript.Kind#CATALOG_TXN}), serializable or not; just before R's record is written, a
+   * window commits to each table (to one of them, a time in four, none). The reference runs the
+   * same, R's members staged on the same read as one Iceberg table transaction a table, committed
+   * after the windows, the first table's first ({@link TableScript.Runner#asTableTransactions}):
+   * Iceberg's {@code BaseTransaction} retry applies each table's members again on the table as it
+   * is. Then:
+   *
+   * <ul>
+   *   <li>a record the catalog admits must be one both references commit, and each table must be
+   *       logically equal to its reference's ({@link TableViews#logical}): no false negative, and
+   *       a record composed as its members commit, whether the windows changed the tables or not;
+   *   <li>a record the catalog rejects must leave both tables as the windows left them, all or
+   *       nothing, and only where a window changed one; where the references commit, it is a false
+   *       positive (a member Iceberg commits once, which a transaction pins; more than one
+   *       snapshot on a table that moved; a read a window changed), counted by reason;
+   *   <li>a transaction refused before its record is written must be refused alike in the
+   *       reference.
+   * </ul>
+   *
+   * <p>The reference runs first: a try whose members do not apply as table transactions (none
+   * staged, one that changed nothing or that Iceberg refused as it staged: {@link
+   * TableScript.Runner#refusingSkippedMembers}) is passed over, counted by why. The members are
+   * {@link #transactions}' but expiries, whose merge removes the snapshots they chose on their
+   * base where Iceberg's retry chooses again ({@link #aMergedExpiryRemovesWhatItChoseOnItsBase}),
+   * and but what an Iceberg table transaction refuses ({@link #NOT_IN_TABLE_TRANSACTIONS}): its
+   * table neither scans nor manages snapshots. Each table's part of the record is built as a
+   * table commit's, which {@link #anAdmittedTransactionIsWhatItsRetryWouldCommit} checks; this
+   * checks what is the transaction's own: one record over two tables that moved, the version each
+   * is staged on, and what it pins.
+   */
+  @Property(tries = 300)
+  void anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable(
+      @ForAll("encodings") String encoding,
+      @ForAll @IntRange(min = 2, max = 3) int formatVersion,
+      @ForAll boolean partitioned,
+      @ForAll("inlineModes") LocalCatalogMode mode,
+      @ForAll boolean pinned,
+      @ForAll("prefixes") List<TableScript.Cmd> prefix,
+      @ForAll("prefixes") List<TableScript.Cmd> otherPrefix,
+      @ForAll("txnWindows") List<TableScript.Cmd> window,
+      @ForAll("txnWindows") List<TableScript.Cmd> otherWindow,
+      @ForAll("catalogTransactions") List<TableScript.Cmd> r,
+      @ForAll boolean merging,
+      @ForAll boolean propertyMerge) {
+    withPropertyMerge(propertyMerge, () -> {
+      String[] outcome = verifyCatalogTransaction(encoding, formatVersion, partitioned, mode,
+          pinned, merging, prefix, otherPrefix, window, otherWindow, r);
+      Statistics.label("R on raced tables")
+          .collect(pinned ? encoding : encoding + ", unpinned", outcome[0]);
+      Statistics.label("the tables the windows changed").collect(outcome[1]);
+      if (outcome[2] != null) {
+        Statistics.label("false positives, " + encoding).collect(outcome[2]);
+      }
+      if (outcome[3] != null) {
+        Statistics.label("why R's members do not apply as table transactions")
+            .collect(outcome[3]);
+      }
+    });
+  }
+
+  /**
+   * Bug 206 (txn table blind to its own writes), as the oracle first found it, shrunk: R's members
+   * run on the tables R loaded before its first write, and its overwrite of the first validates
+   * from the snapshot that table reads. The table read the version R loaded, without R's equality
+   * delete, so the overwrite failed on R's own delete file as it staged, where R's members,
+   * committed table by table, commit. Under lamport, R's record is rejected: the window changed
+   * the second table.
+   */
+  @Example
+  void aCatalogTransactionsTableReadsWhatItStagedSinceItsLoad() {
+    String[] outcome = verifyCatalogTransaction(LamportEncoding.NAME, 2, false,
+        LocalCatalogMode.APPEND_TM, true, false,
+        List.of(cmd(TableScript.Kind.STAGED_APPEND, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0)), List.of(),
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.CATALOG_TXN, 1, 4, 0),
+            cmd(TableScript.Kind.EQUALITY_DELETE, 9, 11, 8),
+            cmd(TableScript.Kind.DELETE_PARTITION, 0, 1, 0),
+            cmd(TableScript.Kind.LONG_OVERWRITE, 10, 1, 0)));
+    if (!outcome[0].equals("rejected, its members commit table by table (false positive)")) {
+      throw new AssertionError("R " + outcome[0]);
+    }
+  }
+
+  /**
+   * One try of {@link #anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable}. Returns
+   * how R's record went, the tables the windows changed, and why a record whose references
+   * committed was rejected (null if none was).
+   */
+  static String[] verifyCatalogTransaction(
+      String encoding,
+      int formatVersion,
+      boolean partitioned,
+      LocalCatalogMode mode,
+      boolean pinned,
+      boolean merging,
+      List<TableScript.Cmd> prefix,
+      List<TableScript.Cmd> otherPrefix,
+      List<TableScript.Cmd> window,
+      List<TableScript.Cmd> otherWindow,
+      List<TableScript.Cmd> r) {
+    if (TableScript.steps(r).size() != 1 || r.get(0).kind != TableScript.Kind.CATALOG_TXN) {
+      throw new IllegalArgumentException("R is not one catalog transaction: " + r);
+    }
+    CLOCK.set(new ClockSteps());
+    StringBuilder trace = new StringBuilder(String.format(
+        "v%d %s, %s, %s%s%s%s%nprefix %s%nthe other table's prefix %s%nwindow %s%n"
+            + "the other table's window %s%nR %s%n",
+        formatVersion, partitioned ? "partitioned" : "unpartitioned", mode, encoding,
+        pinned ? "" : ", R's writer leaves commit-once unpinned",
+        PROPERTY_MERGE.get() ? ", R's writer changes properties by key" : "",
+        merging ? ", merging manifests of several files" : "",
+        prefix, otherPrefix, window, otherWindow, r));
+    Map<String, String> form = PROPERTY_MERGE.get()
+        ? Map.of(LogCatalogProperties.PROPERTY_MERGE, "true") : Map.of();
+    StringBuilder referenceTrace = new StringBuilder();
+    TxnRun reference = TxnRun.of(LamportEncoding.NAME, mode, formatVersion, partitioned, true,
+        merging, prefix, otherPrefix, window, otherWindow, r, true, referenceTrace, Map.of());
+    // Members that do not apply as table transactions: one that changed nothing (its record
+    // carries nothing of it, where the retry commits it again, with effect), or that Iceberg's
+    // transaction table refuses (a scan, snapshot management), which a catalog transaction's runs
+    if (!reference.raced && reference.failure instanceof TableScript.NotApplicable) {
+      String why = reference.failure.getMessage();
+      return new String[] {"R's members do not apply as table transactions", "-", null,
+          why.replaceAll("\\([0-9]+,[0-9]+,[0-9]+\\)", "")};
+    }
+    TxnRun subject = TxnRun.of(encoding, mode, formatVersion, partitioned, pinned, merging,
+        prefix, otherPrefix, window, otherWindow, r, false, trace, form);
+    String both = trace + "the reference:\n" + referenceTrace;
+    for (int t = 0; t < TxnRun.TABLES.size(); t++) {
+      String which = "table " + TxnRun.TABLES.get(t) + "\n" + both;
+      holdsInvariants("subject", subject.views.get(t), which);
+      holdsInvariants("reference", reference.views.get(t), which);
+    }
+    String changed = subject.changed.isEmpty() ? "none"
+        : subject.changed.size() == 2 ? "both" : subject.changed.get(0);
+    String outcome;
+    String falsePositive = null;
+    if (!subject.raced) {
+      outcome = "R wrote nothing";
+      if (reference.raced || !sameOutcome(subject.failure, reference.failure)) {
+        throw new AssertionError(String.format(
+            "R %s before its record was written, but its members %s table by table%n%s",
+            subject.failure == null ? "committed" : "failed (" + subject.failure + ")",
+            reference.failure == null ? "committed" : "failed (" + reference.failure + ")",
+            both));
+      }
+    } else if (subject.failure == null) {
+      outcome = subject.changed.isEmpty() ? "admitted, the windows left the tables as R read them"
+          : "admitted on a changed table";
+      if (reference.failure != null) {
+        throw new AssertionError(String.format(
+            "the subject admitted R%s, but its members committed table by table fail: %s%n%s",
+            subject.changed.isEmpty() ? "" : " on a changed table", reference.failure, both));
+      }
+      for (int t = 0; t < TxnRun.TABLES.size(); t++) {
+        List<String> differences = TableViews.differences(
+            withoutClockOrder(reference.views.get(t)), withoutClockOrder(subject.views.get(t)),
+            "reference", "subject");
+        if (!differences.isEmpty()) {
+          throw new AssertionError("table " + TxnRun.TABLES.get(t)
+              + " differs from its reference's, its members committed table by table:\n  "
+              + String.join("\n  ", differences.subList(0, Math.min(4, differences.size())))
+              + "\n" + both);
+        }
+      }
+    } else {
+      if (subject.touched) {
+        throw new AssertionError(String.format(
+            "the subject rejected R (%s), but R changed a table%n%s", subject.failure, both));
+      }
+      if (subject.changed.isEmpty()) {
+        throw new AssertionError(String.format(
+            "the subject rejected R (%s), but the windows left the tables as R read them%n%s",
+            subject.failure, both));
+      }
+      if (reference.failure == null) {
+        outcome = "rejected, its members commit table by table (false positive)";
+        falsePositive = subject.reasons.isEmpty() ? subject.failure.getClass().getSimpleName()
+            : String.join(", ", subject.reasons.keySet());
+      } else {
+        outcome = "rejected, its members fail table by table too";
+      }
+    }
+    return new String[] {outcome, changed, falsePositive, null};
+  }
+
+  /** Whether two runs' outcomes are alike: both committed, or both failed with one class. */
+  private static boolean sameOutcome(RuntimeException one, RuntimeException other) {
+    return one == null ? other == null : other != null && one.getClass() == other.getClass();
   }
 
   /**
@@ -2159,6 +2366,57 @@ class TestRebaseProperties {
         .withoutEdgeCases();
   }
 
+  /**
+   * Catalog transactions of two to four single commands, two thirds of them data commits,
+   * alternating over the two tables: a CATALOG_TXN command and its members, one step,
+   * serializable if its {@code b} is even ({@link TableScript.Kind#CATALOG_TXN}). Not expiries,
+   * nor what an Iceberg table transaction cannot run ({@link #NOT_IN_TABLE_TRANSACTIONS}), which
+   * the reference runs its members as.
+   */
+  @Provide
+  Arbitrary<List<TableScript.Cmd>> catalogTransactions() {
+    java.util.function.Predicate<TableScript.Kind> member =
+        kind -> single(kind) && kind != TableScript.Kind.EXPIRE_SNAPSHOTS
+            && !NOT_IN_TABLE_TRANSACTIONS.contains(kind);
+    Arbitrary<TableScript.Cmd> commands = Arbitraries.frequencyOf(
+        Tuple.of(2, TableScript.commands(kind -> member.test(kind)
+            && (VALIDATED.contains(kind) || APPEND_LIKE.contains(kind)))),
+        Tuple.of(1, TableScript.commands(member)));
+    return Combinators.combine(commands.list().ofMinSize(2).ofMaxSize(4),
+            Arbitraries.integers().between(0, 11))
+        .as((members, b) -> {
+          List<TableScript.Cmd> step = new ArrayList<>();
+          step.add(new TableScript.Cmd(TableScript.Kind.CATALOG_TXN, members.size() - 2, b, 0));
+          step.addAll(members);
+          return step;
+        })
+        .withoutEdgeCases();
+  }
+
+  /**
+   * The kinds an Iceberg table transaction refuses as they stage ({@code
+   * BaseTransaction.TransactionTable}): those that scan the table, and snapshot management. A
+   * catalog transaction's table runs them, but the reference of {@link
+   * #anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable} could not.
+   */
+  private static final java.util.Set<TableScript.Kind> NOT_IN_TABLE_TRANSACTIONS =
+      java.util.EnumSet.of(TableScript.Kind.REMOVE_ROW_DELTA, TableScript.Kind.MERGE_ROW_DELTA,
+          TableScript.Kind.POSITION_DELETE, TableScript.Kind.REWRITE_FILES,
+          TableScript.Kind.DELETE_BY_NAME, TableScript.Kind.ROLLBACK,
+          TableScript.Kind.FAST_FORWARD, TableScript.Kind.CHERRY_PICK,
+          TableScript.Kind.CREATE_BRANCH, TableScript.Kind.CREATE_TAG,
+          TableScript.Kind.REMOVE_REF, TableScript.Kind.RETENTION);
+
+  /**
+   * The window of one of a catalog transaction's tables: a data window ({@link #dataWindows}), or
+   * a time in four none.
+   */
+  @Provide
+  Arbitrary<List<TableScript.Cmd>> txnWindows() {
+    return Arbitraries.frequencyOf(
+        Tuple.of(1, Arbitraries.just(List.<TableScript.Cmd>of())), Tuple.of(3, dataWindows()));
+  }
+
   /** Whether a serializable transaction's catalog holds its reads by read witness: mostly. */
   @Provide
   Arbitrary<Boolean> readWitnesses() {
@@ -2715,6 +2973,134 @@ class TestRebaseProperties {
 
     private static LogCatalog reader(InMemoryAtomicFileIO io) {
       return LocalCatalogMode.APPEND.catalog(io, WAREHOUSE, "c", Map.of());
+    }
+  }
+
+  /**
+   * One run of {@link #anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable}'s try: both
+   * tables after R, and how R's record went.
+   */
+  private static final class TxnRun {
+    /** R's tables: the first, which its first member changes, and the other. */
+    static final List<org.apache.iceberg.catalog.TableIdentifier> TABLES =
+        List.of(TableScript.ID, TableScript.OTHER);
+    final RuntimeException failure; // what failed R, or null if it committed
+    final boolean raced; // whether R wrote to the catalog, so the windows ran before its write
+    final List<String> changed; // the names of the tables the windows changed
+    final boolean touched; // whether a table changed after the windows: R's record applied
+    // the reasons of R's conflicts, numbers masked
+    final Map<String, Long> reasons;
+    final List<Map<String, String>> views; // each table's, in TABLES' order
+
+    private TxnRun(RuntimeException failure, boolean raced, List<String> changed,
+        boolean touched, Map<String, Long> reasons, List<Map<String, String>> views) {
+      this.failure = failure;
+      this.raced = raced;
+      this.changed = changed;
+      this.touched = touched;
+      this.reasons = reasons;
+      this.views = views;
+    }
+
+    /**
+     * The prefixes, then R, the windows run just before its first write to the catalog, the
+     * first table's then the other's, under {@code encoding}; R as its tables' table
+     * transactions if {@code tables} (the reference).
+     */
+    static TxnRun of(String encoding, LocalCatalogMode mode, int formatVersion,
+        boolean partitioned, boolean pinned, boolean merging, List<TableScript.Cmd> prefix,
+        List<TableScript.Cmd> otherPrefix, List<TableScript.Cmd> window,
+        List<TableScript.Cmd> otherWindow, List<TableScript.Cmd> r, boolean tables,
+        StringBuilder trace, Map<String, String> form) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      Map<String, String> properties = Run.properties(merging);
+      properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
+      properties.putAll(form);
+      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
+      if (!pinned) {
+        catalog.leavingCommitOnceUnpinned();
+      }
+      catalog.createNamespace(Namespace.of("ns"));
+      List<String> names = new ArrayList<>(WINDOW_NAMES);
+      names.addAll(OTHER_WINDOW_NAMES);
+      TableScript.Runner writer = new TableScript.Runner(catalog, formatVersion, partitioned,
+          trace).severalFiles(merging).naming(names);
+      for (List<TableScript.Cmd> step : TableScript.steps(prefix)) {
+        writer.run(step);
+        lookAtClock();
+      }
+      TableScript.Runner otherWriter =
+          new TableScript.Runner(catalog, "o", trace, TableScript.OTHER).severalFiles(merging)
+              .naming(names);
+      for (List<TableScript.Cmd> step : TableScript.steps(otherPrefix)) {
+        otherWriter.run(step);
+        lookAtClock();
+      }
+      writer.refusingNoOpMembers(true).refusingSkippedMembers(true).asTableTransactions(tables);
+      LogCatalog racing = mode.catalog(io, WAREHOUSE, "c", PROPERTIES);
+      List<TableScript.Runner> racers = List.of(
+          new TableScript.Runner(racing, "w", trace).severalFiles(merging),
+          new TableScript.Runner(racing, "wo", trace, TableScript.OTHER).severalFiles(merging));
+      List<List<List<TableScript.Cmd>>> windows =
+          List.of(TableScript.steps(window), TableScript.steps(otherWindow));
+      boolean[] raced = {false};
+      List<String> changed = new ArrayList<>();
+      List<String> results = new ArrayList<>();
+      // each table just before R's record is written: where the windows left it
+      TableMetadata[] beforeR = {current(io, TABLES.get(0)), current(io, TABLES.get(1))};
+      io.injectFaults((location, strategy) -> {
+        if (!raced[0] && location.equals(CATALOG)) {
+          raced[0] = true;
+          trace.append("windows, just before R's first write:\n");
+          for (int t = 0; t < TABLES.size(); t++) {
+            String was = beforeR[t].metadataFileLocation();
+            for (List<TableScript.Cmd> step : windows.get(t)) {
+              results.add(racers.get(t).run(step) == null ? "ok" : "rejected");
+              lookAtClock();
+            }
+            beforeR[t] = current(io, TABLES.get(t));
+            if (!was.equals(beforeR[t].metadataFileLocation())) {
+              changed.add(TABLES.get(t).toString());
+            }
+          }
+        }
+        return Fault.NONE;
+      });
+      long conflicts = catalog.log().counts().conflicts();
+      Map<String, Long> reasonsBefore = Run.reasons(catalog);
+      RuntimeException failure;
+      try {
+        trace.append("R:\n");
+        failure = writer.run(r);
+        lookAtClock();
+      } finally {
+        io.injectFaults((location, strategy) -> Fault.NONE);
+      }
+      conflicts = catalog.log().counts().conflicts() - conflicts;
+      Map<String, Long> reasons = new java.util.TreeMap<>();
+      Run.reasons(catalog).forEach((reason, count) -> {
+        long more = count - reasonsBefore.getOrDefault(reason, 0L);
+        if (more > 0) {
+          reasons.put(reason, more);
+        }
+      });
+      trace.append(String.format("R %s after %d conflicts %s; windows %s%n",
+          failure == null ? "committed" : "failed", conflicts, reasons, results));
+      boolean touched = false;
+      List<Map<String, String>> views = new ArrayList<>();
+      for (int t = 0; t < TABLES.size(); t++) {
+        TableMetadata now = current(io, TABLES.get(t));
+        touched |= !now.metadataFileLocation().equals(beforeR[t].metadataFileLocation());
+        views.add(TableViews.logical(Run.reader(io).loadTable(TABLES.get(t)),
+            Run.ids(beforeR[t]), beforeR[t].nextRowId()));
+      }
+      return new TxnRun(failure, raced[0], changed, touched, reasons, views);
+    }
+
+    /** Table {@code id} as a fresh reader finds it. */
+    private static TableMetadata current(InMemoryAtomicFileIO io,
+        org.apache.iceberg.catalog.TableIdentifier id) {
+      return ((HasTableOperations) Run.reader(io).loadTable(id)).operations().current();
     }
   }
 }

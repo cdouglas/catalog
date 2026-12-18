@@ -54,7 +54,10 @@
 #              1,641; phase3.sh's blindnoreset, 1,741) and
 #              anAdmittedTransactionIsWhatItsRetryWouldCommit (#11) 16,000 (C36's merge-cache case
 #              on the 2026-12-16 fork, which only the views' invariants see: first failures at 319,
-#              668, 887 and 1,554 locally) (REBASE_TRIES: each in turn)
+#              668, 887 and 1,554 locally);
+#              anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable (#14) at 3,000 too:
+#              ten times Bug 206's first failure (txn table blind to its own writes, try 82
+#              locally), which only it found (REBASE_TRIES: each in turn)
 #   contract   the ConflictEncodingContract subclasses, 2,000 each
 #   stream     TestStreamCommitProtocol (the Kafka log in memory, docs/KAFKA_LOG.md) 500,000 (its
 #              calibration's slowest first failure: stream.sh's overnewer at 756; ~6 ms a try)
@@ -292,7 +295,7 @@ setup() {
     stream) tries $2/intentlog-fileio/src/test/java/org/intentlog/fileio/TestStreamCommitProtocol.java 500000 ;;
     rebase)
       # shellcheck disable=SC2206
-      local r=(${REBASE_TRIES:-3000 3000 7000 3000 3000 20000 3000 3000 3000 3000 16000 3000 3000})
+      local r=(${REBASE_TRIES:-3000 3000 7000 3000 3000 20000 3000 3000 3000 3000 16000 3000 3000 3000})
       [ ${#r[@]} = 1 ] && r=(each "${r[0]}")
       tries $2/$T/TestRebaseProperties.java "${r[@]}" ;;
     contract) tries $2/$T/ConflictEncodingContract.java each 2000 ;;

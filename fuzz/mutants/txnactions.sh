@@ -1,19 +1,23 @@
 # Calibration of how replay judges a record of several actions (the 2026-11-17 review's C3, gap
 # plan 2.6): an intention applies only if every action verifies on the state before it. The
 # mutant judges its first action alone, so a catalog transaction whose later table update (or
-# drop, rename, create) conflicts lands anyway. The rebase oracle's R is one table's record (a
-# table transaction is one action); the fuzzers that race catalog transactions across tables are
-# the fault fuzzer (transactions preempted by another writer's commit) and the race fuzzer
-# (CATALOG_TXN racing a fourth writer's operation). It runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1
-# unless its launch sets a block.
+# drop, rename, create) conflicts lands anyway. The fuzzers that race catalog transactions across
+# tables are the fault fuzzer (transactions preempted by another writer's commit), the race fuzzer
+# (CATALOG_TXN racing a fourth writer's operation), and the rebase oracle for catalog
+# transactions' writes (TestRebaseProperties
+# .anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable: windows move both of a
+# transaction's tables; locally, 2026-12-18, it failed at try 2: the record applied its first
+# table's update, the second's rejected). It runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 unless its
+# launch sets a block.
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MUTANTS="firstactiononly"
 EQUIVALENT=""
-ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties
+ORACLES=TestCatalogFaultProperties,TestCatalogRaceProperties,TestRebaseProperties#anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable
 
 prepare() {
   tries $1/$T/TestCatalogFaultProperties.java each 5000
   tries $1/$T/TestCatalogRaceProperties.java 20000 2000
+  tries $1/$T/TestRebaseProperties.java each 300
 }
 
 mutant() { # name main-dir test-dir

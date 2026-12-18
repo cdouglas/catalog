@@ -336,6 +336,23 @@ record was rejected on (`LogCatalog.commitTransaction`;
 CATALOG_TRANSACTIONS.md "One read"). The fork's `RESTCatalog` ignores the read
 set: its server checks only the requirements.
 
+The rebase oracle checks that a record admitted is what its members commit
+(`TestRebaseProperties.anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable`):
+R is a catalog transaction of two to four table commands alternating over two
+tables, and windows commit to both before its record is written. The
+reference stages each table's members on the same read as an Iceberg table
+transaction and commits them after the windows, where Iceberg's retry applies
+them again on the table as it is: staged on the read, a validated member
+checks the windows' commits. A record admitted must leave both tables as
+their references do; one rejected, both as the windows left them; a rejection
+where the references commit (a pinned member, more than one snapshot on a
+table that moved, a read) is a false positive, counted. Each table's part of
+the record is built as a table commit's (`stageUpdate`), which the
+table-transaction property checks (Bug 205 (transaction's undone writes
+dropped)); this one checks the transaction's own: one record over two tables
+that moved, the version each is staged on, and what it pins. It found Bug 206
+(txn table blind to its own writes) in the fork's `BaseCatalogTransaction`.
+
 Deferred:
 
 - **Commit-once updates judged by what they change.** A ref change by the ref
@@ -358,32 +375,16 @@ Deferred:
   `fuzz/mutants/reads.sh` calibrates it, `readfilter` among its mutants: a
   filter judged by the data files added alone, which misses delete files,
   removals and resets.
-- **The rebase oracle for catalog transactions' writes.** `TestRebaseProperties`
-  lands table commits, table transactions
-  (`anAdmittedTransactionIsWhatItsRetryWouldCommit`) and catalog transactions'
-  scan reads after a window of commits they did not see. A catalog
-  transaction's table updates are checked by the race fuzzer against a serial
-  run of the same transaction, whose record is composed alike; by the fault
-  fuzzer's model, which applies the effects of the transaction's steps in
-  order, all or nothing (appends, property changes and catalog changes); and by
-  the fault fuzzer's check that each snapshot keeps the sequence numbers its
-  parent gave its files. None compares the record with what its members,
-  committed one by one, would do. The oracle for that: R is a catalog
-  transaction of two to four table commands alternating over two tables
-  (`TableScript`'s `CATALOG_TXN`), and the window commits to both before R's
-  record is written. The reference stages each table's members on the same
-  read, as an Iceberg table transaction, and commits them after the window,
-  where Iceberg's retry applies them again on the table as it is: staged on
-  the read, not after the window, a validated member checks the window's
-  commits. A record admitted must leave both tables as their references do;
-  where a reference fails, the record must be rejected and leave both tables
-  as the window did; a record rejected where the references commit (a pinned
-  member, more than one snapshot on a moved table, a read) is a false
-  positive, counted. Each table's part of the record is built as a table
-  commit's (`stageUpdate`), which the table-transaction property checks
-  (Bug 205 (transaction's undone writes dropped)); this adds what is the
-  transaction's own: one record, all or nothing, over two moved tables, the
-  version each table is staged on, and pinning.
+- **What the rebase oracle leaves out of catalog transactions.** Members an
+  Iceberg table transaction refuses, which its reference could not run: those
+  that scan the table (row deltas that read, position deletes, rewrites,
+  deletes by name) and snapshot management. Expiries, whose merge removes what
+  they chose on their base where Iceberg's retry chooses again. And catalog
+  changes (creates, drops, renames, namespace and view changes): the race
+  fuzzer checks them against a serial run of the same transaction, and the
+  fault fuzzer's model applies the effects of a transaction's steps in order,
+  all or nothing, with its check that each snapshot keeps the sequence numbers
+  its parent gave its files.
 
 **Trigger to revisit:** a workload whose transactions change refs, schemas or
 partition specs while other commits race them. For scan reads judged by their

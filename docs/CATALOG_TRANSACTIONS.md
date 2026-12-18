@@ -377,7 +377,8 @@ overrides both hooks ("One read"); JDBC passes its names.
   none when one fails; the transaction's own view; drops with purge deleting files only after a
   commit; loads that are not reads; scan reads that conflict (rows the scan matched) and that do
   not (another partition, another branch, a property, a rewrite); incremental, metadata-table and
-  partition statistics reads; read-only transactions checked at commit; view changes. Run on
+  partition statistics reads; read-only transactions checked at commit; view changes; a table
+  loaded before the transaction wrote to it reads the writes. Run on
   JdbcCatalog (SQLite, on the V1 schema; `TestJdbcV0CatalogTransaction` on V0, which has no views;
   catalog-bench's `sut-jdbc` races transactions on Postgres), on every FileIOCatalog mode, and on
   RESTCatalog (SNAPSHOT only; the rest throw).
@@ -393,6 +394,14 @@ overrides both hooks ("One read"); JDBC passes its names.
   encoding and table storage. `fuzz/mutants/reads.sh` calibrates it: a read unchecked at the
   commit, unheld by the record, a witness blind to its ref's advances, to its resets, to the
   schema, or to everything, and a filter judged by the data files added alone.
+- A catalog transaction's writes against its members committed table by table (fileio-catalog):
+  `TestRebaseProperties.anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable`. A
+  transaction of two to four table commands alternating over two tables commits after windows of
+  commits to both; the reference stages each table's members on the same read as an Iceberg table
+  transaction and commits them after the windows, retried by Iceberg. Admitted, both tables must
+  be logically those the reference commits; rejected, both as the windows left them (errata D12).
+  Members an Iceberg table transaction refuses (scans, snapshot management) and expiries are left
+  out.
 - The race fuzzer's catalog transactions draw scans and catalog changes, under its serial-run oracle;
   `TableScript`'s catalog transactions likewise. A third of the race fuzzer's transaction races aim
   the transaction's change at what the racer before its first write changes (a drop or rename of

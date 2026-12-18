@@ -693,7 +693,12 @@ that end alike can share a defect: where the merge refuses a record (one
 that adds more than one snapshot to a table that has moved), the subject
 falls back to Iceberg's retry, the reference's own code, and only the
 invariants saw that retry's stale sequence numbers (C36 (retry keeps stale
-manifest seqs)). `TestConflictMatrix` holds the matrix below.
+manifest seqs)). A catalog transaction, which Iceberg never retries, has as
+its reference its members committed table by table, each table's as an
+Iceberg table transaction staged on the same read and retried after the
+window: a record admitted must leave both its tables as those do, and one
+rejected must leave both as the window did (errata D12).
+`TestConflictMatrix` holds the matrix below.
 
 ### I13. No namespace holds a table and a view of one name
 
