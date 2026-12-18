@@ -358,14 +358,32 @@ Deferred:
   `fuzz/mutants/reads.sh` calibrates it, `readfilter` among its mutants: a
   filter judged by the data files added alone, which misses delete files,
   removals and resets.
-- **The rebase oracle for catalog transactions.** `TestRebaseProperties` lands
-  table commits, table transactions
+- **The rebase oracle for catalog transactions' writes.** `TestRebaseProperties`
+  lands table commits, table transactions
   (`anAdmittedTransactionIsWhatItsRetryWouldCommit`) and catalog transactions'
-  scan reads after a window of commits they did not see; a catalog
-  transaction's deltas are checked only by the race fuzzer's serial run and
-  the fault fuzzer's model, both of whose transactions append, and by the
-  fault fuzzer's check that each snapshot keeps the sequence numbers its
-  parent gave its files, which needs no reference.
+  scan reads after a window of commits they did not see. A catalog
+  transaction's table updates are checked by the race fuzzer against a serial
+  run of the same transaction, whose record is composed alike; by the fault
+  fuzzer's model, which applies the effects of the transaction's steps in
+  order, all or nothing (appends, property changes and catalog changes); and by
+  the fault fuzzer's check that each snapshot keeps the sequence numbers its
+  parent gave its files. None compares the record with what its members,
+  committed one by one, would do. The oracle for that: R is a catalog
+  transaction of two to four table commands alternating over two tables
+  (`TableScript`'s `CATALOG_TXN`), and the window commits to both before R's
+  record is written. The reference stages each table's members on the same
+  read, as an Iceberg table transaction, and commits them after the window,
+  where Iceberg's retry applies them again on the table as it is: staged on
+  the read, not after the window, a validated member checks the window's
+  commits. A record admitted must leave both tables as their references do;
+  where a reference fails, the record must be rejected and leave both tables
+  as the window did; a record rejected where the references commit (a pinned
+  member, more than one snapshot on a moved table, a read) is a false
+  positive, counted. Each table's part of the record is built as a table
+  commit's (`stageUpdate`), which the table-transaction property checks
+  (Bug 205 (transaction's undone writes dropped)); this adds what is the
+  transaction's own: one record, all or nothing, over two moved tables, the
+  version each table is staged on, and pinning.
 
 **Trigger to revisit:** a workload whose transactions change refs, schemas or
 partition specs while other commits race them. For scan reads judged by their
@@ -976,6 +994,34 @@ referents could then skip the record and still serve everything else:
   record applied. A reader that skipped it cannot say, so its lookup of that id
   is unknown.
 
+The same part would let a reader skip records by choice, not only those it
+cannot read. Today every reader decodes every record's actions; an action's
+payload is decoded only when its encoding or its apply asks for it
+(`TableAction.delta()`), and the Lamport witness needs none of it. The merging
+encodings read their witnesses from the payload (the refs it moves, the
+partitions its manifests touch, its footprint's checks), so one record format
+serves every encoding and a witness cannot disagree with what its record does.
+At 241 B a record, with decoding 12% of a fold ([FORMAT.md](FORMAT.md)
+§"What replay costs"), skipping would save little. Manifests' content in
+records (D60: a few hundred bytes to 64 KiB a manifest) and inline data (rows
+in the log's segments, [INLINE_DATA.md](INLINE_DATA.md)) make most of a
+record's bytes content that only its tables' readers need. Two ways to let the
+others pass it over:
+- **Skip by referent.** A reader serving some tables reads every record's
+  referents, skips the records of the tables it does not serve, which taints
+  them (above), and reads them when asked. A transaction that joins a skipped
+  table to a served one taints the served one too, so the reader reads those.
+- **Judge by summary, fetch content by range.** The content travels apart from
+  the summaries the witnesses read (a manifest's entry and partition
+  summaries, a row group's statistics): every reader judges and applies every
+  record from its summaries, holding where each content is (a segment and a
+  range, as INLINE_DATA.md's residence holds a row group's), and only a reader
+  of the table fetches it. Nothing is tainted, but a segment's records must
+  stay readable by range until a checkpoint copies their content out.
+
+Either gains from an index of each segment's records by referent, so that a
+reader fetches only the ranges it needs.
+
 The converse case is a field a reader does not know inside a message it knows.
 Replay skips it (protobuf's forward compatibility, SPEC.md §"Schema
 Evolution"), where it fails the read on an action type, a table update type, a
@@ -998,6 +1044,8 @@ without either noticing.
 
 **Trigger to revisit:** two reader versions on one catalog: a rolling upgrade,
 a mixed fleet of engines, or a format change that older readers must survive.
+For skipping by choice: records that carry manifests' content or rows (D60),
+most of whose bytes only their tables' readers need.
 
 ### D57. The structural codec reads non-canonical varints and text (lenient primitive reads)
 
