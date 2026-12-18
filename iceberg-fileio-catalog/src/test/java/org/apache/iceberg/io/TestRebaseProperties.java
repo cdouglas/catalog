@@ -471,6 +471,40 @@ class TestRebaseProperties {
   }
 
   /**
+   * The transaction property's first failure on the 2026-12-16 fork, as printed, once the views
+   * held their invariants (C36, retry keeps stale manifest seqs, through the merge): R, a table
+   * transaction of an append and partition changes on a table that merges its manifests, landed
+   * after the window's equality delete, which moved the sequence number and left main's data
+   * manifests alone. The subject does not merge a record of more than one snapshot onto a table
+   * that has moved, so it and the reference both retried through Iceberg, whose merge cache gave a
+   * file of R's earlier snapshot its first attempt's sequence numbers in the later one. The two
+   * runs agreed; only the invariant sees it.
+   */
+  @Example
+  void aRetriedTransactionKeepsTheSequenceNumbersOfItsFiles() {
+    anAdmittedTransactionIsWhatItsRetryWouldCommit("concern-vector", 2, false,
+        LocalCatalogMode.CAS_ML, true,
+        List.of(cmd(TableScript.Kind.DELETE_COLUMN, 2, 11, 10),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 2, 3, 0),
+            cmd(TableScript.Kind.STAGED_APPEND, 4, 11, 0),
+            cmd(TableScript.Kind.UPDATE_COLUMN, 3, 0, 4),
+            cmd(TableScript.Kind.SORT_ORDER, 4, 10, 3),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 3, 2, 5),
+            cmd(TableScript.Kind.RENAME_COLUMN, 4, 6, 1),
+            cmd(TableScript.Kind.BRANCH_APPEND, 0, 2, 11),
+            cmd(TableScript.Kind.SET_LOCATION, 2, 7, 7),
+            cmd(TableScript.Kind.MERGE_APPEND, 2, 6, 2),
+            cmd(TableScript.Kind.STAGED_APPEND, 11, 4, 11)),
+        List.of(cmd(TableScript.Kind.EQUALITY_DELETE, 3, 8, 8),
+            cmd(TableScript.Kind.SET_LOCATION, 11, 11, 4)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 1, 11, 0),
+            cmd(TableScript.Kind.CHECKPOINT_APPEND, 7, 3, 5),
+            cmd(TableScript.Kind.DELETE_PARTITION, 5, 0, 0),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 1, 9, 6)),
+        true, 1, false);
+  }
+
+  /**
    * C3's other half (gap plan 2.6): R landing after a record that itself landed on a table changed
    * since its writer read it. The window's last step is raced by an inner window of data commits,
    * through a writer of its own, just before that step's first write: the step's record merges
@@ -1376,6 +1410,8 @@ class TestRebaseProperties {
    */
   private static void endsAsItsReference(
       String name, Run run, Run reference, TableScript.Cmd r, String trace) {
+    holdsInvariants(name, run.view, trace);
+    holdsInvariants("reference", reference.view, trace);
     if (run.raced && run.changed && run.conflicts == 0 && run.failure == null
         && reference.failure != null) {
       throw new AssertionError(String.format(
@@ -1429,6 +1465,27 @@ class TestRebaseProperties {
     ClockSteps clock = CLOCK.get();
     if (clock != null) {
       clock.stepped();
+    }
+  }
+
+  /**
+   * The items of {@link TableViews#logical} that hold of any table, whoever committed it: that
+   * snapshots keep the sequence numbers and row ids their parents gave their files, and that
+   * manifests say what their entries hold. Comparing two runs misses what both share, so a run
+   * that falls back to Iceberg's retry (a record not merged where it lands) and its reference,
+   * Iceberg's retry, are each held to them (C36, retry keeps stale manifest seqs).
+   */
+  private static final List<String> INVARIANTS =
+      List.of(TableViews.SEQUENCE_NUMBERS, "row ids", "manifests");
+
+  private static void holdsInvariants(String name, Map<String, String> view, String trace) {
+    for (String item : INVARIANTS) {
+      String value = view.get(item);
+      if (value != null && !value.equals("ok") && !value.equals("none")) {
+        throw new AssertionError(String.format("the %s's table breaks an invariant (%s): %s%s%n%s",
+            name, item, value,
+            name.equals("reference") ? " (only Iceberg's code committed it)" : "", trace));
+      }
     }
   }
 

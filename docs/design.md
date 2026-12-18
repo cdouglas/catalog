@@ -685,7 +685,15 @@ version a merged record moves the table to, totality).
 a window of commits it did not see, under the encoding and under a
 reference that conflicts on the whole version and lets Iceberg retry,
 and the two must end alike; it was calibrated against mutants of the
-encodings (`fuzz/mutants`). `TestConflictMatrix` holds the matrix below.
+encodings (`fuzz/mutants`). Each run, and its reference, must also hold
+what holds of any table, whoever committed it (`TableViews`' invariants):
+every snapshot keeps the sequence numbers and row ids its parent gave the
+files it carries, and every manifest says what its entries hold. Two runs
+that end alike can share a defect: where the merge refuses a record (one
+that adds more than one snapshot to a table that has moved), the subject
+falls back to Iceberg's retry, the reference's own code, and only the
+invariants saw that retry's stale sequence numbers (C36 (retry keeps stale
+manifest seqs)). `TestConflictMatrix` holds the matrix below.
 
 ### I13. No namespace holds a table and a view of one name
 

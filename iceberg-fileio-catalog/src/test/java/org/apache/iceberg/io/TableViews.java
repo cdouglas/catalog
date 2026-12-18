@@ -402,6 +402,7 @@ final class TableViews {
     }
     rowIds(table, metadata, earlier, nextRowIdBefore, items);
     items.put("manifests", manifests(table, metadata));
+    items.put(SEQUENCE_NUMBERS, sequenceNumbers(table, metadata));
     for (Map.Entry<String, SnapshotRef> r : metadata.refs().entrySet()) {
       SnapshotRef ref = r.getValue();
       items.put("ref " + r.getKey(), String.format("#%s %s %s/%s/%s",
@@ -671,6 +672,84 @@ final class TableViews {
       return "fails: " + e.getClass().getSimpleName();
     }
     return "ok";
+  }
+
+  /** The key of {@link #logical}'s item on whether snapshots keep their files' sequence numbers. */
+  static final String SEQUENCE_NUMBERS = "sequence numbers";
+
+  /**
+   * Whether every snapshot keeps the sequence numbers its parent gave the files it carries
+   * ({@link #logical}): "ok", "none" before v2, or the first violation, by snapshot position. A
+   * live data or delete file of a snapshot that the snapshot did not add itself (its file sequence
+   * number is not the snapshot's) and that its parent has live carries the data and file sequence
+   * numbers the parent gave it: a commit keeps them in a manifest it rewrites or merges, and
+   * inherits them from the list entry of a manifest it keeps, so neither path may change them. A
+   * file a commit adds again under a path its parent has, as a cherry-pick does, takes the
+   * commit's numbers, and is not judged. A snapshot whose parent is gone is not judged either.
+   *
+   * <p>Unlike the items compared between two runs, this one holds of any table, whoever committed
+   * it: Iceberg's own retry is held to it too (C36, retry keeps stale manifest seqs).
+   */
+  private static String sequenceNumbers(Table table, TableMetadata metadata) {
+    if (metadata.formatVersion() < 2) {
+      return "none";
+    }
+    Map<String, List<ContentFile<?>>> read = new HashMap<>(); // by manifest and its numbers
+    Map<Long, Map<String, java.util.Set<String>>> numbers = new HashMap<>(); // by snapshot id
+    List<Snapshot> snapshots = metadata.snapshots();
+    try {
+      for (int i = 0; i < snapshots.size(); i++) {
+        Snapshot s = snapshots.get(i);
+        Snapshot parent = s.parentId() == null ? null : metadata.snapshot(s.parentId());
+        if (parent == null) {
+          continue;
+        }
+        Map<String, java.util.Set<String>> given = numbers(table, parent, read, numbers);
+        for (Map.Entry<String, java.util.Set<String>> file
+            : numbers(table, s, read, numbers).entrySet()) {
+          java.util.Set<String> had = given.get(file.getKey());
+          if (had == null) {
+            continue;
+          }
+          for (String carried : file.getValue()) {
+            if (!carried.endsWith("/" + s.sequenceNumber()) && !had.contains(carried)) {
+              return String.format("snapshot %02d (seq %d) changed the sequence numbers its "
+                  + "parent gave %s: %s, where the parent has %s", i, s.sequenceNumber(),
+                  file.getKey(), carried, had);
+            }
+          }
+        }
+      }
+    } catch (RuntimeException e) {
+      return "fails: " + e.getClass().getSimpleName();
+    }
+    return "ok";
+  }
+
+  /**
+   * The data and file sequence numbers ("data/file") of {@code snapshot}'s live files, by content
+   * and path, memoized in {@code numbers}; manifests read once each for the numbers their list
+   * entry gives them, which their added files inherit ({@code read}).
+   */
+  private static Map<String, java.util.Set<String>> numbers(Table table, Snapshot snapshot,
+      Map<String, List<ContentFile<?>>> read,
+      Map<Long, Map<String, java.util.Set<String>>> numbers) {
+    Map<String, java.util.Set<String>> known = numbers.get(snapshot.snapshotId());
+    if (known != null) {
+      return known;
+    }
+    Map<String, java.util.Set<String>> files = new HashMap<>();
+    for (ManifestFile m : snapshot.allManifests(table.io())) {
+      String key = m.path() + "@" + m.sequenceNumber() + "/" + m.minSequenceNumber() + "/"
+          + m.snapshotId() + "/" + m.firstRowId();
+      for (ContentFile<?> file : read.computeIfAbsent(key, k -> liveFiles(table, m))) {
+        files.computeIfAbsent(file.content() + " " + file.location(),
+            k -> new java.util.TreeSet<>())
+            .add(file.dataSequenceNumber() + "/" + file.fileSequenceNumber());
+      }
+    }
+    numbers.put(snapshot.snapshotId(), files);
+    return files;
   }
 
   /**
