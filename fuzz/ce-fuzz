@@ -56,8 +56,10 @@
 #              on the 2026-12-16 fork, which only the views' invariants see: first failures at 319,
 #              668, 887 and 1,554 locally);
 #              anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable (#14) at 3,000 too:
-#              ten times Bug 206's first failure (txn table blind to its own writes, try 82
-#              locally), which only it found (REBASE_TRIES: each in turn)
+#              more than ten times the first failures of Bug 206 (txn table blind to its own
+#              writes; on the fork before its fix, try 82 locally, try 2 once its races were drawn
+#              by encoding), which only it found, and of moresnapshots (179) (REBASE_TRIES: each in
+#              turn)
 #   contract   the ConflictEncodingContract subclasses, 2,000 each
 #   stream     TestStreamCommitProtocol (the Kafka log in memory, docs/KAFKA_LOG.md) 500,000 (its
 #              calibration's slowest first failure: stream.sh's overnewer at 756; ~6 ms a try)

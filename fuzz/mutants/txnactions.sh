@@ -6,8 +6,8 @@
 # (CATALOG_TXN racing a fourth writer's operation), and the rebase oracle for catalog
 # transactions' writes (TestRebaseProperties
 # .anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable: windows move both of a
-# transaction's tables; locally, 2026-12-18, it failed at try 2: the record applied its first
-# table's update, the second's rejected). It runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 unless its
+# transaction's tables; locally, 2026-12-18, it failed at try 2, and at try 6 once its races
+# were drawn by encoding: the record applied its first table's update, the second's rejected). It runs at SNAPSHOT_BLOCK=2 SNAPSHOT_WINDOW=1 unless its
 # launch sets a block.
 [ -n "${SNAPSHOT_BLOCK:-}" ] || { SNAPSHOT_BLOCK=2; SNAPSHOT_WINDOW=1; }
 MUTANTS="firstactiononly"

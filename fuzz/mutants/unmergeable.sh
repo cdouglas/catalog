@@ -13,7 +13,8 @@
 # by five properties at tries 4 to 223; moresnapshots only once R could be a table transaction
 # (gap plan 2.6: anAdmittedTransaction at try 194 of 1,000; a record of one snapshot never adds
 # several), and a catalog transaction (anAdmittedCatalogTransaction at try 154 of 2,000,
-# 2026-12-18, by the views' sequence-number invariant: R's second snapshot kept a file of its
+# 2026-12-18, and 179 once its races were drawn by encoding, by the views' sequence-number
+# invariant: R's second snapshot kept a file of its
 # first at the number R's writer gave it, where the first had moved it past the window's). stagedmoved passed 300 tries of every property before its reach was added, a snapshot
 # staged on a branch (TableScript's STAGED_APPEND, half the time), which found Bug 132 (staged
 # snapshot merged as main's): the refusal then covered a staged snapshot only once main had moved,
@@ -47,7 +48,7 @@ ORACLES=TestRebaseProperties,TestBlindAppendEncoding,TestPartitionVectorEncoding
 prepare() {
   # anAdmittedTransactionIsWhatItsRetryWouldCommit (#11) and
   # anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable (#14) are the properties that
-  # reach moresnapshots (first failing tries 194 and 154 locally): ten times that
+  # reach moresnapshots (first failing tries 194 and 179 locally): ten times that
   tries $1/$T/TestRebaseProperties.java 300 300 300 300 300 300 300 300 300 300 2000 300 300 2000
   tries $1/$T/ConflictEncodingContract.java each 400
 }

@@ -945,28 +945,40 @@ class TestRebaseProperties {
    * {@link #transactions}' but expiries, whose merge removes the snapshots they chose on their
    * base where Iceberg's retry chooses again ({@link #aMergedExpiryRemovesWhatItChoseOnItsBase}),
    * and but what an Iceberg table transaction refuses ({@link #NOT_IN_TABLE_TRANSACTIONS}): its
-   * table neither scans nor manages snapshots. Each table's part of the record is built as a
+   * table neither scans nor manages snapshots.
+   *
+   * <p>A record merges on a table that moved only where its encoding sees past what moved it and
+   * its members are of what it merges, and only in an inline-ML catalog for a data commit, whose
+   * list an inline-TM catalog writes as a file on its branch's head. So the race is drawn with its
+   * encoding ({@link #txnRaces}), the merging encodings four times as often as the two lamports:
+   * each window, half the time, of the changes that encoding sees past ({@link #mergesPast}), and
+   * the members, half the time, of the commits it merges ({@link #mergeable}); inline-ML catalogs
+   * three times as often as inline-TM; most prefixes end with an append, so main has a head that a
+   * first commit would otherwise reset; and two members, one a table, twice as often as three or
+   * four, which put two snapshots on a table, refused where it moved. At 1,000 tries (2026-12-18,
+   * locally): 15% admitted on a table that moved (3.7% before these draws), 3% with neither moved,
+   * 9% passed over.
+   *
+   * <p>Each table's part of the record is built as a
    * table commit's, which {@link #anAdmittedTransactionIsWhatItsRetryWouldCommit} checks; this
    * checks what is the transaction's own: one record over two tables that moved, the version each
    * is staged on, and what it pins.
    */
   @Property(tries = 300)
   void anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable(
-      @ForAll("encodings") String encoding,
+      @ForAll("txnRaces") TxnRace race,
       @ForAll @IntRange(min = 2, max = 3) int formatVersion,
       @ForAll boolean partitioned,
-      @ForAll("inlineModes") LocalCatalogMode mode,
+      @ForAll("txnModes") LocalCatalogMode mode,
       @ForAll boolean pinned,
-      @ForAll("prefixes") List<TableScript.Cmd> prefix,
-      @ForAll("prefixes") List<TableScript.Cmd> otherPrefix,
-      @ForAll("txnWindows") List<TableScript.Cmd> window,
-      @ForAll("txnWindows") List<TableScript.Cmd> otherWindow,
-      @ForAll("catalogTransactions") List<TableScript.Cmd> r,
+      @ForAll("txnPrefixes") List<TableScript.Cmd> prefix,
+      @ForAll("txnPrefixes") List<TableScript.Cmd> otherPrefix,
       @ForAll boolean merging,
       @ForAll boolean propertyMerge) {
+    String encoding = race.encoding();
     withPropertyMerge(propertyMerge, () -> {
       String[] outcome = verifyCatalogTransaction(encoding, formatVersion, partitioned, mode,
-          pinned, merging, prefix, otherPrefix, window, otherWindow, r);
+          pinned, merging, prefix, otherPrefix, race.window(), race.otherWindow(), race.r());
       Statistics.label("R on raced tables")
           .collect(pinned ? encoding : encoding + ", unpinned", outcome[0]);
       Statistics.label("the tables the windows changed").collect(outcome[1]);
@@ -2378,11 +2390,18 @@ class TestRebaseProperties {
     java.util.function.Predicate<TableScript.Kind> member =
         kind -> single(kind) && kind != TableScript.Kind.EXPIRE_SNAPSHOTS
             && !NOT_IN_TABLE_TRANSACTIONS.contains(kind);
-    Arbitrary<TableScript.Cmd> commands = Arbitraries.frequencyOf(
-        Tuple.of(2, TableScript.commands(kind -> member.test(kind)
-            && (VALIDATED.contains(kind) || APPEND_LIKE.contains(kind)))),
-        Tuple.of(1, TableScript.commands(member)));
-    return Combinators.combine(commands.list().ofMinSize(2).ofMaxSize(4),
+    return catalogTransactions(Arbitraries.frequencyOf(
+        Tuple.of(2, TableScript.commands(kind -> member.test(kind) && APPEND_LIKE.contains(kind))),
+        Tuple.of(2, TableScript.commands(kind -> member.test(kind) && VALIDATED.contains(kind))),
+        Tuple.of(1, TableScript.commands(member))));
+  }
+
+  /** Catalog transactions of {@code commands}, as {@link #catalogTransactions()} draws them. */
+  private static Arbitrary<List<TableScript.Cmd>> catalogTransactions(
+      Arbitrary<TableScript.Cmd> commands) {
+    return Combinators.combine(Arbitraries.frequencyOf(
+                Tuple.of(2, commands.list().ofSize(2)),
+                Tuple.of(1, commands.list().ofMinSize(3).ofMaxSize(4))),
             Arbitraries.integers().between(0, 11))
         .as((members, b) -> {
           List<TableScript.Cmd> step = new ArrayList<>();
@@ -2408,13 +2427,140 @@ class TestRebaseProperties {
           TableScript.Kind.REMOVE_REF, TableScript.Kind.RETENTION);
 
   /**
-   * The window of one of a catalog transaction's tables: a data window ({@link #dataWindows}), or
-   * a time in four none.
+   * The window of one of a catalog transaction's tables: one to three appends half the time, which
+   * a merging encoding admits its members past where their checks hold; else a data window
+   * ({@link #dataWindows}), or a time in six none.
    */
   @Provide
   Arbitrary<List<TableScript.Cmd>> txnWindows() {
     return Arbitraries.frequencyOf(
-        Tuple.of(1, Arbitraries.just(List.<TableScript.Cmd>of())), Tuple.of(3, dataWindows()));
+        Tuple.of(1, Arbitraries.just(List.<TableScript.Cmd>of())),
+        Tuple.of(3, TableScript.commands(APPEND_LIKE::contains).withoutEdgeCases()
+            .list().ofMinSize(1).ofMaxSize(3)),
+        Tuple.of(2, dataWindows()));
+  }
+
+  /**
+   * The prefixes of a catalog transaction's tables, four in five ending with an append, so that
+   * main has a head where R reads it: a first commit to an empty main racing a window that gives
+   * it one is a reset there, which every encoding commits once.
+   */
+  @Provide
+  Arbitrary<List<TableScript.Cmd>> txnPrefixes() {
+    return Combinators.combine(prefixes(), Arbitraries.integers().between(0, 4))
+        .as((prefix, ends) -> {
+          if (ends == 0) {
+            return prefix;
+          }
+          List<TableScript.Cmd> ended = new ArrayList<>(prefix);
+          ended.add(new TableScript.Cmd(TableScript.Kind.FAST_APPEND, 0, 0, 0));
+          return ended;
+        });
+  }
+
+  /** A catalog transaction R, the encoding that judges it, and the windows of its two tables. */
+  record TxnRace(String encoding, List<TableScript.Cmd> window, List<TableScript.Cmd> otherWindow,
+      List<TableScript.Cmd> r) {}
+
+  /**
+   * An encoding ({@link #txnEncodings}), the windows of a catalog transaction's tables, and the
+   * transaction: each window half the time of the changes the encoding can merge a record past
+   * ({@link #mergesPast}), else as {@link #txnWindows}; the transaction's members half the time of
+   * the commits it can merge ({@link #mergeable}), else as {@link #catalogTransactions}. So a
+   * record lands on a table that moved where its encoding may admit it.
+   */
+  @Provide
+  Arbitrary<TxnRace> txnRaces() {
+    return txnEncodings().flatMap(encoding -> {
+      Arbitrary<List<TableScript.Cmd>> window = Arbitraries.frequencyOf(
+          Tuple.of(1, TableScript.commands(mergesPast(encoding)::contains).withoutEdgeCases()
+              .list().ofMinSize(1).ofMaxSize(3)),
+          Tuple.of(1, txnWindows()));
+      Arbitrary<List<TableScript.Cmd>> r = Arbitraries.frequencyOf(
+          Tuple.of(1, catalogTransactions(TableScript.commands(mergeable(encoding)::contains))),
+          Tuple.of(1, catalogTransactions()));
+      return Combinators.combine(window, window, r)
+          .as((one, other, txn) -> new TxnRace(encoding, one, other, txn));
+    });
+  }
+
+  /**
+   * The commits {@code encoding} can merge where their branch moved: under blind-append, blind
+   * appends (not an exactly-once sink's, whose ancestry check no encoding reads, nor a staged
+   * one, whose parent is its branch's head); under partition-vector and manifest-window, those and
+   * the validated commits an Iceberg table transaction runs; and property sets. Under the others,
+   * those too: what lands on a branch the window left alone.
+   */
+  private static java.util.Set<TableScript.Kind> mergeable(String encoding) {
+    java.util.Set<TableScript.Kind> kinds = java.util.EnumSet.of(TableScript.Kind.FAST_APPEND,
+        TableScript.Kind.MERGE_APPEND, TableScript.Kind.BRANCH_APPEND,
+        TableScript.Kind.SET_PROPERTY);
+    if (encoding.equals(PartitionVectorEncoding.NAME)
+        || encoding.equals(ManifestWindowEncoding.NAME)) {
+      VALIDATED.stream().filter(kind -> !NOT_IN_TABLE_TRANSACTIONS.contains(kind)
+          && kind != TableScript.Kind.STAGED_APPEND).forEach(kinds::add);
+    }
+    return kinds;
+  }
+
+  /**
+   * The changes {@code encoding} tells apart from a record's (SPEC.md, "Conflict Encodings"):
+   * under lamport-minus-properties property changes; under concern-vector also statistics,
+   * sort-order and location changes, and commits and refs on other branches ({@link
+   * TableScript#SEPARABLE} but appends to main); under blind-append also appends, which a blind
+   * record merges past; under partition-vector and manifest-window also validated commits, which
+   * a validated record's checks may clear. Under lamport, any.
+   */
+  private static java.util.Set<TableScript.Kind> mergesPast(String encoding) {
+    java.util.Set<TableScript.Kind> kinds = java.util.EnumSet.noneOf(TableScript.Kind.class);
+    switch (encoding) {
+      case LamportEncoding.NAME:
+        kinds.addAll(VALIDATED);
+        kinds.addAll(TableScript.SEPARABLE);
+        return kinds;
+      case LamportMinusPropertiesEncoding.NAME:
+        kinds.add(TableScript.Kind.SET_PROPERTY);
+        kinds.add(TableScript.Kind.REMOVE_PROPERTY);
+        return kinds;
+      case ConcernVectorEncoding.NAME:
+        kinds.addAll(TableScript.SEPARABLE);
+        kinds.remove(TableScript.Kind.FAST_APPEND);
+        return kinds;
+      case BlindAppendEncoding.NAME:
+        kinds.addAll(TableScript.SEPARABLE);
+        kinds.addAll(APPEND_LIKE);
+        return kinds;
+      default:
+        kinds.addAll(TableScript.SEPARABLE);
+        kinds.addAll(APPEND_LIKE);
+        kinds.addAll(VALIDATED);
+        return kinds;
+    }
+  }
+
+  /**
+   * The modes of a catalog transaction's catalog: inline-ML three times as often as inline-TM,
+   * whose manifest list is a file written on its branch's head, so that a data commit merges
+   * only where that branch has not moved (errata D12).
+   */
+  @Provide
+  Arbitrary<LocalCatalogMode> txnModes() {
+    return Arbitraries.frequencyOf(
+        Tuple.of(1, Arbitraries.of(
+            LocalCatalogMode.fileModes().stream().filter(m -> m.inlineTM && !m.inlineML).toList())),
+        Tuple.of(3, inlineManifestModes()));
+  }
+
+  /**
+   * The encodings a catalog transaction's record is judged by, the merging ones four times as
+   * often as lamport and lamport-minus-properties, which merge nothing but property changes.
+   */
+  @Provide
+  Arbitrary<String> txnEncodings() {
+    return Arbitraries.frequencyOf(
+        Tuple.of(1, Arbitraries.of(LamportEncoding.NAME, LamportMinusPropertiesEncoding.NAME)),
+        Tuple.of(4, Arbitraries.of(ConcernVectorEncoding.NAME, BlindAppendEncoding.NAME,
+            PartitionVectorEncoding.NAME, ManifestWindowEncoding.NAME)));
   }
 
   /** Whether a serializable transaction's catalog holds its reads by read witness: mostly. */

@@ -6,11 +6,14 @@
 # its row id range. minseqshift moves the minimum sequence number of every
 # manifest a stale record wrote, where only one above its base's last sequence number moves: a
 # merged or rewritten manifest's older entries keep theirs, and a later merging commit drops delete
-# files older than the minimum. blindunguarded lets a blind record that merged manifests land after
-# its branch dropped manifests (blind-append's DROP read gone) even where a manifest it merged away
-# is no longer in its branch's head (Landing's check skipped for blind records): the merged manifest
-# brings back files the window removed. listfilestamp lets a snapshot with a manifest-list file
-# (an inline-TM writer's, which sends no manifests) since a record's base go unseen: it drops both
+# files older than the minimum. (The catalog-transaction property,
+# anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable, fails on it at try 2 locally,
+# 2026-12-18: the views' manifests invariant.) blindunguarded lets a blind record that merged
+# manifests land after its branch dropped manifests (blind-append's DROP read gone) even where a
+# manifest it merged away is no longer in its branch's head (Landing's check skipped for blind
+# records): the merged manifest brings back files the window removed. listfilestamp lets a
+# snapshot with a manifest-list file (an inline-TM writer's, which sends no manifests) since a
+# record's base go unseen: it drops both
 # guards that refuse a merge past one, Bug 97's stamp (list-file writers stamp no partition: such a
 # snapshot stamps every partition bucket) and Bug 187's walk (late copy passed head check: a merge
 # needs an inline list of each snapshot its branch added since the record's base,
