@@ -300,7 +300,9 @@ rejects it beyond the floor (or the horizon), with no copy of it applied and non
 the catalog sends the record again as it is, under an id minted after the floor of the read that
 found the old one passed (`CatalogLog.send`, up to the commit loop's attempts;
 `CommitCounts.renewed` counts them). Nothing else retries a catalog transaction: this resend is
-what commits it (`TestCatalogRegressions$ARecordWhoseIdTheFloorPassed`).
+what commits it (`TestCatalogRegressions$ARecordWhoseIdTheFloorPassed`). A rejected transaction
+fails whole, where Iceberg's table transaction would apply its updates again (errata D67
+(catalog transactions never retried)).
 
 ### What the commit carries
 

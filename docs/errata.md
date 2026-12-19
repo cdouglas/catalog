@@ -328,13 +328,15 @@ cases (`conflictsOnTableVersions`: a pointer table's; and
 creates, in every mode). Its failure cases race real conflicts, which every
 catalog rejects.
 
-A transaction's table updates and reads are not retried: a record rejected on
-one of their conditions is a real conflict, and a caller whose transaction
-failed runs it again. Only its writes that read nothing (drops, renames,
-namespace changes, the names it binds) are staged again, once, on the read the
-record was rejected on (`LogCatalog.commitTransaction`;
-CATALOG_TRANSACTIONS.md "One read"). The fork's `RESTCatalog` ignores the read
-set: its server checks only the requirements.
+A transaction's table updates and reads are not retried, and a caller whose
+transaction failed runs it again: a record rejected on one of their
+conditions is a real conflict, but one rejected where a retry of its updates
+would commit is not (D67 (catalog transactions never retried)). Only its
+writes that read nothing (drops, renames, namespace changes, the names it
+binds) are staged again, once, on the read the record was rejected on
+(`LogCatalog.commitTransaction`; CATALOG_TRANSACTIONS.md "One read"). The
+fork's `RESTCatalog` ignores the read set: its server checks only the
+requirements.
 
 The rebase oracle checks that a record admitted is what its members commit
 (`TestRebaseProperties.anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable`):
@@ -394,6 +396,69 @@ conflict: every read its serializable FileIOCatalog runs reject is a false
 one, by an append to the current partition (which judging by filter would
 commit) or by a compaction of the scanned one (which it would commit only if
 it also judged a rewrite by the rows it keeps).
+
+### D67. A catalog transaction is not retried where Iceberg retries its table updates
+
+A catalog transaction whose commit fails fails whole: `BaseCatalogTransaction.commitTransaction`
+marks it failed on any exception, and the caller runs it again from the start, loading, scanning
+and staging anew (catalog-bench's drivers do: `Operations.catalogTransaction`). An Iceberg table
+transaction retries its own commit instead: on a `CommitFailedException` it loads the table
+again, applies its pending updates again on the version it finds
+(`BaseTransaction.commitSimpleTransaction`), each snapshot producer validating the commits since
+it began, and fails only on a `ValidationException`, on an update that commits only on the
+version it read, or after `commit.retry.num-retries`. Iceberg's REST multi-table commit retries
+nothing either: the client sends its updates and requirements once.
+
+Under snapshot isolation a catalog transaction promises each table's updates what Iceberg's table
+transaction promises them, so every rejection such a retry would turn into a commit is a failure
+a table transaction would not have. The catalog-transaction rebase oracle counts them as false
+positives (D12 (txn updates pin version)):
+
+- **Several snapshots onto a table that moved.** A delta that adds more than one snapshot applies
+  only on its base: a later snapshot's manifests name the earlier ones' sequence numbers and row
+  ids, which the catalog cannot finalize on another version (`Landing.unmergeable`, SPEC_TM.md
+  "Late-bound fields"; so too an expiry's removals). A transaction that writes a table twice, or
+  commits a nested transaction and then writes again, fails on any commit to that table since its
+  read, where a retry would build every snapshot again on the table as it is.
+- **Encodings that do not merge the race.** `lamport` rejects every raced record, and
+  `concern-vector` a commit past another on its own branch, where a table commit retries; an
+  inline-TM table's data commit does not merge onto a branch that moved (its manifest list is a
+  file written on the old head).
+
+The retry would be Iceberg's, table by table. On a `CommitFailedException` from the commit (not a
+`ValidationException`, nor `CommitStateUnknownException`), load each table the transaction wrote
+again, apply its pending updates again on that version as `BaseTransaction` does, and commit the
+catalog transaction again, its catalog changes staged as they are now (as they are already, once,
+on the read a rejection was judged on: CATALOG_TRANSACTIONS.md "One read"), up to the tables'
+retry limits. What runs again is each operation, not the caller's code: an operation the caller
+built from what it scanned of the staged state is applied as built, and its own validation
+decides, as in Iceberg's table transaction; snapshot isolation allows the write skew that leaves.
+Updates Iceberg commits only on the version it read (schema, partition-spec and ref changes: D12's
+pinned updates) fail the retry as they fail Iceberg's. It belongs in `BaseCatalogTransaction` on
+core-perf, which holds each table's pending updates already (a `BaseTransaction` per table), so
+JDBC's and REST's transactions retry too, and catalog-bench's baselines with them.
+
+Under serializable isolation the same retry holds only where the transaction's reads still hold on
+the version the retry stages on. The commit already compares each scan read there with the version
+the transaction first read (CATALOG_TRANSACTIONS.md "No false negatives"), so a read that changed
+fails the retry as it fails the first commit, and one that has not is judged from the new version
+where the record lands.
+
+The alternative merges a delta of several snapshots onto a moved table by moving its later
+snapshots' late-bound fields where the record lands. Replay cannot rewrite manifest files, so that
+works only where the manifests are the record's own content (D60 (inline content unmeasured),
+D63 (what inline content keeps)), and covers only the first case above; a retry covers both, at
+Iceberg's cost: new manifests and manifest lists at each attempt.
+
+The rebase oracle would then check it: its reference is this retry already
+(`TestRebaseProperties.anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable`), so under
+snapshot isolation a rejection where the references commit, but for a pinned member, would fail
+the property rather than count as a false positive.
+
+**Trigger to revisit:** a workload whose catalog transactions write a table more than once, or race
+other writers on the tables they write, where running the whole transaction again costs more than
+applying its updates again; or a claim, in the paper or the docs, that a catalog transaction
+retries as a table transaction does.
 
 ### D13. `partition-vector` retries a validated commit that `concern-vector` merges
 
