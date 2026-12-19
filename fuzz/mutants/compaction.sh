@@ -1,5 +1,6 @@
 # Calibration of the compaction after the commit on one object (docs/TAIL_READS.md "Compaction
-# after the commit"; anchors as of its commit): each mutant must fail the one-object commit-protocol
+# after the commit"; anchors as of its commit, compactprobe's as of d3b334d0, which keeps the
+# replace's receipt): each mutant must fail the one-object commit-protocol
 # fuzzer, whose writers compact after their commits in the runs whose seeds draw it. The
 # multi-writer fuzzer, which checks a compaction apart from the commit before it, runs only on
 # mutants the protocol fuzzer misses (the build stops at the first failing module); alone, it
@@ -32,7 +33,7 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
 " "      compactAfter(new Replica<>(base.state(), base.committed(), landed.tail(),
           landed.intentionRecords(), landed.logId()));
 " ;;
-    compactprobe) mutate $RT "          sendThrottled(() -> log.replace(target.tail(), replace.checkpoint, records));" "          sendThrottled(() -> log.replace(log.probe(), replace.checkpoint, records));" ;;
+    compactprobe) mutate $RT "          receipt = sendThrottled(() -> log.replace(target.tail(), replace.checkpoint, records));" "          receipt = sendThrottled(() -> log.replace(log.probe(), replace.checkpoint, records));" ;;
     compactnocopy) mutate $RT "          copied.addAll(grown.records);
 " "" ;;
     compactfail) mutate $RT "        } catch (LogConflictException e) {

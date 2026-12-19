@@ -1,5 +1,6 @@
 # Calibration of a machine's pages under the commit-protocol fuzzers (the 2026-11-17 review's B4,
-# the gap plan's item 2.2; anchors as of its commit): each mutant must fail one of the three
+# the gap plan's item 2.2; anchors as of its commit, staterootfirst's checkpoint write as of
+# d504abfc, which keeps the checkpoint's bytes): each mutant must fail one of the three
 # fuzzers. The fuzzers' machine pages a copy of its history (CommitProtocol.MACHINE,
 # EntityVersionsMachine.paged(4)) and trims it, as the catalog pages tables' old snapshots and
 # drops pages, so the runtime puts, deletes and sweeps a machine's pages there beside the
@@ -70,7 +71,7 @@ mutant() { # name main-dir test-dir (the catalog's; these mutants are intentlog'
     putStatePages(replica.state());" "  private byte[] checkpoint(Replica<S> replica) {" \
       && mutate $RT "  private byte[] checkpoint(Replica<S> replica, LogTail through) {
     putStatePages(replica.state());" "  private byte[] checkpoint(Replica<S> replica, LogTail through) {" \
-      && mutate $RT "    log.putCheckpoint(view.tail(), checkpoint(through, view.tail()));" "    log.putCheckpoint(view.tail(), checkpoint(through, view.tail()));
+      && mutate $RT "    log.putCheckpoint(view.tail(), checkpoint);" "    log.putCheckpoint(view.tail(), checkpoint);
     putStatePages(through.state());" \
       && mutate $RT "        S checkpointed = (S) replace.state;
         deleteDroppedStatePages(checkpointed);
