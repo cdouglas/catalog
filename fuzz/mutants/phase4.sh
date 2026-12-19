@@ -18,6 +18,9 @@ MUTANTS="pvnochecks pvrange pvnoremoved pvlower mwnowindow mwskiphead mwdataonly
 # rule held. They guard against other writers' records.
 EQUIVALENT="norestate noshiftkept"
 ORACLES=TestRebaseProperties,TestPartitionVectorEncoding,TestManifestWindowEncoding,TestFootprints,TestMultiWriterProperties
+# Every rebase property at 3,000 tries: main15's unmutated run (2026-12-19, havoc at load ~30-100)
+# took 7.8 h for the first twelve and 70 min for #14, past soaks' JOB_TIMEOUT of 9h.
+MIN_TIMEOUT=16h
 
 prepare() {
   # 3,000: opaqueok fails a rebase property at try 705 of 3,000 (probe p10-reach-opq,

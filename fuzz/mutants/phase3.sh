@@ -10,6 +10,9 @@ MUTANTS="basever resetadvance noremoval noshift norest blindall noreparent notot
 # merge rewrite no retention. (p3-calib's catch of it was the fuzzer's Bug 77 under lamport.)
 EQUIVALENT="retention"
 ORACLES=TestRebaseProperties,TestLamportMinusPropertiesEncoding,TestConcernVectorEncoding,TestBlindAppendEncoding,TestMultiWriterProperties
+# Every rebase property at 3,000 tries: main15's unmutated run (2026-12-19, havoc at load ~30-100)
+# took 7.8 h for the first twelve and 70 min for #14, past soaks' JOB_TIMEOUT of 9h.
+MIN_TIMEOUT=16h
 
 prepare() {
   # 3,000: blindnoreset fails aCommitRacingItsGuardsIsWhatItsRetryWouldCommit (a rollback of

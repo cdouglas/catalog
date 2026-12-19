@@ -26,8 +26,9 @@
 # and how long jqwik shrinks; JOB_TIMEOUT, a limit on each job's time (as timeout(1) takes it;
 # default none, a shrink's twice SHRINK_SECONDS and an hour): at it, the job's JVMs print their
 # threads (SIGQUIT: the test JVM's go to <job>.threads.gz) and are killed two minutes later, and
-# its exit line says it timed out; SMOKE=1 sets every property's tries to 3 (to check the image,
-# not the code); ROUND_JOBS, a round's jobs (default all twelve);
+# its exit line says it timed out (a calibration set may raise it to its MIN_TIMEOUT, and its
+# summary reads a timed-out job's failures from jqwik's reports); SMOKE=1 sets every property's
+# tries to 3 (to check the image, not the code); ROUND_JOBS, a round's jobs (default all twelve);
 # SNAPSHOT_BLOCK and SNAPSHOT_WINDOW, the snapshot paging every catalog the tests make is created
 # with (docs/SNAPSHOT_PAGING.md; LocalCatalogMode; unset, the catalog's default, which seals
 # nothing in the fuzzers' short schedules, except in a round's faultA2 and faultB2, which page at
@@ -370,18 +371,27 @@ round() {
 # surefire names each failure, and jqwik's report of the property gives the seed it ran with (the
 # last report's, within 20,000 characters of its header). It streams the log, which can be
 # gigabytes, and reads one cut short as far as it goes.
+# failed <log> [jqwik]: "<class> <method> <seed> <tries>" for each property that failed in a job:
+# those surefire named (a class it finished), or with jqwik, those whose jqwik report shows a
+# failure (an exception before its box, or a sample after its seed), which a job killed at
+# JOB_TIMEOUT has for the properties it finished though surefire printed nothing of their class
 failed() {
-  python3 - "$1" <<'PY'
+  python3 - "$1" "${2:-surefire}" <<'PY'
 import gzip, os, re, sys
-log = sys.argv[1]
+log, mode = sys.argv[1], sys.argv[2]
 f = (gzip.open(log + '.gz', 'rt', errors='replace') if os.path.exists(log + '.gz')
      else open(log, errors='replace'))
 failure = re.compile(r'^\[ERROR\] (?:[a-z]\w*\.)*([A-Z][\w$]*)\.(\w+) -- Time elapsed.*<<< (?:FAILURE|ERROR)!')
 header = re.compile(r'^timestamp = [^,]*, ([A-Z][\w$]*):(\w+) = \s*$')
 seed_line = re.compile(r'^seed = (-?\d+)')
 tries_line = re.compile(r'^tries = (\d+)')
-failures, seeds, tries = [], {}, {}
-report, budget = None, 0
+box = re.compile(r'^\s*\|-+jqwik-+\s*$')
+sample = re.compile(r'^(?:Shrunk |Original )?Sample\s*$')
+failures, reported, seeds, tries = [], [], {}, {}
+report, budget, first, after_seed = None, 0, False, None
+def fails(r):
+    if r not in reported:
+        reported.append(r)
 try:
     for line in f:
         m = failure.match(line)
@@ -389,23 +399,33 @@ try:
             failures.append((m.group(1), m.group(2)))
         h = header.match(line)
         if h:
-            report, budget = (h.group(1), h.group(2)), 20000
+            report, budget, first, after_seed = (h.group(1), h.group(2)), 20000, True, None
+            continue
+        if after_seed:  # the first line after a report's seed: a failed property's sample
+            if line.strip():
+                if sample.match(line):
+                    fails(after_seed)
+                after_seed = None
             continue
         if report:
+            if first and line.strip():  # a failed property's exception comes before its box
+                first = False
+                if not box.match(line):
+                    fails(report)
             t = tries_line.match(line)
             if t:
                 tries[report] = t.group(1)
             s = seed_line.match(line)
             if s:
                 seeds[report] = s.group(1)
-                report = None
+                report, after_seed = None, report
             else:
                 budget -= len(line)
                 if budget <= 0:
                     report = None
 except EOFError:
     pass  # a log cut short (a container stopped while gzip wrote): what it holds
-for cls, method in failures:
+for cls, method in (reported if mode == 'jqwik' else failures):
     if (cls, method) not in seeds:
         print('%s.%s: no seed in its report' % (cls, method), file=sys.stderr)
         continue
@@ -477,6 +497,11 @@ calib() {
   [ -f $set ] || die "no calibration set $1 (have: $(ls /opt/ce-fuzz/mutants | tr '\n' ' '))"
   # shellcheck source=/dev/null
   . $set
+  # a set whose oracles outrun the timeout soaks use raises it to the set's MIN_TIMEOUT
+  if [ -n "${JOB_TIMEOUT:-}" ] && [ -n "${MIN_TIMEOUT:-}" ] \
+      && [ "$(seconds $JOB_TIMEOUT)" -lt "$(seconds $MIN_TIMEOUT)" ]; then
+    JOB_TIMEOUT=$MIN_TIMEOUT
+  fi
   local k=0
   for m in none $MUTANTS; do
     [ $(( k++ )) = 0 ] || sleep "${STAGGER:-10}"
@@ -493,17 +518,26 @@ calib() {
   for m in none $MUTANTS; do
     [ -f $O/$m.log ] || continue
     c=$(classes $O/$m.log)
-    if [ $m = none ]; then
-      verdict=$(echo "$c" | grep -qE '(^| )[1-9][0-9]*\+|\+[1-9]' && echo "ORACLES FAIL UNMUTATED" || echo "clean")
-    else
-      verdict=$(echo "$c" | grep -qE '(^| )[1-9][0-9]*\+|\+[1-9]' && echo "caught" || echo "NOT CAUGHT")
-      # the try each property first failed at: a round's tries for the property should be ten
-      # times the largest of these among the mutants its job is meant to catch (calibration margin)
-      if [ "$verdict" = caught ]; then
-        at=$(failed $O/$m.log 2>/dev/null | awk '{printf "%s%s.%s at try %s", (NR > 1 ? ", " : ""), $1, $2, $4}')
-        [ -n "$at" ] && verdict="caught ($at)"
-      fi
+    fail=; echo "$c" | grep -qE '(^| )[1-9][0-9]*\+|\+[1-9]' && fail=y
+    # A job killed at JOB_TIMEOUT: surefire printed nothing of the class it was in, so the
+    # properties that failed there are read from their jqwik reports, and its verdict says so (a
+    # control never reads clean, nor a mutant caught by its classes alone)
+    out=; grep -aq ' timed out$' $O/$m.log && out=y
+    # the try each property first failed at: a round's tries for the property should be ten
+    # times the largest of these among the mutants its job is meant to catch (calibration margin)
+    at=
+    if [ -n "$out" ] || { [ -n "$fail" ] && [ $m != none ]; }; then
+      at=$(failed $O/$m.log ${out:+jqwik} 2>/dev/null \
+        | awk '{printf "%s%s.%s at try %s", (NR > 1 ? ", " : ""), $1, $2, $4}')
+      [ -n "$at" ] && fail=y
     fi
+    if [ $m = none ]; then
+      verdict="ORACLES FAIL UNMUTATED${at:+ ($at)}"
+      [ -n "$fail" ] || verdict=$([ -n "$out" ] && echo "TIMED OUT (no property failed before)" || echo clean)
+    else
+      verdict=$([ -n "$fail" ] && echo "caught${at:+ ($at)}" || echo "NOT CAUGHT")
+    fi
+    [ -n "$out" ] && [ "$verdict" != "TIMED OUT (no property failed before)" ] && verdict+=", TIMED OUT"
     echo "$m: $verdict | $c" >> $O/summary.txt
   done
 }

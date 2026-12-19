@@ -121,7 +121,10 @@ is `out/<name>/<Class>.<method>.log.gz`; `summary.txt` gives each one's exit and
 steps. Use the commit the job ran at. A round with `SHRINKING=BOUNDED` shrinks in place, for
 `SHRINK_SECONDS` each, in its jobs' heaps; `JOB_TIMEOUT` (as `timeout` takes it, `12h`) bounds any
 job: at it, the job's JVMs print their threads, the test JVM's into `out/<name>/<job>.threads.gz`,
-they are killed two minutes later, and its exit line ends `timed out`.
+they are killed two minutes later, and its exit line ends `timed out`. A calibration set may
+raise it to its `MIN_TIMEOUT` (phase3 and phase4: 16h), and a calibration's summary says `TIMED
+OUT` of such a job, with the properties that failed before (from their jqwik reports: surefire
+prints nothing of the class a killed job was in), so a killed control never reads `clean`.
 
 On rootful Docker the results are root's. Rootless Docker: the daemon is a user service, which stops at logout unless the user lingers
 (`loginctl enable-linger`); `run.sh` warns. Containers are kept after they exit (`run.sh stop
