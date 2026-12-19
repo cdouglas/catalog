@@ -48,14 +48,16 @@
 #   proto      TestMemoryCommitProtocol 300,000, TestAtomicFileCommitProtocol 1,000,000 (ten times
 #              its slowest mutants' first failures: compactnocopy at 60,437, notrailer at 57,493;
 #              300,000 ran in 1,334 s)
-#   rebase     TestRebaseProperties, 3,000 each but three, ten times the first failing try of a
+#   rebase     TestRebaseProperties, 3,000 each but four, ten times the first failing try of a
 #              mutant only it catches: aMergedAppendAfterAnUpgradeIsWhatItsRetryWouldCommit (#3)
 #              7,000 (phase4.sh's noparentlist, 674),
 #              aCommitRacingItsGuardsIsWhatItsRetryWouldCommit (#6) 20,000 (phase4.sh's opaqueok,
-#              1,641; phase3.sh's blindnoreset, 1,741) and
+#              1,641; phase3.sh's blindnoreset, 1,741),
 #              anAdmittedTransactionIsWhatItsRetryWouldCommit (#11) 16,000 (C36's merge-cache case
 #              on the 2026-12-16 fork, which only the views' invariants see: first failures at 319,
-#              668, 887 and 1,554 locally);
+#              668, 887 and 1,554 locally) and
+#              aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit (#12) 30,000 (phase4.sh's pvlower,
+#              2,942 in p40m's calibration and 2,880 in main15's);
 #              anAdmittedCatalogTransactionIsWhatItsMembersCommitTableByTable (#14) at 3,000 too:
 #              more than ten times the first failures of Bug 206 (txn table blind to its own
 #              writes; on the fork before its fix, try 82 locally, try 2 once its races were drawn
@@ -298,7 +300,7 @@ setup() {
     stream) tries $2/intentlog-fileio/src/test/java/org/intentlog/fileio/TestStreamCommitProtocol.java 500000 ;;
     rebase)
       # shellcheck disable=SC2206
-      local r=(${REBASE_TRIES:-3000 3000 7000 3000 3000 20000 3000 3000 3000 3000 16000 3000 3000 3000})
+      local r=(${REBASE_TRIES:-3000 3000 7000 3000 3000 20000 3000 3000 3000 3000 16000 30000 3000 3000})
       [ ${#r[@]} = 1 ] && r=(each "${r[0]}")
       tries $2/$T/TestRebaseProperties.java "${r[@]}" ;;
     contract) tries $2/$T/ConflictEncodingContract.java each 2000 ;;
