@@ -6228,7 +6228,9 @@ class TestCatalogFaultProperties {
      * any table, a file's first row id never changes along main's lineage once it has one. A file
      * written before the table's upgrade to v3 gets its row ids in each lineage that first carries
      * it into a v3 snapshot, so after main moves to another lineage, such as a branch from before
-     * the upgrade, it may have others (ICEBERG_ISSUES.md, A5).
+     * the upgrade, it may have others (ICEBERG_ISSUES.md, A5). Files are matched by entry, a path
+     * and the sequence number of the commit that added it: a table can hold one path twice, each
+     * entry with its own ids (TableViews' row ids).
      */
     private void checkRowLineage(
         TableIdentifier id, TableMetadata metadata, Snapshot current, List<DataFile> live) {
@@ -6237,14 +6239,15 @@ class TestCatalogFaultProperties {
       Map<String, long[]> seen = rowIds.computeIfAbsent(metadata.uuid(), k -> new HashMap<>());
       for (DataFile f : live) {
         if (f.firstRowId() != null) {
-          long[] first = seen.get(f.location());
+          String entry = f.location() + "@" + f.fileSequenceNumber();
+          long[] first = seen.get(entry);
           if (first != null && first[0] != f.firstRowId()) {
             boolean sameLineage = descendsFrom(parentOf, current.snapshotId(), first[1]);
             check(!sameLineage, "%s: the first row id of %s changed from %d to %d",
                 id, f.location(), first[0], f.firstRowId());
             Statistics.label("row ids of another lineage").collect(true);
           }
-          seen.put(f.location(), new long[] {f.firstRowId(), current.snapshotId()});
+          seen.put(entry, new long[] {f.firstRowId(), current.snapshotId()});
         }
       }
       if (metadata.formatVersion() < 3 || current == null || current.firstRowId() == null) {

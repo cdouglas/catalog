@@ -346,6 +346,39 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak main15c-s-3's rebase.9 (seed -7762301459713573689, try 6): a table holding one path
+   * twice. A staged append is picked onto main; a replace empties main's history, so the staged
+   * snapshot is picked again, and then the first pick itself, whose source Iceberg's duplicate
+   * check does not follow back to the staged snapshot: main has the staged files twice, each entry
+   * with its own row ids, which every later snapshot keeps. The row-id invariant matched a
+   * snapshot's files to its parent's by path, so the two entries' ids read as changed; it matches
+   * them by entry, a path and the sequence number of the commit that added it.
+   */
+  @Example
+  void aTablePickedTwiceHoldsAPathTwiceEachEntryWithItsRowIds() {
+    aMergedExpiryRemovesWhatItChoseOnItsBase("manifest-window", 3, false,
+        LocalCatalogMode.COMPACT_TM, true,
+        List.of(cmd(TableScript.Kind.STAGED_APPEND, 11, 4, 5),
+            cmd(TableScript.Kind.OVERWRITE_PARTITION, 6, 9, 2),
+            cmd(TableScript.Kind.CHERRY_PICK, 11, 6, 4),
+            cmd(TableScript.Kind.MERGE_ROW_DELTA, 3, 4, 4),
+            cmd(TableScript.Kind.REPLACE, 5, 7, 0),
+            cmd(TableScript.Kind.RENAME_COLUMN, 8, 10, 6),
+            cmd(TableScript.Kind.CHERRY_PICK, 8, 0, 1),
+            cmd(TableScript.Kind.SORT_ORDER, 2, 7, 1),
+            cmd(TableScript.Kind.INSERT_ROW_DELTA, 9, 2, 8),
+            cmd(TableScript.Kind.FAST_FORWARD, 3, 11, 8),
+            cmd(TableScript.Kind.CHERRY_PICK, 7, 6, 11),
+            cmd(TableScript.Kind.SET_PROPERTY, 0, 4, 1),
+            cmd(TableScript.Kind.STAGED_APPEND, 0, 7, 6),
+            cmd(TableScript.Kind.FAST_APPEND, 5, 7, 7)),
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 6, 11, 5),
+            cmd(TableScript.Kind.CREATE_BRANCH, 10, 1, 7),
+            cmd(TableScript.Kind.CREATE_BRANCH, 10, 9, 7)),
+        cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 8, 8, 5), true, 2);
+  }
+
+  /**
    * What a validated commit's checks read of the files commits since removed, and what its retry
    * drops: data in one partition; then commits that remove its files (an overwrite, a delete) or
    * add delete files in another partition (an equality delete, alone or with a whole file's

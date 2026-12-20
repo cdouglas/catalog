@@ -559,6 +559,12 @@ final class TableViews {
    * ranges of the ids given are disjoint below the next row id: "ok", or the first violation by
    * path. A file written before the table's upgrade to v3 takes ids in the first v3 commit of each
    * branch that keeps it, so on two branches it can have two. Tables before v3 have no row ids.
+   *
+   * <p>A table can hold one path twice: Iceberg refuses no append of a path the table holds, and a
+   * cherry-pick of a snapshot that was itself a pick adds its files again where the first pick's
+   * source was picked already (its duplicate check matches only the picked snapshot as a source).
+   * Each such entry has its own ids, so a snapshot's files are matched to its parent's by entry, a
+   * path and the sequence number of the commit that added it, not by path alone.
    */
   private static void rowIds(Table table, TableMetadata metadata, java.util.Set<Long> earlier,
       long nextRowIdBefore, Map<String, String> items) {
@@ -566,45 +572,62 @@ final class TableViews {
       items.put("row ids", "none");
       return;
     }
-    Map<Long, Map<String, Long>> given = new HashMap<>(); // each snapshot's files' ids, by path
-    // what each compared snapshot (one not in earlier) printed for its files' ids, by path: a later
-    // one that keeps an id it gave prints the same (a compared commit's ids depend on its layout)
-    Map<Long, Map<String, String>> printed = new HashMap<>();
+    // each snapshot's files' ids, by entry (path and file sequence number), sorted
+    Map<Long, Map<String, List<Long>>> given = new HashMap<>();
+    // what each compared snapshot (one not in earlier) printed for its files' ids, by entry, in the
+    // order of the sorted ids: a later one that keeps the ids it gave prints the same (a compared
+    // commit's ids depend on its layout)
+    Map<Long, Map<String, List<String>>> printed = new HashMap<>();
     Map<String, org.apache.iceberg.DataFile> assigned = new TreeMap<>(); // by path and id
     String violation = null;
     List<Snapshot> snapshots = metadata.snapshots();
     for (int i = 0; i < snapshots.size(); i++) {
       Snapshot snapshot = snapshots.get(i);
-      Map<String, Long> parent =
+      Map<String, List<Long>> parent =
           snapshot.parentId() != null ? given.get(snapshot.parentId()) : null;
-      Map<String, Long> mine = new HashMap<>();
-      Map<String, String> labels = new HashMap<>();
-      Map<String, String> parentLabels =
+      Map<String, List<String>> parentLabels =
           snapshot.parentId() != null ? printed.get(snapshot.parentId()) : null;
-      List<String> ids = new ArrayList<>();
+      Map<String, List<Long>> mine = new TreeMap<>();
+      Map<String, String> paths = new HashMap<>();
       for (org.apache.iceberg.DataFile file : liveDataFiles(table, snapshot)) {
-        String path = file.location();
-        Long first = file.firstRowId();
-        Long was = parent != null ? parent.get(path) : null;
-        mine.put(path, first);
-        String label;
-        if (earlier.contains(snapshot.snapshotId()) || first == null) {
-          label = String.valueOf(first);
-        } else if (was != null && first.equals(was) && parentLabels != null
-            && parentLabels.containsKey(path)) {
-          label = parentLabels.get(path); // kept from a compared snapshot: as it printed it
-        } else if (was != null) {
-          label = first.equals(was) ? String.valueOf(first) : first + " (was " + was + ")";
-        } else {
-          label = first >= nextRowIdBefore ? "fresh" : "stale " + first;
+        String entry = file.location() + "@" + file.fileSequenceNumber();
+        mine.computeIfAbsent(entry, e -> new ArrayList<>()).add(file.firstRowId());
+        paths.put(entry, file.location());
+        if (file.firstRowId() != null) {
+          assigned.putIfAbsent(file.location() + "@" + file.firstRowId(), file);
         }
-        labels.put(path, label);
-        ids.add(path + "=" + label);
-        if (was != null && !was.equals(first) && violation == null) {
+      }
+      Map<String, List<String>> labels = new HashMap<>();
+      List<String> ids = new ArrayList<>();
+      for (Map.Entry<String, List<Long>> e : mine.entrySet()) {
+        String path = paths.get(e.getKey());
+        List<Long> firsts = e.getValue();
+        firsts.sort(java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()));
+        List<Long> was = parent != null ? parent.get(e.getKey()) : null;
+        if (was != null && was.stream().allMatch(java.util.Objects::isNull)) {
+          was = null; // written before the upgrade: its first v3 commit gives it ids
+        }
+        List<String> parentPrinted = parentLabels != null ? parentLabels.get(e.getKey()) : null;
+        boolean kept = firsts.equals(was);
+        List<String> entryLabels = new ArrayList<>();
+        for (int k = 0; k < firsts.size(); k++) {
+          Long first = firsts.get(k);
+          String label;
+          if (earlier.contains(snapshot.snapshotId()) || first == null) {
+            label = String.valueOf(first);
+          } else if (kept && parentPrinted != null) {
+            label = parentPrinted.get(k); // kept from a compared snapshot: as it printed it
+          } else if (was != null) {
+            label = was.contains(first) ? String.valueOf(first) : first + " (was " + was + ")";
+          } else {
+            label = first >= nextRowIdBefore ? "fresh" : "stale " + first;
+          }
+          entryLabels.add(label);
+          ids.add(path + "=" + label);
+        }
+        labels.put(e.getKey(), entryLabels);
+        if (was != null && !kept && violation == null) {
           violation = "a snapshot changed the row ids its parent gave: " + path;
-        }
-        if (first != null) {
-          assigned.putIfAbsent(path + "@" + first, file);
         }
       }
       given.put(snapshot.snapshotId(), mine);
