@@ -573,6 +573,38 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak main15cim-s-2's rebase.7 (seed 442350353638835211, try 1,275, manifests held in the
+   * catalog): the inner racer, its handle loaded before the window, deletes a row of a file its
+   * handle's manifest lists, after the window's expiry, which kept its files, removed that
+   * manifest's snapshots. Its catalog had read nothing since, so it served the manifest's content
+   * from its pool in the unpaged runs, and in the paged twin read it from the page of its sealed
+   * block, which the expiry had deleted: the step failed there as a stale read, and the twin's
+   * table missed its delete. Each racer's catalog reads the table before its step, so every run
+   * rejects the stale read alike.
+   */
+  @Example
+  void anInnerRacersStaleReadOfWhatTheWindowExpiredIsRejectedInEveryRun() {
+    withManifestContent(() -> aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit(
+        "partition-vector", 2, true, LocalCatalogMode.COMPACT_ML,
+        List.of(cmd(TableScript.Kind.RENAME_COLUMN, 7, 4, 8),
+            cmd(TableScript.Kind.LONG_OVERWRITE, 3, 5, 4),
+            cmd(TableScript.Kind.REMOVE_ROW_DELTA, 0, 8, 8),
+            cmd(TableScript.Kind.FAST_FORWARD, 3, 9, 2),
+            cmd(TableScript.Kind.DELETE_PARTITION, 8, 10, 10),
+            cmd(TableScript.Kind.MERGE_APPEND, 0, 0, 8),
+            cmd(TableScript.Kind.DELETE_FILE, 7, 4, 10),
+            cmd(TableScript.Kind.LONG_OVERWRITE, 11, 11, 3),
+            cmd(TableScript.Kind.SORT_ORDER, 5, 1, 10),
+            cmd(TableScript.Kind.OVERWRITE, 4, 0, 10)),
+        List.of(cmd(TableScript.Kind.REPLACE_PARTITIONS, 10, 4, 5),
+            cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 4, 0, 0),
+            cmd(TableScript.Kind.ADD_COLUMN, 1, 7, 6)),
+        List.of(cmd(TableScript.Kind.POSITION_DELETE, 9, 4, 5),
+            cmd(TableScript.Kind.INSERT_ROW_DELTA, 2, 11, 7)),
+        List.of(cmd(TableScript.Kind.DELETE_FILE, 6, 9, 9)), true, 2));
+  }
+
+  /**
    * {@code step} with each delete by name naming only a live file of R's table ({@code b % 3} 0).
    * R's data file for a name its table lacks takes the partition of R's command, which need not be
    * the one the window's writer gives the file of that name; Iceberg's delete of a data file finds
@@ -1185,7 +1217,7 @@ class TestRebaseProperties {
     Map<String, String> properties = Run.properties(merging);
     properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
     properties.put(LogCatalogProperties.TXN_READ_WITNESS, String.valueOf(witness));
-    LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
+    LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", content(properties, mode));
     catalog.createNamespace(Namespace.of("ns"));
     TableScript.Runner writer =
         new TableScript.Runner(catalog, formatVersion, partitioned, trace).severalFiles(merging);
@@ -1195,7 +1227,8 @@ class TestRebaseProperties {
       lineage.observe(Run.reader(io).loadTable(TableScript.ID));
     }
     TableScript.Runner racer =
-        new TableScript.Runner(mode.catalog(io, WAREHOUSE, "c", PROPERTIES), "w", trace)
+        new TableScript.Runner(
+            mode.catalog(io, WAREHOUSE, "c", content(PROPERTIES, mode)), "w", trace)
             .severalFiles(merging);
     TableScript.Runner files = new TableScript.Runner(catalog, "r", trace);
 
@@ -1700,6 +1733,38 @@ class TestRebaseProperties {
    * key ({@link LogCatalogProperties#PROPERTY_MERGE}), not versioned, the default.
    */
   private static final ThreadLocal<Boolean> PROPERTY_MERGE = ThreadLocal.withInitial(() -> false);
+
+  /**
+   * Whether this thread's runs hold manifests in their catalogs (INLINE_MANIFESTS.md) where their
+   * mode keeps inline manifest lists, whatever the test JVM's switch
+   * ({@code fileio.catalog.test.manifest.content}) says: for an example that needs them.
+   */
+  private static final ThreadLocal<Boolean> MANIFEST_CONTENT = ThreadLocal.withInitial(() -> false);
+
+  /** Runs {@code body} with this thread's runs holding manifests in their catalogs. */
+  static void withManifestContent(Runnable body) {
+    boolean before = MANIFEST_CONTENT.get();
+    MANIFEST_CONTENT.set(true);
+    try {
+      body.run();
+    } finally {
+      MANIFEST_CONTENT.set(before);
+    }
+  }
+
+  /**
+   * {@code properties}, with manifests held in the catalog if this thread's runs hold them
+   * ({@link #withManifestContent}) and {@code mode} keeps inline manifest lists.
+   */
+  private static Map<String, String> content(
+      Map<String, String> properties, LocalCatalogMode mode) {
+    if (!MANIFEST_CONTENT.get() || !mode.inlineML) {
+      return properties;
+    }
+    Map<String, String> with = new java.util.HashMap<>(properties);
+    with.put(LogCatalog.INLINE_MANIFEST_CONTENT, "true");
+    return with;
+  }
 
   /** Runs {@code body} with this thread's subjects changing properties by key if {@code byKey}. */
   static void withPropertyMerge(boolean byKey, Runnable body) {
@@ -2822,7 +2887,7 @@ class TestRebaseProperties {
       Map<String, String> properties = properties(merging);
       properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
       properties.putAll(paging);
-      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
+      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", content(properties, mode));
       if (!pinned) {
         catalog.leavingCommitOnceUnpinned();
       }
@@ -2838,7 +2903,8 @@ class TestRebaseProperties {
       List<TableScript.Runner> racers = racers(io, mode, writers, steps.size(), merging, trace);
       // the inner racer: a catalog of its own, so its commit runs inside another writer's
       TableScript.Runner innerRacer = inner.isEmpty() ? null
-          : new TableScript.Runner(mode.catalog(io, WAREHOUSE, "c", PROPERTIES), "wi", trace)
+          : new TableScript.Runner(
+              mode.catalog(io, WAREHOUSE, "c", content(PROPERTIES, mode)), "wi", trace)
               .severalFiles(merging);
       boolean[] innerArmed = {false};
       String[] innerChanged = {null}; // the version before and after the inner racer's steps
@@ -2862,6 +2928,7 @@ class TestRebaseProperties {
           trace.append("inner window, just before the last step's first write:\n");
           innerChanged[0] = version(io);
           for (List<TableScript.Cmd> step : TableScript.steps(inner)) {
+            readTheTable(innerRacer);
             results.add("inner " + (innerRacer.run(step) == null ? "ok" : "rejected"));
             lookAtClock();
           }
@@ -2874,6 +2941,7 @@ class TestRebaseProperties {
           before[0] = version(io);
           atRead[0] = current(io);
           for (int i = 0; i < steps.size(); i++) {
+            readTheTable(racers.get(i));
             innerArmed[0] = innerRacer != null && i == steps.size() - 1;
             org.apache.iceberg.catalog.Catalog racing = racers.get(i).catalog();
             long conflicted = racing instanceof LogCatalog logCatalog
@@ -2974,6 +3042,25 @@ class TestRebaseProperties {
      * {@code writers} names for it (the last for the steps after it; {@code mode} if none), one
      * per mode, adding files apart from the others'.
      */
+    /**
+     * Has {@code runner}'s catalog read the table before the runner's step, as a writer about to
+     * commit would find it. An inline catalog serves a stale handle the manifests of the version
+     * it loaded only while the newest state the catalog read still reaches them (Bug 163 (stale
+     * handle served expired content), INLINE_MANIFESTS.md MD1): from its pool, or from the page of
+     * a sealed block, which another writer's expiry may have deleted. A window's writers and the
+     * inner racer have catalogs of their own, which read nothing between steps, so a stale handle's
+     * read of what another's expiry removed was served by an unpaged run and failed in its paged
+     * twin (soak main15cim-s-2, rebase.7). Read first, every run serves it alike, as the
+     * differential's arms do.
+     */
+    private static void readTheTable(TableScript.Runner runner) {
+      try {
+        runner.catalog().loadTable(TableScript.ID);
+      } catch (org.apache.iceberg.exceptions.NoSuchTableException gone) {
+        // nothing to read
+      }
+    }
+
     private static List<TableScript.Runner> racers(InMemoryAtomicFileIO io, LocalCatalogMode mode,
         List<LocalCatalogMode> writers, int steps, boolean merging, StringBuilder trace) {
       Map<LocalCatalogMode, TableScript.Runner> byMode = new java.util.LinkedHashMap<>();
@@ -2983,7 +3070,8 @@ class TestRebaseProperties {
             writers.isEmpty() ? mode : writers.get(Math.min(i, writers.size() - 1));
         TableScript.Runner racer = byMode.get(writer);
         if (racer == null) {
-          racer = new TableScript.Runner(writer.catalog(io, WAREHOUSE, "c", PROPERTIES),
+          racer = new TableScript.Runner(
+              writer.catalog(io, WAREHOUSE, "c", content(PROPERTIES, writer)),
               byMode.isEmpty() ? "w" : "w" + byMode.size(), trace).severalFiles(merging);
           byMode.put(writer, racer);
         }
@@ -3042,7 +3130,8 @@ class TestRebaseProperties {
       // What R chooses on the prefix's table: null if R adds a snapshot there (a transaction
       // whose other members commit), which is no expiry
       InMemoryAtomicFileIO scratch = new InMemoryAtomicFileIO();
-      LogCatalog chooser = mode.catalog(scratch, WAREHOUSE, "c", properties(merging));
+      LogCatalog chooser =
+          mode.catalog(scratch, WAREHOUSE, "c", content(properties(merging), mode));
       chooser.createNamespace(Namespace.of("ns"));
       TableScript.Runner chooses = new TableScript.Runner(chooser, formatVersion, partitioned,
           new StringBuilder()).severalFiles(merging).naming(WINDOW_NAMES);
@@ -3061,7 +3150,7 @@ class TestRebaseProperties {
       InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
       Map<String, String> properties = properties(merging);
       properties.put(LogCatalogProperties.CONFLICT_ENCODING, LamportEncoding.NAME);
-      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
+      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", content(properties, mode));
       catalog.createNamespace(Namespace.of("ns"));
       TableScript.Runner writer = new TableScript.Runner(catalog, formatVersion, partitioned,
           new StringBuilder()).severalFiles(merging).naming(WINDOW_NAMES);
@@ -3075,8 +3164,8 @@ class TestRebaseProperties {
       // the inner racer made where the subject makes it (Run.of), before the window: its handle
       // is the prefix's table, whatever the window's earlier steps changed (round p27-s, rebase.3)
       TableScript.Runner innerRacer = inner.isEmpty() ? null
-          : new TableScript.Runner(mode.catalog(io, WAREHOUSE, "c", PROPERTIES), "wi",
-              new StringBuilder()).severalFiles(merging);
+          : new TableScript.Runner(mode.catalog(io, WAREHOUSE, "c", content(PROPERTIES, mode)),
+              "wi", new StringBuilder()).severalFiles(merging);
       // and run where the subject runs it: just before the window's last step first writes the
       // catalog, so a last step that writes nothing (it failed as it staged) runs without it, and
       // one that writes lands on the table it changed, where an update Iceberg commits once fails
@@ -3087,6 +3176,7 @@ class TestRebaseProperties {
         if (innerArmed[0] && location.equals(CATALOG)) {
           innerArmed[0] = false;
           for (List<TableScript.Cmd> step : TableScript.steps(inner)) {
+            readTheTable(innerRacer);
             innerRacer.run(step);
             lookAtClock();
           }
@@ -3095,6 +3185,7 @@ class TestRebaseProperties {
         return Fault.NONE;
       });
       for (int i = 0; i < steps.size(); i++) {
+        readTheTable(racers.get(i));
         innerArmed[0] = innerRacer != null && i == steps.size() - 1;
         racers.get(i).run(steps.get(i));
         innerArmed[0] = false;
@@ -3195,7 +3286,7 @@ class TestRebaseProperties {
       Map<String, String> properties = Run.properties(merging);
       properties.put(LogCatalogProperties.CONFLICT_ENCODING, encoding);
       properties.putAll(form);
-      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", properties);
+      LogCatalog catalog = mode.catalog(io, WAREHOUSE, "c", content(properties, mode));
       if (!pinned) {
         catalog.leavingCommitOnceUnpinned();
       }
@@ -3216,7 +3307,7 @@ class TestRebaseProperties {
         lookAtClock();
       }
       writer.refusingNoOpMembers(true).refusingSkippedMembers(true).asTableTransactions(tables);
-      LogCatalog racing = mode.catalog(io, WAREHOUSE, "c", PROPERTIES);
+      LogCatalog racing = mode.catalog(io, WAREHOUSE, "c", content(PROPERTIES, mode));
       List<TableScript.Runner> racers = List.of(
           new TableScript.Runner(racing, "w", trace).severalFiles(merging),
           new TableScript.Runner(racing, "wo", trace, TableScript.OTHER).severalFiles(merging));
