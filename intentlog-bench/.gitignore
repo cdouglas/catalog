@@ -1,0 +1,4 @@
+target/
+*.class
+hs_err_*.log
+replay_*.log
