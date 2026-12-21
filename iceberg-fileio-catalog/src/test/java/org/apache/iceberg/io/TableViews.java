@@ -27,17 +27,23 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import org.apache.iceberg.ContentFile;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestReader;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrderParser;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.util.ContentFileUtil;
+import org.apache.iceberg.util.ScanTaskUtil;
 
 /**
  * Views of a table as text, item by item, for properties that compare two tables built the same way
@@ -367,6 +373,16 @@ final class TableViews {
    */
   static Map<String, String> logical(
       Table table, java.util.Set<Long> earlier, long nextRowIdBefore) {
+    return logical(table, earlier, nextRowIdBefore, java.util.Set.of());
+  }
+
+  /**
+   * As {@link #logical(Table, java.util.Set, long)}, with each snapshot in {@code retried}, one
+   * Iceberg committed itself, shown without the delete files that apply to no row there ({@link
+   * #withoutAgedOffDeletes}): which of those such a commit drops depends on its manifests' layout.
+   */
+  static Map<String, String> logical(Table table, java.util.Set<Long> earlier,
+      long nextRowIdBefore, java.util.Set<Long> retried) {
     TableMetadata metadata = ((HasTableOperations) table).operations().current();
     Map<String, String> items = new TreeMap<>();
     List<Snapshot> snapshots = metadata.snapshots();
@@ -391,6 +407,8 @@ final class TableViews {
         summary.put("source-snapshot-id",
             "#" + position.get(Long.parseLong(summary.get("source-snapshot-id"))));
       }
+      java.util.Set<String> dropped = retried.contains(s.snapshotId())
+          ? withoutAgedOffDeletes(table, s, summary) : java.util.Set.of();
       items.put(String.format("snapshot %02d", i), String.format(
           "seq=%d parent=%s op=%s schema=%s%s summary=%s",
           s.sequenceNumber(), s.parentId() == null ? null : "#" + position.get(s.parentId()),
@@ -398,7 +416,7 @@ final class TableViews {
           earlier.contains(s.snapshotId())
               ? " first-row-id=" + s.firstRowId() + " added-rows=" + s.addedRows() : "",
           summary));
-      items.put(String.format("snapshot %02d changes", i), changes(table, s));
+      items.put(String.format("snapshot %02d changes", i), changes(table, s, dropped));
     }
     rowIds(table, metadata, earlier, nextRowIdBefore, items);
     items.put("manifests", manifests(table, metadata));
@@ -962,6 +980,11 @@ final class TableViews {
    * column), and Snapshot#addedDataFiles(FileIO) and its kin read with it.
    */
   private static String changes(Table table, Snapshot s) {
+    return changes(table, s, java.util.Set.of());
+  }
+
+  /** As {@link #changes(Table, Snapshot)}, without the removal of the delete files {@code left}. */
+  private static String changes(Table table, Snapshot s, java.util.Set<String> left) {
     List<String> out = new ArrayList<>();
     try {
       org.apache.iceberg.SnapshotChanges changes =
@@ -969,12 +992,120 @@ final class TableViews {
       changes.addedDataFiles().forEach(f -> out.add("+data " + f.location()));
       changes.removedDataFiles().forEach(f -> out.add("-data " + f.location()));
       changes.addedDeleteFiles().forEach(f -> out.add("+delete " + f.location()));
-      changes.removedDeleteFiles().forEach(f -> out.add("-delete " + f.location()));
+      changes.removedDeleteFiles().forEach(f -> {
+        if (!left.contains(f.location())) {
+          out.add("-delete " + f.location());
+        }
+      });
     } catch (RuntimeException e) {
       return "fails: " + e;
     }
     out.sort(String::compareTo);
     return out.toString();
+  }
+
+  /**
+   * Takes out of {@code s}'s {@code summary} (as {@link SnapshotSummary} counts them) the delete
+   * files that apply to no row of {@code s}, live or removed, and returns those it removed, for its
+   * changes to leave out. A delete file applies to no row when its data sequence number is below
+   * every live data file's and the table's last sequence number before {@code s}: a merging commit
+   * drops such files ({@code MergingSnapshotProducer.apply}, {@code dropDeleteFilesOlderThan}), but
+   * only from a delete manifest it rewrites for another reason, a file or partition it removes
+   * there, since Iceberg's #11131 ("not required for correctness"). Which a commit drops therefore
+   * depends on how its parent's list groups them, which differs between two runs where one merged a
+   * record the other retried. Returns no files, and leaves {@code summary}, if {@code s} cannot be
+   * read.
+   */
+  private static java.util.Set<String> withoutAgedOffDeletes(
+      Table table, Snapshot s, Map<String, String> summary) {
+    long oldest = s.sequenceNumber() - 1;
+    List<DeleteFile> live = new ArrayList<>();
+    List<DeleteFile> removed = new ArrayList<>();
+    List<String> changed = new ArrayList<>(); // the partitions of s's other changes
+    try {
+      for (ManifestFile m : s.dataManifests(table.io())) {
+        try (ManifestReader<DataFile> reader = ManifestFiles.read(m, table.io(), table.specs())) {
+          for (DataFile f : reader) {
+            if (f.dataSequenceNumber() != null) {
+              oldest = Math.min(oldest, f.dataSequenceNumber());
+            }
+          }
+        }
+      }
+      for (ManifestFile m : s.deleteManifests(table.io())) {
+        try (ManifestReader<DeleteFile> reader =
+            ManifestFiles.readDeleteManifest(m, table.io(), table.specs())) {
+          for (DeleteFile f : reader) {
+            live.add(f.copy());
+          }
+        }
+      }
+      org.apache.iceberg.SnapshotChanges changes =
+          org.apache.iceberg.SnapshotChanges.builderFor(table).snapshot(s).build();
+      changes.removedDeleteFiles().forEach(f -> removed.add(f.copy()));
+      changes.addedDataFiles().forEach(f -> changed.add(partition(table, f)));
+      changes.removedDataFiles().forEach(f -> changed.add(partition(table, f)));
+      changes.addedDeleteFiles().forEach(f -> changed.add(partition(table, f)));
+    } catch (IOException | RuntimeException e) {
+      return java.util.Set.of();
+    }
+    long below = oldest;
+    java.util.function.Predicate<DeleteFile> agedOff =
+        f -> f.dataSequenceNumber() != null && f.dataSequenceNumber() < below;
+    java.util.Set<String> dropped = new java.util.HashSet<>();
+    java.util.Set<String> partitions = new java.util.HashSet<>();
+    for (DeleteFile f : removed) {
+      if (agedOff.test(f)) {
+        dropped.add(f.location());
+        partitions.add(partition(table, f));
+        less(summary, SnapshotSummary.REMOVED_DELETE_FILES_PROP, 1);
+        less(summary, SnapshotSummary.REMOVED_FILE_SIZE_PROP, ScanTaskUtil.contentSizeInBytes(f));
+        if (f.content() == org.apache.iceberg.FileContent.EQUALITY_DELETES) {
+          less(summary, SnapshotSummary.REMOVED_EQ_DELETE_FILES_PROP, 1);
+          less(summary, SnapshotSummary.REMOVED_EQ_DELETES_PROP, f.recordCount());
+        } else {
+          less(summary, ContentFileUtil.isDV(f) ? SnapshotSummary.REMOVED_DVS_PROP
+              : SnapshotSummary.REMOVED_POS_DELETE_FILES_PROP, 1);
+          less(summary, SnapshotSummary.REMOVED_POS_DELETES_PROP, f.recordCount());
+        }
+      } else {
+        changed.add(partition(table, f));
+      }
+    }
+    for (DeleteFile f : live) {
+      if (agedOff.test(f)) {
+        less(summary, SnapshotSummary.TOTAL_DELETE_FILES_PROP, 1);
+        less(summary, SnapshotSummary.TOTAL_FILE_SIZE_PROP, ScanTaskUtil.contentSizeInBytes(f));
+        less(summary, f.content() == org.apache.iceberg.FileContent.EQUALITY_DELETES
+            ? SnapshotSummary.TOTAL_EQ_DELETES_PROP : SnapshotSummary.TOTAL_POS_DELETES_PROP,
+            f.recordCount());
+      }
+    }
+    partitions.removeAll(changed);
+    less(summary, SnapshotSummary.CHANGED_PARTITION_COUNT_PROP, partitions.size());
+    return dropped;
+  }
+
+  /** The path {@link SnapshotSummary} counts {@code file}'s partition under. */
+  private static String partition(Table table, ContentFile<?> file) {
+    return table.specs().get(file.specId()).partitionToPath(file.partition());
+  }
+
+  /**
+   * {@code summary}'s count {@code key} less {@code by}, if the summary has it; a count of removed
+   * files that comes to zero is left out, as {@link SnapshotSummary} leaves it out.
+   */
+  private static void less(Map<String, String> summary, String key, long by) {
+    String had = summary.get(key);
+    if (had == null || by == 0) {
+      return;
+    }
+    long left = Long.parseLong(had) - by;
+    if (left == 0 && key.startsWith("removed-")) {
+      summary.remove(key);
+    } else {
+      summary.put(key, Long.toString(left));
+    }
   }
 
   private static String partitions(ManifestFile m) {

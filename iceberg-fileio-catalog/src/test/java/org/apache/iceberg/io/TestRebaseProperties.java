@@ -605,6 +605,37 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak main15c-s-7's rebase.4, as printed (seed -8093285030437933653, try 587): the inner racer
+   * removes the table's last data files and adds an equality delete in partition 6, and the
+   * window's last step, a deletion vector in partition 2, lands after it: merged in the subject,
+   * where its delete manifest stays apart from the racer's; retried in the reference, which merges
+   * the two into one manifest whose partitions span 2 to 6. R, a replacement of partition 4,
+   * conflicts in both, and Iceberg's retry commits it in both. A merging commit drops the delete
+   * files older than every data file it keeps only from a manifest it filters for another reason
+   * (Iceberg's #11131): the reference's retry filtered the spanning manifest, which may hold
+   * partition 4, and dropped the equality delete; the subject's did not filter the racer's, which
+   * holds only partition 6, and kept it. The delete applies to no row in either: a retried R's
+   * snapshots are compared without such deletes ({@link
+   * TableViews#logical(org.apache.iceberg.Table, java.util.Set, long, java.util.Set)}).
+   */
+  @Example
+  void aRetryAfterAMergedRecordKeepsOrDropsADeleteNoRowNeeds() {
+    aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit(
+        "partition-vector", 2, true, LocalCatalogMode.CAS_ML,
+        List.of(cmd(TableScript.Kind.FAST_APPEND, 0, 6, 9),
+            cmd(TableScript.Kind.STATISTICS, 10, 11, 7),
+            cmd(TableScript.Kind.CATALOG_TXN, 2, 5, 7),
+            cmd(TableScript.Kind.UPGRADE, 11, 2, 9),
+            cmd(TableScript.Kind.RENAME_COLUMN, 7, 9, 1)),
+        List.of(cmd(TableScript.Kind.LONG_OVERWRITE, 9, 8, 11),
+            cmd(TableScript.Kind.SORT_ORDER, 1, 4, 7),
+            cmd(TableScript.Kind.POSITION_DELETE, 6, 6, 3)),
+        List.of(cmd(TableScript.Kind.DELETE_FILE, 10, 8, 6),
+            cmd(TableScript.Kind.EQUALITY_DELETE, 1, 8, 5)),
+        List.of(cmd(TableScript.Kind.REPLACE_PARTITIONS, 11, 8, 11)), true, 4);
+  }
+
+  /**
    * {@code step} with each delete by name naming only a live file of R's table ({@code b % 3} 0).
    * R's data file for a name its table lacks takes the partition of R's command, which need not be
    * the one the window's writer gives the file of that name; Iceberg's delete of a data file finds
@@ -1714,6 +1745,15 @@ class TestRebaseProperties {
     }
     List<String> differences = TableViews.differences(
         withoutClockOrder(reference.view), withoutClockOrder(run.view), "reference", name);
+    if (!differences.isEmpty() && run.retriedView != null) {
+      // R conflicted where it landed, so Iceberg's retry committed it in both runs, each on a list
+      // of its own: which delete files that apply to no row it drops depends on how a list groups
+      // them, and a merged record (the window's last step) and its retry group them differently
+      differences = TableViews.differences(
+          withoutClockOrder(reference.retriedView != null ? reference.retriedView.get()
+              : reference.view),
+          withoutClockOrder(run.retriedView.get()), "reference", name);
+    }
     if (!differences.isEmpty()) {
       throw new AssertionError("the " + name + "'s table differs from the reference's:\n  "
           + String.join("\n  ", differences.subList(0, Math.min(4, differences.size())))
@@ -2865,6 +2905,9 @@ class TestRebaseProperties {
     String lastStep;
     // what the window removed of the snapshots R builds on (Run.of), or null if R wrote nothing
     String removals;
+    // if R conflicted where it landed and Iceberg's retry committed it, the table without the
+    // delete files that apply to no row in R's snapshots (Run.of), else null
+    java.util.function.Supplier<Map<String, String>> retriedView;
 
     private Run(InMemoryAtomicFileIO io, RuntimeException failure, boolean raced,
         boolean changed, long conflicts, Map<String, Long> reasons, Map<String, String> view,
@@ -2996,6 +3039,18 @@ class TestRebaseProperties {
       run.lastStep = innerRacer == null ? null
           : lastStep[0] != null ? lastStep[0] : "R wrote nothing, so no window ran";
       run.removals = atRead[0] == null ? null : removals(atRead[0], beforeR[0]);
+      if (conflicts > 0 && failure == null) {
+        java.util.Set<Long> rs = new java.util.HashSet<>(ids(current(io)));
+        rs.removeAll(ids(beforeR[0]));
+        List<Map<String, String>> once = new ArrayList<>();
+        run.retriedView = () -> {
+          if (once.isEmpty()) {
+            once.add(TableViews.logical(reader(io).loadTable(TableScript.ID), ids(compared),
+                compared.nextRowId(), rs));
+          }
+          return once.get(0);
+        };
+      }
       return run;
     }
 

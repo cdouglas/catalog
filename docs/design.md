@@ -685,7 +685,13 @@ version a merged record moves the table to, totality).
 a window of commits it did not see, under the encoding and under a
 reference that conflicts on the whole version and lets Iceberg retry,
 and the two must end alike; it was calibrated against mutants of the
-encodings (`fuzz/mutants`). Each run, and its reference, must also hold
+encodings (`fuzz/mutants`). Alike means logically, whatever the
+manifests' layout. Where the operation conflicts in both runs and Iceberg's
+retry commits it in both, its snapshots are compared without the delete
+files that apply to no row there: Iceberg drops those only from a manifest
+it filters for another reason (#11131), so which it drops depends on how
+the list groups them, and a merged record and its retry group them
+differently. Each run, and its reference, must also hold
 what holds of any table, whoever committed it (`TableViews`' invariants):
 every snapshot keeps the sequence numbers and row ids its parent gave the
 files it carries, and every manifest says what its entries hold. Two runs
