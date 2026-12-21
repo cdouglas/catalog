@@ -15,9 +15,16 @@ public final class RateController {
         this.nextDeadlineNanos = System.nanoTime() + periodNanos;
     }
 
+    // When the caller falls behind, drop missed periods rather than
+    // firing a tight catch-up burst; this keeps measured rate close
+    // to target under overload.
     public void waitForNext() {
         long now = System.nanoTime();
         long remaining = nextDeadlineNanos - now;
+        if (remaining <= 0L) {
+            nextDeadlineNanos = now + periodNanos;
+            return;
+        }
         while (remaining > 0L) {
             if (remaining > 1_000_000L) {
                 LockSupport.parkNanos(remaining - 500_000L);

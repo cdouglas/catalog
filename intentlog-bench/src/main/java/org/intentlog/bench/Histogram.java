@@ -19,6 +19,7 @@ public final class Histogram {
         samples[count++] = valueMs;
     }
 
+    // Sort is O(n log n); call at summary time, not in a hot loop.
     public double percentile(final double p) {
         if (count == 0) return Double.NaN;
         final double[] sorted = Arrays.copyOf(samples, count);
