@@ -407,6 +407,23 @@ class TestCatalogFaultProperties {
             + " w0:DROP_VIEW(4,0,9,fresh), w0:REGISTER_VIEW(10,6,5), w1:TXN_COMMIT(0,1,2)"));
   }
 
+  /**
+   * A table transaction through a handle whose replica is behind the catalog starts with a read of
+   * it in two requests, the second reading whole the version the first found; the purging drop of
+   * the table lands between them, so the transaction holds the table as it was before the drop,
+   * and its append reads that version's manifest list, which the purge deleted: a rejection, as
+   * its commit would find the table gone (round main15c-a3f5-s-2, faultA2.1, shrunk).
+   */
+  @Example
+  void aTableTransactionOnAVersionPurgedSinceItsReadIsRejected() {
+    catalogMatchesModel(LocalCatalogMode.Log.OBJECT, false,
+        Collections.nCopies(3, LocalCatalogMode.COMPACT_TM), 2, 2048, false,
+        InMemoryAtomicFileIO.ReadMode.OPEN, false, 0, 0, 0, 0, 0, 0, 0, 65536,
+        List.of(0L, 0L, 0L), 0, 2048, "lamport", Collections.nCopies(3, WriterKnobs.DEFAULTS),
+        schedule("w1:REMOVE_PROPERTY(3,9,3), w0:REPLACE_TABLE(3,5,0), w2:DELETE_FILE(3,3,3),"
+            + " w2:REWRITE_MANIFESTS(2,1,0), w1:TABLE_TXN(3,10,0), w0:DROP_TABLE(3,5,1)@1"));
+  }
+
   private static final java.util.regex.Pattern PRINTED_CMD = java.util.regex.Pattern.compile(
       "w(\\d+):(\\w+)\\((\\d+),(\\d+),(\\d+)(,fresh)?\\)(@late(\\d+)|@write|@(\\d+))?"
           + "(!(\\d+)/(\\d+)/(\\d+)/(\\d+))?(~(\\w+))?");
@@ -3695,11 +3712,22 @@ class TestCatalogFaultProperties {
                   txnMerges ? ", merged" : ""),
               () -> {
                 Transaction txn = handle(w, id, cmd.fresh).newTransaction();
-                txn.newFastAppend().appendFile(inSpec(txn.table(), txnFile)).commit();
-                if (txnMerges) {
-                  txn.newDelete().deleteFile(ABSENT).commit();
+                try {
+                  txn.newFastAppend().appendFile(inSpec(txn.table(), txnFile)).commit();
+                  if (txnMerges) {
+                    txn.newDelete().deleteFile(ABSENT).commit();
+                  }
+                  txn.updateProperties().set(txnKey, txnValue).commit();
+                } catch (org.apache.iceberg.exceptions.NotFoundException e) {
+                  // The updates apply to the version the transaction's start read (a snapshot
+                  // producer's refresh is the transaction's own), so a drop with purge that
+                  // landed after that version, even during the read, may have deleted its
+                  // manifest list, which the append reads. A rejection, as for a catalog
+                  // transaction's step: its commit would find the table gone. A live snapshot
+                  // without its list is still caught by the check of every snapshot's list.
+                  Statistics.label("a table transaction's version purged since").collect(true);
+                  throw new ValidationException(e, "the transaction's snapshot is gone");
                 }
-                txn.updateProperties().set(txnKey, txnValue).commit();
                 txn.commitTransaction();
               },
               (m, actual) -> {
