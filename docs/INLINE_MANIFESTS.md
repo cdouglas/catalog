@@ -138,12 +138,13 @@ reads them, whatever its own setting.
   (`InlineManifests.Counts`: inlined, written through, shed, written out and why, served and from
   where), and the fault, race and differential properties report, for the runs in which a writer
   inlines, the share that took each path (`InlineManifestReach`). A floor fails the property when a
-  path's share falls below about a third of what it reached when measured, judged once the floor
-  expects 3 runs (at least 100): the fault fuzzer's inlining, the pool, writing through, a pointer
-  table, a buffer, a removed schema, a dropped pool, a record past the log's bound and, at paging, a
-  page; the race fuzzer's inlining; the differential's inlining, the pool, a pointer table, a list
-  file, a removed schema and a dropped pool. Serving from an entry's own content is never reached:
-  Iceberg passes copies without it.
+  path's share falls below about a third of what it reached when measured (a fifth for the
+  differential's dropped pool, whose shards spread wider than their runs' count gives), judged once
+  the floor expects 3 runs (at least 100): the fault fuzzer's inlining, the pool, writing through, a
+  pointer table, a buffer, a removed schema, a dropped pool, a record past the log's bound and, at
+  paging, a page; the race fuzzer's inlining; the differential's inlining, the pool, a pointer
+  table, a list file, a removed schema and a dropped pool. Serving from an entry's own content is
+  never reached: Iceberg passes copies without it.
 - **Unit and end-to-end.** `TestInlineManifests`: Iceberg's writer's manifests at format
   versions 1 to 3, data and deletes, gzip, snappy and uncompressed, regenerate byte for byte, and
   not from another schema; content no writer sends fails the read. `TestInlineManifestContent`:
