@@ -387,6 +387,26 @@ class TestCatalogFaultProperties {
             + " w2:FAST_APPEND(6,10,5,fresh)@2!133/6/48/2, w2:TXN_COMMIT(9,5,3,fresh)@2!0/4/15/7"));
   }
 
+  /**
+   * A catalog transaction drops a namespace with its tables and its view, which it loads; another
+   * writer then drops the view, kept ({@code gc.enabled} false), and registers its metadata file
+   * again, so the view at the name has the location the transaction read, but another id. The
+   * commit, staged on the newest read its catalog has, from before, names the view that read
+   * holds (VIEWS.md V6), gone where its record lands: a race lost to the writer that changed the
+   * view, which may conflict, though the model's effect, by the view's location, applies (round
+   * main15cim-ae4b-s-4, faultB2.2, shrunk).
+   */
+  @Example
+  void aTransactionsDropOfAViewRegisteredAgainSinceMayConflict() {
+    faultyStorageNeverMisreportsACommit(LocalCatalogMode.Log.STREAM, false,
+        List.of(LocalCatalogMode.APPEND, LocalCatalogMode.COMPACT_ML, LocalCatalogMode.CAS_ML),
+        2, 768, false, InMemoryAtomicFileIO.ReadMode.OPEN, false, 3, 3, 5, 3, 7, 7, 1, 65536,
+        List.of(100000L, 100000L, 100000L), 0, 2048, "lamport-minus-properties",
+        Collections.nCopies(3, WriterKnobs.DEFAULTS),
+        schedule("w1:TXN_BEGIN(10,8,9,fresh), w1:TXN_DROP_NAMESPACE(9,8,7,fresh),"
+            + " w0:DROP_VIEW(4,0,9,fresh), w0:REGISTER_VIEW(10,6,5), w1:TXN_COMMIT(0,1,2)"));
+  }
+
   private static final java.util.regex.Pattern PRINTED_CMD = java.util.regex.Pattern.compile(
       "w(\\d+):(\\w+)\\((\\d+),(\\d+),(\\d+)(,fresh)?\\)(@late(\\d+)|@write|@(\\d+))?"
           + "(!(\\d+)/(\\d+)/(\\d+)/(\\d+))?(~(\\w+))?");
@@ -1593,6 +1613,9 @@ class TestCatalogFaultProperties {
     List<TableIdentifier> keeping = List.of();
     // For a catalog transaction's commit: whether it changes views
     boolean changesViews = false;
+    // For a catalog transaction's commit: the views it had that it drops, updates or renames, by
+    // their names as it first loaded them
+    List<TableIdentifier> viewsChanged = List.of();
     // For a catalog transaction's commit: the reads it staged on, and its stagings again and
     // conflicts as it committed
     CommitStagings stagings = null;
@@ -4276,6 +4299,8 @@ class TestCatalogFaultProperties {
           commit.loaded = loaded;
           commit.keeping = keepingFiles;
           commit.changesViews = !viewChanges.isEmpty();
+          commit.viewsChanged = viewChanges.stream().filter(v -> v.start != null)
+              .map(v -> v.start).collect(java.util.stream.Collectors.toList());
           commit.stagings = stagings;
           commit.misattributed = () -> misattributed(stagings, propertyNamespaces,
               droppedNamespaces, createdNamespaces, bindings, byVersion, byKey);
@@ -5324,6 +5349,18 @@ class TestCatalogFaultProperties {
         if (preempted) {
           return null;
         }
+        // Nor if a view it changes was dropped and registered again since a read its commit
+        // staged on, from the view's own metadata file (REGISTER_VIEW of a kept pointer view): its
+        // metadata location is the one the transaction read, which its staging checks
+        // (LogCatalog.stageViewChanges) and the model's effect goes by (changeViews), but its
+        // record names the view that read holds, by its id and version (VIEWS.md V6), gone where
+        // the record lands; and a view's version is no write that reads nothing, so the record is
+        // not staged again (blindCondition). A race lost to a writer that changed the view
+        if (registeredSince(op.viewsChanged, op.stagings)) {
+          Statistics.label("a transaction's view registered again since its commit's read")
+              .collect(true);
+          return null;
+        }
         boolean unchanged = true;
         // A writer that inlines stages a delta, if it fits (a writer that does not, or an update
         // over the inline limit, writes a metadata file, which applies only on the version it
@@ -5407,6 +5444,28 @@ class TestCatalogFaultProperties {
         return "nothing raced it, and it read the table fresh";
       }
       return null;
+    }
+
+    /**
+     * Whether a read the commit of {@code stagings} staged on holds a view of {@code views} (by the
+     * names its transaction first loaded them at) as another view, by its id, than the catalog
+     * holds at that name now.
+     */
+    private boolean registeredSince(List<TableIdentifier> views, CommitStagings stagings) {
+      if (views.isEmpty() || stagings == null) {
+        return false;
+      }
+      CatalogState now = readState();
+      for (TableIdentifier view : views) {
+        Integer id = now.viewId(view);
+        for (CatalogState on : stagings.on) {
+          Integer then = on.viewId(view);
+          if (then != null && !then.equals(id)) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
 
     /**
@@ -5985,10 +6044,9 @@ class TestCatalogFaultProperties {
           createdPaging[0], createdPaging[1]);
     }
 
-    private Model actual() {
-      checkCheckpoints();
-      Model tables = new Model();
-      CatalogState file = (sharedLog != null
+    /** The catalog's state, as a fresh reader of its log reads it. */
+    private CatalogState readState() {
+      return (sharedLog != null
           ? new CatalogLog(sharedLog, LogCatalogProperties.runtimeConfig(PROPERTIES))
           : azure != null
               ? new CatalogLog(
@@ -5999,6 +6057,12 @@ class TestCatalogFaultProperties {
                   LocalCatalogMode.streamLog(io, CATALOG_LOCATION, readerProperties),
                   LogCatalogProperties.runtimeConfig(PROPERTIES))
               : CatalogTestSupport.log(io, CATALOG_LOCATION, PROPERTIES)).read().state();
+    }
+
+    private Model actual() {
+      checkCheckpoints();
+      Model tables = new Model();
+      CatalogState file = readState();
       for (TableIdentifier id : file.tables()) {
         mostSealed = Math.max(mostSealed, file.sealedBlocks(file.tableId(id)).size());
       }

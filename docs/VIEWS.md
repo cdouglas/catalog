@@ -402,11 +402,16 @@ predicate changed (edited). gzip is at the default level, as a pointer view's fi
   - FileIOCatalog stages `CreateView`, `UpdateView`, `DropView` and `RenameView` into the
     transaction's record (`LogCatalog.stageViewChanges`). Each view must be at the version the
     transaction read, but for a change of an inline view's properties alone (and no rename),
-    which by key lands on a later version too (V13). A drop treats files as `dropView` does
-    (V9). An update or create goes inline or to a metadata file, as a view's commit sends it. A
-    view's create or rename may take a name the transaction frees, of a table or a view, and a
-    table's a name a view held: the record frees a name before it takes it, binding what takes
-    it by the namespace's version ([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md)
+    which by key lands on a later version too (V13). The staging compares the view's metadata
+    location with the one the transaction read, and the record names the view by its id and
+    version on the read it is staged on. A view dropped and registered again from its own file
+    since then has that location but another id: a commit staged on a read that holds it changes
+    it, and one staged on a read from before conflicts where its record lands, and is not staged
+    again (a view's version is no write that reads nothing). A drop treats files as `dropView`
+    does (V9). An update or create goes inline or to a metadata file, as a view's commit sends
+    it. A view's create or rename may take a name the transaction frees, of a table or a view,
+    and a table's a name a view held: the record frees a name before it takes it, binding what
+    takes it by the namespace's version ([CATALOG_TRANSACTIONS.md](CATALOG_TRANSACTIONS.md)
     "Catalog changes").
 - **Tests.** `CatalogTransactionTests` has view cases. JDBC runs them on V1, REST its refusal,
   and FileIOCatalog runs them in every `LocalCatalogMode`, with names a transaction frees taken
