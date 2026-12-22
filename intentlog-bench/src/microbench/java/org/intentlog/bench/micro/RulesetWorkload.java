@@ -9,12 +9,33 @@ public final class RulesetWorkload {
     private RulesetWorkload() {}
 
     /**
-     * Generate N rules forming a layered DAG. The verdict predicate is
-     * reachable from a controlled subset of the rule heads, so closureSize
-     * is predictable. Specifically: rule i has head p_i and one body atom
-     * p_j where j = i % branchFactor. The verdict is admissible/1 with a
-     * body that touches a 10% prefix of the predicates. Thus the closure
-     * is deterministic and grows linearly with that prefix.
+     * Generate a ruleset of {@code ruleCount} rules plus one verdict rule.
+     *
+     * <p><b>Verdict rule.</b> The verdict predicate has head {@code verdict(X)}
+     * and a conjunctive body of {@code p_i(X)} atoms for {@code i} in
+     * {@code [0, closurePrefix)}, where
+     * {@code closurePrefix = max(1, ruleCount / 10)}.
+     *
+     * <p><b>Body rules.</b> Each rule {@code p_i(X) :- q_j(X).} carries one
+     * body atom. The index {@code j} is drawn as
+     * {@code rng.nextInt(ruleCount) + ruleCount} (seeded with
+     * {@code SEED ^ ruleCount}), so {@code j} falls in
+     * {@code [ruleCount, 2*ruleCount)}.
+     *
+     * <p><b>EDB gap.</b> {@link #generateState} emits {@code q} facts with
+     * indices in {@code [100000, 100000+factCount)}.  The rule-body indices
+     * {@code [ruleCount, 2*ruleCount)} and the state indices
+     * {@code [100000, ...)} are intentionally disjoint for any
+     * {@code ruleCount} used in the bench.  The ruleset therefore never
+     * derives new facts, and the microbench measures closure traversal and
+     * engine-setup overhead against a non-deriving EDB.  This is the floor
+     * cost admissibility pays per commit.
+     *
+     * <p><b>Closure shape.</b> The dependency closure of the verdict predicate
+     * under head-to-body BFS is deterministic and linear in
+     * {@code closurePrefix}: the verdict body names exactly
+     * {@code closurePrefix} distinct {@code p_i} heads, and each
+     * {@code p_i} rule has exactly one body atom.
      */
     public static String generateRules(final int ruleCount, final String verdict) {
         if (ruleCount < 10) {
@@ -33,7 +54,7 @@ public final class RulesetWorkload {
         sb.append(".\n");
 
         for (int i = 0; i < ruleCount; i++) {
-            final int bodyIdx = (i == 0) ? ruleCount : rng.nextInt(ruleCount) + ruleCount;
+            final int bodyIdx = (i == 0) ? ruleCount : rng.nextInt(ruleCount) + ruleCount; // i=0 pinned for deterministic first-rule body
             sb.append("p").append(i).append("(X) :- q").append(bodyIdx).append("(X).\n");
         }
         return sb.toString();
