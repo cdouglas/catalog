@@ -33,3 +33,19 @@ __pycache__/
 
 # labbook archive (lab/lab.toml [archive]); backed up by lab backup
 bench/archive/
+
+# Agent-authored docs (plans, specs, notes, scratch) stay out of the repo.
+docs/paper/
+docs/superpowers/
+docs/admissibility/
+docs/validation/
+
+# Agent-config directories
+.claude/
+.cursor/
+.aider*
+llm/
+
+# JVM crash logs
+hs_err_pid*.log
+replay_pid*.log
