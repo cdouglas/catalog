@@ -44,7 +44,7 @@ else
   echo "=== src/microbench: no sources, skipping ==="
 fi
 
-CP_REPLAY="$CP_BASE;$(cygpath -w "$BENCH_ROOT/target/classes/main")"
+CP_REPLAY="$CP_BASE;$(cygpath -w "$BENCH_ROOT/target/classes/main");$(cygpath -w "$BENCH_ROOT/target/classes/microbench")"
 if find src/replay/java -name '*.java' 2>/dev/null | grep -q .; then
   echo "=== compile src/replay ==="
   javac --release 17 -cp "$CP_REPLAY" -d target/classes/replay \
