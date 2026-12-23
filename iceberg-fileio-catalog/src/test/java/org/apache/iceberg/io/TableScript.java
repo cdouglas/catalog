@@ -1187,11 +1187,16 @@ final class TableScript {
           target.manageSnapshots().rollbackTo(pick(snapshots, cmd.b).snapshotId()).commit();
           break;
         case CHERRY_PICK:
-          // A snapshot off main's history: a staged append or a branch's.
+          // A snapshot off main's history: a staged append or a branch's. The history is walked
+          // through the snapshots the table still has, as they are picked from: past one expired
+          // since, a paging catalog's lazy history has no parent to walk to, where an unpaged
+          // handle's has, so an older main snapshot the table still keeps (a tag's, a branch's
+          // ancestor) would count as off main in one and not in the other (soak main15c-a3f5-s-5)
           java.util.Set<Long> mainHistory = new java.util.HashSet<>();
           if (target.currentSnapshot() != null) {
             for (Snapshot s : org.apache.iceberg.util.SnapshotUtil.ancestorsOf(
-                target.currentSnapshot().snapshotId(), target::snapshot)) {
+                target.currentSnapshot().snapshotId(),
+                id -> still == null || still.contains(id) ? target.snapshot(id) : null)) {
               mainHistory.add(s.snapshotId());
             }
           }

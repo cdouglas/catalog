@@ -327,6 +327,24 @@ class TestInlineDifferentialProperties {
   }
 
   /**
+   * A soak round's failure (main15c-a3f5-s-5, seed -5543520796581324742), shrunk: a stale handle,
+   * loaded before an expiry removed main's older ancestor, cherry-picks a snapshot off main's
+   * history. The root behind that ancestor is still in the table, the branch's retention keeping
+   * it: the unpaged handle still holds the ancestor and walks on to the root, the paged one's lazy
+   * history lacks it, so its walk stops there and the root counted as off main, and the two picked
+   * different snapshots. Each walks main's history through the snapshots the table still has, as
+   * it picks among them: both count the root off main and reject its pick alike.
+   */
+  @Example
+  void aStaleCherryPickWalksMainsHistoryThroughTheSnapshotsTheTableStillHas() {
+    aPagedCatalogReadsLikeOneThatNeverPages(
+        2, false, LocalCatalogMode.COMPACT_TM, 8192, false, LocalCatalogMode.COMPACT_TM, false, 0,
+        schedule("INSERT_ROW_DELTA(0,0,0) BRANCH_APPEND(0,0,0) FAST_APPEND(0,0,0)"
+            + " CHERRY_PICK(0,0,0) FAST_APPEND(0,0,0) STALE(0,0,0) EXPIRE_SNAPSHOTS(0,1,0)"
+            + " SET_PROPERTY(0,0,0) ADD_COLUMN(0,0,0) STALE(0,0,0) CHERRY_PICK(0,0,0)"));
+  }
+
+  /**
    * A transaction's commit after a replace holds the properties its builder made, which iterate in
    * another order than the catalog's form of the table: the replay check compares an adopted head
    * with the load it replaces as JSON values, since no order of a map is part of a table (the
