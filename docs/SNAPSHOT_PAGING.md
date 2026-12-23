@@ -982,6 +982,11 @@ four tables). With paging set:
   the subject's record met for its kind, no delta or a pointer table where
   it landed, stands for one of any reason: paging may keep a table inline
   that the subject moved to a metadata file), and it must admit nothing the
+  subject rejects. Where the twin refused a commit of the window itself as
+  `sealed`, its writer retried it where the subject landed it as sent, so R
+  races another history in the twin (Iceberg's retry may merge manifests
+  the landing kept, a drop a merged record reads): R's rejections there may
+  exceed the subject's for any reason, but it must still admit nothing the
   subject rejects.
 
 A round's faultA2 and faultB2 run at B = 2, W = 1, which reaches sealed

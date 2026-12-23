@@ -605,6 +605,29 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak main15cim-a3f5-s-3's rebase.6 (seed -8999108647399763662), shrunk: a rollback leaves main
+   * on a snapshot the twin's sealing line has passed, the window's last step and R both build on
+   * it, and the inner racer advances main. The twin refuses the last step as sealed, and its
+   * writer's retry merges the inner racer's delete manifest with its own, where the subject's
+   * catalog landed it as sent; R's merged append then meets that drop in the twin only ("ref:
+   * dropped manifests", the encoding judging before the sealing check) and lands on its retry. R's
+   * rejections in the twin beyond the subject's stand once the twin refused a commit of the window
+   * as sealed ({@link #admission}).
+   */
+  @Example
+  void aWindowCommitTheTwinRefusedAsSealedLetsRsMoreRejectionsThereStand() {
+    aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit("partition-vector", 2, false,
+        LocalCatalogMode.COMPACT_ML,
+        List.of(cmd(TableScript.Kind.MERGE_APPEND, 0, 0, 0),
+            cmd(TableScript.Kind.DELETE_PARTITION, 0, 0, 1),
+            cmd(TableScript.Kind.MERGE_ROW_DELTA, 0, 0, 0),
+            cmd(TableScript.Kind.ROLLBACK, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.EQUALITY_DELETE, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.EQUALITY_DELETE, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.MERGE_APPEND, 0, 0, 0)), true, 3);
+  }
+
+  /**
    * Soak main15c-s-7's rebase.4, as printed (seed -8093285030437933653, try 587): the inner racer
    * removes the table's last data files and adds an equality delete in partition 6, and the
    * window's last step, a deletion vector in partition 2, lands after it: merged in the subject,
@@ -1895,6 +1918,15 @@ class TestRebaseProperties {
    * p33-s: "merge: a pointer table" there, "whole" here for an append that starts main afresh,
    * which only its base admits; round p42b-r1p: under concern-vector, "whole: a metadata
    * location" there, "concern: snapshot removal" here).
+   *
+   * <p>Where the twin refused one of the window's own commits as sealed, its writer retried it,
+   * where the subject's catalog landed it as sent, so R races another history in the twin, and
+   * any of R's rejections there beyond the subject's stands: Iceberg's retry builds its snapshot
+   * afresh on the head, which may merge manifests the landing would have kept, a drop a merged
+   * record reads (soak main15cim-a3f5-s-3: the window's last step, built on a sealed head a
+   * rollback left, refused as sealed and merged on its retry, and R, built on that head too,
+   * refused as "ref: dropped manifests" by the encoding, which judges before the sealing check).
+   * The twin still admits nothing the subject rejects.
    */
   private static String admission(Run unpaged, Run paged, String trace) {
     if (!unpaged.raced || !unpaged.changed) {
@@ -1905,7 +1937,8 @@ class TestRebaseProperties {
     Map<String, Long> unpagedForTheTable = new java.util.HashMap<>(unpaged.reasons);
     unpagedForTheTable.keySet().removeIf(TestRebaseProperties::byKind);
     Map<String, Long> unpagedByClass = byClass(unpagedForTheTable);
-    long spare = forTheirKind;
+    boolean windowRetried = paged.windowSealed > 0;
+    long spare = windowRetried ? Long.MAX_VALUE : forTheirKind;
     for (Map.Entry<String, Long> rejected : byClass(paged.reasons).entrySet()) {
       if (rejected.getKey().startsWith("sealed")) {
         continue;
@@ -1929,8 +1962,9 @@ class TestRebaseProperties {
           unpaged.conflicts, paged.conflicts, unpaged.reasons, paged.reasons, trace));
     }
     if (paged.conflicts > unpaged.conflicts) {
-      return unpaged.conflicts == 0 ? "admitted unpaged, rejected paged (sealed)"
-          : "rejected unpaged, rejected more paged (sealed)";
+      String why = windowRetried ? "its window refused as sealed" : "sealed";
+      return unpaged.conflicts == 0 ? "admitted unpaged, rejected paged (" + why + ")"
+          : "rejected unpaged, rejected more paged (" + why + ")";
     }
     return unpaged.conflicts == 0 ? "admitted alike" : "rejected alike";
   }
@@ -2905,6 +2939,8 @@ class TestRebaseProperties {
     String lastStep;
     // what the window removed of the snapshots R builds on (Run.of), or null if R wrote nothing
     String removals;
+    // how many of the window's commits their catalogs refused as sealed (Run.of)
+    long windowSealed;
     // if R conflicted where it landed and Iceberg's retry committed it, the table without the
     // delete files that apply to no row in R's snapshots (Run.of), else null
     java.util.function.Supplier<Map<String, String>> retriedView;
@@ -2955,6 +2991,7 @@ class TestRebaseProperties {
       String[] before = {null};
       String[] after = {null};
       String[] lastStep = {null}; // how the window's last step went, if an inner racer raced it
+      long[] windowSealed = {0}; // the window's commits refused as sealed
       // the table just before R's write: its snapshots, which R's commit leaves as they are, and
       // its next row id, from which R's commit gives ids (TableViews.logical)
       TableMetadata[] beforeR = {current(io)};
@@ -2972,7 +3009,9 @@ class TestRebaseProperties {
           innerChanged[0] = version(io);
           for (List<TableScript.Cmd> step : TableScript.steps(inner)) {
             readTheTable(innerRacer);
+            long sealedBefore = sealed(innerRacer.catalog());
             results.add("inner " + (innerRacer.run(step) == null ? "ok" : "rejected"));
+            windowSealed[0] += sealed(innerRacer.catalog()) - sealedBefore;
             lookAtClock();
           }
           innerChanged[0] = innerChanged[0].equals(version(io)) ? "unchanged" : "changed";
@@ -2989,7 +3028,9 @@ class TestRebaseProperties {
             org.apache.iceberg.catalog.Catalog racing = racers.get(i).catalog();
             long conflicted = racing instanceof LogCatalog logCatalog
                 ? logCatalog.log().counts().conflicts() : 0;
+            long sealedBefore = sealed(racing);
             RuntimeException failed = racers.get(i).run(steps.get(i));
+            windowSealed[0] += sealed(racing) - sealedBefore;
             results.add(failed == null ? "ok" : "rejected");
             if (innerArmed[0]) {
               lastStep[0] = "the inner racer did not run (the last step wrote nothing)";
@@ -3039,6 +3080,7 @@ class TestRebaseProperties {
       run.lastStep = innerRacer == null ? null
           : lastStep[0] != null ? lastStep[0] : "R wrote nothing, so no window ran";
       run.removals = atRead[0] == null ? null : removals(atRead[0], beforeR[0]);
+      run.windowSealed = windowSealed[0];
       if (conflicts > 0 && failure == null) {
         java.util.Set<Long> rs = new java.util.HashSet<>(ids(current(io)));
         rs.removeAll(ids(beforeR[0]));
@@ -3082,6 +3124,14 @@ class TestRebaseProperties {
       java.util.Set<Long> ids = new java.util.HashSet<>();
       metadata.snapshots().forEach(s -> ids.add(s.snapshotId()));
       return ids;
+    }
+
+    /** How many commits {@code catalog} sent were refused as sealed, if it is a log catalog. */
+    private static long sealed(org.apache.iceberg.catalog.Catalog catalog) {
+      return catalog instanceof LogCatalog logCatalog
+          ? reasons(logCatalog).entrySet().stream()
+              .filter(e -> e.getKey().startsWith("sealed")).mapToLong(Map.Entry::getValue).sum()
+          : 0;
     }
 
     /** The conflicts {@code catalog} counted by reason, numbers masked. */
