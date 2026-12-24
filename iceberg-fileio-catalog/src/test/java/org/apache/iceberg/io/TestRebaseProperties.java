@@ -71,16 +71,18 @@ import org.apache.iceberg.io.InMemoryAtomicFileIO.Fault;
  *
  * <p>The subject draws its encoding, and whether R's writer pins what Iceberg commits once (a
  * schema or spec update, a ref reset): replay must tell that from the delta too ({@link
- * TableChange#commitOnce}), as it must for a writer that does not pin. Half the tries merge
- * manifests (C2 (retry oracle never merges manifests)): the table's {@code
- * commit.manifest.min-count-to-merge} is 2, so a merging producer (a merge append, an overwrite, a
- * delete, a row delta) rewrites its branch's manifests into one with its own, and data commands
- * add one to three files, so a commit that removes one rewrites a manifest that keeps the others:
- * a manifest R wrote then keeps older entries, whose sequence numbers and row ids the merge must
- * leave as they were ({@link TableViews#logical}'s manifests). The statistics count, per
- * encoding, the conflicts a retry repaired (false positives), those a retry confirmed, and the
- * admitted records. Under the Lamport clock the subject is a reference too, which sets the
- * baseline.
+ * TableChange#commitOnce}), as it must for a writer that does not pin. Where R's schema or spec
+ * updates cancelled, its delta shows none, so replay merges what R changed, and Iceberg's retry,
+ * which refuses them, commits nothing to compare with: that admission stands ({@link
+ * #cancelledCommitOnce}). Half the tries merge manifests (C2 (retry oracle never merges
+ * manifests)): the table's {@code commit.manifest.min-count-to-merge} is 2, so a merging producer
+ * (a merge append, an overwrite, a delete, a row delta) rewrites its branch's manifests into one
+ * with its own, and data commands add one to three files, so a commit that removes one rewrites a
+ * manifest that keeps the others: a manifest R wrote then keeps older entries, whose sequence
+ * numbers and row ids the merge must leave as they were ({@link TableViews#logical}'s manifests).
+ * The statistics count, per encoding, the conflicts a retry repaired (false positives), those a
+ * retry confirmed, and the admitted records. Under the Lamport clock the subject is a reference
+ * too, which sets the baseline.
  *
  * <p>In half the tries, each property but the reads oracle runs its subject without snapshot
  * paging beside a twin paged at a drawn block and window (SNAPSHOT_PAGING.md, "Testing"): the
@@ -546,6 +548,28 @@ class TestRebaseProperties {
             cmd(TableScript.Kind.DELETE_PARTITION, 5, 0, 0),
             cmd(TableScript.Kind.REPLACE_PARTITIONS, 1, 9, 6)),
         true, 1, false);
+  }
+
+  /**
+   * Soak main15cim-69f6-s-2's rebase.6 (seed 8597908166626660687), shrunk: the prefix removes the
+   * table's partition field, and R, a table transaction whose writer leaves what Iceberg commits
+   * once unpinned, adds it back (the table's first spec again), removes it again and overwrites.
+   * Its delta changes no spec, so replay merges it over the window's partition statistics, in the
+   * subject and its paged twin; Iceberg's retry refuses R's spec updates, made on the table R read,
+   * and commits nothing ({@link #cancelledCommitOnce}).
+   */
+  @Example
+  void aTransactionWhoseSpecUpdatesCancelIsMergedUnpinned() {
+    anAdmittedTransactionIsWhatItsRetryWouldCommit("partition-vector", 2, true,
+        LocalCatalogMode.COMPACT_ML, false,
+        List.of(cmd(TableScript.Kind.INSERT_ROW_DELTA, 0, 0, 0),
+            cmd(TableScript.Kind.REMOVE_PARTITION_FIELD, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.PARTITION_STATISTICS, 0, 0, 0)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 2, 0, 0),
+            cmd(TableScript.Kind.ADD_PARTITION_FIELD, 0, 0, 0),
+            cmd(TableScript.Kind.REMOVE_PARTITION_FIELD, 0, 0, 0),
+            cmd(TableScript.Kind.LONG_OVERWRITE, 0, 0, 0)),
+        false, 3, false);
   }
 
   /**
@@ -1712,7 +1736,9 @@ class TestRebaseProperties {
     } else if (!subject.changed) {
       outcome = "window left the table as R read it";
     } else if (subject.conflicts == 0 && subject.failure == null) {
-      outcome = "admitted on a changed table";
+      outcome = cancelledCommitOnce(subject, referenceOf.apply(subject))
+          ? "admitted on a changed table, its commit-once updates cancelled (no retry commits it)"
+          : "admitted on a changed table";
     } else if (subject.conflicts > 0 && subject.failure == null) {
       outcome = "conflict, repaired by the retry (false positive)";
     } else if (subject.conflicts > 0
@@ -1743,6 +1769,22 @@ class TestRebaseProperties {
   }
 
   /**
+   * Whether Iceberg's retry ({@code reference}) failed R only by refusing an update R made on the
+   * table it read (a schema or spec update: {@code BaseTransaction}'s "Table metadata refresh is
+   * required"), where {@code run}'s writer left what Iceberg commits once unpinned and R's commit
+   * changed none of it: a table transaction whose schema or spec updates cancelled (a partition
+   * field added back, as a spec the table has, and removed again, as soak main15cim-69f6-s-2's
+   * rebase.6 did). Its delta carries what it changed, which replay merges, and nothing it commits
+   * once, which replay can tell only from there (SPEC.md, "Conflict Encodings"); a writer that
+   * pins refuses it as Iceberg does.
+   */
+  private static boolean cancelledCommitOnce(Run run, Run reference) {
+    return !run.pinned && run.keptCommitOnce
+        && reference.failure instanceof org.apache.iceberg.exceptions.CommitFailedException
+        && "Table metadata refresh is required".equals(reference.failure.getMessage());
+  }
+
+  /**
    * Checks that {@code run} ends as {@code reference} does: what it admitted on a changed table is
    * what Iceberg's retry committed (or, for an expiry, the removal of what it chose), and what it
    * failed the reference fails as; and that the two tables read alike.
@@ -1753,6 +1795,9 @@ class TestRebaseProperties {
     holdsInvariants("reference", reference.view, trace);
     if (run.raced && run.changed && run.conflicts == 0 && run.failure == null
         && reference.failure != null) {
+      if (cancelledCommitOnce(run, reference)) {
+        return; // no table of Iceberg's to compare with
+      }
       throw new AssertionError(String.format(
           "the %s admitted R on a changed table, but %s fails it: %s%n%s", name,
           r.kind == TableScript.Kind.EXPIRE_SNAPSHOTS
@@ -2941,6 +2986,11 @@ class TestRebaseProperties {
     String removals;
     // how many of the window's commits their catalogs refused as sealed (Run.of)
     long windowSealed;
+    // whether R's writer pinned what Iceberg commits once (Run.of)
+    boolean pinned;
+    // whether R's commit left the table's schemas and specs, and its last ids, as they were just
+    // before it (Run.of): none of what Iceberg commits once, if R changed any and back
+    boolean keptCommitOnce;
     // if R conflicted where it landed and Iceberg's retry committed it, the table without the
     // delete files that apply to no row in R's snapshots (Run.of), else null
     java.util.function.Supplier<Map<String, String>> retriedView;
@@ -3081,6 +3131,8 @@ class TestRebaseProperties {
           : lastStep[0] != null ? lastStep[0] : "R wrote nothing, so no window ran";
       run.removals = atRead[0] == null ? null : removals(atRead[0], beforeR[0]);
       run.windowSealed = windowSealed[0];
+      run.pinned = pinned;
+      run.keptCommitOnce = commitOnceState(beforeR[0]).equals(commitOnceState(current(io)));
       if (conflicts > 0 && failure == null) {
         java.util.Set<Long> rs = new java.util.HashSet<>(ids(current(io)));
         rs.removeAll(ids(beforeR[0]));
@@ -3117,6 +3169,20 @@ class TestRebaseProperties {
           .filter(s -> s.sequenceNumber() > read.lastSequenceNumber()).count();
       return kept < added ? "a snapshot added since R's base removed"
           : "only older snapshots removed, main's head as R read it kept";
+    }
+
+    /**
+     * What of {@code metadata} Iceberg commits once: its schemas and specs by id, the current
+     * schema and default spec, and the last column and partition ids.
+     */
+    private static List<Object> commitOnceState(TableMetadata metadata) {
+      return List.of(
+          metadata.schemas().stream().map(org.apache.iceberg.Schema::schemaId)
+              .collect(java.util.stream.Collectors.toList()),
+          metadata.currentSchemaId(),
+          metadata.specs().stream().map(org.apache.iceberg.PartitionSpec::specId)
+              .collect(java.util.stream.Collectors.toList()),
+          metadata.defaultSpecId(), metadata.lastColumnId(), metadata.lastAssignedPartitionId());
     }
 
     /** The ids of the snapshots {@code metadata} holds: those a view compares exactly. */

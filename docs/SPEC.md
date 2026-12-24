@@ -760,7 +760,14 @@ through `manageSnapshots`. Its writer pins such an update
 `LogCatalog.commitsOnce`), and `TableChange` derives the same from the delta
 (a ref moved to a snapshot the record does not add, or given new retention,
 or a ref the table has moved to a new snapshot that starts a fresh history: a
-replace). Under `concern-vector` a data commit (one that adds snapshots)
+replace), as far as the delta shows it: the delta carries what the commit
+changed in the end, so a table transaction whose schema or spec updates
+cancelled (a partition field added back, as a spec the table has, and removed
+again) leaves none, and replay merges what it changed where Iceberg's retry
+refuses those updates; only its writer's pin keeps Iceberg's rule there. One
+that left a last id above what replay derives goes as full metadata, which
+keeps the Lamport witness.
+Under `concern-vector` a data commit (one that adds snapshots)
 reads the table, schema and specs, and each branch it advances (main, for a
 snapshot it stages). Every encoding that merges also reads main's resets for
 a commit to another branch whose chain lands off the snapshot its writer
