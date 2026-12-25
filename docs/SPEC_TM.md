@@ -157,6 +157,16 @@ that sets any of the three only on its version, under every encoding
 client restates them for the same reason: a REST server applies a
 replace's updates to the table it holds.
 
+A delta also carries the default sort order and the location the commit's
+own changes set (`TableMetadata.changes()` after its base's, as a REST
+client sends a transaction's) where they end as the base has them: a table
+transaction that set another sort order and set it back sends
+`SetDefaultSortOrder` to the order it kept, and one that moved the location
+and back, `SetTableLocation`. Iceberg's retry and a REST server set them
+again, so a record that carried neither would merge over another writer's
+change of either since, which would stay. As with statistics (below), they
+ride only on a delta that changes the table otherwise.
+
 ### Action Messages
 
 ```protobuf

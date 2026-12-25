@@ -1307,11 +1307,19 @@ public class InlineDeltaCodec {
     // statistics file and removed it) goes whole, as Iceberg commits a new version for it, where
     // replay of a removal the base has nothing for would change nothing
     boolean differs = !updates.isEmpty();
+    List<org.apache.iceberg.MetadataUpdate> own = ownChanges(oldMeta, newMeta);
+
+    // The default sort order the commit's own changes set, where it ends as the base has it (a
+    // transaction that set another and set it back): Iceberg's retry and a REST server set it
+    // again, so the record does (Bug 208 (undone sort order, location dropped))
+    if (newMeta.defaultSortOrderId() == oldMeta.defaultSortOrderId()
+        && sets(own, org.apache.iceberg.MetadataUpdate.SetDefaultSortOrder.class)) {
+      updates.add(new SetDefaultSortOrderUpdate(newMeta.defaultSortOrderId()));
+    }
 
     // Property changes: the keys whose values differ, and those the commit's own changes set or
     // remove, at their new values (a transaction that set a key and then removed it removes it,
     // as Iceberg's retry and a REST server do)
-    List<org.apache.iceberg.MetadataUpdate> own = ownChanges(oldMeta, newMeta);
     Set<String> written = new HashSet<>();
     for (org.apache.iceberg.MetadataUpdate update : own) {
       if (update instanceof org.apache.iceberg.MetadataUpdate.SetProperties) {
@@ -1346,10 +1354,12 @@ public class InlineDeltaCodec {
       updates.add(new SetPropertiesUpdate(addedOrChanged, removed));
     }
 
-    // Location change
+    // Location change, or the location the commit's own changes set, as the sort order above
     if (!newMeta.location().equals(oldMeta.location())) {
       updates.add(new SetLocationUpdate(newMeta.location()));
       differs = true;
+    } else if (sets(own, org.apache.iceberg.MetadataUpdate.SetLocation.class)) {
+      updates.add(new SetLocationUpdate(newMeta.location()));
     }
 
     // Statistics files, last: replay removes a snapshot's with the snapshot
@@ -1739,6 +1749,18 @@ public class InlineDeltaCodec {
       }
     }
     return differs;
+  }
+
+  /** Whether {@code own}, a commit's own changes, has one of {@code kind}. */
+  private static boolean sets(
+      List<org.apache.iceberg.MetadataUpdate> own,
+      Class<? extends org.apache.iceberg.MetadataUpdate> kind) {
+    for (org.apache.iceberg.MetadataUpdate update : own) {
+      if (kind.isInstance(update)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

@@ -16286,4 +16286,104 @@ public class TestCatalogRegressions {
       landed(mode, io);
     }
   }
+
+  /**
+   * Bug 208 (undone sort order dropped): Bug 205's rule, that a delta carries what the commit's own
+   * changes write, at their new values, covered properties and statistics alone. A table
+   * transaction that set the default sort order and set it back, or the table's location, and
+   * changed something else carried neither, so it merged over another writer's sort order (or
+   * location) set since, which stayed. Iceberg's retry applies the transaction's updates again and
+   * ends with its own, as a REST server applies the changes its client sends. The delta carries the
+   * default sort order and the location the commit's own changes set.
+   */
+  @Nested
+  class ATransactionsUndoneOrderAndLocation {
+    private final TableIdentifier t = TableIdentifier.of("ns", "t");
+    private final Schema schema = new Schema(
+        Types.NestedField.required(1, "id", Types.IntegerType.get()),
+        Types.NestedField.optional(2, "data", Types.StringType.get()));
+    private final Map<String, String> props =
+        Map.of(LogCatalogProperties.CONFLICT_ENCODING, "concern-vector");
+
+    private org.apache.iceberg.DataFile file(String name) {
+      return org.apache.iceberg.DataFiles.builder(org.apache.iceberg.PartitionSpec.unpartitioned())
+          .withPath("mem:///data/" + name + ".parquet")
+          .withFileSizeInBytes(10)
+          .withRecordCount(1)
+          .build();
+    }
+
+    /** A table sorted by {@code id} (order 1), with a file. */
+    private LogCatalog catalog(LocalCatalogMode mode, InMemoryAtomicFileIO io) {
+      LogCatalog catalog = mode.catalog(io, "mem:///warehouse", "c", props);
+      catalog.createNamespace(Namespace.of("ns"));
+      Table table = catalog.buildTable(t, schema).withProperty("format-version", "2").create();
+      table.replaceSortOrder().asc("id").commit();
+      table.newFastAppend().appendFile(file("a")).commit();
+      return catalog;
+    }
+
+    /** {@code txn}'s commit, with {@code window} run through another writer just before it. */
+    private void racing(InMemoryAtomicFileIO io, org.apache.iceberg.Transaction txn,
+        Runnable window) {
+      InMemorySharedLog log = LocalCatalogMode.sharedLog(io, "mem:///warehouse/catalog-c");
+      boolean[] raced = {false};
+      log.intercept(new InMemorySharedLog.Interceptor() {
+        @Override
+        public InMemorySharedLog.WriteFault beforeWrite(
+            InMemorySharedLog.Request request, byte[] payload) {
+          if (request == InMemorySharedLog.Request.APPEND && !raced[0]) {
+            raced[0] = true;
+            window.run();
+          }
+          return InMemorySharedLog.WriteFault.NONE;
+        }
+      });
+      try {
+        txn.commitTransaction();
+      } finally {
+        log.intercept(null);
+      }
+      assertThat(raced[0]).isTrue();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
+    void aSortOrderSetBackStaysSetBack(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(mode, io);
+      org.apache.iceberg.Transaction txn = catalog.loadTable(t).newTransaction();
+      txn.replaceSortOrder().commit(); // unsorted, order 0
+      txn.replaceSortOrder().asc("id").commit(); // order 1 again
+      txn.newFastAppend().appendFile(file("b")).commit();
+      LogCatalog other = mode.catalog(io, "mem:///warehouse", "c", props);
+      racing(io, txn, () -> other.loadTable(t).replaceSortOrder().desc("id").commit());
+      Table table = catalog.loadTable(t);
+      assertThat(table.sortOrder().orderId()).isEqualTo(1);
+      assertThat(table.currentSnapshot().addedDataFiles(table.io()))
+          .extracting(f -> f.location()).containsExactly("mem:///data/b.parquet");
+    }
+
+    /**
+     * A commit that adds snapshots reads the table's location (the table concern) wherever it
+     * lands; one of properties does not, unless it carries the location.
+     */
+    @ParameterizedTest
+    @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
+    void aLocationSetBackStaysSetBack(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(mode, io);
+      String location = catalog.loadTable(t).location();
+      org.apache.iceberg.Transaction txn = catalog.loadTable(t).newTransaction();
+      txn.updateLocation().setLocation("mem:///elsewhere/t").commit();
+      txn.updateLocation().setLocation(location).commit();
+      txn.updateProperties().set("k", "v").commit();
+      LogCatalog other = mode.catalog(io, "mem:///warehouse", "c", props);
+      racing(io, txn, () -> other.loadTable(t).updateLocation()
+          .setLocation("mem:///other/t").commit());
+      Table table = catalog.loadTable(t);
+      assertThat(table.location()).isEqualTo(location);
+      assertThat(table.properties()).containsEntry("k", "v");
+    }
+  }
 }
