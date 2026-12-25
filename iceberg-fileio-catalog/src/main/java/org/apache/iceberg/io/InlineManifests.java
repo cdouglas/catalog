@@ -217,7 +217,7 @@ final class InlineManifests {
     static final String SERVED_BUFFER = "served from a buffer";
     /** A read was served from content its entry carries (a page's entry, a writer's). */
     static final String SERVED_ENTRY = "served from its entry";
-    /** A read was served from the pool of the table's last load. */
+    /** A read was served from the pool of the table's last load, or the catalog's newest read. */
     static final String SERVED_POOL = "served from the pool";
     /** A read was served from what pages the catalog read hold (MD6). */
     static final String SERVED_PAGE = "served from a page";

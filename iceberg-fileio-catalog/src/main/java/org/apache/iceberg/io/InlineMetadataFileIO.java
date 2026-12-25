@@ -207,6 +207,17 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
 
     /** The manifest at {@code path} was deleted through a FileIO of the table: its cleanup ran. */
     void deleted(String path);
+
+    /**
+     * The content that state, a later version of the table than the operations loaded, pools for
+     * the manifest at {@code path}; null if it pools none. A manifest the table holds now reads
+     * through any of its FileIOs, as its file would: one that a commit landed past the version
+     * loaded made, which that commit's cleanup reads against the table read back (a catalog
+     * transaction's own, and another writer's it landed past).
+     */
+    default Held pooled(String path) {
+      return null;
+    }
   }
 
   /**
@@ -489,11 +500,13 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
    * The file of the manifest at {@code path}, regenerated from its content where this holds it:
    * {@code given} (its entry's), the pool's or a sealed page's, with the table's schemas and
    * specs; else what the operations' last commit dropped, or a commit of the catalog retired from
-   * sealed pages, with those of the version they left, which that commit may have removed. Null if
-   * none is held, or none regenerates. {@code source}, if given, gets where it came from. A read
-   * ({@code read}) is not served what the version the operations loaded holds (its entries, its
-   * pool) once the catalog's newest read, of a later version, no longer reaches it ({@link
-   * NewestReach}): as a file the expiring writer's cleanup deleted, it is the store's to answer.
+   * sealed pages, with those of the version they left, which that commit may have removed; else,
+   * for a read, what the catalog's newest read pools of a later version ({@link
+   * NewestReach#pooled}). Null if none is held, or none regenerates. {@code source}, if given,
+   * gets where it came from. A read ({@code read}) is not served what the version the operations
+   * loaded holds (its entries, its pool) once the catalog's newest read, of a later version, no
+   * longer reaches it ({@link NewestReach}): as a file the expiring writer's cleanup deleted, it is
+   * the store's to answer.
    */
   private byte[] regenerated(String path, Held given, String[] source, boolean read) {
     Served pool = served;
@@ -533,6 +546,12 @@ public class InlineMetadataFileIO implements FileIO, Configurable<Object> {
     if (file == null && pages != null) {
       file = pages.retiredFile(path);
       from = InlineManifests.Counts.SERVED_DROPPED;
+    }
+    NewestReach reach = newest;
+    Held newer = file == null && read && reach != null ? reach.pooled(path) : null;
+    if (newer != null) {
+      file = pool.regenerate(newer);
+      from = InlineManifests.Counts.SERVED_POOL;
     }
     if (file == null && gone) {
       from = InlineManifests.Counts.NOT_SERVED_GONE;

@@ -1575,6 +1575,17 @@ public class LogCatalog extends BaseMetastoreViewCatalog
           public void deleted(String path) {
             snapshots.deleted(tblId, path);
           }
+
+          @Override
+          public InlineMetadataFileIO.Held pooled(String path) {
+            Replica<CatalogState> newest = catalogLog.newest();
+            CatalogState at = newest != null ? newest.state() : null;
+            if (at == null || !at.isInlineTable(tblId) || at.tableVersion(tblId) <= version) {
+              return null;
+            }
+            ManifestFile manifest = at.manifestPool(tblId).get(path);
+            return manifest != null ? InlineMetadataFileIO.Held.of(manifest) : null;
+          }
         });
       }
       // the pages first, then the pool, then the producers' buffers: each serves what the one

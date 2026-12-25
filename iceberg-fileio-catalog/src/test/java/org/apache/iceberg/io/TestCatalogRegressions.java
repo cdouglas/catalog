@@ -16386,4 +16386,70 @@ public class TestCatalogRegressions {
       assertThat(table.properties()).containsEntry("k", "v");
     }
   }
+
+  /**
+   * Bug 209 (txn FileIO missed newer manifests): a catalog transaction's expiries clean up once it
+   * has landed, through the FileIOs of the tables it loaded, against the table read back (C47),
+   * whose snapshots name manifests the versions those FileIOs loaded did not: the transaction's
+   * own, which the read-back's load had the catalog's producers forget (Bug 162), and those of
+   * another writer's commit it landed past. Held in the catalog, with no file, they did not read,
+   * and the cleanup kept every file: a staged snapshot's data file leaked. A table's FileIO serves
+   * what the catalog's newest read of a later version pools, as the manifest's file would read.
+   */
+  @Nested
+  class ATransactionsFileIOReadsNewerManifests {
+    private static final String WAREHOUSE = "mem:///w";
+    private final TableIdentifier t = TableIdentifier.of("ns", "t");
+    private final Schema schema = new Schema(
+        Types.NestedField.required(1, "id", Types.LongType.get()));
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+
+    /** A data file of the table, written to the store. */
+    private org.apache.iceberg.DataFile stored(int i) throws IOException {
+      org.apache.iceberg.DataFile file =
+          org.apache.iceberg.DataFiles.builder(org.apache.iceberg.PartitionSpec.unpartitioned())
+              .withPath(WAREHOUSE + "/ns/t/data/f" + i + ".parquet")
+              .withFileSizeInBytes(10)
+              .withRecordCount(1)
+              .build();
+      try (PositionOutputStream out = io.newOutputFile(file.location()).createOrOverwrite()) {
+        out.write(1);
+      }
+      return file;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"its own append", "another writer's append"})
+    void aStagedSnapshotsExpiryCleansUpItsFile(String newer) throws IOException {
+      LogCatalog catalog = LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c",
+          Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true"));
+      catalog.createNamespace(Namespace.of("ns"));
+      Table table = catalog.buildTable(t, schema).create();
+      org.apache.iceberg.DataFile staged = stored(0);
+      table.newFastAppend().appendFile(staged).stageOnly().commit();
+      table.newFastAppend().appendFile(stored(1)).commit();
+      table.newFastAppend().appendFile(stored(2)).commit();
+
+      org.apache.iceberg.DataFile appended = stored(3);
+      CatalogTransaction txn =
+          catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      Table inTxn = txn.asCatalog().loadTable(t);
+      if (newer.equals("its own append")) {
+        inTxn.newFastAppend().appendFile(appended).commit();
+      }
+      inTxn.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1).commit();
+      if (newer.equals("another writer's append")) {
+        catalog.loadTable(t).newFastAppend().appendFile(appended).commit();
+      }
+      txn.commitTransaction();
+
+      Table after = catalog.loadTable(t);
+      assertThat(after.currentSnapshot().addedDataFiles(after.io()))
+          .extracting(org.apache.iceberg.ContentFile::location)
+          .containsExactly(appended.location());
+      assertThat(io.newInputFile(staged.location()).exists()).as("the staged snapshot's file")
+          .isFalse();
+      assertThat(io.newInputFile(appended.location()).exists()).as("the append's file").isTrue();
+    }
+  }
 }
