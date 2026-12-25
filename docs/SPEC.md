@@ -970,6 +970,14 @@ judges each record by its own form:
   changes of one key apply in log order, and the later one's value stands
   (last writer wins).
 
+A table's pinned update (one Iceberg commits once, or a catalog
+transaction's that must find the table as it read it:
+[Conflict Encodings](#conflict-encodings)) goes versioned whatever its
+writer's setting: it applies only on the version its writer read, and
+replay refuses a pinned change by key. A table transaction whose schema or
+spec updates cancelled (a spec moved away and back) and that set properties
+leaves a delta of properties alone, pinned.
+
 Both forms move the same counters (a namespace's `properties_version`, a
 view's version, a table's properties concern and version), so a versioned
 change fails after a change by key since, and a change by key ignores a

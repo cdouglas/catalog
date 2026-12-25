@@ -2526,12 +2526,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
       CatalogMutation mut = new CatalogMutation(read, createCondition, propertyMerge);
       try {
         stagedDelta = false;
-        stageUpdate(mut, base, metadata);
-        stagedOn = stagedDelta ? read : null;
+        // pinned before it is staged, which then sends no change by key (stageOn)
         if ((pinsCommitOnce && (replaces || commitsOnce(metadata.changes())))
             || (pinsExpiries && removesSnapshots(metadata.changes()))) {
           mut.pin(tableId);
         }
+        stageUpdate(mut, base, metadata);
+        stagedOn = stagedDelta ? read : null;
         // what its cleanup reads after the compaction that may follow it deleted their pages
         Map<String, InlineMetadataFileIO.Held> removing =
             removedSealedContent(read.state(), metadata.changes());
@@ -2827,9 +2828,13 @@ public class LogCatalog extends BaseMetastoreViewCatalog
             if (export != null) {
               delta.add(export);
             }
-            if (propertyMerge && org.apache.iceberg.io.TableChange.propertiesAlone(delta)) {
+            if (propertyMerge && !mut.pins(tableId)
+                && org.apache.iceberg.io.TableChange.propertiesAlone(delta)) {
               // a change of properties alone goes by key, as its writer sends it (docs/SPEC.md
-              // "Property Changes"); versioned, it reads the properties
+              // "Property Changes"); versioned, it reads the properties. A pinned one goes
+              // versioned: by key says it applies on a later version, which its pin refuses, and
+              // replay refuses that form. Updates Iceberg commits once that cancelled (a spec
+              // moved and back) leave one (Bug 207 (pinned change sent by key))
               delta = org.apache.iceberg.io.TableChange.byKey(delta);
             }
             // A new snapshot's manifest counts derive from its parent's inline list where its
@@ -5137,9 +5142,10 @@ public class LogCatalog extends BaseMetastoreViewCatalog
         TableMetadata newMetadata = newMetadataBuilder.build();
         if (!newMetadata.changes().isEmpty()) {
           checkAddedSnapshots(tableId, currentMetadata, newMetadata, ops.io());
-          // The table's new inline-ML snapshots hold their manifest lists.
-          ops.stageUpdate(newCatalog, currentMetadata, newMetadata);
+          // The table's new inline-ML snapshots hold their manifest lists. Pinned first, so
+          // its properties go versioned (stageOn)
           newCatalog.pin(tableId);
+          ops.stageUpdate(newCatalog, currentMetadata, newMetadata);
         }
       }
 

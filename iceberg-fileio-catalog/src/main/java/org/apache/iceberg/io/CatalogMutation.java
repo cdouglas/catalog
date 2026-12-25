@@ -802,6 +802,11 @@ public class CatalogMutation {
     return this;
   }
 
+  /** Whether the update of {@code table} is pinned ({@link #pin}). */
+  public boolean pins(TableIdentifier table) {
+    return pinned.contains(table);
+  }
+
   /**
    * Whether the update staged for {@code table} is an inline delta, which the catalog's conflict
    * encoding judges where the record lands, rather than full metadata or a metadata file, which

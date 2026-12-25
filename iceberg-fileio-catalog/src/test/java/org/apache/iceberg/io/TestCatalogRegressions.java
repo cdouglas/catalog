@@ -16217,4 +16217,73 @@ public class TestCatalogRegressions {
       }
     }
   }
+
+  /**
+   * Bug 207 (pinned change sent by key): a commit of what Iceberg commits once is pinned to the
+   * version its writer read, but its delta shows only what the commit changed in the end. A table
+   * transaction that set a property and moved the default partition spec away and back, each a
+   * spec the table has, left a delta of properties alone, which a writer that changes properties by
+   * key ({@code fileio.catalog.property.merge}) sent by key, pinned. No writer sends that form, so
+   * replay refuses it: the record landed, its commit's state was unknown, and every read of the
+   * catalog failed on it. A pinned update sends its properties versioned.
+   */
+  @Nested
+  class APinnedChangeOfProperties {
+    private final TableIdentifier t = TableIdentifier.of("ns", "t");
+    private final Schema schema = new Schema(
+        Types.NestedField.required(1, "id", Types.IntegerType.get()),
+        Types.NestedField.optional(2, "data", Types.StringType.get()));
+    private final Map<String, String> props = Map.of(
+        LogCatalogProperties.CONFLICT_ENCODING, "concern-vector",
+        LogCatalogProperties.PROPERTY_MERGE, "true");
+
+    /** A table partitioned by {@code data} and then not: specs 0 and 1, 1 the default. */
+    private LogCatalog catalog(LocalCatalogMode mode, InMemoryAtomicFileIO io) {
+      LogCatalog catalog = mode.catalog(io, "mem:///warehouse", "c", props);
+      catalog.createNamespace(Namespace.of("ns"));
+      catalog.buildTable(t, schema)
+          .withPartitionSpec(
+              org.apache.iceberg.PartitionSpec.builderFor(schema).identity("data").build())
+          .withProperty("format-version", "2")
+          .create()
+          .updateSpec().removeField("data").commit();
+      return catalog;
+    }
+
+    /** {@code table}'s spec moved to 0 and back to 1, around a property set. */
+    private void moveTheSpecAndBack(Table table) {
+      table.updateSpec().addField("data").commit();
+      table.updateProperties().set("k", "v").commit();
+      table.updateSpec().removeField("data").commit();
+    }
+
+    private void landed(LocalCatalogMode mode, InMemoryAtomicFileIO io) {
+      Table table = mode.catalog(io, "mem:///warehouse", "c", props).loadTable(t);
+      assertThat(table.properties()).containsEntry("k", "v");
+      assertThat(table.spec().specId()).isEqualTo(1);
+      assertThat(table.specs()).hasSize(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
+    void aTableTransactionsGoesVersioned(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(mode, io);
+      org.apache.iceberg.Transaction txn = catalog.loadTable(t).newTransaction();
+      moveTheSpecAndBack(txn.table());
+      txn.commitTransaction();
+      landed(mode, io);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = LocalCatalogMode.class, names = {"MEMLOG_TM", "MEMLOG_ML"})
+    void aCatalogTransactionsGoesVersioned(LocalCatalogMode mode) {
+      InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+      LogCatalog catalog = catalog(mode, io);
+      CatalogTransaction txn = catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      moveTheSpecAndBack(txn.asCatalog().loadTable(t));
+      txn.commitTransaction();
+      landed(mode, io);
+    }
+  }
 }
