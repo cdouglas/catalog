@@ -1663,6 +1663,100 @@ class TestIcebergCoreIssues {
         .doesNotThrowAnyException();
   }
 
+  /** Where C47's canary expires: in a table's transaction, or one nested in a catalog's. */
+  enum ExpiringIn {
+    TABLE_TRANSACTION,
+    CATALOG_TRANSACTION
+  }
+
+  /**
+   * C47: a transaction's expiry cleaned up, once the transaction committed, against the
+   * transaction's metadata rather than the table it committed into. A REST server applies the
+   * transaction's updates to the table as it is when they arrive ({@code remove-snapshots} carries
+   * no requirement), so after another writer's cherry-pick of the snapshot the expiry removes; the
+   * transaction's metadata lacks the pick, and the cleanup deleted the data file it put on main. A
+   * REST catalog over InMemoryCatalog, the pick landing on the server just before the expiry's
+   * commit; the expiry in a table transaction, and in a table's transaction nested in a catalog
+   * transaction (the fork's core-perf API).
+   */
+  @ParameterizedTest
+  @EnumSource(ExpiringIn.class)
+  void aTransactionsExpiryKeepsTheFilesOfASnapshotCherryPickedMeanwhile(ExpiringIn expiringIn)
+      throws IOException {
+    InMemoryCatalog backend = catalog();
+    java.util.concurrent.atomic.AtomicReference<Runnable> beforeCommit =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    org.apache.iceberg.rest.RESTCatalogAdapter adapter =
+        new org.apache.iceberg.rest.RESTCatalogAdapter(backend) {
+          // a table's commit, or a catalog transaction's
+          @Override
+          protected <T extends org.apache.iceberg.rest.RESTResponse> T execute(
+              org.apache.iceberg.rest.HTTPRequest request,
+              Class<T> responseType,
+              java.util.function.Consumer<org.apache.iceberg.rest.responses.ErrorResponse> errors,
+              java.util.function.Consumer<Map<String, String>> responseHeaders,
+              org.apache.iceberg.rest.ParserContext parserContext) {
+            if (request.method() == org.apache.iceberg.rest.HTTPRequest.HTTPMethod.POST
+                && (request.path().endsWith("/tables/t")
+                    || request.path().endsWith("/transactions/commit"))) {
+              Runnable race = beforeCommit.getAndSet(null);
+              if (race != null) {
+                race.run();
+              }
+            }
+            return super.execute(request, responseType, errors, responseHeaders, parserContext);
+          }
+        };
+    try (org.apache.iceberg.rest.RESTCatalog rest =
+        new org.apache.iceberg.rest.RESTCatalog(
+            org.apache.iceberg.catalog.SessionCatalog.SessionContext.createEmpty(),
+            config -> adapter)) {
+      rest.initialize(
+          "rest",
+          Map.of(
+              CatalogProperties.URI,
+              "http://localhost:8181",
+              CatalogProperties.FILE_IO_IMPL,
+              org.apache.iceberg.inmemory.InMemoryFileIO.class.getName()));
+      String picked = "c47-" + UUID.randomUUID();
+      Table table = rest.createTable(ID, SCHEMA);
+      try (java.io.OutputStream out = table.io().newOutputFile(path(picked)).createOrOverwrite()) {
+        out.write(1);
+      }
+      table.newFastAppend().appendFile(file("a")).commit();
+      long s1 = table.currentSnapshot().snapshotId();
+      table.newFastAppend().appendFile(file(picked)).stageOnly().commit();
+      table.refresh();
+      long staged =
+          java.util.stream.StreamSupport.stream(table.snapshots().spliterator(), false)
+              .mapToLong(org.apache.iceberg.Snapshot::snapshotId)
+              .filter(id -> id != s1)
+              .findFirst()
+              .orElseThrow();
+      table.newFastAppend().appendFile(file("b")).commit();
+
+      beforeCommit.set(() -> backend.loadTable(ID).manageSnapshots().cherrypick(staged).commit());
+      if (expiringIn == ExpiringIn.TABLE_TRANSACTION) {
+        Transaction txn = rest.loadTable(ID).newTransaction();
+        txn.expireSnapshots().expireSnapshotId(staged).commit();
+        txn.commitTransaction();
+      } else {
+        org.apache.iceberg.catalog.CatalogTransaction catalogTx =
+            rest.createTransaction(
+                org.apache.iceberg.catalog.CatalogTransaction.IsolationLevel.SNAPSHOT);
+        Transaction nested = catalogTx.asCatalog().loadTable(ID).newTransaction();
+        nested.expireSnapshots().expireSnapshotId(staged).commit();
+        nested.commitTransaction();
+        catalogTx.commitTransaction();
+      }
+
+      assertThat(beforeCommit.get()).as("the cherry-pick raced the expiry").isNull();
+      Table now = backend.loadTable(ID);
+      assertThat(now.snapshot(staged)).as("the expiry removed the staged snapshot").isNull();
+      assertThat(exists(backend, path(picked))).as(BACK, "C47").isTrue();
+    }
+  }
+
   private static org.apache.iceberg.view.View createView(
       InMemoryCatalog catalog, TableIdentifier id, String sql) {
     return catalog

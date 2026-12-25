@@ -14,7 +14,7 @@ reports or pull requests upstream. It covers the reproduction, the cause
 with links to the 1.12.0 source, the fix, its tests, and what to settle
 before a PR.
 
-Upstream fixed C1. The fork fixes C2 to C46 on branch `core-fixes`, each
+Upstream fixed C1. The fork fixes C2 to C47 on branch `core-fixes`, each
 in an upstream-style commit with its tests, so the project's tests no longer work around any of them.
 
 `TestIcebergCoreIssues` has a canary for each issue up to C36: a test on
@@ -23,7 +23,7 @@ asserts the bug is absent, with the message
 "Iceberg issue C*n* is back". C37, C39 and C40, in Iceberg's Flink module,
 have their canaries in the Flink integration tests (`MaintenanceIT`,
 `DynamicSinkIT` for C39, `WritesIT` for C40), with the same message. C38's, C41's, C42's,
-C43's, C44's, C45's and C46's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
+C43's, C44's, C45's, C46's and C47's canaries are in `TestIcebergCoreIssues`. Every canary passes against the fork. A
 canary that fails means a rebase dropped the fork's fix, or a release
 changed the behavior. The canaries assert only that the bug is absent,
 not the fork's way of fixing it, so a different fix upstream passes too.
@@ -148,7 +148,14 @@ lacks), which fileio-catalog's rebase oracle found in soak main6-s-1 on
 `TableMetadata.buildReplacement` is the same on main at `e70a2efcd0`;
 upstream has no report of it, though a maintainer asked Spark's
 `CREATE TABLE ... LIKE` to follow the same rule (#17954, merged
-2026-10-14), and the fork fixed it the same day. The Fork column is
+2026-10-14), and the fork fixed it the same day. C47 (a transaction's
+expiry deleting files the table it committed into holds), which the
+rebase oracle found in soak main15cim-69f6-s-5 on 2026-12-24, is older
+than C15 and outlives its fixes: a transaction's expiry cleans up against
+the transaction's metadata, which a catalog that applies updates to the
+table as it is (REST) has moved past. 1.12.0's C15 masks it, and C15's
+open upstream fix (PR #18738) brings it back, as 1.9.2 had it; upstream
+has no report of it, and the fork fixed it the next day. The Fork column is
 `atomicio`, which sits on `core-perf`, on `core-fixes`.
 
 | Issue | Fork | 1.12.0 | main | Upstream |
@@ -167,7 +174,7 @@ upstream has no report of it, though a maintainer asked Spark's
 | C12. An expiry follows the GC and retention settings of when it was created | fixed, `core-fixes` 0824e0d | yes | yes | `gc.enabled`: PR [#17791](https://github.com/apache/iceberg/pull/17791), open; retention: not reported |
 | C13. An expiry that committed reports a failure when its cleanup fails | fixed, `core-fixes` 7f3708a, 078b3c69b4 | yes | yes | not reported |
 | C14. A cherry-pick of a snapshot expired since it was picked fails with an NPE | fixed, `core-fixes` b1f2e01 | yes | yes | not reported |
-| C15. An expiry in a transaction deletes files before the transaction commits | fixed, `core-fixes` 44fce44 | yes | yes | reported: [#18737](https://github.com/apache/iceberg/issues/18737) (open, 2026-11-01); a regression from [#13631](https://github.com/apache/iceberg/pull/13631), in 1.10.0 |
+| C15. An expiry in a transaction deletes files before the transaction commits | fixed, `core-fixes` 44fce44 | yes | yes | reported: [#18737](https://github.com/apache/iceberg/issues/18737) (open, 2026-11-01); a regression from [#13631](https://github.com/apache/iceberg/pull/13631), in 1.10.0; fix in PR [#18738](https://github.com/apache/iceberg/pull/18738), open, which keeps C47 |
 | C16. A rollback undoes another writer's rollback | fixed, `core-fixes` 14d869e | yes | yes | not reported |
 | C17. Location and partition statistics updates fail after one concurrent commit | fixed, `core-fixes` b0669b6 | yes | yes | partition statistics: PR [#18204](https://github.com/apache/iceberg/pull/18204), open; location: not reported |
 | C18. Replace, overwrite and merge paths fail with an NPE on a removed spec | fixed, `core-fixes` 4692c71 | yes | yes | not reported |
@@ -199,6 +206,7 @@ upstream has no report of it, though a maintainer asked Spark's
 | C44. A new view version takes the id of one the view's expiry dropped | fixed, `core-fixes` 22183ce (counter `last-version-id`; spec change) | yes (since 1.7.2 and 1.8.0) | yes | not reported (2026-12-08); [#12067](https://github.com/apache/iceberg/pull/12067) (1.7.2, 1.8.0) kept the current version by keeping one fewer of the highest; [#8147](https://github.com/apache/iceberg/pull/8147) (2023) left views without REST requirements on the premise that a new version takes a new id; the open materialized view spec ([#11041](https://github.com/apache/iceberg/pull/11041)) and implementation ([#9830](https://github.com/apache/iceberg/pull/9830)) judge freshness by version id |
 | C45. A commit racing a drop with purge reports a missing manifest list | fixed, `core-fixes` e2996b2 | yes | yes | not reported (2026-12-14); reports of a manifest list missing for other causes ([#14195](https://github.com/apache/iceberg/issues/14195), [#1398](https://github.com/apache/iceberg/issues/1398), both closed by the stale bot); C29's sibling |
 | C46. A replace keeps the properties of columns its new schema lacks | fixed, `core-fixes` 0a2a163 | yes (since 0.11.0) | yes | not reported (2026-12-16); a maintainer asked `CREATE TABLE ... LIKE` to drop the column properties of columns its schema lacks ([#17954](https://github.com/apache/iceberg/pull/17954), merged 2026-10-14) |
+| C47. A transaction's expiry deletes files the table it committed into still holds | fixed, `core-fixes` 21ef82d | masked by C15 (1.9.2 has it) | masked by C15 | not reported (2026-12-25); C15's fix in PR [#18738](https://github.com/apache/iceberg/pull/18738), open, has it |
 
 "Not reported" means a search of apache/iceberg's issues, pull requests
 and PR branches, and of the issues@ and dev@ lists, found nothing for the
@@ -1601,6 +1609,40 @@ the key is removed.
 - **Canary:** `aReplaceDropsTheMetricsModeOfAColumnItDrops`; the soak's
   sample is
   `TestRebaseProperties#aPropertyChangeAfterAReplaceThatDroppedAColumnsMetricsMode`.
+
+### C47. A transaction's expiry deletes files the table it committed into still holds
+
+Details: [iceberg-issues/C47.md](iceberg-issues/C47.md).
+
+A transaction's expiry cleaned up the files of the snapshots it removed
+against the transaction's metadata, not the table the catalog committed
+it into. A REST server applies the transaction's updates to the table as
+it is (`remove-snapshots` carries no requirement), so after another
+writer's cherry-pick of a removed snapshot, or a commit to a branch from
+it, the cleanup deleted data files and manifests the table holds.
+
+- **Cause:** the expiry reads the table back through the transaction's
+  operations, whose `refresh()` returns the transaction's metadata. 1.9.2
+  chose its deferred deletes there; 1.10.0 to 1.12.0 delete them there
+  before the commit (C15), which hides this; C15's open fix, PR #18738,
+  defers them as 1.9.2 did.
+- **Found by:** `TestRebaseProperties` (soak main15cim-69f6-s-5, job
+  rebase.6, 2026-12-24): FileIOCatalog merged a table transaction's
+  expiry past a cherry-pick of the snapshot it removed, and the cleanup
+  deleted the pick's data file. Reproduces through REST over
+  `InMemoryCatalog`.
+- **Fork:** fixed on `core-fixes` by 21ef82d, "Core: Clean up a
+  transaction's expired files against the table it committed into": the
+  transaction reads the table back once it commits, and its expiries
+  clean up against that. On `core-perf`, c9ea71a does the same for
+  catalog transactions, by table under its name now. Its tests are
+  `TestTransactionExpiryCleanup` and
+  `CatalogTransactionTests.anExpiryOfATableTheTransactionRenamesDeletesFilesOnceItCommits`.
+  Published 2026-12-25 (`atomicio` dc7e1f2fce).
+- **No workaround** to remove.
+- **Canary:** `aTransactionsExpiryKeepsTheFilesOfASnapshotCherryPickedMeanwhile`;
+  the soak's sample is
+  `TestRebaseProperties#aTransactionsExpiryMergedPastACherryPickKeepsThePicksFiles`.
 
 ## Backports
 

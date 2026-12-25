@@ -629,6 +629,40 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak main15cim-69f6-s-5's rebase.6 (seed -2571604499270549872, try 1,844, manifests held in
+   * the catalog), C47 (transaction expiry cleans stale view): the prefix's replace leaves a staged
+   * append's snapshot off main, the window cherry-picks it onto main, and R, a table transaction
+   * read before the pick, expires that snapshot. The catalog merges R's expiry past the pick, and
+   * Iceberg's cleanup of R's expiry, deferred to the transaction's commit, compared with the
+   * transaction's metadata, which lacks the pick: it deleted the data file main's snapshot holds.
+   * It compares with the table as committed.
+   */
+  @Example
+  void aTransactionsExpiryMergedPastACherryPickKeepsThePicksFiles() {
+    withManifestContent(() -> aCommitAfterAMergedRecordIsWhatItsRetryWouldCommit(
+        "manifest-window", 3, false, LocalCatalogMode.APPEND_ML,
+        List.of(cmd(TableScript.Kind.RETENTION, 5, 6, 8),
+            cmd(TableScript.Kind.STAGED_APPEND, 8, 3, 3),
+            cmd(TableScript.Kind.SORT_ORDER, 2, 7, 11),
+            cmd(TableScript.Kind.REPLACE, 9, 2, 2),
+            cmd(TableScript.Kind.OVERWRITE_PARTITION, 9, 5, 10),
+            cmd(TableScript.Kind.EQUALITY_DELETE, 8, 4, 5),
+            cmd(TableScript.Kind.UPDATE_COLUMN, 6, 9, 1),
+            cmd(TableScript.Kind.SORT_ORDER, 1, 2, 7),
+            cmd(TableScript.Kind.REMOVE_REF, 11, 6, 7),
+            cmd(TableScript.Kind.SET_LOCATION, 8, 1, 2)),
+        List.of(cmd(TableScript.Kind.CHERRY_PICK, 1, 1, 0),
+            cmd(TableScript.Kind.SET_LOCATION, 10, 1, 9),
+            cmd(TableScript.Kind.REMOVE_PROPERTY, 11, 10, 11)),
+        List.of(cmd(TableScript.Kind.MERGE_APPEND, 10, 2, 5)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 2, 5, 0),
+            cmd(TableScript.Kind.MERGE_ROW_DELTA, 4, 11, 3),
+            cmd(TableScript.Kind.DELETE_BY_NAME, 3, 6, 5),
+            cmd(TableScript.Kind.REMOVE_REF, 8, 2, 2),
+            cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 6, 11, 11)), false, 0));
+  }
+
+  /**
    * Soak main15cim-a3f5-s-3's rebase.6 (seed -8999108647399763662), shrunk: a rollback leaves main
    * on a snapshot the twin's sealing line has passed, the window's last step and R both build on
    * it, and the inner racer advances main. The twin refuses the last step as sealed, and its
