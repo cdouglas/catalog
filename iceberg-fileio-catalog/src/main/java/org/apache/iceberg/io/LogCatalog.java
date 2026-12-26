@@ -4096,25 +4096,29 @@ public class LogCatalog extends BaseMetastoreViewCatalog
     }
 
     /**
-     * Whether {@code state}, the newest its catalog has read, holds a later version of inline table
+     * Whether {@code state}, the newest its catalog has read, holds a later version of table
      * {@code tblId} than {@code loaded} that no longer reaches the manifest at {@code path}, added
-     * at sequence number {@code sequenceNumber}: its pool lacks it, no page of a sealed block with
-     * a live snapshot at or after that number holds it, and no commit of this catalog dropped it
-     * for its cleanup to read ({@link #ownDrops}). An expiry removed every snapshot that named it,
-     * whose writer's cleanup may have deleted the data files it names (INLINE_MANIFESTS.md MD1).
-     * False if the state holds no inline table of {@code tblId} (dropped, or moved to a metadata
-     * file, which names the manifests' files), or a page cannot be read.
+     * at sequence number {@code sequenceNumber}, in its pool or in a page of a sealed block with a
+     * live snapshot at or after that number, and no commit of this catalog dropped it for its
+     * cleanup to read ({@link #ownDrops}). An expiry removed every snapshot that named it, whose
+     * writer's cleanup may have deleted the data files it names (INLINE_MANIFESTS.md MD1). A table
+     * moved to a metadata file since reaches none: the store answers, which holds the file of each
+     * manifest a retained snapshot named as it moved (MD7), and none of one an expiry removed
+     * before. False if the state holds no table of {@code tblId} (dropped), or a page cannot be
+     * read.
      */
     boolean gone(
         CatalogState state, org.intentlog.PageStore store, int tblId, int loaded, String path,
         long sequenceNumber) {
-      if (!state.isInlineTable(tblId) || state.tableVersion(tblId) <= loaded
-          || state.manifestPool(tblId).containsKey(path)) {
+      if (state.tableVersion(tblId) <= loaded || state.manifestPool(tblId).containsKey(path)) {
         return false;
       }
       java.util.Set<String> dropped = ownDrops.get(tblId);
       if (dropped != null && dropped.contains(path)) {
         return false;
+      }
+      if (!state.isInlineTable(tblId)) {
+        return true;
       }
       java.util.SortedMap<Long, SnapshotPages.SealedBlock> sealed = state.sealedBlocks(tblId);
       if (!sealed.isEmpty()) {

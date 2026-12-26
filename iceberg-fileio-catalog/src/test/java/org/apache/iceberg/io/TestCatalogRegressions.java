@@ -16452,4 +16452,79 @@ public class TestCatalogRegressions {
       assertThat(io.newInputFile(appended.location()).exists()).as("the append's file").isTrue();
     }
   }
+
+  /**
+   * Bug 210 (evicted table served expired content): a table's FileIO serves what the version its
+   * operations loaded holds only while the newest state its catalog has read reaches it (Bug 163),
+   * but took a table moved to a metadata file since for one that reached it all. A handle loaded
+   * before an expiry served the content of the manifests the expiry removed before the move,
+   * where a pointer catalog's handle finds their files deleted, and could plan over the data files
+   * the cleanup deleted (soak main15dim-202f-s-3's differential failure). For a moved table the
+   * store answers: the move wrote the file of each manifest a retained snapshot named (MD7), and
+   * the expiry left none of the ones it removed.
+   */
+  @Nested
+  class AnEvictedTablesStaleHandleReadsNoExpiredManifest {
+    private final TableIdentifier t = TableIdentifier.of("ns", "t");
+    private final Schema schema = new Schema(
+        Types.NestedField.required(1, "id", Types.LongType.get()));
+    private final InMemoryAtomicFileIO io = new InMemoryAtomicFileIO();
+
+    private LogCatalog catalog() {
+      return LocalCatalogMode.APPEND_ML.catalog(io, WAREHOUSE, "c",
+          Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true",
+              FileIOCatalog.INLINE_MAX_UPDATE_SIZE, "2048"));
+    }
+
+    /** A data file of the table, written to the store. */
+    private org.apache.iceberg.DataFile stored(int i) throws IOException {
+      org.apache.iceberg.DataFile file =
+          org.apache.iceberg.DataFiles.builder(org.apache.iceberg.PartitionSpec.unpartitioned())
+              .withPath(WAREHOUSE + "/ns/t/data/f" + i + ".parquet")
+              .withFileSizeInBytes(10)
+              .withRecordCount(1)
+              .build();
+      try (PositionOutputStream out = io.newOutputFile(file.location()).createOrOverwrite()) {
+        out.write(1);
+      }
+      return file;
+    }
+
+    private Set<String> scanned(Table table) throws IOException {
+      Set<String> files = new HashSet<>();
+      try (org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+          table.newScan().planFiles()) {
+        tasks.forEach(task -> files.add(task.file().location()));
+      }
+      return files;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"another catalog", "the expiring catalog"})
+    void aStaleHandleReadsNoManifestAnExpiryRemovedBeforeTheMove(String which)
+        throws IOException {
+      LogCatalog writer = catalog();
+      writer.createNamespace(Namespace.of("ns"));
+      Table table = writer.buildTable(t, schema).create();
+      org.apache.iceberg.DataFile first = stored(0);
+      table.newFastAppend().appendFile(first).commit();
+      LogCatalog reader = which.equals("another catalog") ? catalog() : writer;
+      Table stale = reader.loadTable(t);
+      assertThat(scanned(stale)).containsExactly(first.location());
+      org.apache.iceberg.DataFile second = stored(1);
+      table.newOverwrite().deleteFile(first).addFile(second).commit();
+      Table live = reader.loadTable(t);
+      assertThat(scanned(live)).containsExactly(second.location());
+      table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).retainLast(1).commit();
+
+      writer.loadTable(t).updateProperties().set("big", bigValue(6000)).commit();
+      assertThat(catalogFile(io).isInlineTable(t)).as("evicted").isFalse();
+      reader.loadTable(t); // its catalog reads the expiry and the move
+
+      assertThatThrownBy(() -> scanned(stale))
+          .isInstanceOf(org.apache.iceberg.exceptions.NotFoundException.class);
+      assertThat(scanned(live)).as("the retained snapshot, from the files the move wrote")
+          .containsExactly(second.location());
+    }
+  }
 }

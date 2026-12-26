@@ -94,7 +94,8 @@ class TestInlineDifferentialProperties {
 
   /**
    * {@link #inlineCatalogReadsLikeAPointerCatalog}, with {@code extra} properties for the inline
-   * arm's catalogs (an example's manifest content, which a round turns on for every catalog).
+   * arm's catalogs that inline manifest lists (an example's manifest content, which a round turns
+   * on for every such catalog).
    */
   private void readsLikeAPointerCatalog(
       int formatVersion, boolean partitioned, LocalCatalogMode mode, int maxUpdateSize,
@@ -118,8 +119,8 @@ class TestInlineDifferentialProperties {
             LocalCatalogMode.APPEND.catalog(pointerIo, WAREHOUSE, "c", REFRESHING),
             formatVersion, partitioned, new StringBuilder());
     LogCatalog inlineOther =
-        otherMode.catalog(
-            inlineIo, WAREHOUSE, "c", with(properties(maxUpdateSize, otherGzip), extra));
+        otherMode.catalog(inlineIo, WAREHOUSE, "c",
+            with(properties(maxUpdateSize, otherGzip), otherMode.inlineML ? extra : Map.of()));
     TableScript.Runner i =
         new TableScript.Runner(inline, inlineOther, formatVersion, partitioned, trace);
     compare(pointerIo, inlineIo, POINTER, trace, clockStepped(clock, trace), rejected(p, i));
@@ -515,6 +516,29 @@ class TestInlineDifferentialProperties {
             + " EQUALITY_DELETE(5,10,11) STATISTICS(11,2,4) DELETE_FILE(2,5,3) ROLLBACK(7,5,5)"
             + " REMOVE_ROW_DELTA(10,10,11) ADD_COLUMN(5,9,11) SET_LOCATION(9,0,10)"
             + " UPDATE_COLUMN(7,11,3)"),
+        Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true"));
+  }
+
+  /**
+   * A handle loaded before an expiry with cleanup reads, after the table moved to a metadata file,
+   * a manifest the expiry removed before the move: the pointer catalog's cleanup deleted its file,
+   * and the inline catalog's stale handle, its catalog's newest read holding no inline table to
+   * judge by, served its content and committed (Bug 210 (evicted table served expired content));
+   * soak main15dim-202f-s-3's diff.5, as printed (seed -3500631836936053666, try 137, manifests
+   * held in the catalog). Both reject it as a stale read.
+   */
+  @Example
+  void aStaleHandleReadsNoManifestAnExpiryRemovedBeforeTheTableMoved() {
+    readsLikeAPointerCatalog(
+        2, false, LocalCatalogMode.COMPACT_ML, 2048, true, LocalCatalogMode.COMPACT_TM, true,
+        schedule("POSITION_DELETE(10,11,10) REMOVE_REF(10,7,1) REPLACE(5,4,1) STALE(11,1,0)"
+            + " RENAME_COLUMN(3,11,11) UPGRADE(4,7,9) CHERRY_PICK(1,2,5) STAGED_APPEND(5,11,8)"
+            + " OVERWRITE(3,2,5) FAST_APPEND(0,2,0) FAST_APPEND(1,1,11) STATISTICS(2,0,4)"
+            + " RETENTION(11,5,6) STALE(10,10,2) CHERRY_PICK(8,7,4) ROLLBACK(6,10,2)"
+            + " LONG_OVERWRITE(4,8,4) DELETE_PARTITION(3,6,10) EXPIRE_SNAPSHOTS(5,8,2)"
+            + " BIG_PROPERTY(10,3,10) INSERT_ROW_DELTA(2,10,7) REPLACE(2,10,2) STALE(9,9,0)"
+            + " REMOVE_ROW_DELTA(1,3,9) CHERRY_PICK(1,7,6) OVERWRITE_PARTITION(6,0,10)"
+            + " MERGE_ROW_DELTA(11,10,11) RETENTION(1,9,3) EXPIRE_SNAPSHOTS(8,9,5)"),
         Map.of(LogCatalog.INLINE_MANIFEST_CONTENT, "true"));
   }
 
