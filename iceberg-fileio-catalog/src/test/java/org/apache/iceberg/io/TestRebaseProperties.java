@@ -573,6 +573,35 @@ class TestRebaseProperties {
   }
 
   /**
+   * Soak main15c-e994-s-1's rebase.2 (seed 4316914811413654061, try 804, fork fbde), as printed,
+   * C47 (transaction expiry cleans stale view): R, a table transaction read before the window,
+   * expires snapshots, and the window cherry-picks a branch's snapshot onto main. R's cleanup,
+   * deferred to its commit, compared with the transaction's metadata, which lacks the pick.
+   */
+  @Example
+  void aTransactionsExpiryKeepsTheFilesTheWindowCherryPicked() {
+    anAdmittedTransactionIsWhatItsRetryWouldCommit("partition-vector", 3, true,
+        LocalCatalogMode.CAS_ML, false,
+        List.of(cmd(TableScript.Kind.ROLLBACK, 10, 0, 2),
+            cmd(TableScript.Kind.OVERWRITE_PARTITION, 11, 8, 11),
+            cmd(TableScript.Kind.SORT_ORDER, 6, 2, 2),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 10, 9, 4),
+            cmd(TableScript.Kind.ROLLBACK, 3, 2, 6),
+            cmd(TableScript.Kind.REPLACE_PARTITIONS, 5, 10, 7),
+            cmd(TableScript.Kind.REMOVE_REF, 3, 2, 5),
+            cmd(TableScript.Kind.BRANCH_APPEND, 10, 2, 3),
+            cmd(TableScript.Kind.BRANCH_APPEND, 8, 8, 2)),
+        List.of(cmd(TableScript.Kind.CHERRY_PICK, 2, 3, 5),
+            cmd(TableScript.Kind.MERGE_ROW_DELTA, 5, 6, 10)),
+        List.of(cmd(TableScript.Kind.TRANSACTION, 2, 11, 0),
+            cmd(TableScript.Kind.EXPIRE_SNAPSHOTS, 8, 3, 11),
+            cmd(TableScript.Kind.DELETE_BY_NAME, 2, 4, 7),
+            cmd(TableScript.Kind.REMOVE_ROW_DELTA, 11, 10, 0),
+            cmd(TableScript.Kind.MERGE_ROW_DELTA, 0, 0, 6)),
+        false, 0, true);
+  }
+
+  /**
    * C3's other half (gap plan 2.6): R landing after a record that itself landed on a table changed
    * since its writer read it. The window's last step is raced by an inner window of data commits,
    * through a writer of its own, just before that step's first write: the step's record merges
