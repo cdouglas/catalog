@@ -113,8 +113,8 @@ mutant() { # name main-dir test-dir
         witness.concern(TableChange.Concern.SCHEMA);" ;;
     # a versioned writer sends its table's changes of properties alone by key
     writersendbykey) mutate $M/LogCatalog.java \
-      "            if (propertyMerge && org.apache.iceberg.io.TableChange.propertiesAlone(delta)) {" \
-      "            if (org.apache.iceberg.io.TableChange.propertiesAlone(delta)) {" ;;
+      "            if (propertyMerge && !mut.pins(tableId)" \
+      "            if (!mut.pins(tableId)" ;;
     # ... and its view's
     writerviewbykey) mutate $M/CatalogMutation.java \
       "          entry.getValue().getKey(), entry.getValue().getValue(), propertyMerge));" \
