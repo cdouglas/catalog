@@ -408,6 +408,26 @@ class TestCatalogFaultProperties {
   }
 
   /**
+   * A writer that inlines table metadata, not manifest lists, re-inlines a pointer table: its
+   * record lands, the reply lost to a throttle, and the table reads as before at another location.
+   * A catalog transaction of a writer that does not inline, which appended to the table before (a
+   * metadata file of the version it read), commits after that landing, preempting the
+   * re-inlining's retry, and is rejected where it lands, as it must be: the oracle settles the
+   * re-inlining once its record landed by the table's location too, and judges the commit on the
+   * table's new version (round main15dim-f2df-s-15, faultB2.4, shrunk).
+   */
+  @Example
+  void aReinliningWhoseRecordLandedIsSettledBeforeTheCommandThatPreemptsIt() {
+    faultyStorageNeverMisreportsACommit(LocalCatalogMode.Log.OBJECT, false,
+        List.of(LocalCatalogMode.CAS, LocalCatalogMode.COMPACT_TM, LocalCatalogMode.CAS),
+        3, InlineDeltaCodec.APPEND_LIMIT, false, InMemoryAtomicFileIO.ReadMode.OPEN, false, 0, 0,
+        0, 3, 0, 0, 0, LogCatalog.DEFAULT_INLINE_MANIFEST_CONTENT_MAX_BYTES, List.of(0L, 0L, 0L),
+        0, AZURE_BLOCK_BYTES, "concern-vector", WriterKnobs.defaults(3),
+        schedule("w2:TXN_BEGIN(10,5,2), w2:TXN_APPEND(5,10,2), w1:REWRITE_MANIFESTS(8,7,6)@1,"
+            + " w1:REINLINE(5,10,10)@late0!11/0/0/0, w2:TXN_COMMIT(11,2,0)@late3"));
+  }
+
+  /**
    * A table transaction through a handle whose replica is behind the catalog starts with a read of
    * it in two requests, the second reading whole the version the first found; the purging drop of
    * the table lands between them, so the transaction holds the table as it was before the drop,
@@ -2901,9 +2921,12 @@ class TestCatalogFaultProperties {
 
     /**
      * Settles the running command as acknowledged now if its record has landed: the catalog changed
-     * since the last check (a table's metadata, which the model does not hold all of, or what the
-     * model holds), and holds the model with its effect. Otherwise the catalog must be as the last
-     * check left it, and the model's.
+     * since the last check (a table's metadata or its location, which the model does not hold all
+     * of, or what the model holds), and holds the model with its effect. Otherwise the catalog must
+     * be as the last check left it, and the model's. A re-inlining by a writer that does not inline
+     * manifest lists may move a table's location alone, its metadata as before: once its record
+     * landed, a command judged after it finds the table at another version (a catalog
+     * transaction's update of the version before, a metadata file, is rejected where it lands).
      */
     private void settleEarly() {
       Model now = actual();
@@ -2928,13 +2951,15 @@ class TestCatalogFaultProperties {
       settled = true;
     }
 
-    /** Whether the two checks found the same tables with the same metadata. */
+    /** Whether the two checks found the same tables with the same metadata at the same places. */
     private static boolean sameMetadata(Model a, Model b) {
       if (!a.keySet().equals(b.keySet())) {
         return false;
       }
       for (Map.Entry<TableIdentifier, TableState> e : a.entrySet()) {
-        if (!Objects.equals(e.getValue().json, b.get(e.getKey()).json)) {
+        TableState other = b.get(e.getKey());
+        if (!Objects.equals(e.getValue().json, other.json)
+            || !Objects.equals(e.getValue().metadataLocation, other.metadataLocation)) {
           return false;
         }
       }
